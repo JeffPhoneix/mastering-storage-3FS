@@ -41,7 +41,7 @@ pub struct MetaStore {
 impl MetaStore {
     // 每个线程单独持有缓冲，多个元数据库实例在同一线程复用它。
     thread_local! {
-        // 初始预留一兆字节，借用结束后由序列化辅助函数清空。
+        // 初始预留 1 MiB，编码闭包返回后在归还可变借用前清空。
         static BYTES: RefCell<DownwardBytes> = RefCell::new(DownwardBytes::with_capacity(Size::MB.into()));
     }
 
@@ -203,7 +203,7 @@ impl MetaStore {
 
         // 仅主记录存在时才查访问键，孤立的访问统计不能证明块存在。
         if let Some(value) = value {
-            // 解码失败附带操作名和原始值，避免上层把损坏记录当作新块。
+            // 解码失败返回序列化错误，错误文本最多展示原值的前 64 字节。
             let mut meta = ChunkMeta::deserialize(value.as_ref()).map_err(|e| {
                 Error::deserialize_err("ChunkMeta", "get_chunk_meta", value.as_ref(), e)
             })?;
@@ -251,7 +251,7 @@ impl MetaStore {
         Ok(())
     }
 
-    // 引擎持有在写表分片锁时建立已提交视图，防止提交后撤下在写项造成漏读。
+    // 引擎复制在写项后仍持有分片锁，直到这里定位完毕，提交方才能撤下对应的在写项。
     /// Establish the committed read view while the caller holds the prefix's
     /// writing-list lock. Seeking here also covers iterators that acquire their
     /// implicit snapshot lazily on their first seek.
@@ -261,7 +261,7 @@ impl MetaStore {
         begin: &SyncChunkBoundary,
         max_committed: u64,
     ) -> Result<RocksDBIterator<'_>> {
-        // 先复制命名空间，起始哨兵无需追加块标识。
+        // 引擎已排除空区间，以起始哨兵开页时从命名空间首键开始。
         let mut chunk_id = Bytes::from(prefix);
         // 具体边界携带去掉前缀的原始字节，空标识也属于具体边界。
         if let SyncChunkBoundary::ChunkId(id) = begin {
@@ -317,7 +317,7 @@ impl MetaStore {
 
         // 编码前缀同时限定主记录类型和命名空间。
         let prefix_key = MetaKey::chunk_meta_key(prefix, self.config.prefix_len);
-        // 仅已提交记录占用此配额，引擎后续另行合并在写项。
+        // 配额只限制已提交记录，合并页内不同标识的在写项后总条数可能超过配额。
         let mut committed_count = 0;
         // 逐条前进到命名空间末尾、排他上界或首条超额记录。
         while it.valid() {
@@ -352,7 +352,7 @@ impl MetaStore {
             let value = it
                 .value()
                 .ok_or_else(|| Error::MetaError("sync iterator has no value".into()))?;
-            // 反序列化错误保留故障值，不交付部分同步结果。
+            // 本页任一值解码失败就返回错误，调用方拿不到可用于续页的终点。
             let meta = ChunkMeta::deserialize(value).map_err(|e| {
                 Error::deserialize_err("ChunkMeta", "query_sync_chunk_page", value, e)
             })?;
@@ -573,7 +573,7 @@ impl MetaStore {
             .collect())
     }
 
-    // 校验逻辑范围并返回是否可直接按编码键升序扫描。
+    // 校验范围并判断编码是否保留逻辑升序，旧区也沿物理键升序走，但要另算起点。
     fn query_range_is_ordered(&self, begin: &[u8], end: &[u8]) -> Result<bool> {
         // 前缀长度同时决定命名空间终点和编码模式字节位置。
         let n = self.config.prefix_len;
@@ -594,7 +594,7 @@ impl MetaStore {
         }
         // 前缀后的首字节达到 0x80 才属于有序区，缺少该字节也按旧区处理。
         let ordered = begin.get(n).is_some_and(|byte| *byte >= 0x80);
-        // 旧区间仅允许以分界点本身作排他上界，越过它会混入另一种编码。
+        // 下界在旧区时，上界可在旧区内，也可恰好是前缀后接单字节 0x80。
         if !ordered
             && end.get(n).is_some_and(|byte| *byte >= 0x80)
             && !(end.len() == n + 1 && end[n] == 0x80)
@@ -676,7 +676,7 @@ impl MetaStore {
         } else {
             // 普通旧区上界先复制到可追加的缓冲，不修改调用方输入。
             let mut corrected_end = Vec::from(end);
-            // 十六个补零字节取反后成为连续的最大字节，用于修正旧格式定位。
+            // 补零编码后得到连续 16 个 0xff，使定位键排在上界本身及其较短的补零扩展之后。
             corrected_end.extend_from_slice(&[0u8; 16]);
             // 从修正后的编码键开始，再以解码后的真实上界过滤。
             it.seek(MetaKey::chunk_meta_key(&corrected_end, n))?;
@@ -712,7 +712,7 @@ impl MetaStore {
         self.load_access_timestamps(chunks, it)
     }
 
-    // 按编码前缀读取连续主记录，并为命中项补齐访问统计。
+    // 这里只扫描已提交记录，Engine::query_all_chunks 随后用在写副本覆盖同键结果。
     pub fn query_chunks_by_prefix_from_iterator(
         &self,
         it: &mut RocksDBIterator,
@@ -734,7 +734,7 @@ impl MetaStore {
         self.load_access_timestamps(chunks, it)
     }
 
-    // 只列出块标识，续扫起点已经编码且自身也可被返回。
+    // 批删只取完整标识，Engine::batch_remove 在末项的编码键后补零，作为下一批的包含式下界。
     /// Return chunk IDs in encoded key order, starting at the inclusive encoded key `start`.
     pub(crate) fn query_chunk_ids_by_prefix_from_iterator(
         &self,
@@ -800,7 +800,7 @@ impl MetaStore {
             let chunk_id = MetaKey::parse_chunk_meta_key(key, self.config.prefix_len);
             // 在游标前进前取出当前主记录的值。
             let value = it.value().unwrap();
-            // 将坏值和扫描位置对应的操作名一并传回错误处理层。
+            // 解码失败时附上操作名和值的十六进制摘要，整段查询随即中止。
             let meta = ChunkMeta::deserialize(value).map_err(|e| {
                 Error::deserialize_err("ChunkMeta", "scan_chunk_metadata", value, e)
             })?;
@@ -840,7 +840,7 @@ impl MetaStore {
             let chunk_id = MetaKey::parse_chunk_meta_key(it.key().unwrap(), self.config.prefix_len);
             // 等于下界的块也属于请求范围。
             if begin.as_ref() <= chunk_id.as_ref() {
-                // 仅对命中项解码，失败时附带当前值供定位。
+                // 仅解码命中项，失败时用当前值的字节摘要定位问题。
                 let chunk_meta = ChunkMeta::deserialize(it.value().unwrap()).map_err(|e| {
                     Error::deserialize_err(
                         "ChunkMeta",
@@ -904,7 +904,7 @@ impl MetaStore {
             // 目标键包含访问记录类型，比较时可识别已越过该记录区的情况。
             let target_key = MetaKey::access_timestamp_key(chunk_id, self.config.prefix_len);
             // Advance the iterator until we reach or pass the target key.
-            // 当前访问键落后时连续前进，追平或超过目标就交给下一块。
+            // 访问键落后时向前追赶，相等就合并，超过目标则留在原位供下一块比较。
             loop {
                 // 游标失效时先检查错误，正常耗尽则保留块内原值。
                 if !it.valid() {
@@ -940,7 +940,6 @@ impl MetaStore {
                     }
                     // 即使值长度不符也结束当前匹配，下一块会自行推进。
                     break;
-                // 已超过目标表示该块没有独立记录，保留当前位置供下一块比较。
                 } else if key > target_key.as_ref() {
                     break;
                 }
@@ -981,9 +980,9 @@ impl MetaStore {
 
         // 用原始命名空间和大端微秒时间构键，使同一前缀下时间递增。
         let mut begin_key = MetaKey::timestamp_key_filter(prefix, begin);
-        // 续页时追加上一块的去前缀标识和零字节，排除同一时间的上一条。
+        // 续页须把 begin 设为末项的微秒时间，并传入同一命名空间的完整 ID，构键时才会截去前缀。
         begin_key.timestamp_key_extend_last_chunk_id(last_chunk_id, self.config.prefix_len);
-        // 定位到起始时间或续页键之后的首个合格候选。
+        // 定位包含目标键本身，续页键已在末项后补零，恰好等于该键的下一块也能读到。
         it.seek(&begin_key)?;
 
         // 按时间索引的存储次序读取，最多返回本页配额。
@@ -1005,7 +1004,7 @@ impl MetaStore {
                 break;
             }
 
-            // 拆出大端时间并拼回完整块标识，短时间键会返回错误。
+            // 解析器要求八字节时间后还有标识后缀，即使时间完整，空后缀也会使整页报错。
             let (timestamp, chunk_id) = MetaKey::parse_timestamp_key(key, self.config.prefix_len)?;
             // 结束时间不包含在内，同一时刻的记录不会跨过此边界。
             if timestamp < end {
@@ -1037,7 +1036,8 @@ impl MetaStore {
     // 消费整批元数据操作，按调用方选择的同步级别提交给数据库。
     #[inline(always)]
     pub fn write(&self, write_batch: WriteBatch, sync: bool) -> Result<()> {
-        // 引擎在写成功后才更新缓存和位置归属，此处同步选项只作用于数据库写入。
+        // sync 选择 RocksDB 的日志同步选项，块文件系统另由分配器执行 syncfs。
+        // 写批已交给 RocksDB，失败时这里不重试，逻辑提交路径也会跳过位置和缓存发布。
         self.rocksdb.write(write_batch, sync)
     }
 
@@ -1120,7 +1120,7 @@ impl MetaStore {
         self.write(batch.finish(), sync)
     }
 
-    // 替换版本时只调整两份布局的差集，提交标志决定是否结束在写状态。
+    // 只增减新旧布局中不共享的段，commit 为真时同批删除在写日志，在写表仍由引擎更新。
     /// Update chunk metadata and its position. Only logical version commits
     /// (`commit = true`) consume the pending WAL; physical relocation preserves it.
     pub(crate) fn move_chunk_mut(
@@ -1131,7 +1131,7 @@ impl MetaStore {
         commit: bool,
         batch: &mut MetaBatch,
     ) -> Result<()> {
-        // 调用方提供受缓存条目保护的旧版本，此处只检查标识能否切出前缀。
+        // 逻辑提交在条目锁内读取旧布局，搬迁则在锁外复制后重新加锁，确认缓存仍指向原对象。
         self.check_chunk_id(chunk_id)?;
         // 新布局含多个物理段时先验证，避免为无效布局排入删除操作。
         if !new_meta.additional_positions.is_empty() {
@@ -1240,13 +1240,13 @@ impl MetaStore {
         // 5. delete access_timestamp.
         // 独立访问统计有自己的键，删除主记录不会级联清理。
         let access_ts_key = MetaKey::access_timestamp_key(chunk_id, self.config.prefix_len);
-        // 一并删除访问记录，防止重用标识时继承旧计数。
+        // 同批删除库内的访问记录，此处不等待后台写入器排空先前入队的访问更新。
         batch.delete(access_ts_key);
 
         Ok(())
     }
 
-    // 为新分配的组同步写入空占用位图。
+    // 分配器预分配文件空间后才同步写入空位图，写库失败不会在这里撤销预分配。
     pub fn allocate_group(&self, group_id: GroupId) -> Result<()> {
         // 组标识决定整组位置共用的位图键。
         let group_bits_key = MetaKey::group_bits_key(group_id);
@@ -1255,7 +1255,7 @@ impl MetaStore {
             .put(group_bits_key, GroupState::empty().as_bytes(), true)
     }
 
-    // 同步删除组的位图记录，物理文件回收由分配器负责。
+    // 分配器先同步删除空组位图，成功后才对文件区间打洞，打洞失败也不会自动补回位图。
     pub fn remove_group(&self, group_id: GroupId) -> Result<()> {
         // 以完整组标识定位，避免影响同一容量规格的其他组。
         let group_bits_key = MetaKey::group_bits_key(group_id);
@@ -1308,9 +1308,9 @@ impl MetaStore {
         let mut buf = [0u8; 12];
         // 把主、次时间打包为一个小端整数写入前八字节。
         LittleEndian::write_u64(&mut buf[..8], new_access_timestamp.as_u64());
-        // 写入调用方算好的累计值，只有主访问更新会增加次数。
+        // 主访问即使发生在同一秒也会饱和加一，仅更新次时间时沿用原计数。
         LittleEndian::write_u32(&mut buf[8..12], new_access_count);
-        // 此处只排入写批，引擎随后交给后台写入器，缓存可先于落库更新。
+        // batch_get 尝试入队后就更新缓存，后台写库失败只记日志，不重试也不回传给读请求。
         write_batch.put(key, buf);
     }
 
@@ -1323,7 +1323,7 @@ impl MetaStore {
     // 传递预计条数选择预读方式，迭代器本身不强制截断。
     /// Hint the expected scan count without limiting iteration or its snapshot.
     pub fn iterator_with_max_count(&self, max_count: u64) -> RocksDBIterator<'_> {
-        // 超过四千零九十六条时启用四兆字节预读，否则沿用自动预读。
+        // 预计超过 4096 条时为每个相关 SST 设置 4 MiB 预读，否则沿用自动预读。
         self.rocksdb.new_iterator_with_max_count(max_count)
     }
 
@@ -1398,7 +1398,7 @@ impl MetaStore {
         Ok(())
     }
 
-    // 为已完成数据写入的在写块准备恢复日志，尚不发布已提交主记录。
+    // 将候选布局和删除意图写入批次，重启时据此恢复在写表，已提交主记录保持不变。
     pub fn persist_writing_chunk_mut(
         &self,
         chunk_id: &[u8],
@@ -1408,7 +1408,7 @@ impl MetaStore {
     ) -> Result<()> {
         // 多段在写布局可能在重启时恢复，写日志前先检查其合法性。
         if !chunk_meta.additional_positions.is_empty() {
-            // 校验失败后停止组批，避免恢复时才发现位置冲突或容量异常。
+            // 这里只检查单块布局内的重复位置和容量等约束，跨块归属冲突由恢复路径另查。
             chunk_meta.validate_positions()?;
         }
         // 在写键直接拼接原始完整标识，与已提交主键编码分开。
@@ -1419,13 +1419,13 @@ impl MetaStore {
             (chunk_meta, is_remove).serialize_to(bytes).map_err(|e| {
                 Error::serialize_err("(ChunkMeta,bool)", "add_writing_chunk_mut", e)
             })?;
-            // 只向外层写批复制日志值，必要时与脏标记一起提交。
+            // 直接 I/O 写 WAL 时，调用方已为非删除、非内联的候选在同一批中加入脏标记。
             write_batch.put(chunk_meta_key, &bytes[..]);
             Ok(())
         })
     }
 
-    // 单独撤销指定块的在写日志，不改动已提交版本。
+    // 单块提交删除时若查不到已提交版本，只需清掉可能存在的在写日志。
     pub fn remove_writing_chunk(&self, chunk_id: &[u8], sync: bool) -> Result<()> {
         // 用原始标识定位恢复记录，无需访问主记录。
         let chunk_meta_key = MetaKey::writing_chunk_key(chunk_id);
@@ -1474,7 +1474,7 @@ impl MetaStore {
             let committed_meta = self.get_chunk_meta(&chunk_id)?;
             // 每块独立记录本次预留范围，稍后仅撤销这些临时占用。
             let mut occupied = Vec::new();
-            // 已提交版本缺失时遍历所有非空段，共享段不进入下方归属检查。
+            // 例如追加后布局从 [A] 变成 [A, B]，这里只预留 B，既不重占 A 也不复查 A 的反向映射。
             for pos in writing_meta.positions_missing_from(committed_meta.as_ref()) {
                 // Validate the entire batch before publishing any temporary mappings.
                 // 同批已有认领者时拒绝第二次预留，不能让后写的反向映射覆盖前者。
@@ -1495,7 +1495,7 @@ impl MetaStore {
                         )));
                     }
                     // Recovery may have stopped after installing this temporary mapping.
-                    // 同一所有者可能来自中断的上次恢复，允许重新安装临时占用。
+                    // 上次启动可能在撤销临时映射前中断，同一块可再次置位，无需先清位。
                     Some(_) => {}
                     // 缺少反向记录还不足以说明位置空闲。
                     None => {
@@ -1514,7 +1514,7 @@ impl MetaStore {
                 }
                 // 登记本轮所有者，使后续日志在提交前就能发现冲突。
                 pending_owners.insert(pos, chunk_id.clone());
-                // 保留此位置供分配器区分独立引用与共享引用。
+                // reference_with_kinds 将清单内的段按 Recovered 引用，共享段按 Persisted 引用。
                 occupied.push(pos);
                 // 只统计实际参与临时预留的段。
                 count += 1;
@@ -1581,7 +1581,7 @@ impl MetaStore {
                 })?;
             }
         }
-        // 同步提交清理批次，失败交由引擎打开路径处理。
+        // 清理失败会使 Engine::open 返回错误，下次打开仍可从在写日志重建预留清单。
         self.write(write_batch, true)?;
         tracing::info!("vacate {} positions for writing chunks", count);
         Ok(())
@@ -1620,7 +1620,7 @@ impl MetaStore {
                 break;
             }
 
-            // 去掉类型字节得到原始完整标识，空标识会报错。
+            // 启动扫描已跳过只有类型字节的键，这里直接取回未经混合编码的完整标识。
             let chunk_id = MetaKey::parse_writing_chunk_key(it.key().unwrap())?;
             // 此处只比较下界，启动时以空前缀接纳所有命名空间。
             if prefix <= chunk_id.as_ref() {
@@ -1656,7 +1656,7 @@ impl MetaStore {
         Ok(out)
     }
 
-    // 校验完整块标识至少能容纳命名空间，允许后缀为空。
+    // 这里只保证可按前缀切片，标识恰好等于命名空间也能通过，时间索引解析另要求非空后缀。
     fn check_chunk_id(&self, chunk_id: &[u8]) -> Result<()> {
         // 使用当前库固定的字节宽度作为切片下限。
         let prefix_len = self.config.prefix_len;
@@ -1700,7 +1700,7 @@ impl MetaStore {
                     size.as_ref()
                 )))
             } else {
-                // 将小端结果按无符号字节数返回。
+                // 合并器按 i64 累加，这里把同一组小端字节读作 u64，不另检查总量是否为负。
                 Ok(LittleEndian::read_u64(size.as_ref()))
             }
         } else {
@@ -1716,7 +1716,7 @@ impl MetaStore {
     {
         // 同线程的各次编码共享这份存储，不需要跨线程互斥锁。
         Self::BYTES.with(|v| {
-            // 可变借用覆盖闭包执行期间，同线程重入会触发重复借用错误。
+            // 闭包执行期间持有 RefCell 的可变借用，同线程重入会触发 panic。
             let mut bytes = v.borrow_mut();
             // 先保存闭包返回值，使返回错误结果时也能执行清理。
             let result = f(bytes.deref_mut());
@@ -1872,7 +1872,7 @@ impl MetaStore {
                 // 从现有校验和改写主记录的实体标签，此调用不重建时间索引。
                 self.upgrade_etag_to_checksum()?;
             }
-            // 三版之前的既有块还没有完成回填任务登记。
+            // 版本低于 V3 时重新扫描全部主键，上次中断前已登记的任务会被同键覆盖。
             if version < Self::V3_FRAGMENT_CHECKSUMS_BACKFILL {
                 // 扫描旧主键逐块入队，实际计算由后台回填流程完成。
                 self.add_existing_chunks_to_backfill()?;
@@ -1994,7 +1994,7 @@ impl MetaStore {
 
     // 把旧库现存主记录逐个登记到分片校验和回填队列。
     fn add_existing_chunks_to_backfill(&self) -> Result<()> {
-        // 以十六兆字节为提交阈值，按批次字节数控制内存占用。
+        // 按编码后的写批大小每满 16 MiB 提交一次，任务条数随标识长度而变。
         const BATCH_SIZE_BYTES: usize = 16 << 20;
         // 任务键使用普通写批，不涉及位置或容量变动。
         let mut batch = RocksDB::new_write_batch();
@@ -2023,7 +2023,7 @@ impl MetaStore {
 
     // 用现有校验和的小端字节重设每条主记录的实体标签并统计改写条数。
     pub fn upgrade_etag_to_checksum(&self) -> Result<u64> {
-        // 以编码后写批大小为准，每达到十六兆字节就分批提交。
+        // 以 16 MiB 为分批阈值，最后一条主记录可能使写批超过该值。
         const BATCH_SIZE_BYTES: usize = 16 << 20;
 
         // 普通写批只替换原键的值，物理位置和容量不变。
@@ -2035,7 +2035,7 @@ impl MetaStore {
 
         // 顺序扫描主记录，回调失败会终止遍历，已提交的批次仍保留。
         it.iterate(MetaKey::chunk_meta_key_prefix(), |key, value| {
-            // 解码旧值以保留标签以外的字段，损坏时报告原始值。
+            // 从原值解码出完整布局，只替换标签字段。
             let mut chunk_meta = ChunkMeta::deserialize(value)
                 .map_err(|e| Error::deserialize_err("ChunkMeta", "upgrade_etag", value, e))?;
             // 标签由已有校验和确定，重试时重复赋值得到相同字节。
@@ -2098,7 +2098,7 @@ impl MetaStore {
         write_batch.put(key, []);
     }
 
-    // 跳过已删除、内联或已有校验和的块时可单独撤销任务。
+    // 块已删除、内联或已有分片校验和时直接撤销任务，锁外计算后发现缓存对象变化也走此路径。
     /// Remove a chunk ID from the backfill queue.
     pub fn remove_backfill(&self, chunk_id: &[u8], sync: bool) -> Result<()> {
         // 只定位回填任务，不删除对应主记录。
@@ -2233,7 +2233,7 @@ impl MetaStore {
         Ok(())
     }
 
-    // 引擎完成启动恢复后先切换代号，再同步块文件系统并分批删除已覆盖的标记。
+    // 启动检查通过或运行中清理时，先切换代号，再同步块文件系统并分批删除已覆盖的标记。
     /// Seal the current epoch, sync its physical data, then remove its markers.
     /// `sync` must flush the chunk filesystem and report any failure. Startup
     /// data recovery must finish before this method is used for maintenance.
@@ -2257,7 +2257,7 @@ impl MetaStore {
                 epoch.checked_add(1)
             })
             .map_err(|_| Error::MetaError("dirty epoch exhausted".into()))?;
-        // 引擎在此调用文件系统同步，失败则保留全部标记且不回退代号。
+        // 同步失败时本轮不发出删除操作，也不回退代号，其他清理仍可按各自上界继续。
         sync()?;
 
         // New writes never use legacy keys. All epoch keys selected below
@@ -2266,7 +2266,7 @@ impl MetaStore {
         let mut cleared = FastHashSet::default();
         // 文件系统同步成功后才准备数据库删除批次。
         let mut write_batch = RocksDB::new_write_batch();
-        // 只遍历同步覆盖的代，快照建立后才发布的旧代标记可留到下轮。
+        // 旧代写批若在快照建立后才提交，本轮看不到它，下轮仍会扫描此前各代。
         self.for_each_dirty_chunk(cutoff, |key, chunk_id| {
             // 按原始键精确删除，不影响同一块新代的标记。
             write_batch.delete(key);
@@ -2286,7 +2286,7 @@ impl MetaStore {
             // 尾批为空也发起同步写，覆盖之前未单独请求同步的满批。
             self.write(write_batch, true)?;
         }
-        // 返回本次快照内的不同块数，其他清理也可能访问过相同标记。
+        // 返回本轮选中的不同块数，同一块仍可能有新代标记，并发清理也可能重复计到它。
         Ok(cleared.len() as u64)
     }
 
