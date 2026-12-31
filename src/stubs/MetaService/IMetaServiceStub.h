@@ -14,18 +14,18 @@ class IMetaServiceStub {
   // SerdeStub 从具体桩继承的别名取得公共接口，便于用同一个成员函数指针发起请求。
   using InterfaceType = IMetaServiceStub;
 
-  // 允许持有接口指针的工厂调用方连同派生桩的上下文一起析构。
+  // SerdeStub 持有具体桩，get() 返回的接口指针只供借用。
   virtual ~IMetaServiceStub() = default;
 
 // 每个方法借用 req 和本次 RPC 的 options，调用方须保留它们和桩直到协程结束。
-// timestamp 可为空，传入时由调用方提供计时存储，失败时不能假定已回填。
+// timestamp 可为空，非空时存储也须保持有效，网络层仅在解码成功且回包带时间戳时回填。
 // 等待任务得到 Result<RESP>，网络失败与服务端业务错误都通过该结果返回。
 #define IMETA_STUB_METHOD(NAME, REQ, RESP)                             \
   virtual CoTryTask<RESP> NAME(const REQ &req,                         \
                                const net::UserRequestOptions &options, \
                                serde::Timestamp *timestamp = nullptr) = 0
 
-  // 查询文件系统容量、已用量和空闲量，服务端的空间统计过期时可能需要重试。
+  // 返回同一份空间快照中的总容量、已用量和可用量，三者均以字节计。
   IMETA_STUB_METHOD(statFs, StatFsReq, StatFsRsp);
   // 按 inode 或路径查询属性，条件查询可用 unchanged 标记确认客户端副本仍有效。
   IMETA_STUB_METHOD(stat, StatReq, StatRsp);
@@ -39,11 +39,11 @@ class IMetaServiceStub {
   IMETA_STUB_METHOD(hardLink, HardLinkReq, HardLinkRsp);
   // 按请求的类型和递归选项删除目录项，成功响应不提供数据块回收进度。
   IMETA_STUB_METHOD(remove, RemoveReq, RemoveRsp);
-  // 打开已有对象并返回属性，写入会话可否省略取决于服务端策略。
+  // 打开已有对象并返回属性，复用写会话时仍须按本次用户和打开标志检查权限。
   IMETA_STUB_METHOD(open, OpenReq, OpenRsp);
   // 上报长度和时间信息，调用方可从 timesCommitted 判断时间更新是否已提交。
   IMETA_STUB_METHOD(sync, SyncReq, SyncRsp);
-  // 结束一次打开并可同时更新长度和时间，成功时返回关闭后的 inode 属性。
+  // 共享写会话还有其他引用时，closeV2 可发送不带会话的 close 上报访问时间，保留远端会话。
   IMETA_STUB_METHOD(close, CloseReq, CloseRsp);
   // 请求移动或改名，兼容旧服务端时成功响应也可能缺少目标 inode。
   IMETA_STUB_METHOD(rename, RenameReq, RenameRsp);
@@ -81,7 +81,7 @@ class IMetaServiceStub {
   IMETA_STUB_METHOD(jsonRequest, JsonReq, JsonRsp);
   // 上报采样时仍在读取的 inode，后续批次省略某个编号不会立即撤销其保护。
   IMETA_STUB_METHOD(reportReadSessions, ReportReadSessionsReq, ReportReadSessionsRsp);
-  // 按输入顺序查询读保护，空闲返回零秒，受保护返回完整 TTL 作为剩余时间上界。
+  // 按输入顺序返回读保护状态，空闲为零，受保护为向上取整到秒的完整 TTL，不能据此推算精确到期时刻。
   IMETA_STUB_METHOD(queryReadSessions, QueryReadSessionsReq, QueryReadSessionsRsp);
   // 按 kind 创建命名管道或 Unix 域套接字节点，返回特殊文件的 inode。
   IMETA_STUB_METHOD(mknod, MknodReq, MknodRsp);

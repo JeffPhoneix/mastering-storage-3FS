@@ -8,9 +8,10 @@
 
 // 每个展开点都调用 MetaSerde 的同名方法，由协议定义绑定服务号 4、方法号和请求响应类型。
 // context_ 选定调用通道，ClientContext 复制默认选项后再合并 &options 指向的单次覆盖项。
-// 网络调用先按 RPC 序号登记等待项，发送失败时撤销登记，发出后等待响应或错误唤醒。
+// ClientContext 在构包前向 Waiter 登记本次 RPC，重试会取得新序号，即使业务请求的 UUID 不变。
+// 构包或取连接失败时撤销登记并返回错误，交给传输层后才按毫秒安排响应超时。
 // 正常回包和超时在 Waiter 的分片锁下竞争取走同一项，只有取到者能通知 baton，迟到回包被忽略。
-// 响应解码后若携带计时信息且调用方提供了 timestamp，就回填时间供上层统计。
+// 解码成功且回包带计时信息时，ClientContext 回填各阶段的微秒时间戳，业务结果仍可能是错误。
 // co_return 原样交回本次结果，超时不能证明远端未执行，是否重试由外层判断。
 #define IMPL_META_STUB_METHOD(NAME, REQ, RESP)                                           \
   template <typename Context>                                                            \
@@ -36,11 +37,12 @@ IMPL_META_STUB_METHOD(symlink, SymlinkReq, SymlinkRsp);
 IMPL_META_STUB_METHOD(hardLink, HardLinkReq, HardLinkRsp);
 // 交由 Meta 入口按来源策略检查 root 删除请求，拒绝时不会进入 RemoveOp。
 IMPL_META_STUB_METHOD(remove, RemoveReq, RemoveRsp);
-// 将 needTruncate 和可选写凭据交回 openCreate，由客户端执行或延后已有文件的截断。
+// openCreate 收到 needTruncate 时可直接截断，也可把标志和可选写凭据交给 openV2 的调用方。
+// 带会话的首开遇到 RPC 超时时，openCreate 会标记 needPrune，重试成功后 openV2 仍保留该标记。
 IMPL_META_STUB_METHOD(open, OpenReq, OpenRsp);
 // 按 inode 归属批处理或转发，标记为截断的请求还要经过认证与只读令牌检查。
 IMPL_META_STUB_METHOD(sync, SyncReq, SyncRsp);
-// 关闭请求按 inode 路由，后台 tryClose 仅在带会话且调用错误可重试时标记重试。
+// 带会话的 close 在前台重试结束后若仍报可重试错误，closeImpl 会安排后台重发并向调用方返回原错误。
 IMPL_META_STUB_METHOD(close, CloseReq, CloseRsp);
 // 透传可选的 stat，旧端未返回属性时客户端再查目标路径，两次操作之间目录项可能改变。
 IMPL_META_STUB_METHOD(rename, RenameReq, RenameRsp);
@@ -62,7 +64,7 @@ IMPL_META_STUB_METHOD(authenticate, AuthReq, AuthRsp);
 IMPL_META_STUB_METHOD(lockDirectory, LockDirectoryReq, LockDirectoryRsp);
 // 方法号 50 对应的 BenchRpcOp 直接返回默认响应，探测路径不会触发 inode 查询。
 IMPL_META_STUB_METHOD(testRpc, TestRpcReq, TestRpcRsp);
-// 将每项属性和版本一起返回，客户端仅在空项回显所发非零版本时才从本地副本补齐。
+// 返回的 inode 数量与请求一致时，客户端逐项检查空位，只有版本数组齐全且回显所发非零版本才复用副本。
 IMPL_META_STUB_METHOD(batchStat, BatchStatReq, BatchStatRsp);
 // 保留每条路径的独立结果，客户端提取 inodes 后仍能区分各项的解析失败。
 IMPL_META_STUB_METHOD(batchStatByPath, BatchStatByPathReq, BatchStatByPathRsp);
@@ -74,9 +76,10 @@ IMPL_META_STUB_METHOD(completeMigration, CompleteMigrationReq, CompleteMigration
 IMPL_META_STUB_METHOD(removeSecondLayout, RemoveSecondLayoutReq, RemoveSecondLayoutRsp);
 // Meta 禁用访问时间更新时直接应答，启用后转发失败的那组编号交回本地跟踪器。
 IMPL_META_STUB_METHOD(batchUpdateAtime, BatchUpdateAtimeReq, BatchUpdateAtimeRsp);
-// 操作权限由服务端 JSON 注册表决定，客户端收到成功响应后还会检查载荷大小。
+// 服务端执行操作后才检查响应正文大小，客户端还会复查，收到 kFileTooLarge 不能断定写入未生效。
 IMPL_META_STUB_METHOD(jsonRequest, JsonReq, JsonRsp);
-// 由读会话管理器检查样本新鲜度，分片未就绪时客户端可另选 Meta 重报原样本。
+// 样本年龄超过 max_report_age 或采样时间领先服务端超过 5 秒时返回 kInvalidArg，客户端不再重试该批。
+// 收到 kReadSessionNotReady 后，retryImpl 重报原样本时优先避开该节点，候选全被排除时仍可选回它。
 IMPL_META_STUB_METHOD(reportReadSessions, ReportReadSessionsReq, ReportReadSessionsRsp);
 // 兼容旧端的查询要求所有分片都有答案，任一分片报错就返回错误，避免把未知当空闲。
 IMPL_META_STUB_METHOD(queryReadSessions, QueryReadSessionsReq, QueryReadSessionsRsp);

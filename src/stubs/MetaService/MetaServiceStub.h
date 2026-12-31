@@ -10,9 +10,8 @@ namespace hf3fs::meta {
 template <typename Ctx>
 class MetaServiceStub : public IMetaServiceStub {
  public:
-  // 接收工厂为目标节点构造的上下文，后续方法沿用其中的连接来源。
+  // 工厂为选中的节点构造上下文，桩沿用其中的连接来源，换节点时由调用方另取桩。
   explicit MetaServiceStub(Ctx ctx)
-      // 把按值传入的上下文移入桩，构造参数销毁后仍可发起调用。
       : context_(std::move(ctx)) {}
 
 // 各重写方法沿用接口的借用约定，直接经具体类型调用时也可省略计时输出。
@@ -34,15 +33,15 @@ class MetaServiceStub : public IMetaServiceStub {
   META_STUB_METHOD(hardLink, HardLinkReq, HardLinkRsp);
   // 传递可选的预期 inode 编号，让服务端拒绝删除已换成其他对象的同名项。
   META_STUB_METHOD(remove, RemoveReq, RemoveRsp);
-  // 保留打开标志和可选会话，服务端据此判断能否走只读操作路径。
+  // OpenOp 仅在无会话、访问模式为只读且未设 O_TRUNC 和 O_CREAT 时走只读事务。
   META_STUB_METHOD(open, OpenReq, OpenRsp);
   // 区分写入长度提示与截断完成后的目标长度及版本，交给 Meta 校验。
   META_STUB_METHOD(sync, SyncReq, SyncRsp);
   // 用 sessionlessWrite 标识无会话写句柄的关闭，使服务端仍可识别写关闭事件。
   META_STUB_METHOD(close, CloseReq, CloseRsp);
-  // 将源、目标和移入回收站标志一起交给服务端执行访问检查。
+  // root 设置 moveToTrash 时，服务入口按递归删除策略检查连接来源，普通改名跳过此项检查。
   META_STUB_METHOD(rename, RenameReq, RenameRsp);
-  // 传递页大小提示 limit，服务端可对齐页大小，调用方不能靠条目数判断结束。
+  // limit 按目录项数计，非正值由 ListOp 换成默认值再对齐，翻页以响应的 more 为准。
   META_STUB_METHOD(list, ListReq, ListRsp);
   // 仍接受旧请求的目标长度和分批删块参数，以保持原有 RPC 签名。
   META_STUB_METHOD(truncate, TruncateReq, TruncateRsp);
@@ -70,9 +69,9 @@ class MetaServiceStub : public IMetaServiceStub {
   META_STUB_METHOD(completeMigration, CompleteMigrationReq, CompleteMigrationRsp);
   // 按文件编号请求移除次布局，操作结果不携带已删除的块数。
   META_STUB_METHOD(removeSecondLayout, RemoveSecondLayoutReq, RemoveSecondLayoutRsp);
-  // 转交客户端拆分的一批 inode 编号，分配给哪些节点更新由 Meta 决定。
+  // 周期刷新按批重试，停机时 finalFlushAtime 对选定节点每批只调用一次，失败仍继续下一批。
   META_STUB_METHOD(batchUpdateAtime, BatchUpdateAtimeReq, BatchUpdateAtimeRsp);
-  // 保留响应大小限制和可选的文件描述符关联 inode，桩不解析 JSON 内容。
+  // maxResponseSize 限制响应正文的字节数，文件描述符上的 ioctl 还会传入绑定的 inode。
   META_STUB_METHOD(jsonRequest, JsonReq, JsonRsp);
   // 保留该批的 observedAt 采样时间，重试时不能用发送时间掩盖过期样本。
   META_STUB_METHOD(reportReadSessions, ReportReadSessionsReq, ReportReadSessionsRsp);
