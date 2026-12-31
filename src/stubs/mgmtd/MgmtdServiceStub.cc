@@ -11,8 +11,8 @@ namespace hf3fs::mgmtd {
 // against a busy mgmtd, which would otherwise amplify the overload. The behavior is controlled by
 // the closeTransportOnTimeout parameter, which callers pass from their own config at call time
 // (MgmtdClient::Config::close_transport_on_timeout / MgmtdConfig::close_transport_on_timeout).
-// 普通调用只设置断连开关，显式传入 false 可阻止网络层因应答超时而主动关闭连接。
-// send 按方法名和请求类型查出协议编号，等待调用结束后原样交回应答或错误。
+// 普通调用只覆盖断连开关，ClientContext 每次从共享配置读取超时时长和发送重试次数。
+// 传入 false 时，应答超时仍触发连接检查，但跳过主动关闭 IB 连接和标记地址失败。
 #define DEFINE_SERDE_SERVICE_METHOD_FULL(svc, name, Name, id, reqtype, rsptype)                      \
   template <typename Ctx>                                                                            \
   CoTryTask<rsptype> svc##ServiceStub<Ctx>::name(const reqtype &req, bool closeTransportOnTimeout) { \
@@ -23,7 +23,7 @@ namespace hf3fs::mgmtd {
 // 展开包括心跳、路由查询和鉴权在内的普通入口，下方三个限时入口复用已有方法号。
 #include "fbs/mgmtd/MgmtdServiceDef.h"
 
-// 对一个候选管理端点执行鉴权，是否还有时间换端点重试由 MgmtdClient 判断。
+// MgmtdClient 在剩余预算内可因超时等错误换端点重试，权限拒绝则直接返回。
 template <typename Ctx>
 CoTryTask<ValidateStorageAdminRsp> MgmtdServiceStub<Ctx>::validateStorageAdmin(const ValidateStorageAdminReq &req,
                                                                                Duration timeout) {
@@ -38,11 +38,11 @@ CoTryTask<ValidateStorageAdminRsp> MgmtdServiceStub<Ctx>::validateStorageAdmin(c
   options.timeout = Duration(std::chrono::nanoseconds(timeout.count() / 2));
   // 鉴权只交换消息，等应答超时后保留连接，网络层仍会检查连接是否存活。
   options.closeTransportOnTimeout = false;
-  // 方法 32 返回令牌所属管理员的 UID 或校验错误，上层还会排除取消和逾期的成功响应。
+  // 方法 32 成功后，StorageOperator::validateAdmin 还要复查取消、原请求期限和鉴权预算才采纳 UID。
   co_return co_await MgmtdServiceClient<>::send<"validateStorageAdmin">(ctx_, req, &options);
 }
 
-// 客户端先向从节点询问已有版本是否仍有效，失败后由刷新流程回到主节点查询。
+// 非强制刷新选中从节点后只试探一次，失败时由 refreshRoutingInfoImpl 通过 withRetry 查询主节点。
 template <typename Ctx>
 CoTryTask<GetRoutingInfoRsp> MgmtdServiceStub<Ctx>::getRoutingInfoWithTimeout(const GetRoutingInfoReq &req,
                                                                               Duration timeout,
@@ -53,22 +53,22 @@ CoTryTask<GetRoutingInfoRsp> MgmtdServiceStub<Ctx>::getRoutingInfoWithTimeout(co
   options.timeout = timeout;
   // 沿用客户端本次读取的开关，关闭主动断连时仍把超时交给刷新流程。
   options.closeTransportOnTimeout = closeTransportOnTimeout;
-  // 方法 5 保留请求中的版本和从节点许可，客户端只接受空快照或版本更高的快照。
+  // 方法 5 携带客户端版本，refreshViaFollower 收到空指针时复用旧图，收到同版或更旧的完整快照则判为失败。
   co_return co_await MgmtdServiceClient<>::send<"getRoutingInfo">(ctx_, req, &options);
 }
 
-// RoutingInfoRelay 在协程互斥锁内发起本轮确认，等待者能否复用结果由到达时的轮次决定。
+// RoutingInfoRelay::confirm 持锁等待本轮结束，只有完成轮次大于排队前读到的轮次时，等待者才复用结果。
 template <typename Ctx>
 CoTryTask<GetRoutingInfoRsp> MgmtdServiceStub<Ctx>::getRoutingInfoForRelayWithTimeout(const GetRoutingInfoReq &req,
                                                                                       Duration timeout,
                                                                                       bool closeTransportOnTimeout) {
-  // 从节点向主节点另发请求，发送选项与触发本轮确认的客户端请求相互独立。
+  // runRound 用从节点缓存的版本向主节点确认，该版本可能领先于触发查询的客户端。
   net::UserRequestOptions options;
-  // 用中继配置的上游时长分别限制取连接和等应答，等待同一轮的请求也要等此次调用结束。
+  // 上游超时分别用于取连接和等应答，不含此前等待中继锁和查找主节点的时间。
   options.timeout = timeout;
   // 由从节点的管理服务配置决定应答超时后是否主动断开到主节点的连接。
   options.closeTransportOnTimeout = closeTransportOnTimeout;
-  // 方法 33 绕过普通路由查询池，空快照只能确认中继已有的版本，错误则使本轮确认失败。
+  // 方法 33 绕过普通路由查询池，返回空指针时 runRound 复用已有快照，无缓存则本轮确认失败。
   co_return co_await MgmtdServiceClient<>::send<"getRoutingInfoForRelay">(ctx_, req, &options);
 }
 

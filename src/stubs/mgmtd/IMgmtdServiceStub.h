@@ -37,7 +37,7 @@ class IMgmtdServiceStub {
 
   // getRoutingInfo with its own timeout instead of the net client's default. Not a separate RPC: the
   // real stub sends the same request, and stubs that do not override it (mocks) ignore the timeout.
-  // 客户端试探从节点时可单独指定等待时长，请求中的 allowFollower 决定是否允许从节点作答。
+  // 从节点代答还需启用上游确认、请求允许从节点作答且携带非零版本。
   virtual CoTryTask<GetRoutingInfoRsp> getRoutingInfoWithTimeout(const GetRoutingInfoReq &req,
                                                                  Duration /*timeout*/,
                                                                  bool closeTransportOnTimeout) {
@@ -46,7 +46,7 @@ class IMgmtdServiceStub {
   }
 
   // getRoutingInfoForRelay with its own timeout, the same way.
-  // 从节点按本轮预算向主节点确认中继快照，返回空快照表示版本未变。
+  // 从节点上报自己缓存的版本（无缓存时为零），成功响应中的空指针只确认这个版本。
   virtual CoTryTask<GetRoutingInfoRsp> getRoutingInfoForRelayWithTimeout(const GetRoutingInfoReq &req,
                                                                          Duration /*timeout*/,
                                                                          bool closeTransportOnTimeout) {

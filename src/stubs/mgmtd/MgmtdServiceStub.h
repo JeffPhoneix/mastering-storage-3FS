@@ -7,9 +7,9 @@ namespace hf3fs::mgmtd {
 template <typename Ctx>
 class MgmtdServiceStub : public IMgmtdServiceStub {
  public:
-  // 构造参数与成员使用相同的上下文类型，保留具体 call 模板供发送时分派。
+  // 发送时由具体上下文的 call 模板接收协议方法号和请求、响应类型。
   using ContextType = Ctx;
-  // 工厂先用目标地址列表创建上下文，再将它交给桩供后续请求复用。
+  // 工厂创建桩时只绑定候选地址，真实网络调用到 ClientContext::call 才获取连接。
   explicit MgmtdServiceStub(ContextType ctx)
       : ctx_(std::move(ctx)) {}
 
@@ -17,7 +17,7 @@ class MgmtdServiceStub : public IMgmtdServiceStub {
 #define DEFINE_SERDE_SERVICE_METHOD_FULL(svc, name, Name, id, reqtype, rsptype) \
   CoTryTask<rsptype> name(const reqtype &req, bool closeTransportOnTimeout) override;
 
-// 用与接口相同的协议清单声明覆盖方法，保证每个请求对应正确的响应类型。
+// 清单中的 validateStorageAdmin 接收断连开关，与下方接收 Duration 的限时重载共用方法号。
 #include "fbs/mgmtd/MgmtdServiceDef.h"
 
   // 将当前候选端点可用的剩余鉴权时间分给取连接和等应答两个阶段。
@@ -33,7 +33,7 @@ class MgmtdServiceStub : public IMgmtdServiceStub {
                                                                  bool closeTransportOnTimeout) override;
 
  private:
-  // 桩按值持有上下文，每次调用的超时选项则留在各自的协程中。
+  // 桩按值持有上下文，真实上下文借用的 IOWorker 和默认选项仍由外部保活。
   ContextType ctx_;
 };
 }  // namespace hf3fs::mgmtd
