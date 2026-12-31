@@ -18,7 +18,7 @@ class iovec:
         # 记录完整注册路径，原生库自行管理注册时此处为 None。
         self.link = link
 
-    # 包装对象回收时撤销由 make_iovec 建立的注册。
+    # 原生切片只持有底层句柄，即使切片仍在环中，包装对象被回收也会尝试撤销注册。
     def __del__(self):
         # 只有本层创建了链接才需要在这里删除，避免重复清理原生所有者的注册。
         if self.link:
@@ -30,12 +30,10 @@ class iovec:
         # 绑定只接受步长为一的切片，返回持有底层句柄引用的原生视图，数据仍在原处。
         return self.iov[slice]
 
-    # 切片赋值依赖底层对象提供写入接口。
+    # 当前原生绑定只实现取片，向它转发切片赋值会触发 TypeError。
     def __setitem__(self, slice, val):
-         # 当前原生绑定只定义了取片操作，直接赋值可能触发 TypeError。
          self.iov[slice] = val
 
-    # 允许调用者直接从包装对象读取注册标识。
     @property
     # 切片沿用原缓冲区的标识，具体区间由相对起点和长度区分。
     def id(self):
@@ -48,9 +46,9 @@ class iovec:
         '''销毁 owner iovec（make_owner_iovec 创建）；shared/wrapped 句柄不要调用'''
         # 已成功销毁的包装对象可再次调用此方法而不重复释放。
         if self.iov is not None:
-            # 绑定拒绝非所有者句柄，成功时撤销注册并清空原生地址，使旧切片无法再正常取片。
+            # 非所有者句柄会触发 ValueError，所有者即使删除注册链接失败也会释放映射并清空基址。
             h3fio.iovdestroy(self.iov)
-            # 仅在原生销毁成功后丢弃句柄，调用失败时保留原引用。
+            # 旧切片再次取片时会检查基址，已导出的内存视图却仍可能指向释放前的地址。
             self.iov = None
 
 # 同一方向的请求共用一个提交环和完成环，按槽位关联请求与结果。
@@ -60,33 +58,34 @@ class ioring:
         # 原生环按请求槽位保留切片，最后一个环引用释放时由绑定销毁环。
         self.ior = ior
 
-    # 计算环布局无需先分配共享内存或创建实例。
     @staticmethod
     # 计算环结构所需的字节数，布局会在请求容量之外多留一项以区分环满和环空。
     def size_for_entries(entries):
         # 沿用原生 IoRing.bytesRequired 的布局计算，数据缓冲区需要另行分配。
         return h3fio.ioring.size_for_entries(entries)
 
-    # 准备请求时指定与环一致的读写方向、已注册的 fd、文件字节偏移和可选的 userdata。
+    # 用已注册的 fd 和文件字节偏移准备请求，方向须与环一致，空切片和方向不符都会触发 EINVAL。
     def prepare(self, iov, *args, **kwargs):
-        # 仅解包类型恰好为本模块 iovec 的实例，子类也会进入另一分支。
+        # 普通环在 prepare 内就发布请求，绑定随后才按槽记录视图，应避免另一线程抢先 wait 取走该项。
+        # 参数槽或提交队列满时抛出带 EAGAIN 的 OSError，本项没有完成通知，可先提交并回收已有请求再重试本项。
         if type(iov) == iovec:
-            # 传入整个原生句柄时使用它的全部长度，环满会以 EAGAIN 对应的 OSError 返回。
+            # 仅对类型恰为本层 iovec 的对象解包，传输范围覆盖整个缓冲区。
             return self.ior.prepare(iov.iov, *args, **kwargs)
-        # 取片得到的对象已经是原生句柄，可直接交给绑定。
         else:
-            # 原生库记录切片相对基址的偏移，普通环在提交队列锁内发布请求后后台即可执行。
+            # 取片已得到原生视图，绑定用其首地址与注册基址之差定位共享区内的起始字节。
             return self.ior.prepare(iov, *args, **kwargs)
 
     # 通知 FUSE 扫描队列，严格批次须由同一线程完成准备和提交。
     def submit(self):
-        # 严格模式此时才发布整批请求，返回的原生环可继续调用 wait 获取完成结果。
+        # 严格环有待提交项时先标记批尾再发布整批，返回的原生环仍需调用 wait 确认各项结果。
         return self.ior.submit()
 
-    # 按关键字指定返回条数上限、期望的最少条数和等待时限，超时可只拿到部分结果。
+    # 仅按关键字传参，默认不阻塞且最多取一项，min_results 为正时才会等待凑足条数。
     def wait(self, *args, **kwargs):
-        # FUSE 在锁内写入完成项、解锁后唤醒等待者，原生库原子推进队尾成功后才回收对应槽位。
-        # 绑定释放解释器锁等待完成项，按槽位找回切片并附上 result 和 userdata 后返回列表。
+        # 绑定把 max_results 至少调到 min_results，每轮仍按整份容量取项，多轮累计可能超过该值。
+        # 绑定将 timeout 按微秒精度换算为各轮共用的截止时间，超时可返回部分结果或空列表，余项须继续 wait 回收。
+        # 原生库推进完成队尾后即归还参数槽，绑定随后才移出对应视图，应避免并发 prepare 复用同一槽。
+        # 按取出顺序返回原视图，同一视图用于多笔在途请求时，后写入的 result 和 userdata 会覆盖前值。
         return self.ior.wait(*args, **kwargs)
 
 # 保留供调用方传参的优先级常量，当前原生环构造函数忽略 priority。
@@ -139,7 +138,7 @@ def make_iovec(shm, hf3fs_mount_point, block_size=0, numa=-1, use_dev_shm=True):
     # 仅正块大小写入注册名的 .b 后缀，供 FUSE 解析缓冲区分块方式。
     link = f'{hf3fs_mount_point}/3fs-virt/iovs/{id}{f".b{block_size}" if block_size > 0 else ""}'
 
-    # 创建虚拟链接触发 IovsNode.symlink 注册映射，失败时不会构造本地句柄。
+    # 创建虚拟链接触发 IovsNode.symlink 登记映射，成功返回时后台未必已完成每块内存的注册。
     os.symlink(target, link)
 
     # 绑定借用可写地址并在 numa 非负时尝试绑定节点，构造失败时此处没有回滚已建链接。
@@ -162,8 +161,9 @@ def make_ioring(hf3fs_mount_point, entries, for_read=True, io_depth=0, priority=
         numa: 默认为 -1，代表不进行 numa 绑定，指定此参数可以指定将 ioring 通信使用的内存绑定到固定 numa
         flags: 读写操作的一些额外选项，现在有用取值的主要是2可以在读到洞的时候报错而不是填0
     '''
-    # 深度为负时，非零 timeout 限制后台等待凑批的毫秒数，与 wait 的结果等待时限分开。
-    # 普通路径传入深度和超时，batch 为真时绑定改用强制严格批次的接口并省略这两个参数。
+    # 普通环还受完成队列可用空间限制，正深度必须整批放得下，零深度在繁忙时也可能推迟领取。
+    # 负深度按每个任务限制条数，正的 timeout 指首次发现不足一批后等待的毫秒数，到期后由后续扫描领取。
+    # batch 为真时绑定强制开启严格批次并将深度和超时置零，flags 包含 HF3FS_IOR_STRICT_BATCH（值为 4）也会按批尾领取。
     return ioring(h3fio.ioring(hf3fs_mount_point, entries, for_read, io_depth, priority, timeout, numa, flags, batch))
 
 # @param cb if set, will callback with read data and current offset, will return None
@@ -172,13 +172,13 @@ def make_ioring(hf3fs_mount_point, entries, for_read=True, io_depth=0, priority=
 def read_file(fn, hf3fs_mount_point=None, block_size=1 << 30, off=0, priority=None, cb=None):
     # 仅在未指定挂载点时才需要从文件路径推断数据区和环的注册位置。
     if hf3fs_mount_point is None:
-        # 这里直接按现有文件查挂载点，查无匹配时没有额外的路径回退。
+        # 直接解析文件本身，不像 fuse.get_mount_point 那样回退到祖先目录，未匹配的 None 也会传给 make_iovec。
         hf3fs_mount_point = extract_mount_point(fn)
 
     # 仅无回调时保存各块的独立副本，避免下次读取覆盖已收集的数据。
     bufs = []
 
-    # 正常结束和异常退出都执行末尾清理，初始化中途失败时部分局部变量可能尚未赋值。
+    # finally 直接使用各局部变量，例如打开失败时 fd 尚未赋值，清理时的 UnboundLocalError 会掩盖原异常。
     try:
         # 只读打开目标文件，保留描述符直到最后一次读请求结束。
         fd = os.open(fn, os.O_RDONLY)
@@ -191,7 +191,7 @@ def read_file(fn, hf3fs_mount_point=None, block_size=1 << 30, off=0, priority=No
         # 只允许一项在途读取，每轮取回结果后才会再次使用同一块内存。
         ior = make_ioring(hf3fs_mount_point, 1, priority=priority)
 
-        # 计数器只记录顺序推进次数，实际文件位置由 roff 单独维护。
+        # i 只统计顺序推进次数，不参与偏移计算或终止判断。
         i = 0
         # 首轮从调用方给出的字节偏移开始，允许跳过文件前缀。
         roff = off
@@ -199,7 +199,7 @@ def read_file(fn, hf3fs_mount_point=None, block_size=1 << 30, off=0, priority=No
         while True:
             # 用完整切片接收数据，True 指定读方向，文件位置由 roff 显式传入。
             ior.prepare(iov[:], True, fd, roff)
-            # 通知后台后无超时地等待唯一请求的完成项，取回的切片携带本次实际结果。
+            # submit 返回原生环，链式 wait 直接进入绑定，无超时地等待唯一在途请求的完成项。
             done = ior.submit().wait(min_results=1)[0]
             # 负值表示这项读操作失败，不能把缓冲区中的旧内容当作有效数据。
             if done.result < 0:
@@ -208,14 +208,12 @@ def read_file(fn, hf3fs_mount_point=None, block_size=1 << 30, off=0, priority=No
 
             # 零字节结果直接结束读取，不向回调传递空视图。
             if done.result == 0:
-                # 转入循环后的结果汇总，保留此前已经读到的数据。
                 break
 
             # 没有回调时需要把有效区间保存到本轮之外。
             if cb is None:
                 # 只复制本次实际读到的字节，短读时尾部仍可能留有上轮数据。
                 bufs.append(bytes(shm.buf[:done.result]))
-            # 回调模式把本轮数据交给调用方决定如何消费。
             else:
                 # 传入共享内存视图和本轮文件起点，需长期保存的数据应在返回前复制。
                 res = cb(shm.buf[:done.result], roff)
@@ -227,12 +225,10 @@ def read_file(fn, hf3fs_mount_point=None, block_size=1 << 30, off=0, priority=No
                     continue
                 # 非整数的真值要求立即停止，假值则继续执行常规短读判断。
                 elif res:
-                    # 提前返回 None 也会执行 finally 释放资源。
                     return
 
-            # 短读可能来自文件末尾或空洞，此处统一视为本次读取的终点。
+            # 未指定新偏移时，短读即结束，本层不区分文件末尾和空洞，也不补读。
             if done.result < block_size:
-                # 本轮有效数据已经交付，无需再补读剩余区间。
                 break
 
             # 只有整块读满且回调未改道时才计入顺序推进次数。
@@ -242,18 +238,15 @@ def read_file(fn, hf3fs_mount_point=None, block_size=1 << 30, off=0, priority=No
 
         # 回调模式的数据已逐块交付，循环结束后无需拼接。
         if cb is not None:
-            # 以 None 表示此次调用不提供汇总字节串。
             return
         
-        # 仅收到一块时已有完整的不可变副本。
+        # 只有一块时直接返回独立副本，关闭共享内存不影响它。
         if len(bufs) == 1:
-            # 直接返回该块，清理共享内存不会影响这份副本。
             return bufs[0]
-        # 多块和完全未读到数据的情况共用拼接路径。
         else:
             # 按读取次序合并各块，空列表自然得到空字节串。
             return b''.join(bufs)
-    # 清理按下列顺序执行，任一步抛出异常都会阻止后续步骤。
+    # 清理按顺序执行，任一步抛出异常都会阻止后续步骤。
     finally:
         # 先撤销注册，避免关闭后相同编号被其他文件复用时仍关联旧 inode。
         deregister_fd(fd)
@@ -263,7 +256,7 @@ def read_file(fn, hf3fs_mount_point=None, block_size=1 << 30, off=0, priority=No
         del ior
         # 释放包装对象以删除虚拟注册链接，完成切片引用的是底层句柄。
         del iov
-        # 关闭本进程的映射，回调若留有导出的视图，此处可能抛出 BufferError。
+        # 回调若保留传入的切片，关闭映射时可能抛出 BufferError，导致下方的 unlink 被跳过。
         shm.close()
         # 移除共享内存名称，阻止其他进程再通过该名称打开它。
         shm.unlink()
