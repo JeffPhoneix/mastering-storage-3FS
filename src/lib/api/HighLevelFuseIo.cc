@@ -66,7 +66,7 @@ int64_t preadFull(int fd, void *buf, uint64_t nbytes, size_t offset) {
         // 保留之前各轮的字节数，重新读取当前后缀。
         continue;
       }
-      // 已有数据就返回短读长度，首轮即失败才返回负错误码。
+      // 已有数据就返回短读长度，尚未读到任何字节才返回负错误码。
       return done > 0 ? static_cast<int64_t>(done) : -errno;
     }
     // 到达文件末尾后剩余空间保持原样。
@@ -116,9 +116,9 @@ namespace hf3fs::high_level_fuse_io {
 
 // 队列把批量读写和线程退出通知放在同一条消费路径上。
 enum class TaskType {
-  // 读任务需要在收齐完成项后把有效数据交还用户缓冲区。
+  // 环上读到的数据要从共享区拷回，超大项则直接读入用户缓冲区。
   READ,
-  // 写任务先把用户数据放进共享区，再由写环引用。
+  // 走写环的请求引用共享区副本，超大项直接从用户缓冲区写出。
   WRITE,
   // 每个停止任务只使取到它的一个线程退出。
   STOP,
@@ -130,7 +130,7 @@ struct Task {
   TaskType type;
   // 描述符向量由任务持有，其中的缓冲区仍由调用方管理。
   std::vector<Iocb> iocbs;
-  // 工作线程通过此承诺一次交付整批结果，唤醒等待中的同步调用。
+  // 工作线程用 set_value 一次交付整批结果，调用线程在配对的 future 上等待。
   std::promise<std::vector<int64_t>> prom;
 };
 
@@ -209,7 +209,7 @@ class ThreadPool {
     t.type = type;
     // 复制请求元数据以脱离输入向量，用户内存不会随任务一起复制。
     t.iocbs = iocbs;
-    // 入队会移走承诺对象，须先取出与它配对的等待端。
+    // 入队会移走任务中的 promise，须先取得与它配对的 future。
     auto fut = t.prom.get_future();
     // 有界队列满时提交者在此等待，入队成功只代表任务已交接。
     tasks_.blockingWrite(std::move(t));
@@ -225,7 +225,7 @@ class ThreadPool {
   // 仅建池方汇总各线程报告，构造结束后客户端读取此值。
   int init_error_ = 0;
 
-  // 按配置为当前线程建立一套资源，通过初始化承诺报告状态后持续领取任务。
+  // 单独报告本线程的初始化结果，失败的线程也要留在队列上接收停机通知。
   void worker_loop(int idx, Config config, std::promise<int> init_prom) {
     // 顺序创建资源，一旦出现错误就保留该错误并跳过依赖它的步骤。
     int init_err = 0;
@@ -234,7 +234,7 @@ class ThreadPool {
 
     // 本线程的读写任务轮流复用这块共享数据区。
     hf3fs_iov iov;
-    // 在指定挂载点按字节数和 NUMA 设置登记数据区，块大小传零，由线程自行分段。
+    // 块大小传零使 ShmBuf 默认把整个数据区视为一块，子批内各项再按字节偏移分用它。
     int res = hf3fs_iovcreate(&iov, config.hf3fs_mount_point.c_str(), config.iov_size, 0, config.numa);
     // 数据区不可用时两个方向都无法准备请求。
     if (res < 0) {
@@ -250,7 +250,7 @@ class ThreadPool {
     hf3fs_ior ior_read;
     // 数据区登记成功后才为读操作分配环。
     if (init_err == 0) {
-      // 以读方向创建指定容量的严格批次环，深度和超时均传零，由显式提交划定边界。
+      // 严格读环按显式提交的批尾领取任务，传零的 io_depth 不参与拆批。
       res = hf3fs_iorcreate4(&ior_read,
                              config.hf3fs_mount_point.c_str(),
                              config.ior_entries,
@@ -322,9 +322,8 @@ class ThreadPool {
         // 撤销成功创建的读环并释放其映射。
         hf3fs_iordestroy(&ior_read);
       }
-      // 根据写环自身的成功标记决定是否执行清理。
+      // 写环是最后一步，当前初始化顺序下进入失败分支时此标记恒为假。
       if (ior_write_ok) {
-        // 只对已完成初始化的写环调用底层销毁接口。
         hf3fs_iordestroy(&ior_write);
       }
       // 数据区创建失败时没有有效映射可供释放。
@@ -353,7 +352,7 @@ class ThreadPool {
       std::vector<hf3fs_cqe> cqes(io_entries);
       // 严格模式下此处才发布准备好的提交项并通知 FUSE，返回成功仍需等待处理结果。
       auto res = hf3fs_submit_ios(&ior);
-      // 提交接口报错时不再等待这批请求的完成通知。
+      // 当前提交实现只在环或句柄无效时返回负值，门铃写入失败不会从这里报出。
       if (res < 0) {
         XLOGF(ERR, "Thread {} hf3fs_submit_ios error with {}", idx, res);
         // 只遍历本次准备成功的下标，保留其他子批和回退路径的结果。
@@ -364,7 +363,7 @@ class ThreadPool {
         // 结束本次收集，外层仍可继续处理同一任务的后续请求。
         return;
       }
-      // 输出容量与最少完成数都设为子批大小，空截止时间意味着没有整体等待时限。
+      // 两个计数都取子批大小且不设截止时间，底层每次定时等待结束都会复查完成队列。
       res = hf3fs_wait_for_ios(&ior, cqes.data(), io_entries, io_entries, nullptr);
       // 等待接口失败时不能按完成数组中的内容向用户复制数据。
       if (res < 0) {
@@ -375,7 +374,7 @@ class ThreadPool {
           results[i] = res;
         }
       } else {
-        // 无超时等待通常应收齐整批，数量异常时还需保留已收到的有效结果。
+        // 当前等待参数要求收齐整批，以下分支防御底层提前返回部分结果的情况。
         if (res != io_entries) {
           // should not happen with min_results == io_entries and no timeout; report EIO on the
           // iocbs whose cqes are missing instead of aborting the process this lib is linked into
@@ -390,7 +389,7 @@ class ThreadPool {
         }
         // 逐条消费完成项，结果位置由提交时保存的下标决定。
         for (auto &cqe : cqes) {
-          // 还原准备请求时编码的下标，零值也代表合法的第一项。
+          // cqe.index 是底层已归还的参数槽号，原任务下标取自 userdata，空指针表示第零项。
           auto iocb_idx = reinterpret_cast<size_t>(cqe.userdata);
           // 按输入顺序存放实际传输字节数或负错误码，和完成顺序无关。
           results[iocb_idx] = cqe.result;
@@ -478,9 +477,9 @@ class ThreadPool {
                               iocb.offset,
                               iocb.nbytes,
                               reinterpret_cast<void *>(i));
-          // 注册缺失、方向不符或环无空位等错误只影响当前项。
+          // 未登记返回 -EBADF，打开模式不允许读返回 -EACCES，环满返回 -EAGAIN。
           if (res < 0) {
-            // 原样返回准备错误，不为该项预留空间或等待完成通知。
+            // 即使是 -EAGAIN 也不重试，已准备的其他项仍留在本批等待提交。
             results[i] = res;
             XLOGF(ERR,
                   "Thread {} hf3fs_prep_io error with {}, fd {}, buf {}, nbytes {}, offset {}",
@@ -561,7 +560,7 @@ class ThreadPool {
                               iocb.offset,
                               iocb.nbytes,
                               reinterpret_cast<void *>(i));
-          // 准备失败时刚复制的数据没有对应的在途请求。
+          // 准备失败不重试，也不把该项计入稍后等待的完成数。
           if (res < 0) {
             // 记录该项错误，后续写可直接覆盖本次未被引用的副本。
             results[i] = res;
@@ -612,7 +611,7 @@ class Client::Impl {
       // 在替换池之前拒绝无效配置，若已有旧池则它仍在。
       return -EINVAL;
     }
-    // 构造期间会等待所有线程报告，再替换当前持有的池。
+    // 先等新池所有线程报告，再替换并销毁旧池，此时还没有检查新池的初始化结果。
     pool_ = std::make_unique<ThreadPool>(config);
     // 读取按线程创建顺序汇总的首个初始化错误。
     auto err = pool_->init_error();
@@ -620,7 +619,7 @@ class Client::Impl {
     if (err < 0) {
       // 触发停机并等待所有线程回收各自已创建的资源。
       pool_.reset();
-      // 将初始化错误交还调用方，之后可重新调用初始化。
+      // 此时没有旧池可回退，重新初始化成功前读写会逐项返回 -EINVAL。
       return err;
     }
     // 所有线程均能处理读写任务后才报告成功。
@@ -659,7 +658,7 @@ class Client::Impl {
 
   // 将底层描述符登记的返回约定转换为高层统一的零或负错误码。
   int reg_fd(int fd) {
-    // 请求不复制文件描述符，底层核验挂载并原子登记 inode 和打开状态。
+    // 请求不复制描述符，底层只用魔数识别 3FS，登记时不与线程池配置的挂载点比对。
     auto ret = hf3fs_reg_fd(fd, HF3FS_REG_FD_NO_DUPFD);
     // 底层以正 errno 表示注册失败，包括同一编号已被登记的情况。
     if (ret > 0) {

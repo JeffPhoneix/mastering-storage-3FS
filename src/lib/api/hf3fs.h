@@ -9,7 +9,7 @@
 
 #include "hf3fs_expected.h"
 
-// 挂载识别使用的固定魔数，底层注册文件时会比对 ioctl 返回的值。
+// hf3fs_is_hf3fs 用此值识别文件系统类型，不同 3FS 挂载点返回相同的魔数。
 #define HF3FS_SUPER_MAGIC 0x8f3f5fff  // hf3fs fff
 
 namespace hf3fs::lib {
@@ -65,7 +65,7 @@ struct iovec {
   void *user_data = nullptr;
 };
 
-// 面向挂载名称和令牌的抽象文件系统客户端，具体行为由实现这些虚方法的对象提供。
+// 这里声明按挂载名称和令牌创建的抽象接口，HighLevelFuseIo 的批量客户端另用挂载路径初始化。
 class IClient {
  public:
   // 用挂载名称和令牌请求普通客户端，成功时通过共享指针持有实例。
@@ -85,7 +85,7 @@ class IClient {
 
   // 按名称打开目录并取得遍历状态，可显式请求忽略缓存。
   virtual Result<std::shared_ptr<DIR>> opendir(std::string_view name, bool ignoreCache = false) = 0;
-  // 相对路径从给定目录描述符开始解析，缓存选择只针对本次打开请求。
+  // 相对路径从给定目录描述符开始解析，ignoreCache 为真时请求绕过缓存。
   virtual Result<std::shared_ptr<DIR>> opendirat(int dirfd, std::string_view name, bool ignoreCache = false) = 0;
   // 从已有描述符取得目录遍历对象，接口未说明原描述符的关闭责任是否转移。
   virtual Result<std::shared_ptr<DIR>> fdopendir(int fd) = 0;
@@ -161,7 +161,7 @@ class IClient {
                               mode_t mode = 0666,
                               bool excl = false,
                               bool ignoreCache = false) = 0;
-  // 在链接路径处保存目标文本，目标文本和新目录项的路径各有用途。
+  // linkpath 指定新目录项的位置，target 是将来由 readlink 读出的链接文本。
   virtual NoResult symlink(std::string_view target, std::string_view linkpath) = 0;
   // 目录描述符限定新链接的创建位置，目标文本单独传入。
   virtual NoResult symlinkat(std::string_view target, int newdirfd, std::string_view linkpath) = 0;
@@ -219,9 +219,9 @@ class IClient {
   virtual NoResult iovfree(const std::shared_ptr<iovec_handle_t> &iovh) = 0;
 
   // has to use iovec returned by iovalloc, zero copy
-  // 按相同下标配对已分配的内存区间和文件位置，除整体状态外还需检查各项读取结果。
+  // 第 i 项从 segv[i] 指定的文件和偏移读入 iov[i]，先检查整体状态，再查看 resv[i]。
   virtual NoResult preadv(int iovcnt, const struct iovec *iov, const struct ioseg *segv, ssize_t *resv) = 0;
-  // 将指定数量的内存区间写到对应文件偏移，逐段结果由调用方的结果数组接收。
+  // 每段写入长度取自 iov[i].iov_len，文件和偏移取自 segv[i]，逐段结果写入 resv[i]。
   virtual NoResult pwritev(int iovcnt, const struct iovec *iov, const struct ioseg *segv, ssize_t *resv) = 0;
 
   // can use buffer allocated by caller, not zero copy, offset is maintained by client
@@ -251,7 +251,7 @@ class IClient {
   // 仅可导出只读、路径或目录描述符，根目录除外，所得字节串由调用方分发。
   virtual Result<std::vector<uint8_t>> sharedFileHandles(const std::vector<int> &fds) = 0;
   // can return fewer than fhs, if too many files are opened
-  // 用共享字节串在本地恢复描述符，打开数量受限时成功返回的向量也可能较短。
+  // 在本地恢复描述符时可能触及打开数量上限，成功后仍须将返回项数与导出时的描述符数比对。
   virtual Result<std::vector<int>> openWithFileHandles(const std::vector<uint8_t> &fhs) = 0;
   // 导出零拷贝区域的共享句柄字符串，供接收方重新打开该区域。
   virtual Result<std::string> sharedIovecHandle(const std::shared_ptr<iovec_handle_t> &iovh) = 0;

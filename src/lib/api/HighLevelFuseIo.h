@@ -26,7 +26,7 @@ struct Config {
   size_t iov_size = 32 << 20;  // per-worker shm buffer; iocbs larger than this fall back to pread/pwrite
   // 单次提交最多容纳这么多条准备成功的请求，读环和写环分别按此值创建。
   int ior_entries = 1024;      // io ring depth, caps the batch size submitted at once
-  // 非负值指定共享内存页的 NUMA 节点，默认负值跳过显式放置。
+  // 数据区和两个环共用此 NUMA 节点号，负值表示不指定节点。
   int numa = -1;
 };
 
@@ -36,7 +36,7 @@ struct Iocb {
   size_t offset = 0;
   // 请求传输的字节数，为零时工作线程直接返回零并跳过描述符检查。
   uint64_t nbytes = 0;
-  // 读时接收有效数据，写时提供源数据，排队只复制指针，调用结束前须保持内存有效。
+  // 排队只复制指针，返回前须保持连续的 nbytes 字节可用，写入源数据要等工作线程取用。
   void *buf = nullptr;  // must stay valid until the read/write call returns
   // 使用已登记且打开方向匹配的挂载文件，调用期间不能关闭或复用该编号。
   int fd = -1;          // must be under the mount point and registered via reg_fd
@@ -61,7 +61,7 @@ class Client {
   Client &operator=(Client &&) noexcept;
 
   // Returns 0 on success, -errno on failure. Must succeed before any other call.
-  // 只有所有线程的缓冲区和读写环都就绪才返回零，初始化须与读写调用错开。
+  // 初始化须与读写错开，重复初始化时参数预检失败保留旧池，新池的线程报错则不再有可用池。
   int init(Config config);
 
   // Blocks until the whole batch completes; one result per iocb, bytes
@@ -70,11 +70,12 @@ class Client {
   // concurrent calls from multiple threads to use more workers. Thread-safe.
   // 返回前已复制成功读取的字节，短读不会覆盖缓冲区剩余部分。
   std::vector<int64_t> read(const std::vector<Iocb> &iocbs);
-  // 每项独立返回写入字节数或负错误码，整批没有原子性，也不附带文件同步。
+  // 结果按输入顺序返回，超出 iov_size 的写可能先于前面的环请求执行，重叠写不能依赖此顺序。
+  // 每项须单独检查短写和负错误码，整批没有原子性，也不附带文件同步。
   std::vector<int64_t> write(const std::vector<Iocb> &iocbs);
 
   // Register a 3FS fd before using it in iocbs. Returns 0 or a negative error code.
-  // 在进程级表中登记原描述符，底层返回的正错误码在此转换为负值。
+  // 进程内各客户端共用注册表，同一编号重复登记返回 -EINVAL，调用方须自行核对文件所属挂载点。
   int reg_fd(int fd);
   // 所有使用该编号的操作结束后先注销再自行关闭文件，销毁客户端不会代为注销。
   void dereg_fd(int fd);
