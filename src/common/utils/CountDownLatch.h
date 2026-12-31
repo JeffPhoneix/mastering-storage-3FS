@@ -14,7 +14,7 @@ class CountDownLatch {
   explicit CountDownLatch(int64_t count = 0)
       : count_(count) {}
 
-  // 完成方一次交还 n 份，后台任务在清空捕获资源后才调用这里。
+  // 一次扣减 n 份，BackgroundRunner 每个运行循环清空两个回调后只扣一次。
   void countDown(int64_t n = 1) {
     // 原子减法返回扣减前的值，并把各完成方此前的写入传到最后一方。
     auto remaining = count_.fetch_sub(n, std::memory_order_acq_rel);
@@ -22,7 +22,7 @@ class CountDownLatch {
     assert(remaining >= n);
     // 对正数扣减，旧值恰等于本次份数才意味着这一轮归零。
     if (remaining == n) {
-      // 唤醒等待整组结束的协程，中间任务退出无需逐次通知。
+      // tryWait 可能已读到零，此时最后一个完成方仍要访问 baton_。
       baton_.post();
     }
   }
@@ -30,7 +30,7 @@ class CountDownLatch {
   // 返回增加前的计数，后台运行器据此识别从零开始的新一轮并重置信号。
   int64_t increase(int64_t n = 1) { return count_.fetch_add(n, std::memory_order_acq_rel); }
 
-  // 等待本轮任务全部退出，调用方需先阻止新的任务加入该轮。
+  // stopAll 先关闭登记入口再等计数归零，这里不等待各协程帧销毁。
   CoTask<void> wait() {
     // 已归零时直接通过，否则即使通知早于挂起也能观察到已就绪的信号。
     if (count_.load(std::memory_order_acquire) > 0) co_await baton_;
@@ -39,7 +39,7 @@ class CountDownLatch {
   // 只探测计数是否归零，析构方据此决定是否需要同步等待停机。
   bool tryWait() { return count_.load(std::memory_order_acquire) == 0; }
 
-  // 只清除旧通知，调用方需另行登记份数并协调跨轮的通知和等待。
+  // 只清除通知，若上一轮归零后的 post 晚于本次重置，新一轮等待可能提前通过。
   void reset() { baton_.reset(); }
 
  private:

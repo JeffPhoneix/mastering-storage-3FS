@@ -12,7 +12,7 @@
 
 namespace hf3fs {
 
-// 按编号维护进程内读写状态，不跟踪线程身份，持有写锁时再次申请同键会等待。
+// 按编号计数，不识别持锁线程，持写锁再阻塞取同键锁或持读锁直接升级都会等自己。
 class ReentrantLockManager {
   // 守卫用空、读、写三态决定退出时应执行哪种归还操作。
   enum class LockType { NONE, READ, WRITE };
@@ -56,7 +56,7 @@ class ReentrantLockManager {
 
   // 等到没有写者持有或等候时取得一份读权。
   LockGuard readLock(uint64_t id);
-  // 若写者已经登记等待则立即返回空守卫，即使当前仍是读模式。
+  // 取得分片互斥量后，若同编号有写者持有或等待就返回空守卫。
   LockGuard tryReadLock(uint64_t id);
   // 按编号归还一份读权，须避免与同一守卫的析构重复归还。
   void readUnlock(uint64_t id);
@@ -79,7 +79,7 @@ class ReentrantLockManager {
 
     // 持有和两类等待全部结束后才允许从表中删除该编号。
     bool readyToErase() const { return currentLock == 0 && waitingReadLock == 0 && waitingWriteLock == 0; }
-    // 可与在读者共享，但必须向持有中或已等待的写者让行。
+    // 等待写者挡住所有新读申请，原读者若再阻塞取读锁，就会与写者互等。
     bool readyToReadLock() const { return currentLock >= 0 && waitingWriteLock == 0; }
     // 每次授予读权都新增一份需要单独释放的计数。
     void readLock() { ++currentLock; }

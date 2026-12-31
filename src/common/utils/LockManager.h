@@ -55,7 +55,7 @@ class LockManager {
   // 尝试加入同桶读者，失败时返回未持有的共享锁。
   auto try_lock_shared(auto &&...args) { return std::shared_lock{mutexes_[idx(args...)], std::try_to_lock}; }
 
-  // 返回桶锁的协程等待对象，候选块收集先按 UUID 获锁再占用并发名额。
+  // 候选块收集先等 UUID 所在桶的锁，拿到锁后才用剩余时间申请块并发名额。
   auto co_scoped_lock(auto &&...args) { return mutexes_[idx(args...)].co_scoped_lock(); }
 
   // 协程申请独占桶并在竞争时记录诊断信息，引用参数要能跨越挂起点。
@@ -108,7 +108,7 @@ class LockManager {
       // 即使没有键，实际取锁仍要求第零桶存在。
       return 0;
     } else {
-      // 组合全部分量后取模，冲突只增加同桶串行范围。
+      // 不同键取模后可能共用一把锁，持有独占锁时再按另一个键取锁也可能等到自己。
       return folly::hash::hash_combine(args...) % numBuckets_;
     }
   }

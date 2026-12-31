@@ -37,7 +37,7 @@ class SemaphoreGuard : public folly::NonCopyableNonMovable {
     acquired_ = true;
   }
 
-  // 尝试立即进入，存储写入口据此在满载时直接拒绝请求。
+  // 存储写入口每个请求只试一次，取不到名额就返回 kRequestRefused，不进入可靠更新。
   bool tryWait() {
     // 失败也写回未持有状态，调用前不能有尚未归还的许可。
     acquired_ = semaphore_.try_wait();
@@ -59,7 +59,7 @@ class SemaphoreGuard : public folly::NonCopyableNonMovable {
     acquired_ = true;
   }
 
-  // 用调用者传入的剩余时长限制等待，失败后可直接结束本次业务。
+  // 时长只用于等待许可，候选块收集成功取得名额后还会复查停止标志和截止时间。
   template <typename Duration>
   folly::coro::Task<bool> coTryWaitFor(Duration timeout) {
     // 有空闲名额时无需走限时等待路径。
@@ -68,7 +68,7 @@ class SemaphoreGuard : public folly::NonCopyableNonMovable {
     if (acquired_) co_return true;
 
     XLOGF(DBG5, "Cannot acquire semaphore {} right now, waiting with timeout", fmt::ptr(&semaphore_));
-    // 依据包含超时竞争结果的实际等待状态决定是否需要归还。
+    // 底层会再试取一次，仍无许可才启动计时，计时器触发时已获授的许可仍须归还。
     acquired_ = co_await semaphore_.co_try_wait_for(timeout);
     // 返回值与析构采用同一状态，失败时调用方无需补偿释放。
     co_return acquired_;

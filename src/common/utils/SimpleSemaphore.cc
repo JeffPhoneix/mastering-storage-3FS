@@ -22,7 +22,7 @@ struct SimpleSemaphore::Waiter {
       waiter->next = waiter;
       // 反向也指向自身，使下次追加能统一通过队首找到尾部。
       waiter->prev = waiter;
-      // 首位等待者就是下次发布许可的接收方。
+      // 只要没有先超时摘链，该节点就会收到下一份许可。
       return waiter;
     }
     // 在改动队首前驱前保存原尾节点。
@@ -155,7 +155,7 @@ bool SimpleSemaphore::try_wait_for(std::chrono::milliseconds time) {
   waiter.cv.wait_for(lock, time, [&waiter] { return waiter.done; });
   // 超时则自行摘链，若发布方已先行交付则这里不再修改队列。
   head = Waiter::remove(head, &waiter);
-  // 按锁内最终交付状态返回，超时失败不会扣减后续发布的许可。
+  // 即使时限已到，只要发布方先取得锁并置位，本次仍返回成功。
   return waiter.done;
 }
 }  // namespace hf3fs

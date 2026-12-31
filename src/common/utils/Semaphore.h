@@ -42,7 +42,7 @@ class Semaphore : public folly::NonCopyableNonMovable {
   size_t getUsableTokens() const {
     // 与调容操作串行，避免在调整底层许可期间读出中间目标。
     std::scoped_lock<std::mutex> lock(usableTokensMutex_);
-    // 返回的额度包含已经分给在途请求的部分。
+    // 缩容欠额尚未抵完时，在途请求数可以高于这个目标。
     return usableTokens_;
   }
 
@@ -74,10 +74,10 @@ class Semaphore : public folly::NonCopyableNonMovable {
   // 允许协程挂起等待，正常完成后由调用方负责归还。
   folly::coro::Task<void> co_wait() { return semaphore_.co_wait(); }
 
-  // 在给定时限内申请一份许可，以布尔结果告知调用方是否承担归还责任。
+  // 返回真表示已取得一份许可，不能据此断定业务截止时间尚未到达。
   template <typename Duration>
   folly::coro::Task<bool> co_try_wait_for(Duration timeout) {
-    // 已有空闲许可时不创建计时等待。
+    // 先尝试取现成的许可，即使传入零或负时长也可能成功。
     if (try_wait()) {
       // 快速路径已扣除一份许可，不能再进入下方等待。
       co_return true;
@@ -89,7 +89,7 @@ class Semaphore : public folly::NonCopyableNonMovable {
     // signal(), which would leak that token permanently.
     // 超时通知与授予许可可能并发，保留实际等待结果才能识别已到手的许可。
     auto result = co_await folly::coro::co_awaitTry(folly::coro::timeoutNoDiscard(semaphore_.co_wait(), timeoutUs));
-    // 所有被捕获的等待异常都映射为失败，调用方不会再区分异常种类。
+    // 捕获的异常统一返回假，Forward 将其记作排队超时，此时尚未发起转发。
     co_return !result.hasException();
   }
 
@@ -108,7 +108,7 @@ class Semaphore : public folly::NonCopyableNonMovable {
       size_t reclaimed = 0;
       // 逐份尝试，达到目标或暂时无空闲许可就停止，避免阻塞配置回调。
       while (reclaimed < need && semaphore_.try_wait()) reclaimed++;
-      // 未能立即收回的部分累加到旧欠额，留给后续归还或扩容抵扣。
+      // 只把差额累加到待回收数，试取失败与记账之间若有人归还，空闲许可和欠额可能并存。
       if (reclaimed < need) deficit_.fetch_add(need - reclaimed, std::memory_order_acq_rel);
     // 目标提高时先撤销尚未兑现的回收计划，相等时无需调整许可。
     } else if (newUsableTokens > usableTokens_) {

@@ -109,7 +109,7 @@ ReentrantLockManager::LockGuard ReentrantLockManager::readLock(uint64_t id) {
     shard.readCond.wait(lock, [&] { return shard.map[id].readyToReadLock(); });
     // 这里沿用等待前的引用，若同片其他键使表项搬移，引用可能已失效。
     --status.waitingReadLock;
-    // 计入从收到通知到重新取得互斥量并通过检查的时间。
+    // 从登记前计到通过读条件并撤销登记，包含睡眠和重新竞争分片锁的时间。
     auto elapsed = std::chrono::steady_clock::now() - start;
     // 仅慢路径上报读等待样本。
     readLockWaitingLatency.addSample(elapsed);
@@ -220,7 +220,7 @@ ReentrantLockManager::LockGuard ReentrantLockManager::tryWriteLock(uint64_t id) 
   return LockGuard(this, id, LockType::NONE);
 }
 
-// 写者退出后先考虑等写者，最后才让等待的读者成批进入。
+// 写者退出时优先广播给等写的线程，收到通知的线程仍须重新竞争。
 void ReentrantLockManager::writeUnlock(uint64_t id) {
   // 按原编号定位本次独占所在的分片。
   auto &shard = getShard(id);

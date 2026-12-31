@@ -101,11 +101,11 @@ class CoLockManager {
     }
 
     // check locked or not.
-    // 读取本次信号的就绪状态，未就绪也可能是尝试失败且没有排队。
+    // 普通申请未就绪时可等待，试锁未就绪则没有排队，移走后的守卫仍引用原信号。
     bool locked() const { return baton_.ready(); }
 
     // get current locked tag.
-    // 返回申请时的队首标签供等待日志使用，尝试成功时标签为空。
+    // 试锁成功时返回空串，其余情况返回申请时的队首标签，共享组也只取首位读者的标签。
     auto &currentTag() const { return currentTag_; }
 
     // lock.
@@ -139,7 +139,7 @@ class CoLockManager {
     return lockImpl(baton, key, tag, true, false);
   }
 
-  // 尝试独占键，通道去重路径据此决定是否立即返回冲突。
+  // 可靠更新按目标内的客户端和通道试锁，冲突时直接返回 kChannelIsLocked。
   auto tryLock(folly::coro::Baton &baton, const std::string &key, const std::string &tag = "") {
     // 仅在能立即独占时登记，失败后由上层决定是否重试。
     return lockImpl(baton, key, tag, false, true);
@@ -245,7 +245,7 @@ class CoLockManager {
         },
         pos);
     // Posting can resume a coroutine inline, so it must happen outside the shard mutex.
-    // 逐一通知已登记的持有者，恢复顺序无需与释放顺序一致。
+    // 整组已计入 owners，即使首个读者在通知下一人前就解锁，也不会提前放行写者。
     for (auto *baton : next) {
       // 被唤醒者可能当场执行并解锁，通知后不再访问其节点。
       baton->post();

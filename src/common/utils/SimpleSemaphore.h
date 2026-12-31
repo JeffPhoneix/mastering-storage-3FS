@@ -21,7 +21,7 @@ class SimpleSemaphore {
   void wait();
   // 不登记等待节点，只有能立即取走许可才成功。
   bool try_wait();
-  // 最多按指定毫秒时长等待通知，返回前会在锁内撤下等待节点。
+  // 毫秒时长只传给条件变量，首次取锁和醒后重新取锁都可能推迟返回。
   bool try_wait_for(std::chrono::milliseconds time);
 
  private:

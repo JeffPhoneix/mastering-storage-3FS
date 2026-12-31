@@ -13,7 +13,7 @@ class ConfigurableThrottledLifoSem {
   struct Options {
     // 线程组可通过这里的 wakeUpInterval 调整底层唤醒间隔。
     folly::ThrottledLifoSem::Options semaphore;
-    // 执行器设置的 spin_max 同时用于普通等待和限时等待。
+    // SHARED_QUEUE_THROTTLED 仅在指定 spinMax 时使用此适配器，零也算显式指定。
     folly::WaitOptions wait;
   };
 
