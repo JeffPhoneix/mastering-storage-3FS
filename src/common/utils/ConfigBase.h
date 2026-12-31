@@ -61,7 +61,8 @@ namespace hf3fs {
 
 // 对象数组预先构造全部槽位，容量最多为 4096，按元素大小递增成员偏移并登记为名称加井号和下标。
 // 长度另存为原子值，默认启用一个槽位，传入初始化器时采用其返回值。
-// 下标访问不检查有效长度，跨度只暴露当前前缀，显式设置长度时持节锁且仅接受严格小于容量的值。
+// 下标访问不检查有效长度，span 借用创建时的有效前缀，后来修改长度不会调整已有视图。
+// 长度设置函数持节锁且只接受小于容量的值，表更新逐槽检查，允许恰好填满数组。
 #define CONFIG_OBJ_ARRAY(name, cls, cap, ...) /* optional parameter: initializer */                          \
  public:                                                                                                     \
   cls &name(size_t idx) { return name##_[idx]; }                                                             \
@@ -100,7 +101,7 @@ namespace hf3fs {
   CONFIG_OBJ(name, T##name)
 
 // 由默认值推导存储类型和读取方式，在成员构造期间把名称绑定到叶项成员指针。
-// 延迟读取函数捕获当前对象，调用时才取值，调用者须保证配置仍存活。
+// name_getter 捕获 this，调用时按值返回当时的配置，调用前须保证所属对象仍存活。
 // 生成的直接设置函数只执行单项检查，热更新权限和节回调由表更新路径负责。
 #define CONFIG_ADD_ITEM(name, defaultValue, supportHotUpdated, ...) /* optional parameter: checker */   \
  private:                                                                                               \
@@ -207,7 +208,7 @@ struct IConfig {
   virtual Result<Void> overallValidate() const { return Void{}; }
 
   // update configuration. [thread safe]
-  // 只应用表中出现的键，默认执行热更新，递归时用路径前缀标识错误。
+  // 只更新表中出现的键，默认按热更新限制写入，经过的节各自执行回调和整体检查，不替代 validate。
   virtual Result<Void> update(const toml::table &table, bool isHotUpdate = true, const std::string &path = {}) = 0;
 
   // update configuration from a string. [thread safe]
@@ -375,11 +376,11 @@ class TLSStore {
   TLSStore(const TLSStore &o)
       : ptr_(o.ptr_.load(std::memory_order_acquire)) {}
 
-  // 返回本线程缓存中的借用引用，跨下一次刷新保留数据时需要自行复制。
+  // 引用借用本线程缓存的快照，若要跨缓存刷新或线程退出使用，应先复制值。
   const T &value() const {
     // 只访问当前线程在此存储实例上的缓存槽。
     auto &cache = *tlsCache_;
-    // 先取得发布版本，观察到版本前进后再读取对应的共享指针。
+    // 版本号只用于判断缓存是否过期，两次加载之间若有写入，取得的指针可能更新。
     size_t latest = version_.load(std::memory_order_acquire);
     // 首次读取或检测到写入时才重新取得共享所有权。
     if (UNLIKELY(cache.version != latest)) {
@@ -886,7 +887,7 @@ class ConfigBase : public config::IConfig {
     // 先拒绝废弃名与在用字段的冲突，避免把有效更新误当旧键跳过。
     RETURN_ON_ERROR(validateDeprecatedNames());
 
-    // 只处理输入表实际包含的条目，缺省字段维持当前值。
+    // 按 TOML 表的迭代顺序处理已给出的键，未列出的叶项保留当前值。
     for (auto &pair : table) {
       // 取当前层的名称查找注册表，祖先路径只用于错误定位。
       auto name = std::string(pair.first.str());
@@ -925,9 +926,9 @@ class ConfigBase : public config::IConfig {
           RETURN_ON_ERROR(
               (self->*(sections().at(itemName))).update(*itemTable, isHotUpdate, config::concat(path, itemName)));
         }
-        // 全部槽成功后才写入原子长度，缩短数组不会销毁尾部对象。
+        // 全部槽成功后才发布长度，热更新也可缩短数组，日后重新启用的尾部槽仍保留旧值。
         self->*(lengths().at(name)) = size;
-      // 普通子节和直接指定的井号槽名都走子表分支。
+      // 直接指定 groups#1 只改该槽内容，不增加 Server 构造时按 groups_length() 创建的服务组数。
       } else if (sections().count(name)) {
         // 已登记子节只能接收表，不能用标量整体替换。
         if (!node.is_table()) {
@@ -950,7 +951,7 @@ class ConfigBase : public config::IConfig {
     // 所有输入条目处理成功就遍历订阅，即使表为空或值未变也会通知。
     // 例如存储服务在这里按 write_max_concurrency 调整写信号量，无须等待下一次写请求。
     for (auto &callback : callbacks_) {
-      // 在当前节锁内同步执行，回调若再申请同一把非递归锁会阻塞。
+      // 同步回调期间本节和递归路径上的父节都还持锁，重入这些节的整表导出或注销会阻塞。
       callback->callCallback();
     }
     // 最后才检查跨字段约束，失败也不会撤销已执行的回调和写入。
@@ -1027,7 +1028,7 @@ class ConfigBase : public config::IConfig {
     return table;
   }
 
-  // 按键导出时只沿指定路径查找，返回局部内容而不重建祖先表。
+  // 按键导出直接查注册表，可访问未选中的变体和未启用的数组槽，结果不含祖先表。
   Result<toml::table> toToml(std::string_view key) const final {
     // 空路径是完整导出的约定，转入带节锁的全表入口。
     if (key.empty()) return toToml();
@@ -1056,7 +1057,7 @@ class ConfigBase : public config::IConfig {
         // 直接返回子节内容，不再套一层查询名称。
         return (self->*(sit->second)).toToml();
       }
-      // 两种注册表都未命中时返回最后一段键名。
+      // 数组外部名只在长度表中，单查 groups 会报错，查 groups#0 才能命中子节。
       return makeError(StatusCode::kConfigKeyNotFound, key);
     } else {
       // 多段路径的首段必须能选中子配置。
@@ -1139,7 +1140,7 @@ class ConfigBase : public config::IConfig {
   using IConfig::atomicallyUpdate;
   // 文本先在副本上试写，通过后重新解析并写入当前对象。
   Result<Void> atomicallyUpdate(std::string_view str, bool isHotUpdate) final {
-    // 克隆返回后本节锁已释放，试写与重放之间的串行化依赖上层，例如 Core 服务的应用锁。
+    // 克隆后即释放本节锁，ApplicationBase::updateConfig 和 hotUpdateConfig 另用 appMutex 串行化这两个入口。
     Parent newConfig = clone();
     // 副本拒绝输入时直接返回，原对象的字段和回调尚未参与重放。
     RETURN_ON_ERROR(newConfig.update(str, isHotUpdate));
@@ -1147,7 +1148,7 @@ class ConfigBase : public config::IConfig {
     auto res = update(str, isHotUpdate);
     // 第二次失败被视为致命错误，此处没有自动回滚或重试。
     XLOGF_IF(FATAL, !res, "Unexpected update error: {}", res.error());
-    // 正式更新及同步回调均已返回，配置管理器此后才重新对比运行值和预期值。
+    // 到此仅完成文本重放及同步回调，ConfigManager::updateConfig 随后应用的环境覆盖仍可能失败。
     return Void{};
   }
 
@@ -1190,7 +1191,7 @@ class ConfigBase : public config::IConfig {
     return Void{};
   }
 
-  // 全量检查包含未在更新表中出现的字段，先子节再本节叶项。
+  // 全量检查先遍历子节再检查本节叶项，变体中未选中、未导出的分支也要通过校验。
   Result<Void> validate(const std::string &path = {}) const final {
     // 先检查废弃名本身，防止即使没有输入也留下冲突声明。
     RETURN_ON_ERROR(validateDeprecatedNames());
@@ -1300,7 +1301,7 @@ class ConfigBase : public config::IConfig {
         if (pos >= diffs.size()) return pos;
       }
     }
-    // 遍历全部已登记子节，包括预留数组槽位，不单独比较数组有效长度。
+    // 参与比较的是所有预留槽的字段，若仅数组长度不同，ConfigManager 的差异检查不会标记 DIRTY。
     for (const auto &[name, sec] : sections()) {
       // 取当前对象中对应的子配置。
       auto &selfSec = self.*sec;

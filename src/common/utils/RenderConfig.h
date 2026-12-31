@@ -3,12 +3,12 @@
 #include "common/app/AppInfo.h"
 
 namespace hf3fs {
-// 用应用信息和环境变量渲染模板，返回文本后仍需由配置对象解析和校验。
+// 同步渲染模板，成功只表示已生成文本，配置对象还需解析 TOML 并检查字段。
+// app 为空时只补本机版本、进程号和主机名，节点号仍为零，集群名和标签为空。
+// envs 可为本次模板补充或覆盖环境变量，不改进程环境，也不影响后续从 getenv 读取的配置覆盖。
 Result<String> renderConfig(const String &configTemplate,
-                            // 空指针让启动阶段使用本进程版本、进程号和主机名。
                             const flat::AppInfo *app,
-                            // 可选映射只覆盖本次渲染中的同名环境变量。
                             const std::map<String, String> *envs = nullptr);
-// 将模板中的版本条件转成可比较的版本，省略的字段按格式取自实际版本。
+// 解析版本比较的右操作数，日期简写沿用 actual 的发布标志和补丁号。
 Result<flat::ReleaseVersion> parseReleaseVersion(const String &str, const flat::ReleaseVersion &actual);
 }  // namespace hf3fs

@@ -66,7 +66,7 @@
 | 050 | fuse · 挂载与主循环 | 7 | [FuseMainLoop.cc](../../src/fuse/FuseMainLoop.cc#L14) |
 | 067 | meta/service · 服务接入 | 4 | [MetaServer.cc](../../src/meta/service/MetaServer.cc#L107) |
 | 090 | fbs/core/user | 2 | [User.cc](../../src/fbs/core/user/User.cc#L153) |
-| 143 | common/utils · 配置装载 | 5 | [ConfigBase.cc](../../src/common/utils/ConfigBase.cc#L110) |
+| 143 | common/utils · 配置装载 | 5 | [ConfigBase.cc](../../src/common/utils/ConfigBase.cc#L109) |
 | 152 | common/app · 应用生命周期 | 9 | [OnePhaseApplication.h](../../src/common/app/OnePhaseApplication.h#L104) |
 | 171 | common/app · 动态配置与标识 | 8 | [ConfigManager.cc](../../src/common/app/ConfigManager.cc#L31) |
 | 179 | core/user | 5 | [UserStore.cc](../../src/core/user/UserStore.cc#L155) |

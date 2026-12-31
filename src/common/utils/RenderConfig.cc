@@ -23,7 +23,7 @@ auto getMapFromGenericMap(const jinja2::GenericMap &m, const String &key) {
   return *vm;
 }
 
-// 通用取值器按模板参数决定缺失时抛错还是返回空值。
+// 通用取值器按模板参数决定缺失时是否抛错，下面的标签函数另用专门的映射和字符串取值器。
 template <typename T, bool ThrowIfMissing>
 std::conditional_t<ThrowIfMissing, T, std::optional<T>> getValueFromGenericMap(const jinja2::GenericMap &m,
                                                                                const String &key) {
@@ -83,11 +83,11 @@ Result<flat::ReleaseVersion> parseReleaseVersion(const String &str, const flat::
   for (auto branch : {"rel", "dev"}) {
     // 将分支固定在两个数值占位符之间，避免把补丁号读入分支名。
     auto fmt = fmt::format("{{}}-{}-{{}}", branch);
-    // 按日期和补丁号两个无符号整数读取。
+    // 日期和补丁号都按 32 位无符号数扫描，传给 ReleaseVersion 时补丁号会收窄到 16 位。
     auto [r, tagDate, patchVersion] = scn::scan_tuple<uint32_t, uint32_t>(str, fmt);
     // 匹配完整后才覆盖简写中原本沿用的补丁号。
     if (r && r.range().empty()) {
-      // rel 标记发布版，构建流水线和提交标识仍取自当前程序。
+      // rel 标记发布版，流水线和提交标识取自传入的实际版本。
       return flat::ReleaseVersion(std::string(branch) == "rel",
                                   tagDate,
                                   patchVersion,
@@ -114,7 +114,7 @@ Result<flat::ReleaseVersion> parseReleaseVersion(const String &str, const flat::
         scn::scan_tuple<uint8_t, uint8_t, uint8_t, uint32_t>(str, "{}.{}.{}-{}");
     // 四段完全匹配时使用输入中的流水线编号。
     if (r && r.range().empty()) {
-      // 通过旧版字段布局构造目标，补入实际提交标识和构建时间。
+      // fromV0 原样写入主版本号，只有主版本号为零时才按旧版规则比较流水线、构建秒数和提交标识。
       return flat::ReleaseVersion::fromV0(major,
                                           minor,
                                           patch,
@@ -156,7 +156,7 @@ Result<String> renderConfig(const String &configTemplate,
   jinja2::ValuesMap params;
   // 在外层作用域保留后备对象，版本比较回调执行时仍可访问。
   flat::AppInfo defaultAppInfo;
-  // 启动器尚无应用信息时才补充本机信息。
+  // initConfigFromFile 传空指针使用本机信息，initConfig 传入节点信息时不再逐项补缺。
   if (!appInfo) {
     // 以当前二进制的构建版本作为模板比较的左操作数。
     defaultAppInfo.releaseVersion = flat::ReleaseVersion::fromVersionInfo();
@@ -175,9 +175,8 @@ Result<String> renderConfig(const String &configTemplate,
   {
     // 把标签列表整理成模板可按名称访问的映射。
     jinja2::ValuesMap tags;
-    // 按应用提供的顺序处理每个键值对。
+    // 标签按输入顺序写入，同名键保留最后一个值。
     for (const auto &tp : appInfo->tags) {
-      // 同名标签以后出现的值为准。
       tags[tp.key] = tp.value;
     }
 
@@ -256,19 +255,14 @@ Result<String> renderConfig(const String &configTemplate,
           // 将解析结果的错误消息转交模板调用边界。
           throw std::runtime_error(String(expectRes.error().message()));
         }
-        // 取出完整目标版本，比较顺序由 ReleaseVersion 的运算符定义。
+        // ReleaseVersion 先比较布局号，新版再按日期、分支和补丁号排序，同日发布版排在开发版之前。
         auto expect = *expectRes;
-        // 实际版本早于目标时满足严格上界。
         if (relation == "<") return actual < expect;
-        // 非严格上界也允许两个版本相等。
         if (relation == "<=") return actual <= expect;
-        // 新版相等判定只看日期、发布标志和补丁号。
+        // 新版判等只看日期、发布标志和补丁号，忽略流水线和提交标识。
         if (relation == "==") return actual == expect;
-        // 严格下界要求实际版本排在目标之后。
         if (relation == ">") return actual > expect;
-        // 包含下界时允许目标版本本身。
         if (relation == ">=") return actual >= expect;
-        // 不等判断沿用同一套版本相等语义。
         if (relation == "!=") return actual != expect;
         // 六种运算符以外的关系直接报告为不支持。
         throw std::runtime_error(fmt::format("Unsupported relation: {}", relation));
@@ -294,7 +288,7 @@ Result<String> renderConfig(const String &configTemplate,
 
   // 同步执行模板中的条件和替换，捕获的局部应用信息此时仍有效。
   auto res = tpl.RenderAsString(params);
-  // 执行成功后交出文本，调用方决定是否继续试更新。
+  // 这里仅转换模板库返回的错误，回调抛出的异常若穿过模板库，本函数没有额外捕获。
   if (res) {
     // 即使模板渲染成功，文本仍可能不符合目标配置的类型约束。
     return res.value();

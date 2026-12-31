@@ -10,7 +10,7 @@
 #include "common/utils/FileUtils.h"
 #include "common/utils/VersionInfo.h"
 
-// 启动时只在指定路径后读取文件，空路径保留对象已有的值。
+// IConfig::init 在路径为空时跳过文件，应用框架还可改用本地默认值或向启动器取模板。
 DEFINE_string(cfg, "", "Path to .toml config file");
 // 请求导出文件与命令行覆盖后的配置，整体验证失败也允许查看。
 DEFINE_bool(dump_cfg, false, "Dump current config to stdout");
@@ -39,7 +39,6 @@ Result<std::vector<KeyValue>> parseFlags(std::string_view prefix, int &argc, cha
     if (!key.starts_with(prefix)) {
       // 写指针不会越过当前读位置，未处理的参数仍然可读。
       argv[argc++] = argv[i];
-      // 跳过配置专用的拆分步骤。
       continue;
     }
     // 去掉调用方指定的前缀，保留配置树内部的点分路径。
@@ -70,7 +69,7 @@ Result<std::vector<KeyValue>> parseFlags(std::string_view prefix, int &argc, cha
     result.emplace_back(key, value);
   }
 
-  // 返回抽出的配置，调用方同时从 argc 获得剩余参数个数。
+  // 剩余参数以新的 argc 为界，压紧后不会在 argv[argc] 补空指针。
   return result;
 }
 
@@ -102,13 +101,13 @@ std::vector<KeyValue> parseEnvOverrides(const char *envName) {
     // 原样复制两侧文本，空键和空值也会进入结果。
     result.emplace_back(segment.substr(0, colon), segment.substr(colon + 1));
   }
-  // 应用层还会过滤废弃键和未知键，再按顺序更新。
+  // applyEnvConfigOverrides 会跳过废弃键，未知键触发 DFATAL，若继续执行则剔除该键。
   return result;
 }
 
-// 从命令行初始化当前对象，先装载文件再按参数顺序覆盖并做全量校验。
+// 直接装载 TOML 并应用命令行覆盖，不渲染模板也不叠加环境覆盖，未启用应用框架的 FUSE 走此入口。
 Result<Void> IConfig::init(int *argc, char ***argv, bool follyInit /* = true */) {
-  // 这个入口仅接管动态配置前缀，文件路径等选项留给 gflags。
+  // --config. 既可指定静态项也可指定热更新项，文件路径等选项留给 gflags。
   constexpr std::string_view configPrefix = "--config.";
   // 1. parse command line flags.
   // 先从调用方的参数数组摘出配置，避免 Folly 把点分键当成未知选项。
@@ -145,7 +144,7 @@ Result<Void> IConfig::init(int *argc, char ***argv, bool follyInit /* = true */)
   // 省略文件时直接在当前值上应用命令行覆盖。
   if (!FLAGS_cfg.empty()) {
     toml::parse_result parseResult;
-    // 显式指定的文件不存在时禁止静默采用默认值。
+    // 路径检查在下方 try 之外，exists 自身抛出的异常不会转成配置错误码。
     if (UNLIKELY(!boost::filesystem::exists(FLAGS_cfg))) {
       auto msg = fmt::format("Config file {} not found", FLAGS_cfg);
       XLOG(ERR, msg);
@@ -217,7 +216,7 @@ Result<Void> IConfig::init(int *argc, char ***argv, bool follyInit /* = true */)
       return makeError(StatusCode::kConfigInvalidValue);
     }
 
-    // 直接冷更新叶项，传原键用于报错，这一步不会遍历父节回调。
+    // 直接写叶项，绕过父节回调，多个命令行项之间也不检查跨字段约束。
     auto updateResult = item.update(*parseResult["v"].node(), /* isHotUpdate = */ false, key);
     // 类型转换或单项检查失败时不再处理剩余命令行参数。
     if (UNLIKELY(!updateResult)) {
@@ -228,7 +227,7 @@ Result<Void> IConfig::init(int *argc, char ***argv, bool follyInit /* = true */)
   }
 
   // 4. validate config.
-  // 覆盖结束后连同未显式赋值的默认项一起检查。
+  // 命令行覆盖全部完成后才递归检查有效子节、未赋值的默认项和跨字段约束。
   auto validateResult = validate();
   // 全量校验失败时根据是否仅导出配置决定能否继续。
   if (UNLIKELY(!validateResult)) {
@@ -286,7 +285,7 @@ Result<Void> IConfig::update(std::string_view str, bool isHotUpdate) {
 
 // 路径入口每次调用都会重新检查并读取文件。
 Result<Void> IConfig::update(const Path &path, bool isHotUpdate) {
-  // 缺失文件在解析前返回，现有字段不会改变。
+  // 路径不存在时返回错误，检查路径本身抛出的异常不在下方捕获范围内。
   if (UNLIKELY(!boost::filesystem::exists(path))) {
     auto msg = fmt::format("Config file {} not found", path);
     XLOG(DBG, msg);
@@ -307,8 +306,8 @@ Result<Void> IConfig::update(const Path &path, bool isHotUpdate) {
 
 // 按输入顺序将每条覆盖单独还原成嵌套表，逐条触发配置节更新。
 Result<Void> IConfig::update(const std::vector<KeyValue> &updates, bool isHotUpdate) {
-  // 应用启动时先送入环境覆盖，再送入命令行覆盖，后写入的同名键优先。
-  // 每轮都是一次独立表更新，后续失败不会撤销先前成功的项。
+  // app_detail::initConfig 先传入环境覆盖，再传入命令行覆盖，后一次成功写入的同名键优先。
+  // 每个键都要单独通过沿途各节的 overallValidate，不能靠后一个键补救前一个键造成的冲突。
   for (auto &[key, value] : updates) {
     // 命中废弃键或其下级路径时跳过整条覆盖。
     if (isDeprecated(key)) continue;
@@ -326,17 +325,15 @@ Result<Void> IConfig::update(const std::vector<KeyValue> &updates, bool isHotUpd
     // Rewrite the key as a quoted dotted toml key and apply it through the table-based
     // update() so the update walks the section chain and fires config callbacks. Updating
     // the item in place would skip all callbacks and break hot-update semantics.
-    // 用独立缓冲区构造 TOML 键，保持调用者的路径不变。
+    // 例如将 base.groups#1.network_type 写成 "base"."groups#1"."network_type"，避免井号被当成注释起点。
     std::string quotedKey;
     // 从首段开始逐段包引号，直到消费完最后一个名称。
     for (size_t begin = 0;;) {
       // 以当前段起点为界查找下一个层级分隔符。
       auto pos = key.find('.', begin);
-      // 引号只包住段名，让带井号的数组槽名也能作为 TOML 键。
       quotedKey += fmt::format(R"("{}")", std::string_view(key).substr(begin, pos - begin));
       // 未找到分隔符表示本次已追加末段。
       if (pos == std::string::npos) {
-        // 结束拼接，防止末尾多出一个点。
         break;
       }
       // 将点放在引号之外，解析器才能按层级创建子表。
@@ -344,7 +341,7 @@ Result<Void> IConfig::update(const std::vector<KeyValue> &updates, bool isHotUpd
       // 从分隔符后的首字符继续处理下一段。
       begin = pos + 1;
     }
-    // 字符串类使用多行字符串语法，其余值保留布尔、数字或容器字面量。
+    // 字符串类和枚举只补三引号，反斜杠仍由 TOML 解释，其余类型须提供合法字面量。
     auto toml = item.isParsedFromString() ? fmt::format(R"({} = """{}""")", quotedKey, value)
                                           : fmt::format("{} = {}", quotedKey, value);
 
@@ -367,7 +364,7 @@ Result<Void> IConfig::update(const std::vector<KeyValue> &updates, bool isHotUpd
 
     // 从根节递归下发热更新标志，让沿途各节都有机会通知订阅者。
     auto updateResult = update(parseResult, isHotUpdate);
-    // 本轮更新或整体验证失败即停止，已经执行的回调不会被撤销。
+    // 本轮失败即停止，先前各轮及本轮已写入的值和已执行的回调都不会回滚。
     if (UNLIKELY(!updateResult)) {
       XLOGF(ERR, "Load config from toml {} failed: {}", toml, updateResult.error());
       // 此接口把表更新返回的具体错误归并为无效值。
