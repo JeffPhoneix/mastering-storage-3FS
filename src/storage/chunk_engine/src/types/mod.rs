@@ -12,9 +12,9 @@ mod etag;
 mod fragment_checksums;
 // 把槽容量、文件号和组号组合成分配器与元数据共用的组键。
 mod group_id;
-// 记录整组物理槽位的占用状态和内存计数。
+// 整组占用位图可写入数据库，占用数只在内存中缓存。
 mod group_state;
-// 封装随元数据保存的块内容，区分无内联字段和空字节串。
+// 封装随元数据保存的正文，外层 Option 区分缺少内联字段与内联空串。
 mod inline_data;
 // 将同组的占用和释放操作折叠为可序列化的增量。
 mod merge_state;
@@ -27,7 +27,7 @@ mod sync_chunk;
 pub use access_timestamp::*;
 // 导出 ChunkMeta，让元数据存储和块句柄共用同一份布局定义。
 pub use chunk_meta::*;
-// 导出 ChunkOwner，供分配和释放路径核对位置归属。
+// 分配和释放时用 ChunkOwner 核对指纹，恢复时另用完整块标识检查位置冲突。
 pub use chunk_owner::*;
 // 让分配器和读写路径共用相同的容量边界与校验分片大小。
 pub use constants::*;
@@ -45,5 +45,5 @@ pub use inline_data::*;
 pub use merge_state::*;
 // 导出 Position，贯通块元数据、位置反查键和文件读写。
 pub use position::*;
-// 导出同步页、边界和比较函数，让跨页扫描沿用已提交键的排序规则。
+// 同步页按已提交键排序，同名在写项优先，续页从 covered_end 开始，完成以 reached_upper_bound 为准。
 pub use sync_chunk::*;

@@ -189,7 +189,7 @@
 | 018 | storage/chunk_engine/src/types · 元数据与校验 | 7 | [chunk_meta.rs](../../src/storage/chunk_engine/src/types/chunk_meta.rs#L158) |
 | 019 | storage/chunk_engine/src/alloc · 槽位分配器 | 2 | [allocators.rs](../../src/storage/chunk_engine/src/alloc/allocators.rs#L24) |
 | 020 | storage/chunk_engine/src/meta · 批次落库 | 3 | [rocksdb.rs](../../src/storage/chunk_engine/src/meta/rocksdb.rs#L227) |
-| 021 | storage/chunk_engine/src/types · 位置与同步类型 | 6 | [merge_state.rs](../../src/storage/chunk_engine/src/types/merge_state.rs#L80) |
+| 021 | storage/chunk_engine/src/types · 位置与同步类型 | 6 | [merge_state.rs](../../src/storage/chunk_engine/src/types/merge_state.rs#L78) |
 | 022 | storage/chunk_engine/src/file | 4 | [cluster.rs](../../src/storage/chunk_engine/src/file/cluster.rs#L216) |
 | 023 | storage/chunk_engine/src/meta · 键布局与合并 | 2 | [meta_key.rs](../../src/storage/chunk_engine/src/meta/meta_key.rs#L8) |
 | 025 | storage/chunk_engine/src/core · 后台回填与写入 | 3 | [backfill.rs](../../src/storage/chunk_engine/src/core/backfill.rs#L127) |

@@ -1,7 +1,5 @@
-// 位置编码复用组标识的槽位数和引擎的字节容量类型。
 use super::super::*;
 
-// 块元数据通过 derse 读写其中的物理位置。
 use derse::{Deserialize, Deserializer, Serialize, Serializer};
 
 // 一个 64 位值标识一个物理槽，分配器按完整位置跟踪引用和所有者。
@@ -15,17 +13,17 @@ impl Position {
     const SHIFT: u32 = 8;
 
     // 24bit chunk size + 8bit cluster + 24bit group + 8bit zero
-    // 把组键和槽号组合成位置，容量须按 256 字节对齐才能借用其最低字节。
+    // 编码借用槽容量的低八位存文件号，标准档和按 4 KiB 对齐的精确档都满足这八位为零的前提。
     pub const fn new(group_id: GroupId, index: u8) -> Self {
         // 以 64 位掩码清除组键原来的文件号，同时保留容量和组号。
         const CLEAN: u64 = !((GroupId::COUNT - 1) as u64);
-        // 把文件号移到第 32 至 39 位，最低字节写入实际槽号，只有首槽的下标为零。
+        // 把文件号移到第 32 至 39 位，最低字节写实际槽号，整组反查前缀省略这个字节。
         Self(group_id.inner() & CLEAN | index as u64 | (group_id.cluster() as u64) << 32)
     }
 
     // 反向构造组位图的键，让同组所有位置都更新同一条记录。
     pub fn group_id(&self) -> GroupId {
-        // 用八个低位同时描述槽号和移位前的文件号宽度。
+        // 槽号与文件号各占一字节，可共用同一掩码。
         const MARKS: u64 = (GroupId::COUNT - 1) as u64;
         // 同时抹掉槽号和借用容量字节保存的文件号。
         const CLEAN: u64 = !(MARKS | MARKS << 32);
@@ -33,7 +31,7 @@ impl Position {
         GroupId::from(self.0 & CLEAN | self.cluster() as u64)
     }
 
-    // 取出物理容量，供分配器选择和已用字节统计使用。
+    // 反查分配器和增减已用字节数都按整槽容量计算，末段未写满的部分也计入。
     pub fn chunk_size(&self) -> Size {
         // 右移跳过文件号及低半部，再补回对齐产生的八个零位。
         Size::new(self.0 >> 40 << 8)
@@ -57,7 +55,7 @@ impl Position {
         self.0 as u8
     }
 
-    // 计算物理槽的文件起点，块内读写偏移由文件层另加。
+    // 返回槽起点距文件头的字节数，多段读写先扣除前面各段的容量，文件层只加本段内的偏移。
     pub fn offset(&self) -> Size {
         // 低 32 位等于组号乘 256 加槽号，先扩宽再与槽容量相乘。
         self.chunk_size() * self.0 as u32 as u64
@@ -69,18 +67,17 @@ impl Position {
         Self(0)
     }
 
-    // 供块元数据判断内联布局，也供元数据批次跳过空位置。
+    // 首位置为零表示内联，附加段出现零位置则会被布局校验拒绝。
     pub fn is_null(&self) -> bool {
         // 检查整个编码，文件起点处的有效首槽仍有非零容量。
         self.0 == 0
     }
 }
 
-// 默认位置指向默认容量的首槽，与内联使用的空位置有别。
+// Position 的默认值指向 512 KiB 档首槽，ChunkMeta 的默认构造另行指定位置，两者都不是内联标记。
 impl Default for Position {
     // 按正常组键布局构造默认值。
     fn default() -> Self {
-        // 零号文件的零号组取下标零，容量沿用默认组的 512 KiB。
         Position::new(GroupId::default(), 0)
     }
 }
@@ -101,7 +98,6 @@ impl std::ops::Deref for Position {
 
     // 将位置借给需要读取底层整数的调用方。
     fn deref(&self) -> &Self::Target {
-        // 只提供共享引用，不能经由该引用改变槽号。
         &self.0
     }
 }
@@ -134,7 +130,7 @@ impl Serialize for Position {
 impl<'a> Deserialize<'a> for Position {
     // 与写入端一致，只按一个整数消费输入。
     fn deserialize_from<T: Deserializer<'a>>(buf: &mut T) -> derse::Result<Self> {
-        // 整数解码失败就提前返回，成功后无需继续借用输入缓冲区。
+        // 整数解码失败直接返回错误，解码成功后仍需由上层检查布局中的容量、对齐和重复位置。
         Ok(Self(u64::deserialize_from(buf)?))
     }
 }

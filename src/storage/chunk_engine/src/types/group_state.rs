@@ -1,6 +1,4 @@
-// 组位图使用引擎的元数据错误类型，并接收合并回调折叠出的增量。
 use super::super::*;
-// 用非零整数区分有空位的字和已经占满的字。
 use std::num::NonZeroU64;
 
 // 每个机器字记录连续 64 个槽位，最低位对应这一段的首槽。
@@ -11,7 +9,7 @@ type Bits = [Item; 4];
 // 分配器在对应容量的互斥锁内修改活动组位图，元数据合并回调另行构造本地副本。
 #[derive(Debug, PartialEq, Copy, Clone)]
 pub struct GroupState {
-    // 每个置一的位代表一个已占用槽，位图本身不记录块标识或引用数。
+    // 内存中置位的槽不可再分配，包括尚未提交的新槽和仍被旧读者持有的已删除槽。
     bits: Bits,
     // 缓存所有置位的总数，便于分配和回收后立即判断组是否要换集合。
     count: u32,
@@ -34,7 +32,7 @@ impl GroupState {
         let mut out = Self::empty();
         // 只接受恰好一张位图的字节数，过短或带有多余内容都拒绝装载。
         if value.len() != Self::TOTAL_BYTES {
-            // 向恢复路径报告实际长度和预期长度，完整合并回调则把错误转为无结果。
+            // 加载分配器时向上传递 MetaError，完整合并回调则返回 None，不会把坏值当作空组。
             return Err(Error::MetaError(format!(
                 "group state load bytes {} != {}",
                 value.len(),
@@ -52,7 +50,7 @@ impl GroupState {
     // 构造可从首槽开始分配的空组，也用作完整合并缺少旧值时的起点。
     pub const fn empty() -> Self {
         Self {
-            // 清零全部占用位，表示没有槽位被预留。
+            // 全零只表示没有槽被占用，已预分配的空组也使用这张位图。
             bits: [0; Self::LEN],
             // 空组的占用数与全零位图一致。
             count: 0,
@@ -81,7 +79,7 @@ impl GroupState {
         self.count == Self::TOTAL_BITS as u32
     }
 
-    // 在当前组预留最小的空闲下标，位置引用由上层另行登记。
+    // 取组内最小空闲下标，ChunkAllocator 在同一把分配器锁内用它构造位置并登记待提交引用。
     pub fn allocate(&mut self) -> Option<u8> {
         // 按字序从低到高扫描，字序号用于把局部位号还原为组内下标。
         for (i, v) in self.bits.iter_mut().enumerate() {
@@ -95,13 +93,12 @@ impl GroupState {
                 self.count += 1;
                 // 将字起点加上字内下标，得到可直接编码进 Position 的零到 255 号槽。
                 return Some(i as u8 * Self::ITEM_BITS + idx as u8);
-            // 当前字全满时保持位图与计数不变。
             } else {
-                // 跳到下一段 64 个槽继续找空位。
+                // 当前字全满，跳到下一段 64 个槽继续查找。
                 continue;
             }
         }
-        // 四个字都满才返回空值，调用分配的活动组路径依赖组内仍有空位。
+        // 满组返回 None，ChunkAllocator 直接解包分配结果，因此取走最后一槽后就要移出活动集合。
         None
     }
 
@@ -111,7 +108,7 @@ impl GroupState {
         self.count
     }
 
-    // 按位置下标检查占用位，恢复未提交位置时据此识别已占用的槽。
+    // 恢复候选独占的位置时，若查不到反向映射却发现该位置已置位，元数据层会报归属冲突。
     pub fn check(&self, index: u8) -> bool {
         // 整除得到所在字，八位下标只会落在四个字之一。
         let x = index / Self::ITEM_BITS;
@@ -131,7 +128,7 @@ impl GroupState {
         let mark = &mut self.bits[x as usize];
         // 先确认目标位为一，避免异或把重复释放的槽重新占上。
         if *mark & (1 << y) != 0 {
-            // 只翻转已确认占用的一位，使其重新可分配。
+            // 压缩中的冻结组清位后若仍有占用，须等压缩任务结束才重新参与分配。
             *mark ^= 1 << y;
             // 同步扣减占用数，供调用方检查是否已释放最后一个槽。
             self.count -= 1;
@@ -139,7 +136,7 @@ impl GroupState {
             Ok(())
         // 目标位原本为空时保留原计数和位图。
         } else {
-            // 返回带槽号的元数据错误，分配器内部对正常回收路径直接解包此结果。
+            // 重复释放返回 MetaError，ChunkAllocator 直接解包会触发 panic，不会重试。
             Err(Error::MetaError(format!(
                 "group state deallocate fail: index {index}"
             )))

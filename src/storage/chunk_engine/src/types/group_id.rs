@@ -1,11 +1,10 @@
-// 从引擎作用域取得按字节计量的 Size 和默认块容量。
 use super::super::*;
 
 // 整个整数作为组键参与哈希和排序，同一容量下先按文件内组号、再按文件号排序。
 #[derive(Copy, Clone, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub struct GroupId(pub u64);
 
-// 为尚未指定容量和文件的组游标提供起点。
+// 默认位置沿用这个组，恢复扫描则按实际槽容量另建起始键。
 impl Default for GroupId {
     // 构造默认容量对应的第一个组键。
     fn default() -> Self {
@@ -60,13 +59,13 @@ impl GroupId {
         self.chunk_size() * GroupId::COUNT as u64
     }
 
-    // 分组分配器保留当前键交给本次请求，用返回值推进后续分配游标。
+    // 没有可复用的未分配组号时，分配器取走当前键并在文件预分配前推进游标。
     pub fn plus_one(&self) -> Self {
-        // 按编码加一会先切换文件，文件号从 255 回绕时才进到下一组。
+        // 文件号从 255 回绕时进到下一组，若 24 位组号也已用尽，进位会改变容量字段。
         Self(self.0 + 1)
     }
 
-    // 恢复时原地推进扫描游标，用于枚举元数据键之间缺失的组。
+    // 加载时把两个位图键之间缺失的组号放入未分配集合，已有的全零位图则代表已分配的空组。
     pub fn next(&mut self) {
         // 按原始键序逐个前进，也要越过刚读取的已有组。
         self.0 += 1
@@ -83,7 +82,6 @@ impl GroupId {
 impl From<u64> for GroupId {
     // 接收原始位模式，容量范围由调用方保证。
     fn from(value: u64) -> Self {
-        // 直接封装可保留零号文件和零号组。
         Self(value)
     }
 }
@@ -92,19 +90,17 @@ impl From<u64> for GroupId {
 impl From<GroupId> for u64 {
     // 按值取出组键，无需重新拼接三个字段。
     fn from(val: GroupId) -> Self {
-        // 返回的数值仍按组键布局编码。
         val.0
     }
 }
 
-// 允许元数据键构造代码直接调用整数的字节序转换方法。
+// MetaKey 按大端写入组键，使同容量下的位图扫描顺序与游标递增顺序一致。
 impl std::ops::Deref for GroupId {
     // 解引用看到的是全部 64 位组键。
     type Target = u64;
 
-    // 从现有标识借用整数，避免产生独立的可变副本。
+    // 构造容量扫描前缀时只取大端表示的前四字节。
     fn deref(&self) -> &Self::Target {
-        // 借用范围受组标识本身的生命周期限制。
         &self.0
     }
 }

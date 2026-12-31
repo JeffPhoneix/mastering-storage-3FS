@@ -1,4 +1,3 @@
-// 合并操作数解码失败时，使用引擎统一的反序列化错误携带上下文。
 use super::super::*;
 // 沿用 derse 的结构体边界和变长整数，使位图能与旧集合编码互读。
 use derse::{Deserialize, Deserializer, Serialize, Serializer, VarInt64};
@@ -10,7 +9,7 @@ const WORDS: usize = 4;
 /// Two varint counts (at most two bytes each) plus two 256-byte position sets.
 const BODY_CAPACITY: usize = 520;
 
-// 同一组的多次变更可先折叠为两张掩码，直到完整合并时才需要读取原位图。
+// 部分合并只折叠同组的增量并重新编码，完整合并才把增量应用到原位图或空组。
 /// 256-bit acquire/release masks of the positions inside one group.
 ///
 /// The on-disk encoding must stay identical to the historical
@@ -53,9 +52,8 @@ fn put_varint(out: &mut [u8], mut value: u64) -> usize {
         len += 1;
         // 丢弃已保存的七位，下一轮继续取更高部分。
         value >>= 7;
-        // 高位已无剩余数据时，不再写多余的前导零组。
+        // 剩余高位全零时结束拆分，避免多写前导零组。
         if value == 0 {
-            // 结束拆分，转入按相反顺序输出的阶段。
             break;
         }
     }
@@ -88,11 +86,11 @@ impl MergeState {
     pub fn from(value: &[u8]) -> Result<Self> {
         // 按旧集合格式读取正文，解出的位图独立于输入切片。
         Self::deserialize(value)
-            // 补充类型、入口和输入信息，合并回调遇到此错误会返回空结果。
+            // 任一操作数解码失败，完整合并和部分合并都会返回 None，已折叠的前缀不会单独输出。
             .map_err(|e| Error::deserialize_err("MergeState", "MergeState::from", value, e))
     }
 
-    // 为元数据批次构造只占用一个物理槽的增量。
+    // 提交新增位置和重启时临时占用候选独有的位置，都按组键写入单槽占用增量。
     pub fn acquire(pos: u8) -> Self {
         // 从空掩码起步，避免影响同组其他块的位置。
         let mut bits = Self::empty();
@@ -102,13 +100,13 @@ impl MergeState {
         bits
     }
 
-    // 为位置移除构造只释放一个槽的增量。
+    // 移除旧位置或撤销临时占位时，这个增量负责清位，调用方在同一批次删除反向映射。
     pub fn release(pos: u8) -> Self {
         // 起始时两个集合均为空，无须读取该组当前的占用状态。
         let mut bits = Self::empty();
         // 将目标槽记入释放集合，之后合并时可抵消较早的占用。
         set_bit(&mut bits.release, pos);
-        // 返回待合并的操作数，内存槽位能否复用还取决于引用是否释放。
+        // 恢复时在写表已持有候选引用，撤销数据库占位后分配器仍保留内存占用位。
         bits
     }
 
@@ -117,7 +115,7 @@ impl MergeState {
     /// release mark, a later release clears the bit and sets the release mark.
     /// Bitwise equivalent of the historical per-position HashSet loop.
     pub fn merge(&mut self, right: &Self) {
-        // 每轮并行处理一个字覆盖的 64 个槽，其他字留给后续轮次。
+        // 每轮按位合并 64 个槽，例如先释放再占用同一槽，结果只保留占用。
         for index in 0..WORDS {
             // 取出本轮较晚发生的占用操作。
             let acquire = right.acquire[index];
