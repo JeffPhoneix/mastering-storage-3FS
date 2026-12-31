@@ -27,7 +27,7 @@ class IOWorker;
 // 同一端点的连接按槽位复用，调用方持有出站分片锁时才能改动两套索引。
 class TransportSet {
  public:
-  // 默认只开一个槽，反向索引也从一个空位开始扩容。
+  // 默认只用零号槽，反向索引初始也只有这一项。
   static constexpr uint32_t kDefaultMaxConnections = 1;
 
   // Return a transport at the given index (or nullptr if slot is empty).
@@ -122,20 +122,20 @@ class ConnectionManager {
   // 热更新可改变后续选槽、重试预算和故障切换策略。
   struct Config : public ConfigBase<Config> {
     // Max connections per RDMA address group (per address for TCP) for load balancing.
-    // 纯 RDMA 组共享宽度，按地址建池的 TCP 各自计算且实际至少保留一个槽。
+    // 纯 RDMA 组共用槽位，逐地址轮询时各地址独立计数，配置为零仍使用零号槽。
     CONFIG_HOT_UPDATED_ITEM(max_connections, TransportSet::kDefaultMaxConnections);
     // After the first connection to an RDMA address group is established, proactively fill
     // the remaining slots (up to max_connections) in the background. Combined with the
     // slot -> remote-NIC striping this keeps a standby connection per remote NIC, so a
     // NIC failure fails over to an already-established connection instead of paying a
     // reconnect. No effect when max_connections == 1.
-    // 控制首条连接成功后的补齐，也影响并行就绪的第二条连接是否保留。
+    // 控制建连成功后的补槽，关闭后仍可并行握手，但已有健康结果时会丢弃后到的连接。
     CONFIG_HOT_UPDATED_ITEM(prefill_connections, true);
     // Maximum connect timeout per attempt (caps exponential backoff).
     // 限制翻倍后的单地址建连时限和预填失败后的退避间隔。
     CONFIG_HOT_UPDATED_ITEM(connect_retry_max_wait, 30_s);
     // Maximum total time to keep retrying connection establishment for one batch of waiters.
-    // 共享循环与后续预填各自计算重试期限，每个等待者另有自己的截止时间。
+    // 建连循环和预填各自计算重试期限，预填等到目标网卡重新出现后会重算期限。
     CONFIG_HOT_UPDATED_ITEM(connect_retry_max_time, 60_s);
 
     // ===== Multi-address failover =====
@@ -150,7 +150,7 @@ class ConnectionManager {
     // next address. RDMA groups apply this cap only to the first waiter-driven
     // round; later retries use growing per-address budgets, and background work
     // uses the full single-address timeout within its retry budget.
-    // 限制多地址轮询的单次等待以及 RDMA 前台首轮的单地址预算。
+    // 逐地址轮询每轮都用此值，纯 RDMA 多地址组仅在首轮有等待者时使用，分配后还会应用时间片下限。
     CONFIG_HOT_UPDATED_ITEM(failover_slice, 1_s);
   };
 
@@ -178,7 +178,7 @@ class ConnectionManager {
   // wins and is returned; otherwise `tr` is inserted and returned. Any redundant
   // or displaced transport is invalidated administratively. Returns nullptr and
   // closes `tr` if hot shrink removed the target slot.
-  // 尝试占用固定槽，返回最终可用的连接或空指针，调用方须使用返回值。
+  // 调用方须传入已连接的新对象，槽内已有有效连接时返回原成员，槽号超限时返回空。
   TransportPtr addOutcome(TransportPtr tr, uint32_t idx);
 
   // Remove a transport from the pool. [thread-safe]
@@ -246,7 +246,7 @@ class ConnectionManager {
   // If no ready transport exists, starts a background connect and returns nullptr.
   // The sendAsync path handles nullptr by queuing messages for retry.
   // Optional cache reads can respect failed-address cooldown without waiting.
-  // 非阻塞发送未命中时可触发后台建连，可选缓存读取还能要求遵守冷却期。
+  // 按传入的完整端点查池，冷却选项只限制未命中后的后台建连，命中可疑路径仍可返回。
   TransportPtr getReady(AddressList addr, IOWorker &ioWorker, bool respectCooldown = false);
 
   // Acquire a ready (connected) transport. [coroutine, thread-safe]
@@ -261,7 +261,7 @@ class ConnectionManager {
   // If failFast is set, the waiter is woken with an error as soon as a connect attempt
   // fails instead of waiting for the retry loop (used by the multi-address acquire to
   // move on to the next address immediately).
-  // 单地址调用可要求首次失败即返回，让外层轮询及时换地址。
+  // 逐地址轮询用 failFast 尽早换址，普通等待者收到错误后还会查池尝试复用。
   CoTryTask<TransportPtr> acquire(Address addr, IOWorker &ioWorker, Duration timeout, bool failFast = false);
 
   // Acquire a ready (connected) transport for a multi-address endpoint. [coroutine, thread-safe]
@@ -277,7 +277,7 @@ class ConnectionManager {
   // if no retryable addresses remain, return the last error immediately.
   // Three TCP kConnectRetryable failures across all addresses end this acquire
   // with kConnectFailed and the last error's message.
-  // 用同一服务器的完整地址列表获取连接，纯 RDMA 共享建连，其余多地址逐个尝试。
+  // 同一服务器的纯 RDMA 地址共用池和等待队列，其余多地址逐个取连接，空列表返回 kSendFailed。
   CoTryTask<TransportPtr> acquire(AddressList addrs, IOWorker &ioWorker, Duration timeout);
 
  private:
@@ -289,7 +289,7 @@ class ConnectionManager {
   enum class ConnState : uint8_t {
     // 首个排队者或后台请求可取得启动权。
     kIdle,        // No active connect attempt.
-    // 后来的等待者加入现有循环，即使首个并行结果已经发布。
+    // 同组未命中的请求加入现有循环，首条并行连接发布后仍要等其他尝试收尾才让出启动权。
     kConnecting,  // A connect attempt is in progress.
   };
 
@@ -297,7 +297,7 @@ class ConnectionManager {
   struct WaiterEntry {
     // 结果写完后才发信号，获取协程等到信号再读结果。
     folly::coro::Baton baton;
-    // 成功、失败、停机和超时通过原子抢占决定唯一写入者。
+    // 置真只表示某条路径取得了写入权，结果要等 baton 通知后才能读取。
     std::atomic<bool> fulfilled{false};
     // 成功时保留强引用，等待者恢复后仍须检查是否失效。
     TransportPtr transport;
@@ -461,7 +461,7 @@ class ConnectionManager {
   folly::ThreadLocal<TransportCache> tlsCache_;
   // Administrative removal can leave a valid transport alive in another caller.
   // Invalidate cached membership whenever an outgoing transport is removed.
-  // 出站移除时递增全局版本，让其他线程忽略仍有外部强引用的旧成员。
+  // 显式移除和巡检摘除会推进版本，同槽替换的旧成员已失效，缓存命中时另查失效位。
   std::atomic<uint64_t> poolVersion_{0};
 
   // ===== Connection state for acquire path =====
@@ -494,7 +494,7 @@ class ConnectionManager {
     // 记录超时网卡和握手失败的本地、远端网卡对。
     RDMAConnectHistory history;
   };
-  // 历史至少保留十分钟的有效窗口，冷却更长时按冷却时长计算。
+  // 历史过期阈值取十分钟和地址冷却时长的较大值，建连成功可提前清除整组记录。
   static constexpr auto kRDMAConnectHistoryMaxAge = 10_min;
   // 同一完整 RDMA 组跨循环共享候选进度。
   using RDMAConnectRetryMap = robin_hood::unordered_map<AddressList, RDMAConnectRetryState>;

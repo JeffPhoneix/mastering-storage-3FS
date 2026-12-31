@@ -76,7 +76,7 @@ bool shouldRetryConnect(Address addr, const Status &error) {
   // request or a port is temporarily down). kIBDeviceNotFound also covers ports
   // that are temporarily inactive, so it remains retryable. Propagate exhausted
   // TCP negotiation retries without treating RDMA's own kConnectFailed as final.
-  // RDMA 依赖的 TCP 协商已耗尽次数时，不能再按普通握手失败重试。
+  // TCP 协商耗尽时常规建连淘汰该别名，预填在 doConnect 中另行保留它。
   if (isTcpConnectRetryExhausted(error)) {
     return false;
   }
@@ -126,14 +126,14 @@ bool hasMultipleActiveLocalPorts() {
 
 // 巡检先查空闲期限，再决定是否需要向 RDMA 套接字发起存活检查。
 auto transportExpiredOrFailed(Transport &tr, Duration expiredTime) -> bool {
-  // 时长为零会禁用空闲淘汰，否则按最后使用时间判断。
+  // 零时长跳过空闲淘汰，非零时从创建或最近一次进入 doRead 起算，单独发送不会续期。
   if (tr.expired(expiredTime)) {
     // 已过期的成员直接摘除，无需再投递检查请求。
     return true;
   }
   // 只有 RDMA 需要进一步检查连接状态和队列对。
   if (auto addr = tr.serverAddr(); addr.isRDMA()) {
-    // 检查报错即可淘汰，空写投递成功并不代表已收到完成事件。
+    // 检查报错才摘除，READY 状态下可能已有空写在途，本轮无需等它完成。
     return tr.check().hasError();
   }
   // 未过期的非 RDMA 连接在此轮保留。
@@ -439,7 +439,7 @@ TransportPtr ConnectionManager::addOutcome(TransportPtr tr, std::optional<uint32
     // 管理性关闭不把发布竞争失败归咎于远端路径。
     redundant->invalidate(/*logError=*/false);
   }
-  // 旧对象虽已脱离成员表，仍需通知其读写路径收尾。
+  // 旧成员已标记失效，重复调用 invalidate 不会覆盖首次关闭原因。
   if (displaced) {
     // Close the displaced transport instead of leaking it. NOTE: invalidate()
     // calls back into ConnectionManager::remove(), so it must be done outside
@@ -649,7 +649,7 @@ void ConnectionManager::checkConnections(Address addr, Duration expiredTime) {
       uint32_t shardRemoved{};
       // 同一服务地址可命中多个不同的组键。
       for (auto &[endpoint, set] : map) {
-        // 仅对包含故障地址的组检查全部槽。
+        // 地址只用于筛选组，命中后连经其他地址建立的成员也要检查。
         if (endpoint.contains(addr)) {
           // 保留组内健康成员，返回值只统计本次淘汰数量。
           shardRemoved += set.checkAll(expiredTime);
@@ -1001,7 +1001,7 @@ TransportPtr ConnectionManager::getReady(AddressList addr, IOWorker &ioWorker, b
   // The sendAsync caller will get nullptr and retry later.
   // 只尝试启动共享循环，不为本次非阻塞查询注册等待者。
   startConnectIfIdle(addr, ioWorker, respectCooldown);
-  // 异步发送方稍后重试仍存活的请求，可选缓存读取可直接放弃。
+  // sendAsync 把写列表交给 retryAsync 筛出仍有等待者的请求，目录缓存读取则可直接旁路。
   return nullptr;
 }
 
@@ -1017,7 +1017,7 @@ CoTryTask<TransportPtr> ConnectionManager::acquireEndpoint(AddressList addr,
                                                            Duration timeout,
                                                            bool failFast) {
   // Check if stopped.
-  // 停机后拒绝新的等待式获取，即使池里仍保有连接。
+  // 进入此处时若已停机，连现成连接也不再查找。
   if (UNLIKELY(stopped_.load(std::memory_order_acquire))) {
     // 用建连失败通知 RPC 层本次获取无法继续。
     co_return makeError(Status(RPCCode::kConnectFailed, "ConnectionManager is stopping"));
@@ -1063,7 +1063,7 @@ CoTryTask<TransportPtr> ConnectionManager::acquireEndpoint(AddressList addr,
   }
 
   // Slow path: need to wait for a connection.
-  // 只有查池未果才分配由等待协程和完成路径共享的条目。
+  // 未找到符合本次选路条件的连接，才为调用方分配独立的等待条目。
   auto entry = std::make_shared<WaiterEntry>();
   // 保存本次策略，供失败广播筛选需要立即换地址的请求。
   entry->failFast = failFast;
@@ -1084,7 +1084,7 @@ CoTryTask<TransportPtr> ConnectionManager::acquireEndpoint(AddressList addr,
         // Publication adds the transport to the pool before taking this lock
         // to wake waiters. Recheck here so we cannot miss the first READY while
         // the connect loop is still waiting for another candidate.
-        // 持状态锁再查池，覆盖首次未命中后连接已发布的窗口。
+        // 发布方先放开出站锁再取状态锁，此处持状态锁复查池，若仍未命中就能赶在广播前入队。
         transport = tryGetReadyHealthy(addr, ioWorker);
         // 普通等待者在锁内复查时同样允许降级使用可疑路径。
         if (!transport && !failFast) {
@@ -1190,12 +1190,12 @@ CoTryTask<TransportPtr> ConnectionManager::acquireEndpoint(AddressList addr,
   // 等待结果写入后的通知，建连先于挂起完成时也可消费已发出的信号。
   co_await entry->baton;
 
-  // 失败、停机和超时都通过条目中的状态返回。
+  // 先看错误字段，只有成功通知才会给条目写入连接。
   if (entry->error.has_value()) {
     // Last resort: a valid (but possibly path-suspect) pooled transport is better
     // than failing a single-address request. Multi-address callers must first try
     // the sibling addresses; the outer acquire performs fallback after a full round.
-    // 普通获取在报错前允许复用并发发布的连接，快速失败交给外层统一兜底。
+    // 即使超时或停机赢得通知，普通获取也会再查池，快速失败则把错误交给外层轮询。
     if (!failFast) {
       // 再查整组所有槽，允许网卡路径仍在冷却。
       if (auto fallback = tryGetReadyFromPool(addr)) {
@@ -1318,7 +1318,7 @@ CoTryTask<TransportPtr> ConnectionManager::acquire(AddressList addrs, IOWorker &
       // this limit across addresses/rounds, and do not count slice timeouts as
       // completed socket failures. A shared loop may report its final failure
       // as an already marked kConnectFailed; that still counts as one failure.
-      // 只统计 TCP 明确可重试或携带耗尽标记的失败，普通超时不计入。
+      // TCP 的 kConnectRetryable 和内层耗尽标记各算一次，时间片超时不计数。
       if (addr.isTCP() && (lastError.code() == RPCCode::kConnectRetryable || isTcpConnectRetryExhausted(lastError)) &&
           ++tcpFailures >= kMaxTcpConnectFailures) {
         // 达到跨地址上限后保留最后错误文本并标记耗尽。
@@ -1331,7 +1331,7 @@ CoTryTask<TransportPtr> ConnectionManager::acquire(AddressList addrs, IOWorker &
         // 保留暂时失败的地址，本轮先让其他候选尝试。
         ++it;
       } else {
-        // 本次获取不再主动重试永久失败的地址，继续处理删除后的后继。
+        // 仅从本次轮询中删去该地址，轮末查池和下次获取仍会考虑它。
         it = retryCandidates.erase(it);
       }
     }
@@ -1488,7 +1488,7 @@ CoTask<void> ConnectionManager::connectLoop(AddressList addr, IOWorker &ioWorker
             // Later rounds must let longer waiters finish a slow negotiation,
             // even while new short waiters keep joining. In-flight attempts are
             // not preempted by callers arriving after this snapshot.
-            // 首轮照顾最早到期者，后续按最长可等待时间推进。
+            // 首轮取最早截止点，后续取最晚截止点，锁释放后加入的短请求不会截断本轮握手。
             auto deadline = firstRound ? earliestDeadline : latestDeadline;
             // 等待期限只能缩短本轮，不能突破总重试预算。
             thisTimeout = std::min(thisTimeout, deadline - now);
@@ -1536,7 +1536,7 @@ CoTask<void> ConnectionManager::connectLoop(AddressList addr, IOWorker &ioWorker
         auto *runtime = transport->isRDMA() ? &ioWorker.ibsocketRuntime_ : nullptr;
         // 使用仲裁后的实际成员，其他任务可能已抢先填好同槽。
         transport = addOutcome(std::move(transport), idx, runtime);
-        // 缩容或就绪复核失败时重新选槽，不能把空指针通知给等待者。
+        // 发布失败直接回到轮首复查预算和等待者，跳过下方的失败计数、休眠和时限翻倍。
         if (!transport) {
           continue;  // max_connections shrank while this connect was in flight
         }
@@ -1546,7 +1546,7 @@ CoTask<void> ConnectionManager::connectLoop(AddressList addr, IOWorker &ioWorker
         // 按完整组清掉重试记录和后台冷却时间。
         rdmaConnectRetries_.withLock([&](RDMAConnectRetryMap &retries) { retries.erase(addr); }, addr);
       }
-      // 先交付连接并结束本轮建连状态，调用方无需等备用槽填满。
+      // 通知剩余等待者并恢复空闲状态，后续修复可与下方的预填并发争用同一空槽。
       wakeWaitersSuccess(addr, std::move(transport));
       // Fill additional slots after the parallel attempts finish.
       // 仅开启预填的 RDMA 组继续补充备用路径。
@@ -1773,7 +1773,7 @@ CoTask<void> ConnectionManager::prefillConnections(AddressList addr,
               *slot,
               targetNic,
               result.error());
-        // 只要未停机且还有有效出站连接，就可继续等待目标网卡恢复。
+        // 每轮探测前检查停机和组内可用连接，探测循环不受主动补槽的重试截止点限制。
         while (!stopped_.load(std::memory_order_acquire) && tryGetReadyFromPool(addr)) {
           // 按设备查询缓存有效期安排探测，间隔至少一百毫秒。
           auto probeInterval = std::max(ioWorker.config_.ibsocket().query_cache_ttl(), Duration(100_ms));
@@ -1816,7 +1816,7 @@ CoTask<void> ConnectionManager::prefillConnections(AddressList addr,
             probeAddress = (current + 1) % tcpAddrs.size();
             // 通过同一工作线程的 TCP 池取得协商连接，最多等待本轮余量。
             auto tcpTransport = co_await ioWorker.acquireTransport(tcpAddr, left);
-            // 获取失败只说明此入口不可用，继续试其他别名。
+            // 本次未取得 TCP 连接，无法判断目标网卡状态，余量允许时再试下一个入口。
             if (tcpTransport.hasError()) {
               XLOGF(INFO,
                     "ConnectionManager: remote NIC probe TCP acquisition for {} via {} failed: {}",
@@ -2029,7 +2029,7 @@ CoTryTask<TransportPtr> ConnectionManager::connectLocalPorts(const AddressList &
     auto path = match.path();
     // 单地址用于本次协商，完整端点用于后续归池。
     auto tr = Transport::create(addr, ioWorker, endpoint);
-    // 未能创建对象时尚未访问远端或启动数据路径。
+    // 此时已取得设备列表，但尚未为这对端口发起建连 RPC。
     if (!tr) {
       // 两个归因标志均为假，外层收到无效地址错误。
       co_return Attempt{path, false, false, makeError(RPCCode::kInvalidAddr, "failed to create RDMA transport")};
@@ -2076,7 +2076,7 @@ CoTryTask<TransportPtr> ConnectionManager::connectLocalPorts(const AddressList &
   folly::small_vector<uint64_t, 4> failedRemoteNics, timedOutRemoteNics;
   // 暂存最近的拒绝，等同网卡其他候选完成后再决定是否交给预填。
   std::optional<FailedStandby> rejectedStandby;
-  // 任何一路报告设备或端口缺失都需要刷新查询缓存。
+  // 远端建连服务报告设备缺失或端口打开失败时，汇合后丢弃整组设备缓存。
   bool queryCacheStale = false;
   // 保留最近一次发布成功的连接，允许首条连接提前满足等待者。
   TransportPtr published;
@@ -2338,7 +2338,7 @@ CoTryTask<std::pair<TransportPtr, bool>> ConnectionManager::doConnect(const Addr
     }
     // 保存当前地址，在本次尝试结束后再决定是否从列表移除。
     auto addr = *it;
-    // 单次尝试不能超过正常单地址时限和整轮剩余预算。
+    // 按单地址时限和整轮余量分配参数，单地址串行 RDMA 的协商与就绪等待可分别使用这段时长。
     auto timeout = std::min(connectTimeout, remaining);
     // 单独记录首轮切换策略是否实质缩短了正常时限。
     bool sliceClipped = false;
@@ -2417,7 +2417,7 @@ CoTryTask<std::pair<TransportPtr, bool>> ConnectionManager::doConnect(const Addr
         if (result && addr.isRDMA()) {
           // 单地址沿用完整就绪时限，多地址只使用本地址协商后的余量。
           auto readyTimeout = endpoint.size() == 1 ? timeout : Duration(readyDeadline - SteadyClock::now());
-          // 等待事件处理发出就绪或失败信号，并再次确认套接字状态。
+          // handleEvents 在轮询可写且套接字为 READY 时通知成功，恢复后还要复查失效位和 READY 状态。
           result = co_await transport->waitForRDMAReady(readyTimeout);
           // 就绪超时或连接关闭时不可让该对象进入池中。
           if (!result) {
@@ -2460,7 +2460,7 @@ CoTryTask<std::pair<TransportPtr, bool>> ConnectionManager::doConnect(const Addr
     auto code = lastError.code();
     // A clipped query timeout and failures after device selection are not
     // enough to mark this negotiation address down.
-    // 只有预算确实被压缩且错误属于超时才免于地址降级。
+    // 预算缩短只影响两种超时码的归因，其他错误仍要看是否已取得设备列表。
     bool clippedTimeout = shortTimeout && (code == RPCCode::kConnectTimeout || code == RPCCode::kTimeout);
     // 已进入设备选择或只因短时间片超时时，不足以判定协商地址不可达。
     if (!clippedTimeout && !rdmaSetupStarted) {
