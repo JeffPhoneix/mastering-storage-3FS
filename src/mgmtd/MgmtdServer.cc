@@ -29,7 +29,7 @@ MgmtdServer::MgmtdServer(const Config &config)
 // 应用正常停机后析构仍会再调用一次，基类用原子停止标记避免重复清理。
 MgmtdServer::~MgmtdServer() { stopAndJoin(); }
 
-// 首组处理器在接收管理协议包时调用这里，返回值同时决定是否绕过处理器的并发上限。
+// 首组处理器用返回值选择队列，选中专用池只跳过在途数上限检查，停机和冻结检查仍生效。
 DynamicCoroutinesPool *MgmtdServer::poolForMethod(uint16_t methodId) {
   // 方法号取自管理协议定义，只有在服务号已匹配后才能解释。
   switch (methodId) {
@@ -39,19 +39,18 @@ DynamicCoroutinesPool *MgmtdServer::poolForMethod(uint16_t methodId) {
       return &heartbeatPool_;
     // 客户端查询路由可能需要返回整份快照，集中重连时在专用池限制并发。
     case MgmtdServiceBase<>::getRoutingInfoMethodId:
-      // 处理器尝试非阻塞入队，队列满时返回 kRequestRefused，不再转投普通执行器。
+      // 路由池的普通队列满时处理器回送 kRequestRefused，不再尝试通用执行器。
       return &routingInfoPool_;
     // Deliberately not pooled: the confirmation round of a follower's RoutingInfoRelay, at most one
     // in flight per follower, answers for all the requests waiting there. In the routing info pool
     // it would be refused along with a herd of clients, and every request waiting for it would go
     // back to the primary; under the processing limit it is only refused when the whole server is.
-    // 从节点一次确认可唤醒多笔等待中的查询，避免它与客户端查询一起被路由池拒绝。
+    // 从节点可让多笔查询共用一次确认，主节点把确认放在路由池外，避免队列满时一并拒绝。
     case MgmtdServiceBase<>::getRoutingInfoForRelayMethodId:
-      // 确认请求仍受处理器的停机检查和全局处理数量上限约束。
+      // 同一处理器的在途数也包含专用池请求，总数已达上限时确认仍会被拒绝。
       return nullptr;
-    // 其余管理方法没有单独预留协程额度。
+    // 其余管理方法共用普通执行路径。
     default:
-      // 让处理器沿普通执行路径调度这些请求。
       return nullptr;
   }
 }
@@ -71,9 +70,9 @@ Result<Void> MgmtdServer::beforeStart() {
   // 后台任务借用主线程池组的执行器，基类会在 afterStop 返回后再关闭它。
   env->setBackgroundExecutor(&tpg().bgThreadPool());
   // Both Core services run only while this server's mgmtd operator is alive.
-  // 两种 Core 实现共用延迟执行的鉴权回调，捕获的服务器必须覆盖所有在途调用。
+  // 此时尚未创建管理操作对象，两个 Core 实现都等到收到配置请求时才通过 this 访问它。
   auto validateAdmin = [this](uint32_t peerIP, const flat::UserInfo &user, Duration budget) {
-    // 用对端地址核对登记的服务节点，未获确认时在剩余时间预算内校验用户的管理员令牌。
+    // 优先核对登记的服务节点，未确认身份且仍有预算、未取消时才尝试校验管理员令牌。
     return mgmtdOperator_->authorizeConfigUpdate(peerIP, user, budget);
   };
   // 两阶段应用会把自身写入节点信息，有此指针才能直接访问应用实例的配置。
@@ -84,27 +83,25 @@ Result<Void> MgmtdServer::beforeStart() {
     env->setCoreService(coreService_);
     // 给下方两个回调保留弱引用，单独复制回调不会延长服务寿命。
     std::weak_ptr<core::NewCoreService> weakCoreService = coreService_;
-    // SetConfig 写库成功后通过此回调尝试本机热更新，更新失败不会撤销已提交的版本。
+    // SetConfig 提交 MGMTD 配置后调用此回调，热更新失败时仍返回新版本号，但保留本机原有的配置版本号。
     env->setConfigUpdater([weakCoreService](const String &configContent, const String &configDesc) -> Result<Void> {
       // 每次调用先提升为强引用，使服务在本次更新返回前保持存活。
       if (auto coreService = weakCoreService.lock()) {
-        // 服务在应用互斥锁内检查是否允许推送并更新配置，成功后通知应用保存配置。
+        // Core 持应用锁检查推送条件，指定本地文件或本地默认配置时返回 kCannotPushConfig，更新成功才通知应用保存。
         return coreService->updateConfig(configContent, configDesc);
-      // 弱引用失效时已经没有可接收正文的应用服务。
       } else {
-        // 向调用方报告更新失败，避免把未应用的版本当成本机已生效版本。
+        // 回调若比服务活得更久，向调用方报告更新失败。
         return makeError(StatusCode::kConfigUpdateFailed, "core service is dead!");
       }
     });
-    // 另行提供只校验配置的回调，传入与更新接口相同的正文和描述。
+    // 环境单独保存校验入口，SetConfig 写库前没有调用此回调。
     env->setConfigValidater([weakCoreService](const String &configContent, const String &configDesc) -> Result<Void> {
       // 取得临时强引用后才能访问该服务绑定的应用配置。
       if (auto coreService = weakCoreService.lock()) {
         // 与更新共用应用互斥锁，按节点信息渲染并验证变更，不发布新配置。
         return coreService->validateConfig(configContent, configDesc);
-      // 服务已经销毁时无法再按该应用的配置规则验证。
       } else {
-        // 返回明确的配置更新错误，调用方不能把缺少校验对象视为通过。
+        // 服务已销毁时无法取得应用配置，校验按失败返回。
         return makeError(StatusCode::kConfigUpdateFailed, "core service is dead!");
       }
     });
@@ -135,7 +132,7 @@ Result<Void> MgmtdServer::beforeStart() {
   // and must not be starved under overload; routing info fetches are the most
   // expensive RPCs, so a thundering herd is refused fast at the pool instead
   // of occupying the whole processor budget.
-  // 仅给首组安装分流回调，处理器仍统计池内在途请求，停机时会等待计数归零。
+  // 分流只装在首组，若配置把 Mgmtd 注册到其他组，该组的心跳和路由查询也走普通路径。
   groups().front()->setCoroutinesPoolGetter([this](const serde::MessagePacket<> &packet) -> DynamicCoroutinesPool * {
     // 方法号只在服务内部唯一，首组还可能接收按默认规则注册的其他服务。
     if (packet.serviceId != MgmtdServiceBase<>::kServiceID) {
@@ -146,13 +143,13 @@ Result<Void> MgmtdServer::beforeStart() {
     return poolForMethod(packet.methodId);
   });
 
-  // 先启动续租并等待首轮完成信号，最多等两个续租间隔，超时仍继续安排心跳等任务。
+  // 续租首轮成功或报错都会发信号，等满两个续租间隔仍未收到时也会继续安排心跳等任务。
   mgmtdOperator_->start();
   // 允许基类继续启动各服务组，此时不保证本节点已经取得主租约。
   return Void{};
 }
 
-// 各组已停止监听并等待在途处理结束，此时可以释放服务回调借用的管理对象。
+// 各组处理器已等到在途计数归零，此时才能销毁管理 RPC 和 Core 鉴权回调借用的操作对象。
 Result<Void> MgmtdServer::afterStop() {
   // 析构操作对象会同步等待后台任务全部停止，避免它们在管理状态销毁后继续运行。
   mgmtdOperator_.reset();  // stop all background tasks
@@ -168,7 +165,7 @@ Result<Void> MgmtdServer::afterStop() {
 Result<Void> MgmtdServer::start(const flat::AppInfo &appInfo, std::shared_ptr<kv::IKVEngine> kvEngine) {
   // 必须先保存引擎，因为基类启动过程中会回调 beforeStart 组装运行环境。
   kvEngine_ = std::move(kvEngine);
-  // 基类复制节点信息并补入服务组地址，依次执行启动钩子和各组启动，错误原样返回。
+  // 基类先补入服务组地址再调用 beforeStart，逐组启动成功后，应用会从服务器取回更新后的节点信息。
   return net::Server::start(appInfo);
 }
 

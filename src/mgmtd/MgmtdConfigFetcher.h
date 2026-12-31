@@ -10,14 +10,14 @@ namespace hf3fs::mgmtd {
 class MgmtdServer;
 // 管理节点直接从自身的 KV 后端读取启动数据，在管理 RPC 尚未可用时也能取得配置。
 struct MgmtdConfigFetcher {
-  // 构造时只要求启动配置提供下方三个访问器，供通用 ServerLauncher 实例化。
+  // ServerLauncher 初始化 IB 设备后，用本地启动参数创建读取器。
   template <typename ConfigT>
   explicit MgmtdConfigFetcher(const ConfigT &cfg) {
     // 同时传入嵌套配置和顶层兼容参数，由引擎工厂统一选择来源。
     init(cfg.kv_engine(), cfg.use_memkv(), cfg.fdb());
   }
 
-  // 只接受管理节点类型，返回最新模板及版本描述，库中无记录时返回默认配置记录。
+  // 只接受 MGMTD，未发布过模板时返回版本零、正文和描述均为空的记录。
   Result<flat::ConfigInfo> loadConfigTemplate(flat::NodeType nodeType);
   // 按调用方给出的节点编号补齐持久化标签，节点尚未登记也算成功。
   Result<Void> completeAppInfo(flat::AppInfo &appInfo);
@@ -26,10 +26,10 @@ struct MgmtdConfigFetcher {
   Result<Void> startServer(MgmtdServer &server, const flat::AppInfo &appInfo);
 
  private:
-  // 在读取节点和模板之前根据启动参数创建两次查询共用的后端。
+  // 为节点查询和按需执行的模板查询选定同一后端。
   void init(const kv::HybridKvEngineConfig &config, bool useMemKV, const kv::fdb::FDBConfig &fdbConfig);
 
-  // 启动阶段持有引擎的共享引用，启动服务器时移出，释放启动器不会使服务失去数据库连接。
+  // 服务器接管此引用后，应用即可销毁启动器和读取器，后台任务仍能访问同一后端。
   std::shared_ptr<kv::IKVEngine> kvEngine_;
 };
 }  // namespace hf3fs::mgmtd

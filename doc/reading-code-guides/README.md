@@ -91,7 +91,7 @@
 | 078 | mgmtd/ops · 路由配置与权限 | 19 | [SetConfigOperation.cc](../../src/mgmtd/ops/SetConfigOperation.cc#L7) |
 | 079 | mgmtd/background · 链状态推进 | 8 | [MgmtdTargetInfoPersister.cc](../../src/mgmtd/background/MgmtdTargetInfoPersister.cc#L23) |
 | 080 | mgmtd/ops · 目标与映射 | 10 | [UpdateCrEcMappingOperation.cc](../../src/mgmtd/ops/UpdateCrEcMappingOperation.cc#L9) |
-| 081 | mgmtd | 7 | [MgmtdServer.cc](../../src/mgmtd/MgmtdServer.cc#L60) |
+| 081 | mgmtd | 7 | [MgmtdServer.cc](../../src/mgmtd/MgmtdServer.cc#L59) |
 | 082 | mgmtd/service · 管理服务与操作 | 4 | [MgmtdService.h](../../src/mgmtd/service/MgmtdService.h#L36) |
 | 087 | fbs/mgmtd · 会话与节点类型 | 13 | [ClientSession.h](../../src/fbs/mgmtd/ClientSession.h#L16) |
 | 088 | fbs/mgmtd · 服务消息和接口 | 4 | [Rpc.h](../../src/fbs/mgmtd/Rpc.h#L415) |

@@ -34,7 +34,7 @@ class MgmtdServer : public net::Server {
   using CommonConfig = ApplicationBase::Config;
   // 两阶段应用持有这份配置，网络基类和管理操作分别引用其中的子配置。
   class Config : public ConfigBase<Config> {
-    // 为网络基类提供默认分组，服务按名称注册，但专用协程池选择器固定装在首组。
+    // 服务默认注册到首个名称匹配的组，未匹配时落到首组，管理请求的分流回调固定装在首组。
     CONFIG_OBJ(base, net::Server::Config, [](net::Server::Config &c) {
       // 预先分配两个服务组，下面分别设置管理协议和 Core 协议的监听参数。
       c.set_groups_length(2);
@@ -63,7 +63,7 @@ class MgmtdServer : public net::Server {
 
   // 保留基类启动重载，直接调用该重载前仍需满足引擎已就绪的条件。
   using net::Server::start;
-  // 启动器传入节点身份和启动阶段使用的引擎，返回网络服务器的启动结果。
+  // setup 成功后接管启动阶段的引擎，返回成功表示各服务组已启动，主节点身份仍由租约决定。
   Result<Void> start(const flat::AppInfo &info, std::shared_ptr<kv::IKVEngine> kvEngine);
 
   // 基类填好服务组地址后调用此钩子，失败时不再启动各组。
@@ -87,7 +87,7 @@ class MgmtdServer : public net::Server {
 
   // 接收读取器移交的共享引用，并与管理运行环境共用同一个 KV 后端。
   std::shared_ptr<kv::IKVEngine> kvEngine_;
-  // 独占管理状态及后台任务的宿主，管理 RPC 和 Core 鉴权回调只借用它。
+  // 管理 RPC 和 Core 鉴权回调借用此对象，各组停止处理请求后才析构它并等待后台任务退出。
   std::unique_ptr<MgmtdOperator> mgmtdOperator_;
 
   // 有应用实例时与环境及网络服务组共享 Core 服务，配置回调另持弱引用。
