@@ -29,7 +29,7 @@ ChunkId::ChunkId(uint64_t high, uint64_t low) {
   *(reinterpret_cast<uint64_t *>(&data_[sizeof(high)])) = low;
 }
 
-// 从基键副本派生块键，只在末尾八字节内累加块序号。
+// 基键至少八字节时，把末八字节当作一个大端整数累加，进位可能越过文件键的四字节块号。
 ChunkId::ChunkId(const ChunkId &baseChunkId, uint64_t chunkIndex)
     : data_(baseChunkId.data_) {
   // 短键无法直接读取完整的低半部，走单独的补齐路径。
@@ -40,7 +40,7 @@ ChunkId::ChunkId(const ChunkId &baseChunkId, uint64_t chunkIndex)
     return;
   }
 
-  // 从尾部定位计数区，前面的命名空间字节不参与进位。
+  // 只有末八字节之前的部分保证不变，恰好八字节时整个键都参与加法。
   auto lowPtr = reinterpret_cast<uint64_t *>(&data_[data_.size() - sizeof(uint64_t)]);
 
   // 小端机器上直接累加会把最低有效字节放错位置。
@@ -53,7 +53,7 @@ ChunkId::ChunkId(const ChunkId &baseChunkId, uint64_t chunkIndex)
   }
 }
 
-// 按固定宽度大端数求后继，全部为最高字节值时回绕为全零。
+// 按原宽度做大端加一，未回绕时可用作整个前缀的排他上界，全为 0xFF 时回绕为全零。
 ChunkId ChunkId::incrementedAsBigEndian() const {
   // 保留原键供调用者继续用作范围起点。
   auto data = data_;
@@ -69,7 +69,7 @@ ChunkId ChunkId::incrementedAsBigEndian() const {
   return ChunkId{std::move(data)};
 }
 
-// 构造只排除当前键的升序续扫起点，保留以它为前缀的更长键。
+// 在原键后追加零，升序续扫用它作下界，客户端也据此识别精确到单个键的删除请求。
 ChunkId ChunkId::rangeEndForCurrentChunk() const {
   std::string data;
   // 为原键和额外的最小字节一次预留空间。
@@ -147,11 +147,11 @@ std::string ChunkId::describeVerbose() const {
 
   // Blob/File chunks: one of the blob layout prefixes (Data..EC), exactly 16 bytes.
   // Layout: [ChunkType:1][reserved:1][inodeId:8][layoutVer:2][chunkIdx:4]
-  // 类型与固定长度同时匹配才可按固定下标读取文件字段。
+  // 这里只按首字节和长度推断布局，未像 meta::ChunkId::unpack 那样校验第二字节。
   if (prefix <= static_cast<uint8_t>(ChunkIdPrefix::EC) && data_.size() == 16) {
     // 取与语义解析器共用的类型名。
     auto typeName = blobChunkTypeName(prefix);
-    // 从零累积 inode，跳过类型和保留字节。
+    // 跳过类型和子类型，后者不会出现在语义文本中。
     uint64_t inodeId = 0;
     // 逐字节左移拼出大端的八字节 inode。
     for (int i = 2; i < 10; ++i) inodeId = (inodeId << 8) | uint8_t(data_[i]);
@@ -192,7 +192,7 @@ std::string ChunkId::describeVerbose() const {
           return fmt::format("b[{}]", folly::hexlify(s));
         }
       }
-      // 全部可打印时直接保留原文，包括空格。
+      // 可打印空格会原样输出，但语义解析按空白分词，含空格的键不能靠这段显示文本可靠还原。
       return std::string(s);
     };
     // 找到分隔符时分别展示表名和逻辑键。
@@ -536,7 +536,7 @@ Result<ChunkId> fromSemanticString(std::string_view str) {
   meta::ChunkId metaChunk(meta::InodeId(inodeVal), meta::LayoutVersion(verVal), static_cast<uint32_t>(chunkVal));
   // 打包得到与文件布局相同的大端字节串。
   std::string data = metaChunk.pack();
-  // 只替换首字节以区分数据、元数据、回收和纠删码块。
+  // 只替换类型字节，第二字节仍为普通文件的 0x00，无法恢复其他子类型。
   data[0] = static_cast<char>(*prefix);
   // 返回独立持有打包结果的块键。
   return ChunkId{std::move(data)};
@@ -583,7 +583,7 @@ Result<ChunkId> ChunkId::fromVerboseString(std::string_view str) {
     // this parser doesn't understand). Parse only the hex prefix before the bracket,
     // so describeVerbose() output such as "20 [BlobKv:Meta prefix]" round-trips back
     // to the single 0x20 byte.
-    // 无法识别说明时只保留括号前的候选十六进制。
+    // 括号内容解析失败时丢弃该错误，若左括号前只剩空白或没有字符，最终会读成空键。
     str = str.substr(0, bracketPos);
     // 清除数字与说明之间的分隔空白。
     while (!str.empty() && std::isspace(static_cast<unsigned char>(str.back()))) str.remove_suffix(1);
@@ -603,7 +603,7 @@ Result<ChunkId> ChunkId::fromVerboseString(std::string_view str) {
   return fromString(str);
 }
 
-// 将文件字节位置映射到按块下标排列的链版本和派生块键。
+// 按块号直接索引调用方已排好的链数组，文件条带选链另由 meta::File::getChainId 完成。
 GlobalKey GlobalKey::fromFileOffset(const std::vector<VersionedChainId> &chainIds,
                                     const ChunkId &baseChunkId,
                                     const size_t chunkSize,
@@ -615,7 +615,7 @@ GlobalKey GlobalKey::fromFileOffset(const std::vector<VersionedChainId> &chainId
 
   // 以文件基键和从零开始的块序号计算实际键。
   ChunkId chunkId(baseChunkId, chunkIndex);
-  // 链表须覆盖该下标，此处既不取模也不检查容器长度。
+  // 即使块号能用四字节表示，调用方仍须保证它小于数组长度。
   return {chainIds[chunkIndex], chunkId};
 }
 

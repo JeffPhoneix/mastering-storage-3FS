@@ -101,7 +101,7 @@ enum class UpdateType : uint8_t {
   // 协议保留提交操作码，常规 handleUpdate 入口不接受它。
   COMMIT = 16,
   // Hold a shared chunk lock until the entire UpdateIO batch completes. No data is changed.
-  // 同批按键排序申请共享读锁或独占写锁，退出时先释放锁再销毁等待信号。
+  // 发起端取得整批块锁后先检查读锁条件，转发时清空这些条件，后继仍对该键加共享锁。
   READ_LOCK = 32,
 };
 
@@ -167,10 +167,10 @@ enum class FeatureFlags : uint32_t {
 // 逐项声明访问时间更新方式以及是否使用批次拉取票据。
 enum class ReadFlags : uint8_t {
   // update chunk engine's primary access timestamp
-  // 记录该块最近一次读取的秒级时间。
+  // 引擎对已有提交记录更新主时间并将访问次数加一，计数达到上限后保持不变。
   UPDATE_ACCESS_TS_PRIMARY = 1,
   // update chunk engine's secondary access timestamp
-  // 单独推进检查时间，便于与业务读取区分。
+  // 只请求更新次时间时不增加访问次数，批级标志也可同时开启主时间更新。
   UPDATE_ACCESS_TS_SECONDARY = 2,
   // return this read through the batch-level RDMA pull ticket.
   // 本项的数据目的地由批次拉取布局指定。
@@ -245,9 +245,9 @@ class ChunkId {
   void describeTo(std::string &out) const;
   // 字符串入口沿用普通十六进制表示，便于原始键解析。
   std::string toString() const { return describe(); }
-  // 接受大小写数字和短横线，非法字符返回格式错误。
+  // 忽略短横线后按十六进制数字对解码，落单的末位会被舍弃，非法字符才报格式错误。
   static Result<ChunkId> fromString(std::string_view str);
-  // 支持从格式化包装或具名字段重建键，说明无法解析时可回退。
+  // 方括号内的语义字段优先于前面的十六进制，裸字段解析失败则直接返回错误。
   static Result<ChunkId> fromVerboseString(std::string_view str);
 
  private:
@@ -725,7 +725,7 @@ struct GlobalKey {
   // 不含引擎目标前缀，访问引擎时再拼入本地前缀。
   SERDE_STRUCT_FIELD(chunkId, ChunkId{});
 
-  // 按文件偏移整除块大小取下标，调用方需提供足够长的逐块链表。
+  // 块长须非零，链数组须按块号展开，块号超过 UINT32_MAX 时返回默认键。
   static GlobalKey fromFileOffset(const std::vector<VersionedChainId> &chainIds,
                                   const ChunkId &baseChunkId,
                                   const size_t chunkSize,
@@ -733,11 +733,11 @@ struct GlobalKey {
 };
 static_assert(serde::Serializable<GlobalKey>);
 
-// 更新去重按客户端、链和通道定位最近一次执行记录。
+// ReliableUpdate 按客户端、链号和通道号保留最近一次执行记录，链版本不参与索引。
 struct UpdateChannel {
-  // 同一目标上按客户端和通道尝试加锁，竞争失败返回通道忙。
+  // 目标上的通道锁从核对记录一直持有到结果写回，竞争者不排队，直接收到 kChannelIsLocked。
   SERDE_STRUCT_FIELD(id, ChannelId{});
-  // 旧序号会被拒绝，同序号还需核对目标代次和请求编号。
+  // 旧序号跨目标代次也会被拒绝，同序号同代次才核对请求号并尝试复用成功结果。
   SERDE_STRUCT_FIELD(seqnum, ChannelSeqNum{});
 };
 static_assert(serde::Serializable<UpdateChannel>);
@@ -869,13 +869,13 @@ struct UpdateIO {
   SERDE_STRUCT_FIELD(offset, uint32_t{});
   // 写时表示正文长度，截断或扩展时表示目标块长。
   SERDE_STRUCT_FIELD(length, uint32_t{});
-  // 表示块的容量参数，复制入口据此限制合并后的总长度。
+  // 按字节给出块容量，局部覆盖可能保留更长的旧后缀，向同步中副本转发整块时可调大此值。
   SERDE_STRUCT_FIELD(chunkSize, uint32_t{});
   // 加锁按块键排序，取得锁后还要检查本地目标是否已更换。
   SERDE_STRUCT_FIELD(key, GlobalKey{});
   // 未随包携带写数据时，服务端可从这段远端内存读取。
   SERDE_STRUCT_FIELD(rdmabuf, net::RDMARemoteBuf{});
-  // 链头生成的更新版本沿链传递，供后继执行同一变更。
+  // 普通写传零由引擎分配下一版本，非同步转发要求版本连续，同步写则直接采用源版本。
   SERDE_STRUCT_FIELD(updateVer, ChunkVer{});
   // 操作码决定是否写数据、调整长度、删除或只加共享锁。
   SERDE_STRUCT_FIELD(updateType, UpdateType{});
@@ -898,7 +898,7 @@ struct UpdateIO {
   // for batch update. support chained batch requests.
   // 持有批内下一项，空指针表示本批结束。
   SERDE_STRUCT_FIELD(next, CopyablePtr<UpdateIO>{});
-  // 需要逐项身份时附带请求号与通道信息。
+  // 组合更新逐项携带请求号和通道，服务端去重仍以外层消息标识为准。
   SERDE_STRUCT_FIELD(tag, std::optional<UpdateIOTag>{});
   // When non-zero, requires that both components of the chunk's access_timestamp are no greater
   // than the corresponding components of this value:
@@ -906,7 +906,7 @@ struct UpdateIO {
   //   meta.secondary_ts <= maxAccessTimestamp.secondary_ts
   // This allows updates to proceed even when replicas have slightly different access_timestamps,
   // as long as they all fall within the given bound. Returns ChunkETagMismatch if violated.
-  // 非同步更新逐项检查非零上限，任一分量超限时引擎实际返回 ChunkAccessTimestampMismatch。
+  // 非同步更新仅在整个上限为零时跳过此检查，单个分量为零仍限制该项，超限返回 ChunkAccessTimestampMismatch。
   SERDE_STRUCT_FIELD(maxAccessTimestamp, uint64_t{});
   // When non-zero, override the chunk's access_timestamp with this value instead
   // of using the current wall-clock time. Used during sync or migration to preserve the original access time.
@@ -955,7 +955,7 @@ struct BatchReadReq {
   SERDE_STRUCT_FIELD(payloads, std::vector<ReadIO>{});
   // 关联一次批读及其返回消息。
   SERDE_STRUCT_FIELD(tag, MessageTag{});
-  // 首次发送从零开始，重试时服务端要求读取作业校验所有分片。
+  // 非零时要求复核读到的完整分片，实际走分片校验还需启用 check_fragment_checksums 并有 CRC32C 分片摘要等条件。
   SERDE_STRUCT_FIELD(retryCount, uint32_t{});
   // 提供读取身份，服务端据此执行用户级限流。
   SERDE_STRUCT_FIELD(userInfo, flat::UserInfo{});
@@ -965,7 +965,7 @@ struct BatchReadReq {
   SERDE_STRUCT_FIELD(checksumType, ChecksumType{});
   // 服务端请求上下文持有本次注入状态。
   SERDE_STRUCT_FIELD(debugFlags, DebugFlags{});
-  // 拉取票据必须提供显式目的布局，整批不能混入传统远端缓冲区或绕过传输。
+  // 拉取批须显式指定目的布局，可混入随包读，不能携带传统远端缓冲区或绕过传输。
   SERDE_STRUCT_FIELD(rdmaPull, net::RDMAPullRequest{});
 };
 static_assert(serde::Serializable<BatchReadReq>);
@@ -983,11 +983,11 @@ struct BatchReadRsp {
 };
 static_assert(serde::Serializable<BatchReadRsp>);
 
-// 客户端向链头提交一个或多个同链更新项。
+// 普通 batchWrite 在调度批内逐项发送 WriteReq，组合更新才用 next 把多个同链操作装进一次请求。
 struct WriteReq {
   // 从首项沿 next 遍历，发现链版本不一致时入口直接拒绝。
   SERDE_STRUCT_FIELD(payload, UpdateIO{});
-  // 可靠更新用此标识查询通道上已执行的请求。
+  // 组合更新取首项的请求号和通道作为整批身份，缓存命中时还要核对结果链与载荷链等长。
   SERDE_STRUCT_FIELD(tag, MessageTag{});
   // 重试次数用于区分重复发送，去重另以通道序号判断。
   SERDE_STRUCT_FIELD(retryCount, uint32_t{});
@@ -1000,13 +1000,13 @@ struct WriteReq {
 };
 static_assert(serde::Serializable<WriteReq>);
 
-// 写入口等待可靠更新返回后交付标识和批次执行结果。
+// 链头选路失败或写入准入被拒时直接返回外层错误，取得 WriteRsp 后仍须检查各项结果。
 struct WriteRsp {
   // 沿用原始写请求的客户端和通道身份。
   SERDE_STRUCT_FIELD(tag, MessageTag{});
   // If a chained batch requests are successful, a chained batch results with the same length are returned.
   // Otherwise, only a single failed result is returned.
-  // 当前服务入口要求多项请求也返回结果链，失败时越过连带中止项查找真实错误。
+  // 多项失败也按载荷顺序返回结果链，服务端统计时跳过 kAbortedByBatch 查找原因，保留原链交给客户端。
   SERDE_STRUCT_FIELD(result, IOResult{});
 };
 static_assert(serde::Serializable<WriteRsp>);
@@ -1062,7 +1062,7 @@ struct UpdateReq {
   // The predecessor's routing of the chain at the version this update runs on, sent with every
   // forwarded update. A successor that is behind installs it and serves the update. A pointer
   // keeps it out of the event trace schema.
-  // 转发时共享只读成员表，落后的后继可先安装再处理更新。
+  // 后继路由落后时，仅在版本匹配且对端为有管理权限的已登记存储节点时尝试跟随，随后重新查目标。
   SERDE_STRUCT_FIELD(chainRouting, std::shared_ptr<const ChainRouting>{});
 };
 static_assert(serde::Serializable<UpdateReq>);
@@ -1072,7 +1072,7 @@ struct UpdateRsp {
   // 用消息标识对应正在等待的转发请求。
   SERDE_STRUCT_FIELD(tag, MessageTag{});
   // One result per request payload, including when the successor reports a newer chain version.
-  // 前驱逐项核对版本与校验值，通过后才能提交本地更新。
+  // 前驱跳过读锁项的版本和校验比对，删除项仍核对版本，但在同步或任一侧无摘要时跳过校验比对。
   SERDE_STRUCT_FIELD(result, IOResult{});
   // The successor's routing of the chain when it rejects this update against a newer version.
   // 若后继已知更新的链版本，可随拒绝结果带回成员表。
@@ -1088,7 +1088,7 @@ struct ChunkIdRange {
   SERDE_STRUCT_FIELD(begin, ChunkId{});
   // 普通扫描排除上界，旧编码续页时收缩此端。
   SERDE_STRUCT_FIELD(end, ChunkId{});
-  // 限制本次处理数量，范围删除将零解释为使用内部最大值。
+  // 范围删除把零和 UINT32_MAX 都按 UINT32_MAX - 1 处理以留出探测项，末块查询的零上限则不计入任何块。
   SERDE_STRUCT_FIELD(maxNumChunkIdsToProcess, uint32_t{});
 
  public:
@@ -1151,7 +1151,7 @@ struct TimestampRange {
 struct QueryLastChunkOp {
   // 服务端按链和版本聚合同一目标上的范围查询。
   SERDE_STRUCT_FIELD(vChainId, VersionedChainId{});
-  // 限定参与本轮统计的键区间和数量。
+  // 升序区的非空范围只接受以 begin.rangeEndForCurrentChunk() 结尾的单键查询，多键列举用 listChunks。
   SERDE_STRUCT_FIELD(chunkIdRange, ChunkIdRange{});
 };
 static_assert(serde::Serializable<QueryLastChunkOp>);
@@ -1234,7 +1234,7 @@ struct RemoveChunksOp {
   SERDE_STRUCT_FIELD(vChainId, VersionedChainId{});
   // 枚举待删键并限制本次处理量，内部单块删除会将两端设为同一键。
   SERDE_STRUCT_FIELD(chunkIdRange, ChunkIdRange{});
-  // 每处理完一块推进通道序号，避免下一块命中上一块缓存。
+  // 删除成功或扫描后发现块已不存在都推进序号，其他错误立即结束本范围。
   SERDE_STRUCT_FIELD(tag, MessageTag{});
   // 传入派生的单块更新请求，保留原重试轮次。
   SERDE_STRUCT_FIELD(retryCount, uint32_t{});
@@ -1269,7 +1269,7 @@ struct RemoveChunksResult {
   // Includes chunks removed before a later chunk in the same range failed.
   // 只累计实际成功删除的块，并发删除导致的缺块不计入。
   SERDE_STRUCT_FIELD(numChunksRemoved, uint32_t{});
-  // 正常扫描多发现一项时提示还有剩余候选块。
+  // 正常结束时以多读一项判断是否还有候选块，中途失败时此值为假也不能认定已删完。
   SERDE_STRUCT_FIELD(moreChunksInRange, bool{});
 
  public:
@@ -1604,7 +1604,7 @@ static_assert(serde::Serializable<SyncChunkMeta>);
 struct SyncChunkPage {
   // 引擎合并写入中记录后按扫描顺序返回，数量可超过提交项上限。
   SERDE_STRUCT_FIELD(entries, std::vector<SyncChunkMeta>{});
-  // 本页未覆盖的首位置，重同步下一轮直接从这里开始。
+  // 远端页的排他终点也是本地补扫的上界，本地可能要读多页才能推进到这个位置。
   SERDE_STRUCT_FIELD(coveredEnd, SyncChunkBoundary{});
   // 表示已覆盖到本次指定上界，可能只是全局范围的一部分。
   SERDE_STRUCT_FIELD(reachedUpperBound, false);
@@ -1793,7 +1793,7 @@ struct SourceChunk {
   SERDE_STRUCT_FIELD(chainId, ChainId{});
   // 指定从源目标读取哪个块。
   SERDE_STRUCT_FIELD(chunkId, ChunkId{});
-  // 读取后核对提交版本，不匹配则报告源块已变化。
+  // 批读后比对提交版本，不符返回 kChunkVersionChanged，缺块按版本零比对，通过后整段补零。
   SERDE_STRUCT_FIELD(chunkVer, ChunkVer{});
   // 源区间在该块内的起始字节位置。
   SERDE_STRUCT_FIELD(offset, uint32_t{});
@@ -1824,7 +1824,7 @@ struct CopyIO {
   SERDE_STRUCT_FIELD(chunkSize, uint32_t{});
   // 指定目标链版本和最终写入的块键。
   SERDE_STRUCT_FIELD(key, GlobalKey{});
-  // 按向量顺序读取并拼接各段，同时合并相应校验值。
+  // 持有目标块锁时批读源段，按向量顺序拼接并合并校验值，源端限流时把错误交回复制方退避。
   SERDE_STRUCT_FIELD(sourceChunks, std::vector<SourceChunk>{});
   // 目标写入沿用此通道进行可靠更新。
   SERDE_STRUCT_FIELD(tag, MessageTag{});
