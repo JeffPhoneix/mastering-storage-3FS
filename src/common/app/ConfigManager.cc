@@ -17,7 +17,7 @@ namespace hf3fs::app {
 void ConfigManager::updateConfigRecord(Status status, String desc) {
   // 先在局部组装记录，避免逐字段改写上次结果。
   ConfigUpdateRecord rec;
-  // 记录本机处理到返回点的时间，区别于管理端发布配置的时间。
+  // 此时应用层还未执行成功回调，时间戳只标记本机记录结果的时刻。
   rec.updateTime = UtcClock::now();
   // 保留具体错误码和原因，供查询最近一次结果的 RPC 返回。
   rec.result = std::move(status);
@@ -32,7 +32,7 @@ void ConfigManager::updateConfigContent(config::IConfig &cfg,
                                         const flat::AppInfo *appInfo,
                                         std::string_view configContent,
                                         bool checkDiff) {
-  // 空文本约定为复查已有模板，手工热更新后仍需沿用原来的对照基准。
+  // 手工热改传空串复用缓存，推送空正文也不会清除上次的非空模板。
   if (!configContent.empty()) {
     // 在渲染前保存原文，即使本轮复查失败，下次也会用这份模板重新求值。
     lastConfigContent = configContent;
@@ -53,7 +53,7 @@ void ConfigManager::updateConfigContent(config::IConfig &cfg,
   if (renderRes.hasError()) {
     // 将复查标为失败，保留已生效的运行值。
     configStatus = ConfigStatus::FAILED;
-    // 跳过解析与比对，退出时仍执行状态日志。
+    // 跳过解析与比对，只有状态发生变化才会在退出时打印日志。
     return;
   }
   // 以同类型默认实例为起点，让模板省略的项回到默认值参与比较。
@@ -67,7 +67,7 @@ void ConfigManager::updateConfigContent(config::IConfig &cfg,
     // 放弃临时实例，避免在无效配置上继续叠加环境值。
     return;
   }
-  // 与启动路径保持相同优先级，在模板之后应用 HF_3FS_CONF_OVERRIDES。
+  // 在模板上叠加 HF_3FS_CONF_OVERRIDES，构造期望值时不重放启动命令行覆盖。
   auto envUpdateRes = app_detail::applyEnvConfigOverrides(*expected, /*isHotUpdate=*/false);
   // 环境覆盖出错时，临时实例不能代表完整的启动结果。
   if (envUpdateRes.hasError()) {
@@ -81,7 +81,7 @@ void ConfigManager::updateConfigContent(config::IConfig &cfg,
   if (checkDiff) {
     // 固定差异缓冲区大小，限制一次告警列出的配置项数。
     config::IConfig::ItemDiff diffs[10];
-    // 运行值在左、期望值在右，递归比较填满缓冲区即停止。
+    // 左侧为运行值，右侧为期望值，递归比较各项和预留子节时不单独比较对象数组的有效长度。
     auto diffCnt = cfg.diffWith(*expected, std::span(diffs));
     // 发现任意差异就足以判定运行配置偏离基准。
     if (diffCnt != 0) {
@@ -95,7 +95,7 @@ void ConfigManager::updateConfigContent(config::IConfig &cfg,
       // 只报告偏差，不用期望配置覆盖进程中的热改值。
       configStatus = ConfigStatus::DIRTY;
     } else {
-      // 比较一致时清除先前的偏差或失败状态。
+      // 已登记的配置项均未检出差异，清除先前的偏差或失败状态。
       configStatus = ConfigStatus::NORMAL;
     }
   } else {
@@ -122,29 +122,29 @@ Result<Void> ConfigManager::updateConfig(const String &configContent,
   // 渲染失败时运行配置和原有差异状态都保持不变。
   if (renderRes.hasError()) {
     XLOGF(ERR, "Update config failed at rendering: {}. desc: {}", renderRes.error(), configDesc);
-    // 记录渲染错误并返回，让已注册的心跳监听器报告本次更新失败。
+    // 在 MgmtdClient 的服务端心跳路径上，心跳序号已推进，监听器返回错误会保留旧配置版本供下轮再取。
     RETURN_AND_RECORD_CONFIG_UPDATE(makeError(renderRes.error()), configDesc);
   }
-  // ConfigBase 先在副本上验证更新，再写入运行实例，hotUpdate 为真时仅允许热改项生效。
+  // ConfigBase 从当前值克隆副本试写，再向原实例重放，热更新时不可热改的项保留原值。
   auto updateRes = cfg.atomicallyUpdate(std::string_view(*renderRes), hotUpdate);
-  // 副本更新失败会在写入原实例之前返回错误。
+  // 这里能接到副本试写错误，原实例重放失败则在 ConfigBase 内触发致命日志。
   if (updateRes.hasError()) {
     XLOGF(WARN, "Update config failed at updating: {}. desc: {}", updateRes.error(), configDesc);
     // 保留原基准和状态，只将本次错误及配置描述写进最近记录。
     RETURN_AND_RECORD_CONFIG_UPDATE(makeError(updateRes.error()), configDesc);
   }
-  // 模板更新已完成，再按同一热更新规则将环境值写入运行实例。
+  // 模板阶段的配置回调已经执行完毕，环境覆盖会逐键更新并可再次触发回调。
   auto envUpdateRes = app_detail::applyEnvConfigOverrides(cfg, hotUpdate);
-  // 环境覆盖是单独一次更新，失败不会自动撤销前面的模板写入。
+  // 某个环境值出错时停止处理，已写入的模板值和此前成功的覆盖项均不回滚。
   if (envUpdateRes.hasError()) {
     XLOGF(WARN, "Update config failed at env overrides: {}. desc: {}", envUpdateRes.error(), configDesc);
-    // 向上返回失败并跳过基准刷新，此时运行值可能已与旧基准不同。
+    // 只替换推送记录，缓存模板和 configStatus 仍是上次的结果，应用层跳过 onConfigUpdated。
     RETURN_AND_RECORD_CONFIG_UPDATE(makeError(envUpdateRes.error()), configDesc);
   }
   XLOGF(INFO, "Update config succeeded. desc: {}\nFull Config:\n{}", configDesc, cfg.toString());
   // 成功应用后再重建期望配置，复查结果通过 configStatus 单独发布。
   updateConfigContent(cfg, appInfo, configContent, checkDiff);
-  // 即使复查得到 DIRTY 或 FAILED，推送本身仍记为成功。
+  // 即使复查得到 DIRTY 或 FAILED，监听器仍可确认该版本，同版本心跳不会因此重发配置。
   RETURN_AND_RECORD_CONFIG_UPDATE(Void{}, configDesc);
 }
 
@@ -176,7 +176,7 @@ Result<Void> ConfigManager::hotUpdateConfig(const String &update,
     RETURN_ERROR(res);
   }
   XLOGF(INFO, "Hot update config succeeded. Config content:\n{}", update);
-  // 用缓存模板和环境覆盖重建期望值，检查手工改动是否造成偏差。
+  // 若尚未缓存推送模板，复查从空文本和环境覆盖构造期望值，不会重读启动文件。
   updateConfigStatus(cfg, appInfo);
   // 返回热改成功，调用方随后执行 onConfigUpdated。
   return Void{};

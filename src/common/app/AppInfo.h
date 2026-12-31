@@ -58,7 +58,7 @@ struct ReleaseVersion : public serde::SerdeHelper<ReleaseVersion> {
   // 默认采用布局一，未填充的发布标记为假，日期和补丁序号为零。
   ReleaseVersion() = default;
 
-  // 以发布标记、标签日期和补丁序号确定新版次序，另带流水线与提交信息。
+  // 新版先比标签日期，同日先排发布版再排开发版，分支类别相同才比补丁序号。
   ReleaseVersion(bool isReleaseVersion,
                  uint32_t tagDate,
                  uint16_t patchVersion,
@@ -176,7 +176,7 @@ struct FbsAppInfo : public serde::SerdeHelper<FbsAppInfo> {
 
 // 在心跳公共字段上补充本地渲染上下文和运行实例入口。
 struct AppInfo : FbsAppInfo {
-  // 比较集群与标签等数据，不要求两个对象指向同一应用实例。
+  // 在公共字段之外还比较集群和有序标签列表，忽略 app 指针。
   bool operator==(const AppInfo &other) const;
 
   // 标识应用所属集群，管理客户端初始化和模板渲染都会读取。
@@ -191,7 +191,7 @@ struct AppInfo : FbsAppInfo {
 // - addressType: if set, only return addresses of this type (TCP/RDMA/etc.)
 // - applyRemoteFilter: if true (default), filter addresses by IBConfig::remote_address_filter subnets.
 //   When remote_address_filter is not configured (empty), no filtering is applied regardless of this flag.
-// 汇集所有同名服务组的匹配端点，默认再按远端子网限制候选。
+// 跨组汇集指定服务的端点，实际执行子网过滤却无一命中时返回空列表。
 std::vector<net::Address> extractAddresses(const std::vector<ServiceGroupInfo> &serviceGroups,
                                            std::string_view serviceName,
                                            std::optional<net::Address::Type> addressType = std::nullopt,

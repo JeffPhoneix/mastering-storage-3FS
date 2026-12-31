@@ -25,7 +25,7 @@ TagPair::TagPair(String k, String v)
 // 同名标签的值发生变化时也要让上层应用信息比较发现差异。
 bool TagPair::operator==(const TagPair &other) const { return serde::equals(*this, other); }
 
-// 保留默认布局号一，通过兼容字段写入新版发布信息。
+// 保留布局号 1，复用旧字段编码发布标记、标签日期和补丁序号。
 ReleaseVersion::ReleaseVersion(bool isReleaseVersion,
                                uint32_t tagDate,
                                uint16_t patchVersion,
@@ -64,7 +64,6 @@ ReleaseVersion ReleaseVersion::fromV0(uint8_t majorv,
   rv.buildTimeInSeconds = buildTimeInSec;
   // 流水线编号在旧版排序中优先于构建时间。
   rv.buildPipelineId = buildPipelineId;
-  // 返回按输入逐字段还原的版本对象。
   return rv;
 }
 
@@ -92,14 +91,14 @@ ReleaseVersion ReleaseVersion::fromVersionInfo() {
   return ReleaseVersion(VersionInfo::isReleaseBranch(),
                         // 构建标签提供新版排序的首要日期分量。
                         VersionInfo::gitTag(),
-                        // 标签序号作为补丁号传入，构造参数宽度为 16 位。
+                        // gitTagSeqNum 返回 32 位无符号数，传入构造函数时只保留低 16 位。
                         VersionInfo::gitTagSeqNum(),
                         // 流水线编号和短哈希保留在显示文本中，均不参与新版比较。
                         VersionInfo::buildPipelineId(),
                         VersionInfo::commitHashShort());
 }
 
-// 管理端续租开启版本检查时用该顺序识别比已存租约更旧的版本。
+// 模板的 releaseVersionCompare 和管理端续租的版本检查共用这套顺序。
 std::strong_ordering ReleaseVersion::operator<=>(const ReleaseVersion &other) const {
   // 不同布局下相同字段含义不同，先单独比较布局号。
   if (majorVersion != other.majorVersion) {
@@ -137,7 +136,7 @@ std::strong_ordering ReleaseVersion::operator<=>(const ReleaseVersion &other) co
 
       // 先按标签日期排序，日期不同时直接得出结果。
       CMP(HelperV1::getTagDate);
-      // 对发布标记取反，使同日发布版排在开发版之前。
+      // 同日 rel 小于 dev，开启版本检查时，即使 rel 补丁号更大也不能接管已有的 dev 租约。
       CMP(!HelperV1::getIsReleaseVersion);
       // 日期和分支类别都相同时才比较补丁序号。
       CMP(HelperV1::getPatchVersion);
@@ -289,7 +288,7 @@ void ReleaseVersion::HelperV1::setCommitHashShort(ReleaseVersion &rv, uint32_t c
   rv.commitHashShort = commitHashShort;
 }
 
-// 心跳比较应用信息时按序列化字段检查，版本字段调用自身的判等逻辑。
+// 心跳逐字段比较应用信息，布局 1 的版本若只换了流水线或提交哈希，仍视为同一版本。
 bool FbsAppInfo::operator==(const FbsAppInfo &other) const { return serde::equals(*this, other); }
 
 // 本地应用信息还需检查未列入公共心跳结构的集群和标签。
@@ -309,7 +308,7 @@ void applySubnetFilter(std::vector<net::Address> &addresses, std::string_view co
     // 保留现有候选，调用方仍可使用已按类型筛出的地址。
     return;
   }
-  // 从本进程的 IB 配置读取允许访问的远端子网。
+  // 子网取自本进程的 IB 配置，匹配时不再区分候选地址的传输类型。
   const auto &filterSubnets = net::IBManager::instance().config().remote_address_filter();
   // 未设置子网限制或候选为空时，不需要进行地址匹配。
   if (filterSubnets.empty() || addresses.empty()) {
@@ -336,7 +335,7 @@ void applySubnetFilter(std::vector<net::Address> &addresses, std::string_view co
   // 原候选非空却没有任何命中时，先记录上下文和全部原地址。
   if (filtered.empty()) {
     XLOGF(ERR, "No address matches configured subnets for {}, candidates: [{}]", context, fmt::join(addresses, ", "));
-    // 此处清空候选，调用方将看到空列表，原注释中所述的地址回退并未发生。
+    // 全部未命中时返回空列表，不回退到过滤前的候选地址。
     addresses.clear();
   } else {
     // 用命中列表替换原候选，未匹配的端点不再交给调用方。
@@ -369,7 +368,7 @@ std::vector<net::Address> extractAddresses(const std::vector<ServiceGroupInfo> &
     // 汇总后统一过滤，零命中日志会给出目标服务名。
     applySubnetFilter(addresses, fmt::format("service '{}'", serviceName));
   }
-  // 空结果由调用方处理，例如元数据选址会跳过该节点。
+  // Meta 客户端遇到空列表时仍保留该节点参与归属预测，只跳过连接候选和地址表的登记。
   return addresses;
 }
 

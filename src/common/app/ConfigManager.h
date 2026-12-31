@@ -16,7 +16,7 @@ struct AppInfo;
 }
 
 namespace hf3fs::app {
-// 管理单个应用的推送记录与配置偏差，读写由外层应用锁串行化。
+// ApplicationBase 的静态管理器和各 NewCoreService 实例分别保存状态，由各自的应用锁串行化读写。
 struct ConfigManager {
   // 允许调用方在拒绝推送时也保存结果和来源描述。
   void updateConfigRecord(Status status, String desc);
@@ -28,7 +28,7 @@ struct ConfigManager {
   // 按当前应用上下文复查缓存模板，不发起新的配置写入。
   void updateConfigStatus(config::IConfig &cfg, const flat::AppInfo *appInfo);
 
-  // 默认以热更新规则应用推送，返回值反映写入结果，差异另查 configStatus。
+  // 默认按热更新规则先写模板再逐键覆盖环境值，返回错误时前面写入的值可能已经生效。
   Result<Void> updateConfig(const String &configContent,
                             std::string_view configDesc,
                             config::IConfig &cfg,
@@ -36,14 +36,14 @@ struct ConfigManager {
                             bool hotUpdate = true,
                             bool checkDiff = true);
 
-  // 手工热改可选择先渲染输入，成功后仍以此前的推送模板为基准。
+  // 手工热改可选渲染，成功后复查缓存模板，成败都不替换推送记录。
   Result<Void> hotUpdateConfig(const String &update, bool render, config::IConfig &cfg, const flat::AppInfo *appInfo);
 
   // 尚未记录推送时为空，查询接口可区分无记录与一次成功。
   std::optional<ConfigUpdateRecord> lastConfigUpdateRecord;
   // 拥有最近保存的非空模板原文，便于按当前环境重新渲染。
   String lastConfigContent;
-  // 初始按正常上报，后续由基准重建与差异比较刷新。
+  // 心跳读取上次复查结果，推送在复查前失败时此值不会随错误记录一起更新。
   ConfigStatus configStatus = ConfigStatus::NORMAL;
 };
 }  // namespace hf3fs::app

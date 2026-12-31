@@ -25,7 +25,7 @@ struct ClientId {
         hostname(hostname) {
     // 只有未指定主机名时才查询本机，避免替换显式给出的来源。
     if (hostname.empty()) {
-      // 优先读取 NODE_NAME，未设置时依次尝试 HOSTNAME 和系统主机名。
+      // 依次查 NODE_NAME 和 HOSTNAME，已设置的空串也算命中，两者都未设置才调用 gethostname。
       auto hostnameRes = SysResource::hostname(/*physicalMachineName=*/true);
       // 查询失败时仍保留给定 UUID，主机名保持传入的空字符串。
       if (hostnameRes) {
@@ -45,7 +45,7 @@ struct ClientId {
   // (environment reads and gethostname(2)) that every construction performs.
   // 元数据请求的 ReqBase 用此引用初始化默认客户端，避免每次构造都查询主机名。
   static const ClientId &localZero() {
-    // 首次调用完成静态初始化，之后复用当时取得的名称。
+    // 首次查询失败也会缓存带空主机名的零标识，后续请求不会在这里重试。
     static const ClientId id = zero();
     // 返回只读引用，调用者复制后可独立填入真实身份。
     return id;
@@ -54,7 +54,7 @@ struct ClientId {
   // 为新实例分配随机 UUID，允许调用方复用已知的主机名。
   static ClientId random(std::string_view hostname = "") { return ClientId{Uuid::random(), hostname}; }
 
-  // 同一 UUID 即使附带不同主机名，也视为同一客户端。
+  // SessionInfo::valid 据此排除全零 UUID，主机名不同也不能让零标识通过校验。
   bool operator==(const ClientId &other) const { return this->uuid == other.uuid; }
 
   // 有序容器按 UUID 排列，使键的等价关系与相等判断一致。
