@@ -146,7 +146,7 @@ struct NodeSharedRDMABandwidth::State {
   void publish(const Policy &policy) {
     // 计算下一代，由外层锁排除其他发布者。
     auto next = __atomic_load_n(&generation, __ATOMIC_SEQ_CST) + 1;
-    // 写入当前读者尚未选中的槽。
+    // 复用当前代以外的槽，仍在复制旧代的读者会在复核代号时重读。
     auto &slot = slots[next % 2];
     // 先准备新的每秒字节预算。
     __atomic_store_n(&slot.rate, policy.rate, __ATOMIC_SEQ_CST);
@@ -215,7 +215,7 @@ Result<std::unique_ptr<NodeSharedRDMABandwidth>> NodeSharedRDMABandwidth::open(c
     if (fchmod(fd, kNodeSharedMode) != 0) {
       return MAKE_ERROR_F(StatusCode::kIOError, "chmod shared RDMA bandwidth file {}: errno {}", path, errno);
     }
-  // 文件已存在时保留原有策略和预留时间。
+  // 打开已有文件时不截断，是否替换策略留到检查成员锁后决定。
   } else if (errno == EEXIST) {
     // /dev/shm is sticky. Open an existing participant's file using its normal access permissions.
     // 不带创建标志重新打开，按原文件的访问权限检查。
@@ -341,7 +341,7 @@ Result<bool> NodeSharedRDMABandwidth::setParticipating(bool participate, double 
 
 // 尝试在最长等待时间内为本次字节数预留端口带宽。
 std::optional<Duration> NodeSharedRDMABandwidth::reserve(uint64_t bytes, Duration maxWait) const {
-  // 每次取当前发布快照，使跟随者也使用同一份实际速率。
+  // 一次预留只取一份策略快照，竞争失败后仍按这份速率和突发窗口重算等待时间。
   auto policy = state_->policy();
   // 空负载和不限速策略均无需推进虚拟时间。
   if (bytes == 0 || policy.rate == 0) {
@@ -357,7 +357,7 @@ std::optional<Duration> NodeSharedRDMABandwidth::reserve(uint64_t bytes, Duratio
   }
   // 将秒和余下纳秒合并到与共享时间字段相同的单位。
   uint64_t nanos = static_cast<uint64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
-  // 令牌桶先核算等待上限，超时或时间溢出时不写共享字段。
+  // 只等待新队尾超出突发窗口的部分，窗口至少抵扣本次字节数折算的纳秒数。
   return TokenBucketRateLimiter::reserveWithin(
       bytes,
       policy.rate,
@@ -369,7 +369,7 @@ std::optional<Duration> NodeSharedRDMABandwidth::reserve(uint64_t bytes, Duratio
       __atomic_load_n(&state_->tat, __ATOMIC_RELAXED),
       // 令牌桶通过回调提交新时间，竞争失败时用回填值重新核算。
       [&](uint64_t &tat, uint64_t next) {
-        // 只需原子竞争此计数字段，策略一致性由代号复核独立保证。
+        // 等待超限或队尾溢出时不会调用此处，交换成功后即使并发准入失败也不撤销预留。
         return __atomic_compare_exchange_n(&state_->tat, &tat, next, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
       });
 }

@@ -29,19 +29,19 @@ class NodeSharedRDMABandwidth {
   // Hot joins pin the published policy even when the requested settings differ.
   // False means the join succeeded with different settings. A leave returns true
   // and preserves all outstanding reservations.
-  // 热切换时返回假也已加入，只是采用其他成员发布的策略。
+  // 热加入返回假表示已持成员锁并跟随现行策略，退出成功返回真且保留已有预留。
   Result<bool> setParticipating(bool participate, double ratio, double burstSeconds);
 
   // On success the bytes are charged. Wait the indicated duration before admission.
   // On timeout the bucket is unchanged. Rate zero denotes unlimited bandwidth.
   // Call only for requests admitted to the shared path. They may finish reserving
   // on this mapping after the client switches to local admission.
-  // 按字节预留并返回放行前应等待的时长，空结果表示未扣费。
+  // 空结果表示本次未扣费，零时长表示可立即继续，正时长表示已预留且需等待。
   std::optional<Duration> reserve(uint64_t bytes, Duration maxWait) const;
 
   // Publish a change to all attachments. Concurrent clients applying the same change
   // converge; a conflicting update returns an error without changing the shared policy.
-  // 以旧比例和突发窗口为更新前提，已发布同一目标值时也算成功。
+  // 用换算后的每秒字节数和突发秒数比对旧策略，已发布目标策略时也算成功。
   Result<Void> updatePolicy(double oldRatio, double oldBurstSeconds, double newRatio, double newBurstSeconds);
 
  private:

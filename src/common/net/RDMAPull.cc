@@ -60,7 +60,7 @@ struct RDMAPullReceiver::State {
   bool totalBytesSet{};
   // 从通过布局检查到切片清理结束为真，每次仅允许一段进入。
   bool inFlight{};
-  // 投递前最后一次检查通过即置位，限时回收据此判断是否必须等待。
+  // 在锁内通过最后检查就置位，涵盖尚未调用 post 和等待网卡额度的时间。
   bool rdmaPosted{};
   // 取消或成功交付后置位，阻止已取到状态的迟到分段继续提交。
   bool cancelled{};
@@ -250,7 +250,7 @@ void RDMAPullReceiver::cancel(const Uuid &id, const std::shared_ptr<State> &stat
   }
   // 离开表锁后再锁单笔状态，与分段投递前检查互斥。
   std::lock_guard lock(state->mutex);
-  // 阻止尚未投递的读继续提交，也阻止已完成的读发布进度。
+  // 尚未通过最后检查的读会放弃投递，已越过检查的读仍可能调用 post，但不能再提交进度。
   state->cancelled = true;
   // 丢弃已累积的字符串，直接目标另由回收路径接管。
   state->bytes.clear();
@@ -300,7 +300,7 @@ Result<RDMAPullData> RDMAPullReceiver::finish(const Uuid &id,
     return makeError(StatusCode::kDataCorruption, "RDMA pull result does not match received segments");
   }
 
-  // 显式布局由批量读另核对目标列表，这里仅对顺序字节流计算整体校验。
+  // 顺序模式核对整串 CRC32C，显式模式交给 finishBatchReadRDMAPull 按逐项返回长度重建并比对布局。
   if (!state->explicitDestinationLayout) {
     // 两种顺序接收方式最终都产生一个整笔校验值。
     uint32_t actualChecksum = 0;
@@ -421,7 +421,7 @@ CoTryTask<RDMAPullSegmentRsp> RDMAPullReceiver::pull(serde::CallContext &ctx, co
       recordGuard.reportWithCode(StatusCode::kInvalidArg);
       co_return makeError(StatusCode::kInvalidArg, "RDMA pull total size changed");
     }
-    // 通过段头检查即固定总量，此时目标区间还未验证。
+    // 段头通过就固定总量，即使随后布局校验失败，下一次段请求也不能改报总长。
     state->totalBytesSet = true;
     // 保存声明值供后续段及最终响应交叉核对。
     state->expectedTotalBytes = req.totalBytes;
@@ -629,7 +629,7 @@ CoTryTask<RDMAPullSegmentRsp> RDMAPullReceiver::pull(serde::CallContext &ctx, co
         auto admissionTimeout = config_.post_timeout();
         // 反向请求提供截止信息时还要考虑已消耗的处理时间。
         if (auto remaining = ctx.remainingTime()) {
-          // 取两者较短值，原请求预算用尽时让准入立即失败。
+          // 按反向分段请求自接收起的剩余预算缩短准入等待，原业务有时限时发送端已先裁剪反向预算。
           admissionTimeout = std::min(admissionTimeout, *remaining);
         }
         auto admissionGuard = rdmaPullReadAdmissionRecorder.record();
@@ -662,7 +662,7 @@ CoTryTask<RDMAPullSegmentRsp> RDMAPullReceiver::pull(serde::CallContext &ctx, co
           // 只有通过最后一次检查才允许在锁外发起读。
           if (!transferError) {
             auto postGuard = rdmaPullReadPostRecorder.record();
-            // 提交后等已投递操作的终态完成，超时处置本身不表示缓冲区已可复用。
+            // 投递重新取本端超时，底层若只投出部分请求也要等排空完成，不能按准入剩余时间回收。
             auto postResult = co_await read.post(config_.post_timeout());
             // 读批次失败时不发布任何成功进度，即使部分目标已被写入。
             if (UNLIKELY(!postResult)) {
@@ -699,7 +699,7 @@ CoTryTask<RDMAPullSegmentRsp> RDMAPullReceiver::pull(serde::CallContext &ctx, co
     state->transport.reset();
     // 只保留首个传输错误，避免后续路径覆盖原始原因。
     if (transferError && !state->error) {
-      // 让下一段和最终结算都能观察到本段失败。
+      // 后续分段只收到请求过期，若原响应仍触发 finish 则返回这里保存的具体错误。
       state->error = *transferError;
     }
     // 在锁内读取撤销结果，避免与发布进度之间插入取消。
@@ -781,7 +781,6 @@ RDMAPullReceiver::Ticket &RDMAPullReceiver::Ticket::operator=(Ticket &&other) no
     // 将业务请求信息与状态一并转移，原票据恢复为空。
     request_ = std::exchange(other.request_, {});
   }
-  // 返回已完成责任转移的票据。
   return *this;
 }
 
@@ -795,7 +794,7 @@ Result<RDMAPullData> RDMAPullReceiver::Ticket::finish(const RDMAPullResult &resu
   }
   // 以票据自身编号定位状态，对端编号只作为待核对的结果字段。
   auto data = receiver->finish(request_.transferId, state_, result);
-  // 仅成功时消费票据，失败时保留引用供调用方取消回收。
+  // 核验失败时登记已移除，保留票据让 sendReadBatch 在返回或传播异常前回收目标。
   if (data) {
     // 交付后析构无需再访问接收服务。
     receiver_.reset();
@@ -889,7 +888,7 @@ CoTask<std::vector<OwnedRDMABuffer>> RDMAPullReceiver::Ticket::cancelAndTakeOwne
     {
       // 与投递和清理共用状态锁，成对读取标记与连接。
       std::lock_guard lock(state->mutex);
-      // 若仍在准入前或已完成，取消标记足以阻止后续投递。
+      // 只要尚未越过投递前检查，即使正在等待准入，取消标记也足以阻止后续投递。
       if (!state->rdmaPosted) {
         // 此路径无需等待仍可能处于组批阶段的协程。
         break;
@@ -915,7 +914,7 @@ CoTask<std::vector<OwnedRDMABuffer>> RDMAPullReceiver::Ticket::cancelAndTakeOwne
           transport->invalidate();
           // 只有仍能取得底层套接字时才操作队列对。
           if (auto *ibSocket = transport->ibSocket()) {
-            // 尝试把队列对切到错误状态，返回本身不代表已消费完成通知。
+            // 此处不检查切换结果，即使驱动置错失败也要等分段协程释放切片并通知。
             ibSocket->forceQpError();
           }
         }
@@ -1105,7 +1104,7 @@ CoTryTask<RDMAPullResult> RDMAPullSender::send(serde::CallContext &ctx,
     allocateGuard.succ();
     // 按当前逻辑偏移复制原始数据，保留二进制内容。
     std::memcpy(source.ptr(), bytes.data() + offset, length);
-    // 仅公布池块有效前缀，并等待该段确认后才让局部源引用释放。
+    // 仅公布有效前缀，反向调用超时也会归还池块，因此发送池只扩容以保留旧注册区。
     auto segmentResult =
         co_await sendSegment(ctx, request, {source.toRemoteBuf(0, length)}, {}, sequence, offset, bytes.size());
     // 分段失败时停止发送，原请求不能携带成功结果。
@@ -1266,7 +1265,7 @@ CoTryTask<RDMAPullResult> RDMAPullSender::sendBorrowedExplicit(serde::CallContex
   }
   // 空批次无需反向调用，接收端可直接用零段汇总结算。
   if (totalBytes != 0) {
-    // 非空批次只发一段，不按普通段长拆分，接收端仍检查单段上限。
+    // 整批只发一段，发送侧不比较总长与 maxSegmentBytes，接收侧仍按登记的单段上限检查。
     auto segmentResult =
         co_await sendSegment(ctx,
                              request,

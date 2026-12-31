@@ -52,13 +52,13 @@ class RDMAControlConfig : public ConfigBase<RDMAControlConfig> {
   CONFIG_HOT_UPDATED_ITEM(enable_node_shared, false);
   // 绝对路径确定共享范围，启动后不随热更新迁移文件。
   CONFIG_ITEM(node_shared_directory, Path{"/dev/shm"}, [](const Path &path) { return path.is_absolute(); });
-  // 本地路径调整可用令牌，共享路径每次尝试都按此上限检查总占用。
+  // 两条路径的上限都截到 4096，零暂停新申请，共享路径按本客户端的阈值检查跨端口总占用。
   CONFIG_HOT_UPDATED_ITEM(max_concurrent_transmission, 64u);
   // Cap aggregate inbound RDMA traffic (peer writes and locally initiated reads), expressed
   // as a fraction (0..1) of the local NIC's physical line rate. 0 disables the limit.
   // Peer writes require peers new enough to report transmission bytes; older peers
   // (bytes==0) are not bandwidth-limited.
-  // 入站字节预算按网卡线速比例计算，零表示关闭带宽限制。
+  // 本地按设备最快活动端口估算，共享按各端口分别计算，比例为零的策略不限带宽。
   CONFIG_HOT_UPDATED_ITEM(max_rdma_write_bandwidth_ratio, 0.0);
   // Burst tolerance (seconds) for the inbound RDMA bandwidth limiter: bucket capacity =
   // (line_rate x ratio) x burst_seconds. Smaller values produce smoother traffic.
@@ -99,7 +99,6 @@ class RDMATransmissionPermit {
       // 一并转交本地读的计时起点。
       admittedAt_ = other.admittedAt_;
     }
-    // 返回完成所有权转移的当前对象。
     return *this;
   }
 
@@ -229,10 +228,10 @@ class RDMAControlImpl : public serde::ServiceWrapper<RDMAControlImpl, RDMAContro
   // 客户端据此决定共享配置能否自动开启反向控制。
   bool nodeSharedReady() const { return limiter_->nodeSharedReady(); }
 
-  // 处理对端申请，成功绑定后由原请求的等待项归还许可。
+  // 成功绑定后由原请求的等待项归还许可，申请过期或绑定失败也会返回空应答。
   CoTryTask<RDMATransmissionRsp> apply(serde::CallContext &, const RDMATransmissionReq &req);
 
-  // 主动读必须在指定时限内获准，失败时接收端不得提交读批次。
+  // 主动读用同一等待预算申请带宽和并发位，取得守卫后仍须复查反向请求是否过期。
   CoTryTask<ReadGuard> acquireRead(uint8_t deviceId, uint8_t portNum, uint64_t bytes, Duration timeout);
 
  private:

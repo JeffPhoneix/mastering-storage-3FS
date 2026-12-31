@@ -14,13 +14,13 @@ namespace hf3fs::net {
 // One in-flight count for clients sharing a local directory on a host or inside one container.
 // Each acquisition uses its caller's current threshold. A successful acquisition must be
 // released once by the acquiring process. The kernel recovers outstanding permits on exit.
-// 同一目录的客户端通过同一组系统信号量统计跨端口的在途传输。
+// 同一 IPC 命名空间内共享登记文件的客户端合计各端口已占名额，各自使用自己的并发上限。
 class NodeSharedConcurrency {
  public:
   // 在指定目录加入已有计数或恢复中断的创建，身份校验失败时拒绝接入。
   static Result<std::shared_ptr<NodeSharedConcurrency>> open(const Path &directory);
 
-  // 归还本句柄尚欠的名额，最后一个正常退出的成员尝试删除内核集合。
+  // 句柄在原进程析构时补还未释放的名额，独占登记文件后才尝试删除集合。
   ~NodeSharedConcurrency();
   // 以调用者本次上限尝试占一个名额，返回假表示暂不可用，错误则应停止轮询。
   Result<bool> tryAcquire(uint32_t callerLimit);

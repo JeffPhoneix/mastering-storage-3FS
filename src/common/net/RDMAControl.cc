@@ -47,7 +47,7 @@ struct RDMATransmissionLimiter::NodeState {
     Result<Void> configure(uint8_t number, bool participate, double requestedRatio, double requestedBurst) {
       // 已接受本地配置的成员才有可用于条件发布的旧值。
       if (participate && membership == Membership::Configured) {
-        // 上次成功且参数未变时跳过更新，失败过则允许重试。
+        // 本地参数未变且上次成功就跳过比对，其他进程发布的新值仍会被预留路径读到。
         if (policyStatus && ratio == requestedRatio && burst == requestedBurst) return Void{};
         // 旧值冲突时直接返回，保留先前接受的参数和成员身份。
         RETURN_ON_ERROR(bucket->updatePolicy(ratio, burst, requestedRatio, requestedBurst));
@@ -97,7 +97,7 @@ struct RDMATransmissionLimiter::NodeState {
 
   // 为指定端口打开共享桶，只有明确参与时才执行严格策略匹配。
   Result<Void> attach(Port &port, uint8_t number, const RDMAControlConfig &config, bool participate) {
-    // 将端口每秒十亿比特换算成每秒字节数。
+    // 端口线速以 Gbit/s 返回，每 1 Gbit/s 对应每秒 125000000 字节。
     auto lineRate = port.device->linkSpeedGbps(number) * 125'000'000ull;
     // 读取本轮希望使用的物理线速比例。
     auto ratio = config.max_rdma_write_bandwidth_ratio();
@@ -184,7 +184,7 @@ struct RDMATransmissionLimiter::NodeState {
 
   // 热更新逐端口执行，单个失败记在相应端口上。
   void updatePolicy(const RDMAControlConfig &config) {
-    // 写锁排除并发预留读取和延迟附着，保护端口状态转换。
+    // 写锁排除此实例的预留和延迟附着，其他进程仍可读取已发布的端口策略。
     std::unique_lock lock(mutex);
     // 启动未完成或已降级时不尝试访问缺失的句柄。
     if (!ready) return;
@@ -202,7 +202,7 @@ struct RDMATransmissionLimiter::NodeState {
       auto result = port.configure(id.second, participate, ratio, burst);
       // 成功包括继续跟随现有发布值。
       if (result) {
-        // 清除旧失败，使已恢复端口可以继续预留。
+        // 清掉上次错误，已匹配的端口下次收到相同配置时可跳过发布。
         port.policyStatus = Status::OK;
       } else {
         // 记录错误但继续配置其余端口，已持锁者仍可按发布值预留。
@@ -262,7 +262,7 @@ struct RDMATransmissionLimiter::NodeState {
       lock.lock();
     }
     // A failed first join has no membership lock. Holders can always reserve against the published policy.
-    // 首次加入失败且无成员锁时把错误传给申请方，已有成员继续使用已发布策略。
+    // 仅休眠且配置失败才拒绝预留，正常退出共享后已选定此路径的旧请求仍可使用映射。
     if (port.membership == Port::Membership::Dormant && !port.policyStatus) return makeError(port.policyStatus);
     // 用剩余时间约束端口预留，返回空值时没有扣费。
     return port.bucket->reserve(bytes, maxWait);
@@ -277,7 +277,7 @@ struct RDMATransmissionLimiter::NodeState {
                           const RDMAControlConfig &config) {
     // Legacy reverse apply carries no deadline. Only reserve a short distance ahead and
     // stop queueing once the original requester is gone (including advisory fallback).
-    // 无显式期限的反向申请每次最多向前预留五十毫秒。
+    // 反向申请每轮只接受预计等待不超过五十毫秒的预留，累计排队时间可更长。
     constexpr auto lookahead = 50_ms;
     // 带期限的读从进入共享准入开始累计耗时。
     auto start = RelativeTime::now();
@@ -305,7 +305,7 @@ struct RDMATransmissionLimiter::NodeState {
       auto reservation = reserve(deviceId, portNum, bytes, remaining(), config);
       // 未登记端口或附着错误不能靠短暂休眠解决。
       CO_RETURN_ON_ERROR(reservation);
-      // 有等待值表示已扣费，包括立即可用的零时长。
+      // 有值就不再尝试预留，零等待也可能来自不限速策略。
       if (*reservation) {
         // 被取消时返回过期，已提交的带宽预留不会回退。
         if (!co_await sleep(**reservation)) co_return makeError(RPCCode::kRequestExpired);
@@ -376,7 +376,7 @@ RDMATransmissionLimiter::RDMATransmissionLimiter(const RDMAControlConfig &config
   std::vector<NicBandwidthLimiter::DeviceRate> nicRates;
   // 本地模式每个设备只建立一个预算，不再按端口细分。
   for (const auto &ibdev : IBDevice::all()) {
-    // 将设备线速换算为字节每秒，未知线速在本地路径放行。
+    // 缓存最快活动端口的每秒字节数，多端口不相加，线速未知时本地路径跳过带宽检查。
     nicRates.push_back({ibdev->id(), ibdev->linkSpeedGbps() * 125'000'000ull});
   }
   // 按设备编号初始化桶表，后续申请直接查表。
@@ -510,9 +510,9 @@ CoTryTask<RDMATransmissionRsp> RDMAControlImpl::apply(serde::CallContext &ctx, c
                                              std::move(pending));
   // An expired original request no longer owns a slot. The legacy reverse RPC still
   // acknowledges it, as it does if the waiter disappears after successful admission.
-  // 原请求过期时维持反向确认语义，不再尝试绑定名额。
+  // 共享轮询发现等待项消失、连接改绑或等待被取消时也返回空应答，没有许可移交。
   if (!admitted && admitted.error().code() == RPCCode::kRequestExpired) co_return RDMATransmissionRsp{};
-  // 其余准入错误原样返回给反向调用者。
+  // 其余错误返回给 applyTransmission，该调用只记录失败，存储端仍会按自身条件决定是否写回。
   CO_RETURN_ON_ERROR(admitted);
   transmissionWaitLatency.addSample(RelativeTime::now() - startTime);
   // 共享模式在真正移交许可时还要核对连接，封住等待期间的竞态。
@@ -525,10 +525,10 @@ CoTryTask<RDMATransmissionRsp> RDMAControlImpl::apply(serde::CallContext &ctx, c
     // 立即归还未移交的名额，传输耗时按零记录。
     admitted->release(0_ms);
   } else {
-    // 绑定成功后由等待表在业务响应或错误唤醒时还位。
+    // Waiter 在原请求应答或失败时先还位再唤醒，记录的是绑定到还位的时长。
     transmissionPrepareLatency.addSample(*prepareLatency);
   }
-  // 反向应答只结束申请阶段，对端随后才执行写入。
+  // 空应答不表明许可已绑定，存储端还要等待本地网卡名额并复查原请求期限。
   co_return RDMATransmissionRsp{};
 }
 

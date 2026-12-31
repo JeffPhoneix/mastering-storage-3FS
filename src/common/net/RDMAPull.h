@@ -122,9 +122,9 @@ class RDMAPullConfig : public ConfigBase<RDMAPullConfig> {
   CONFIG_HOT_UPDATED_ITEM(segment_size, 4_MB, [](Size value) { return value > 0_B; });
   // 控制池中缓冲区数量，发送端热更新只允许扩容。
   CONFIG_HOT_UPDATED_ITEM(buffer_count, 64u, ConfigCheckers::checkPositive);
-  // 接收端分配暂存区、申请读许可和提交读批次各自使用的时限。
+  // 暂存分配、读准入和读投递分别取此时长，准入还受反向请求剩余时间限制。
   CONFIG_HOT_UPDATED_ITEM(post_timeout, 30_s, [](Duration value) { return value > 0_s; });
-  // 批量读取消后等待自然完成的宽限期，到期后仍需等待在途操作收尾。
+  // 批量读取消后给投递阶段的宽限期，到期仍未收尾才尝试中止连接并继续等待。
   CONFIG_HOT_UPDATED_ITEM(reclaim_timeout, 100_ms, [](Duration value) { return value > 0_ms; });
   // 默认接收上限及发送端整笔限制，显式接收另按实际目标容量登记。
   CONFIG_HOT_UPDATED_ITEM(max_transfer_size, 2_GB, [](Size value) { return value > 0_B; });
@@ -167,7 +167,6 @@ class OwnedRDMABuffer {
       // 最后切换到新注册区。
       buffer_ = std::move(other.buffer_);
     }
-    // 返回接管新资源的对象。
     return *this;
   }
 
@@ -219,7 +218,7 @@ class RDMAPullReceiver : public serde::ServiceWrapper<RDMAPullReceiver, RDMAPull
   // 借用配置并共享客户端准入服务，单独建立接收暂存池。
   RDMAPullReceiver(const RDMAPullConfig &config, std::shared_ptr<RDMAControlImpl> rdmaControl);
 
-  // 副本同步按配置的整笔上限准备字符串接收。
+  // 整表同步按配置上限登记，收到有效拉取汇总才取出字符串解码。
   Result<Ticket> prepare();
   // 调用者可显式给定非零接收上限，仍按普通段长暂存。
   Result<Ticket> prepare(uint64_t maxTotalBytes);
@@ -278,11 +277,11 @@ class RDMAPullReceiver::Ticket {
 
   // 返回可嵌入业务请求的约定，票据失效后内容清零。
   const RDMAPullRequest &request() const { return request_; }
-  // 用原业务响应中的汇总完成核验，成功后票据失效。
+  // 匹配登记后先摘表再核验，成功清空票据，核验失败保留状态供取消回收。
   Result<RDMAPullData> finish(const RDMAPullResult &result);
   // 取消后等待整个在途分段退出，再交回所有目标。
   CoTask<std::vector<OwnedRDMABuffer>> cancelAndTakeOwned();
-  // 有宽限期的回收只等待进入投递阶段的读，必要时触发连接错误。
+  // 有宽限期的回收只等待已越过投递前检查的读，宽限期不限制最终等待时长。
   CoTask<std::vector<OwnedRDMABuffer>> cancelAndTakeOwned(Duration reclaimTimeout);
   // 仅注销并放弃票据，不等待在途读也不向调用者交回目标。
   void cancel();
@@ -303,7 +302,7 @@ class RDMAPullReceiver::Ticket {
   std::weak_ptr<RDMAPullReceiver> receiver_;
   // 登记被移除后继续持有数据，直到移交或放弃。
   std::shared_ptr<State> state_;
-  // 移走、完成或取消后复位，调用方据此识别未完成请求。
+  // 移走、成功交付或取消后复位，批读据此判断退出前是否还需回收。
   RDMAPullRequest request_;
 };
 
@@ -321,7 +320,7 @@ class RDMAPullSender {
   CoTryTask<RDMAPullResult> sendBorrowed(serde::CallContext &ctx,
                                          const RDMAPullRequest &request,
                                          std::span<const RDMABuf> buffers);
-  // 批量读借用多个源区并一次告知按编号写入的目标布局。
+  // 非空批读只发一次反向请求，源区可合并，目标仍按原请求下标和实际读长列出。
   CoTryTask<RDMAPullResult> sendBorrowedExplicit(serde::CallContext &ctx,
                                                  const RDMAPullRequest &request,
                                                  std::span<const RDMABuf> buffers,

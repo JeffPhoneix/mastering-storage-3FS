@@ -67,7 +67,7 @@ Result<Record> readRecord(int fd, bool first, const struct stat &info) {
   if (!S_ISREG(info.st_mode) || info.st_size > static_cast<off_t>(sizeof(Record))) {
     return makeError(StatusCode::kInvalidConfig, "invalid RDMA concurrency rendezvous file");
   }
-  // 短读时尚未填充的字段先置零。
+  // 从零初始化的记录开始读，短读后由首位成员重填身份字段。
   Record record{};
   // 固定从文件头读一条记录，信号中断时重试。
   ssize_t size = TEMP_FAILURE_RETRY(pread(fd, &record, sizeof(record), 0));
@@ -136,7 +136,7 @@ Values initialValues(const Record &record) {
   uint64_t cookie = record.cookie;
   // 其余四项依次容纳随机值低六十位。
   for (size_t i = 2; i < values.size(); ++i) {
-    // 每项只用十五位，保持在有符号短整型的正值范围内。
+    // 每项取值为零到 32767，可作为初始化时的非负增量。
     values[i] = cookie & 0x7fff;
     // 下一项继续取尚未使用的高位。
     cookie >>= 15;
@@ -302,7 +302,7 @@ Result<std::shared_ptr<NodeSharedConcurrency>> NodeSharedConcurrency::open(const
   }
   // 根据是否独占决定能否补写被中断的首条记录。
   auto record = readRecord(membership, first, info);
-  // 登记信息异常时不触碰内核集合。
+  // 读写登记失败时不进入集合创建或恢复流程。
   RETURN_ON_ERROR(record);
   // 文件属主决定是否允许尝试升级对应集合的权限。
   auto id = openSet(membership, *record, first, info.st_uid == 0);
@@ -356,9 +356,9 @@ NodeSharedConcurrency::~NodeSharedConcurrency() {
   // Serialize departure with both attach and other departures, including when multiple
   // clients live in this process. The last clean closer removes the set. SIGKILL drops
   // membership locks and returns permits; the next opener reuses the journaled set.
-  // 只有独占登记文件时才移除集合，其他成员仍在时不阻塞等待。
+  // 在目录锁内尝试把成员共享锁转为排他锁，仍有其他成员时跳过删除。
   if (TEMP_FAILURE_RETRY(flock(membership_, LOCK_EX | LOCK_NB)) == 0) {
-    // 已删除或编号失效无需重复清理，其他失败保留日志。
+    // 最后离开的用户未必有权删除集合，除已删除或编号失效外的错误都记日志。
     if (semctl(semid_, 0, IPC_RMID) == -1 && errno != EIDRM && errno != EINVAL) {
       XLOGF(ERR, "RDMA concurrency failed to remove semaphore set {}, errno {}", semid_, errno);
     }
@@ -380,7 +380,7 @@ Result<bool> NodeSharedConcurrency::tryAcquire(uint32_t callerLimit) {
   if (getpid() != pid_) {
     return makeError(StatusCode::kInvalidArg, "RDMA concurrency handle inherited across fork");
   }
-  // 上限为零时本轮拒绝准入，调用者可等待热更新。
+  // 零上限暂停新申请，排队协程退避后重读配置，已有名额不受影响。
   if (callerLimit == 0) {
     return false;
   }
@@ -405,7 +405,7 @@ Result<bool> NodeSharedConcurrency::tryAcquire(uint32_t callerLimit) {
   }
   // 内核扣减成功后才增加本句柄可归还的数量。
   held_.fetch_add(1, std::memory_order_relaxed);
-  // 返回成功后由传输许可承担一次归还责任。
+  // 外层复查期限和取消标记，过期就地归还，否则交给传输许可。
   return true;
 }
 

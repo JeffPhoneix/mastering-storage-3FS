@@ -5,10 +5,10 @@
 
 namespace hf3fs::net {
 
-// 同目录的不同用户都需要读写共享文件及操作信号量，创建后还要消除文件创建掩码的影响。
+// 登记文件、端口文件和信号量集都按 0666 创建，两个文件还要用 fchmod 消除 umask 的影响。
 inline constexpr mode_t kNodeSharedMode = 0666;
 
-// 仅在打开旧资源时判断当前进程能否把权限迁移到共享模式。
+// 调用方先验证资源身份，再按属主、旧模式和当前有效用户决定是否迁移权限。
 inline bool shouldUpgradeNodeSharedPermissions(uid_t owner, mode_t mode) {
   // 去掉文件类型位，保留特殊权限位以免把其他模式误认成旧值。
   auto permissions = mode & 07777;
