@@ -15,9 +15,9 @@ struct EcWorkerOperatorImpl;
 
 // 单步返回值只决定下次调度，跨重启的进度另存于链状态。
 enum class ResyncAction {
-  // 本步已有进展，外层检查取消后可立即提交下一步。
+  // 跳过轮间等待，外层复查取消后才决定是否再入队。
   CONTINUE = 0,
-  // 当前无需推进，释放池内执行位置后再等待下一轮。
+  // 本轮结束，由池外的运行循环按配置间隔加随机延时后再调度。
   NEED_SLEEP = 1,
   // 结束这条链的循环，由后台扫描回收协调器。
   TERMINATE = 2,
@@ -31,7 +31,7 @@ CoTryTask<ResyncAction> runResyncStep(DynamicCoroutinesPool &pool,
 // 后台扫描按原 EC 链创建协调器，每个实例串行推进该链的检查、重建和换链。
 class ResyncCoordinator {
  public:
-  // 固定扫描时的链、映射和原存储节点，后续用它们复核归属。
+  // 扫描器只为恰有一个原目标且该目标位于配对存储节点的链创建实例。
   ResyncCoordinator(EcWorkerOperatorImpl *impl,
                     flat::ChainId chainId,
                     flat::CrEcMappingId mappingId,
@@ -45,7 +45,7 @@ class ResyncCoordinator {
   void stop();
   // 供扫描器判断能否从按链维护的实例表中移除本对象。
   bool terminated();
-  // 检查映射仍存在且原目标仍归本节点，不能据此取得跨进程排他权。
+  // 只核对映射存在、链存在和首个原目标的节点归属，不检查链是否仍在该映射的表中。
   bool ownsChain() const;
 
   // 调试构建按检查点替换调用结果，已完成的外部操作不会随之回滚。
@@ -123,7 +123,7 @@ class ResyncCoordinator {
     flat::NodeInfo nodeInfo{};
   };
 
-  // 初始化成功后反复提交单步，等待期间不占用池内执行协程。
+  // 初始化和常规步骤分别重试，轮间退避在池外执行，步骤内的限速等待仍占用执行协程。
   CoTask<void> run();
   // 从共享存储恢复已有进度并尝试校准活动链索引。
   CoTryTask<ResyncAction> initialize();
@@ -134,7 +134,7 @@ class ResyncCoordinator {
   // 先在同一事务写进度及活动索引，再发布供下轮读取的内存副本。
   CoTryTask<Void> persistData(const EcWorkerChainData &data);
 
-  // 结合服务比例、离线时间或人工标记以及故障盘数决定能否开始恢复。
+  // 无成员服务且原节点通过心跳和服务比例检查后，人工标记只能豁免离线时长要求。
   CoTryTask<ResyncAction> checkEcChainState(EcWorkerChainData &data, const ResyncContext &ctx);
 
   // 禁用原链成员并中断关联编码，创建临时单目标链后保存待重建列表。
@@ -142,10 +142,10 @@ class ResyncCoordinator {
   // 返回是否发现匹配的磁盘报错，查询失败与未发现报错分开传递。
   CoTryTask<bool> recoveryDiskFailed(const EcWorkerChainData &data);
 
-  // 每步最多扫完一条 CR 链，整条完成后才缩短持久化列表。
+  // 每步至多重建一条 CR 链，提交空列表后还需再调度一步才进入 RECONSTRUCTED。
   CoTryTask<ResyncAction> reconstructRecoveryTarget(EcWorkerChainData &data, const ResyncContext &ctx);
 
-  // 校验备份盘后将目标迁回原链，观察到版本前进才恢复正常巡检。
+  // 将备份目标迁回原链，刷新后链版本须超过持久化基准，恢复巡检不要求此时已可服务。
   CoTryTask<ResyncAction> enableRecoveryTarget(EcWorkerChainData &data, const ResyncContext &ctx);
 
  private:

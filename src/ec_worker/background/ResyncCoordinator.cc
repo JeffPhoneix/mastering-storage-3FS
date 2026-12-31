@@ -27,7 +27,7 @@ monitor::ValueRecorder ecResyncRemainingChainsCount{"ec_worker.resync.remaining_
 monitor::ValueRecorder ecResyncRemainingChunksCount{"ec_worker.resync.remaining_chunks_count", std::nullopt, false};
 // 上报值为持久化状态枚举加一，正常巡检对应一。
 monitor::ValueRecorder ecResyncChainStatus{"ec_worker.resync.chain_status", std::nullopt, false};
-// 以纳秒记录巡检时刻与本步结束时所用服务时间之差。
+// 按纳秒上报巡检时刻减去本步退出时的 lastServeTime，重置基准的分支上报零。
 monitor::ValueRecorder ecResyncChainOfflineTime{"ec_worker.resync.chain_offline_time", std::nullopt, false};
 // 记录限速器要求等待的时长，取消可能让实际等待提前结束。
 monitor::LatencyRecorder ecResyncReconstructThrottleWait{"ec_worker.resync.reconstruct_throttle_wait"};
@@ -93,9 +93,8 @@ std::vector<flat::ChainId> getCrChainIds(std::shared_ptr<client::RoutingInfo> ri
 
   // 按映射固定的版本查 EC 表，不能用链编号大小代替表内次序。
   auto chainTable = routingInfo->getChainTable(mappingInfo.ecChainTableId, mappingInfo.ecChainTableVersion);
-  // 顺序查找当前协调器负责的原链。
+  // ownsChain 没有核对原链在映射中的位置，这里按表序查找。
   for (uint32_t chainIdx = 0; chainIdx < chainTable->chains.size(); chainIdx++) {
-    // 取出这个槽位的链号与请求的链号比较。
     auto chainId = chainTable->chains[chainIdx];
     // 只有匹配原链的槽位才能确定其所属分片组。
     if (chainId == cid) {
@@ -152,7 +151,6 @@ bool checkNodeServing(EcWorkerOperatorImpl *impl,
         total++;
         // 仅公开状态为 SERVING 的成员计入分子。
         if (target.publicState == flat::PublicTargetState::SERVING) {
-          // 累加当前节点仍能服务的原目标数。
           serving++;
         }
       }
@@ -188,7 +186,7 @@ ResyncCoordinator::ResyncCoordinator(EcWorkerOperatorImpl *impl,
 bool ResyncCoordinator::ownsChain() const {
   // 只读当前客户端缓存，不在同步检查中发起刷新。
   auto ri = mgmtdClient_->getRoutingInfo();
-  // 映射被撤销后旧协调器不再推进恢复。
+  // 映射消失时请求退出，已经入池的步骤仍由运行循环等到结束。
   if (!ri->getCrEcMapping(mappingId_)) return false;
   // 用原链号重新查找成员，避免沿用上轮目标列表。
   auto chain = ri->getChain(chainId_);
@@ -224,7 +222,7 @@ CoTryTask<ResyncAction> ResyncCoordinator::handle() {
 
   // 各阶段都用原链号归集进度，即使数据写入的是临时链。
   monitor::TagSet tag{{monitor::TagKey::kTag, std::to_string(chainId_)}};
-  // 本轮先报告进入步骤时读到的状态。
+  // 首次上报可能来自重启前的记录，本步若提交新阶段，persistData 会再次上报。
   ecResyncChainStatus.getRecoderWithTag(tag)->set(static_cast<int64_t>(data.state) + 1);
 
   // 创建和切换都会修改链成员，进入这两个阶段前先请求更新路由。
@@ -250,7 +248,7 @@ CoTryTask<ResyncAction> ResyncCoordinator::handle() {
     co_return co_await checkEcChainState(data, ctx);
   // 已登记故障但尚无可续用的临时链。
   } else if (data.state == ChainResyncState::NEED_RESYNC) {
-    // 先阻断原链编码，再选择备份盘并建立恢复目标。
+    // 即使上一轮已禁用部分成员，也从禁用和中断编码重新开始。
     co_return co_await createRecoveryTarget(data, ctx);
   // 已有临时链时直接沿剩余源链列表续做。
   } else if (data.state == ChainResyncState::TARGET_CREATED) {
@@ -329,7 +327,7 @@ CoTryTask<ResyncCoordinator::ResyncContext> ResyncCoordinator::prepareContext(bo
     // 此处只检查节点编号，后续故障盘统计另依赖磁盘下标存在。
     co_return makeError(MgmtdClientCode::kRoutingInfoNotReady, std::move(msg));
   }
-  // 保留原目标编号以区别于进度中的备份目标编号。
+  // 上下文保留唯一原目标的编号，后续归属复查实际读取的是 targetInfo.nodeId。
   ctx.ecTargetId = ecTargetId;
   // 复制目标详情，供归属复查和空间门槛计算使用。
   ctx.targetInfo = *targetInfo;
@@ -409,7 +407,8 @@ CoTryTask<ResyncAction> ResyncCoordinator::checkEcChainState(EcWorkerChainData &
   auto nowTime = UtcTime::now();
   // 离线时长按原链单独记录。
   monitor::TagSet tag{{monitor::TagKey::kTag, std::to_string(chainId_)}};
-  // 各条返回路径都以上述时刻减去退出时副本中的基准，更新过基准时结果为零。
+  // 退出时按本步副本计算，哪怕新基准尚未写回，本轮也会上报零。
+  // 若基准仍为零，差值从 Unix 纪元算起，不能据此认定已达到自动恢复阈值。
   SCOPE_EXIT { ecResyncChainOfflineTime.getRecoderWithTag(tag)->set(Duration(nowTime - data.lastServeTime).count()); };
   // 用节点号和盘下标去重，同盘多条链只占一个故障盘名额。
   robin_hood::unordered_set<std::pair<flat::NodeId, int>> brokenDisks;
@@ -445,14 +444,14 @@ CoTryTask<ResyncAction> ResyncCoordinator::checkEcChainState(EcWorkerChainData &
       // 两种触发条件都不满足时保留旧时间，以便离线时长继续累积。
       if (!offlineTooLong && !manualResync) {
         XLOGF(CRITICAL, "ResyncCoordinator found offline chain {}", chainId_);
-        // 等下一轮再查标记和超时条件。
+        // 若基准为零且每轮都走到这里，基准始终不会更新，单靠等待无法触发自动恢复。
         co_return ResyncAction::NEED_SLEEP;
       }
 
       // Only chains in a non-NORMAL state have an active index key, so scanning the small
       // active prefix is semantically equivalent to scanning the whole status prefix and
       // filtering out NORMAL chains.
-      // 从共享存储列出其他协调器已登记的非正常链。
+      // 活动索引不按映射或节点分区，其他 EC 组的故障盘也可能占用名额。
       auto activeChains = co_await utils_.listActiveResync();
       // 无法取得活动列表时不估算名额，保留原阶段。
       CO_RETURN_AND_LOG_ON_ERROR(activeChains);
@@ -489,7 +488,7 @@ CoTryTask<ResyncAction> ResyncCoordinator::checkEcChainState(EcWorkerChainData &
         }
       }
 
-      // 包含本盘后允许恰好达到上限，扫描与后续登记之间没有跨进程互斥。
+      // 计入本盘后可恰好达到上限，扫描和登记分属不同事务，同进程的协调器也可能同时通过。
       if (resyncing <= impl_->getConfig().ec_resync().max_resync_disks()) {
         // 先登记需要恢复，下一步才会禁用原链成员。
         data.state = ChainResyncState::NEED_RESYNC;
@@ -505,7 +504,7 @@ CoTryTask<ResyncAction> ResyncCoordinator::checkEcChainState(EcWorkerChainData &
       }
     }
   }
-  // 可服务、心跳失败或节点比例不足都会走到这里，先保存旧基准用于判断写入间隔。
+  // 心跳失败或服务比例不足时也走这条路径，因此持久化时间不一定是链最后可服务的时刻。
   auto lastServeTime = data.lastServeTime;
   // 更新本步副本中的时间，未持久化时下轮仍从旧快照读取。
   data.lastServeTime = nowTime;
@@ -530,7 +529,7 @@ CoTryTask<ResyncAction> ResyncCoordinator::createRecoveryTarget(EcWorkerChainDat
       // 保持待恢复状态，交回外层检查取消，已禁用的成员不会在这里恢复。
       co_return ResyncAction::CONTINUE;
     }
-    // 管理客户端会轮询到禁用时间戳已持久化且目标本地离线才返回成功。
+    // 客户端须看到目标本地离线，且禁用时间戳与持久化值一致并且不早于本次请求。
     auto disableRsp = faultInjection(CheckPoint::DisableEcTarget,
                                      co_await mgmtdClient_->disableTarget(impl_->getUserInfo(), target.targetId));
     XLOGF(CRITICAL, "disableEcTarget {}", target.targetId);
@@ -546,7 +545,7 @@ CoTryTask<ResyncAction> ResyncCoordinator::createRecoveryTarget(EcWorkerChainDat
   std::vector<storage::client::blob::InterruptEncodeOp> ops;
   // 给每条源链准备首次全范围扫描。
   for (auto crChainId : crChainIds) {
-    // 客户端将 Blob 范围映射到 GC 块，对尚未开始回收的记录按旧标签条件更新。
+    // 客户端扫描 GC 块，用旧 gcEtag 作写入条件，将尚未启动回收的记录置为 started 并更换标签。
     auto op = storageClient_->createInterruptEncodeOp(crChainId,
                                                       storage::client::blob::blobIdRange().first,
                                                       storage::client::blob::blobIdRange().second,
@@ -576,7 +575,7 @@ CoTryTask<ResyncAction> ResyncCoordinator::createRecoveryTarget(EcWorkerChainDat
       // 交给外层延时重试，不进入磁盘选择。
       CO_RETURN_ERROR(interruptRsp);
     }
-    // 批调用返回后还要逐链核验事务状态。
+    // batchInterruptEncode 等待事务结束后返回 Void，各链的条件写错误要从操作对象读取。
     for (auto &op : ops) {
       // 任一链失败都不能用其分页结果继续扫描。
       if (op.failure()) {
@@ -606,7 +605,7 @@ CoTryTask<ResyncAction> ResyncCoordinator::createRecoveryTarget(EcWorkerChainDat
 
   // serialize disk selection and recovery target creation in this process, so that a concurrent
   // selection always sees the previous one as a TARGET_CREATED status in the shared kv.
-  // 本进程从选盘到提交预留一直持锁，期间还会取得写锁，其他进程只能看到已提交的记录。
+  // 持选盘锁跨过建目标和建链请求，persistData 再取写锁提交预留，其他进程仍可能同时选中同一块盘。
   auto selectGuard = co_await impl_->resyncDiskSelectMutex_.co_scoped_lock();
 
   // each in-flight resync (TARGET_CREATED: recovery target created but its data not landed yet)
@@ -626,7 +625,7 @@ CoTryTask<ResyncAction> ResyncCoordinator::createRecoveryTarget(EcWorkerChainDat
     auto statusResult = co_await utils_.getResync(activeChainId);
     // 读取错误会终止本轮，区别于记录已经消失。
     CO_RETURN_AND_LOG_ON_ERROR(statusResult);
-    // 仅目标已建且重建未结束的记录需要扣除预留。
+    // 只按 TARGET_CREATED 扣预留，即使最后一条 CR 链已移出列表也要等下一步改状态。
     if (!statusResult->has_value() || statusResult->value().state != ChainResyncState::TARGET_CREATED) {
       // 跳过已消失、尚未选盘或已完成重建的记录。
       continue;
@@ -755,7 +754,7 @@ CoTryTask<ResyncAction> ResyncCoordinator::createRecoveryTarget(EcWorkerChainDat
   auto createTargetRsp =
       faultInjection(CheckPoint::CreateRecoveryTarget,
                      co_await storageClient_->createTarget(backupDisks[selectedDisk].node_id(), req));
-  // 创建失败时不会向管理端登记链，也未发布预留记录。
+  // 未收到成功应答就不登记临时链或预留，存储端可能已创建目标，本步不会删除它。
   CO_RETURN_AND_LOG_ON_ERROR(createTargetRsp);
 
   // 构造与刚创建的存储目标相匹配的管理端配置。
@@ -776,7 +775,8 @@ CoTryTask<ResyncAction> ResyncCoordinator::createRecoveryTarget(EcWorkerChainDat
   // 此处失败不会撤销已创建的存储目标，下一轮仍从待恢复阶段开始。
   CO_RETURN_AND_LOG_ON_ERROR(setChainsRsp);
 
-  // 两端创建均返回成功，下一步可以按临时链号发起重建。
+  // 两端均已应答，此处没有等待临时链出现在客户端路由中。
+  // 下一步按临时链号发起重建，若写入失败还要检查缓存中的备份目标状态。
   data.state = ChainResyncState::TARGET_CREATED;
   // 从完整源链组开始，重新选盘后也须重做此前已完成的链。
   data.reconstructRemainChains = crChainIds;
@@ -838,7 +838,7 @@ CoTryTask<ResyncAction> ResyncCoordinator::reconstructRecoveryTarget(EcWorkerCha
     ecResyncRemainingChainsCount.getRecoderWithTag(tag)->set(0);
     // 当前已无待处理的 Blob，清除上次枚举的进度值。
     ecResyncRemainingChunksCount.getRecoderWithTag(tag)->set(0);
-    // 切换到待接回原链的阶段，此时仍未修改原链成员。
+    // 原链成员在创建阶段已被禁用，此处只登记重建完成，尚未把新目标加入原链。
     data.state = ChainResyncState::RECONSTRUCTED;
     // 持久化后选盘逻辑不再为这条链扣除在建预留。
     CO_RETURN_ON_ERROR(co_await persistData(data));
@@ -901,7 +901,7 @@ CoTryTask<ResyncAction> ResyncCoordinator::reconstructRecoveryTarget(EcWorkerCha
       } else {
         // 取出本页 Blob 列表及下一页范围，后续只保留计数和范围。
         auto result = listOp.result.value();
-        // 每条元数据对应本条故障链上一个待处理的分片。
+        // 这里按元数据条数计数，原链是否在该 Blob 的分片列表中要到 reconstructImpl 才检查。
         remainChunkNum += result.blobs.size();
         // 每页上报一次累计值，第一遍结束后才得到本次统计总量。
         ecResyncRemainingChunksCount.getRecoderWithTag(tag)->set(remainChunkNum);
@@ -916,7 +916,7 @@ CoTryTask<ResyncAction> ResyncCoordinator::reconstructRecoveryTarget(EcWorkerCha
     }
     XLOGF(INFO, "reconstructRecoveryTarget {}: progress finished", chainId_.toUnderType());
 
-    // 第二遍重置为完整范围，两遍独立枚举，首遍数量仅用于进度展示。
+    // 两遍枚举不共享快照，第二遍从头取元数据，结束条件看 nextRange 而非首遍计数。
     chunkIdRange = storage::ChunkIdRange{blobIdRange.first, blobIdRange.second, listBatchSize};
     // 此次每页要等全部重建批次处理完毕才推进游标。
     while (true) {
@@ -963,11 +963,11 @@ CoTryTask<ResyncAction> ResyncCoordinator::reconstructRecoveryTarget(EcWorkerCha
         auto rdmabuf = co_await impl_->getReconstructRdmabufPool()->allocate();
         // 将注册内存包装成客户端缓冲区，批内请求都借用此对象。
         auto readBuffer = storage::client::IOBuffer{rdmabuf};
-        // 单个切片的字节数要能容纳客户端恢复一份 Blob 所需的全部分片。
+        // 每个切片至少需要分片长度乘以总片数的字节空间，否则 reconstructImpl 返回参数错误。
         auto singleBufferSize = impl_->getConfig().ec_resync().reconstruct_buffer_size();
         // 按固定批量遍历本页，上一批返回后才可复用相同的缓冲区切片。
         for (size_t startIdx = 0; startIdx < result.blobs.size(); startIdx += batchSize) {
-          // 只在新批开始前响应取消，避免留下仍引用缓冲区的事务。
+          // 开始计费前先检查停止请求，若随后因限速挂起，醒来还会再检查一次。
           if (cancel_.isCancellationRequested()) {
             // 退出本页作用域释放缓冲区，不更新整链进度。
             co_return ResyncAction::CONTINUE;
@@ -1000,7 +1000,7 @@ CoTryTask<ResyncAction> ResyncCoordinator::reconstructRecoveryTarget(EcWorkerCha
               co_await folly::coro::sleepReturnEarlyOnCancel(wait);
               // 区分正常到期和被取消唤醒，后者不能再提交重建事务。
               if (cancel_.isCancellationRequested()) {
-                // 本批尚未发出，保留整链进度并退出。
+                // 本批尚未发出，退出时不退还已预订的额度，也不推进整链进度。
                 co_return ResyncAction::CONTINUE;
               }
             }
@@ -1045,9 +1045,9 @@ CoTryTask<ResyncAction> ResyncCoordinator::reconstructRecoveryTarget(EcWorkerCha
 
           // 批次等待期间路由可能变化，重新读取客户端当前缓存来决定失败后去向。
           auto newRoutingInfo = mgmtdClient_->getRoutingInfo();
-          // 健康检查指向本次写入的备份目标，原目标离线是恢复的前提。
+          // 查询的是本次写入的备份目标，未强制刷新路由，缓存中也可能还没有新目标。
           auto newTargetInfo = newRoutingInfo->getTarget(data.backupTargetId);
-          // 目标已消失或不再公开服务时，失败后不能继续依赖原临时链。
+          // 只有批次或单项报错才使用这个判断，整批成功时即使查不到目标也继续推进。
           bool targetNotAvailable = !newTargetInfo || newTargetInfo->publicState != flat::PublicTargetState::SERVING;
           // 优先处理整批返回的错误，再考虑单个操作状态。
           if (res.hasError()) {
@@ -1062,12 +1062,12 @@ CoTryTask<ResyncAction> ResyncCoordinator::reconstructRecoveryTarget(EcWorkerCha
             // 即使已回退也返回本次错误，由外层延时后再调度。
             co_return makeError(res.error());
           } else {
-            // 批调用完成不代表所有分片成功，按操作逐项核对。
+            // batchReconstruct 等事务结束后返回 Void，实际读写错误保存在各个操作中。
             for (const auto &op : reconstructOps) {
               // 任一分片失败都阻止整条源链从列表中移除。
               if (op.failure()) {
                 XLOGF(ERR, "Reconstruct failed {}", op.status());
-                // 若备份仍可服务则维持当前阶段，重试时复用已写分片。
+                // 备份仍可服务时保留当前链，下轮从头重扫，已写分片须读回核对后才能复用。
                 if (targetNotAvailable) {
                   // 备份不可用时单项失败也要重新选盘。
                   data.state = ChainResyncState::NEED_RESYNC;
@@ -1077,7 +1077,7 @@ CoTryTask<ResyncAction> ResyncCoordinator::reconstructRecoveryTarget(EcWorkerCha
                 // 首个失败状态结束本步，其余已完成写入不会撤销。
                 co_return makeError(op.status());
               } else {
-                // 每个成功结果扣减一次进度，客户端确认元数据已移除时也可返回成功。
+                // 读片报缺失后若回查 CR 成功且已无 EC 元数据，客户端也按成功返回，无需写片。
                 remainChunkNum--;
               }
             }
@@ -1177,7 +1177,7 @@ CoTryTask<ResyncAction> ResyncCoordinator::enableRecoveryTarget(EcWorkerChainDat
     CO_RETURN_ERROR(enableRsp);
   }
 
-  // 管理端强制追加已有目标，仍会检查其他链的成员关系，目标已在原链时可直接成功。
+  // 管理端先排除目标仍在其他链的情况，已在原链则直接成功，首次追加要求原成员均为 OFFLINE 或 LASTSRV。
   auto addRsp = faultInjection(CheckPoint::AddIntoEcChain,
                                co_await mgmtdClient_->updateChain(impl_->getUserInfo(),
                                                                   chainId_,
@@ -1220,7 +1220,7 @@ CoTryTask<ResyncAction> ResyncCoordinator::enableRecoveryTarget(EcWorkerChainDat
     // 用路由未就绪错误交回运行循环。
     co_return makeError(MgmtdClientCode::kRoutingInfoNotReady, res);
   }
-  // 只比较是否超过保存的版本基准，此处没有等待备份目标进入 SERVING。
+  // 版本基准来自此前的巡检记录，未采样时为默认值，此处也不等待备份目标进入 SERVING。
   if (newEcChainInfo->chainVersion <= data.ecChainVersion) {
     auto res = fmt::format("New ec chain {} version wrong {} <= {}",
                            chainId_,
@@ -1248,7 +1248,7 @@ CoTryTask<ResyncAction> ResyncCoordinator::enableRecoveryTarget(EcWorkerChainDat
   data.state = ChainResyncState::NORMAL;
   // 以本轮切换完成时刻重新计算离线时间，链版本留待健康采样更新。
   data.lastServeTime = UtcTime::now();
-  // 在清理标记之后提交正常状态并发布本地快照。
+  // 清标记和提交 NORMAL 不在同一事务，若两者之间停机，重启仍按 RECONSTRUCTED 重走换链流程。
   CO_RETURN_ON_ERROR(co_await persistData(data));
   // 恢复完成后保留协调器，等待下一轮巡检。
   co_return ResyncAction::NEED_SLEEP;
@@ -1320,7 +1320,7 @@ CoTryTask<ResyncAction> ResyncCoordinator::initialize() {
                                            // 复用正常提交逻辑，按是否处于正常阶段决定设置或清除活动键。
                                            return EcWorkerOperatorImpl::persistTargetData(chainId_, txn, status);
                                          });
-    // 此分支仅记错后继续回填，但事务封装在最终失败时已记录致命错误。
+    // withReadWriteTxn 在重试耗尽时触发 FATAL，不能依赖这里的日志让初始化继续。
     if (reconcileRes.hasError()) {
       XLOGF(CRITICAL, "Reconcile resync active index failed for chain {}: {}", chainId_, reconcileRes.error());
     }
@@ -1333,7 +1333,7 @@ CoTryTask<ResyncAction> ResyncCoordinator::initialize() {
     data.reconstructRemainChains = status.reconstructRemainChains;
     // 恢复分片写入及摘除成员所需的临时链号。
     data.backupChainId = status.backupChainId;
-    // 恢复目标身份，避免已建目标在重启后被重新分配。
+    // TARGET_CREATED 和 RECONSTRUCTED 沿用此编号，NEED_RESYNC 创建时会重新抽取。
     data.backupTargetId = status.backupTargetId;
     // 保留旧记录的零节点号，让后续检查能识别兼容路径。
     data.backupNodeId = status.backupNodeId;
