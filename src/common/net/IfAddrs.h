@@ -42,7 +42,7 @@ class IfAddrs {
 
   // 返回首次枚举的结果副本，调用方修改副本不会改变缓存。
   static Result<std::multimap<String, Addr>> load() {
-    // 局部静态初始化只执行一次，首次失败也会缓存错误，后续调用不会重新探测。
+    // 监听器和 IB 设备枚举共用首次结果，首次失败也会缓存，后续调用不会重新探测。
     static Result<std::multimap<String, Addr>> result = loadOnce();
     return result;
   }
@@ -57,7 +57,7 @@ class IfAddrs {
     // 系统枚举失败时没有可遍历的地址列表。
     if (getifaddrs(&ifaddrList)) {
       XLOGF(ERR, "Failed to call getifaddrs, errno {}", errno);
-      // 将系统错误交给调用方，Listener 会据此报告监听失败。
+      // Listener 将枚举错误转为 kListenFailed，IB 设备初始化则返回 kIBInitFailed。
       return makeError(StatusCode::kOSError, "Failed to call getifaddrs");
     }
 

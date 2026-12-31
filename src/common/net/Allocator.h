@@ -9,7 +9,7 @@
 namespace hf3fs::net {
 
 // A memory allocator with TLS cache support.
-// 网络缓冲按请求大小选择定长池或独立数组，两个缓存参数分别控制本地和全局缓存规模。
+// 接收端 MessageWrapper 用 32 KiB 池块，发送端 SerdeBuffer 默认用 4 KiB 池块，超出各自容量才单独分配。
 template <size_t DefaultSize = 1_KB, size_t NumTLSCachedItem = 1024, size_t NumGlobalCachedItem = 64 * 1024>
 class Allocator {
  public:
@@ -27,7 +27,7 @@ class Allocator {
     return new uint8_t[size];
   }
 
-  // MessageWrapper 的释放回调传回原始大小，不能改用裁剪后的消息长度。
+  // 接收缓冲的释放回调和发送缓冲的删除器都传回分配容量，裁剪后的长度可能让大数组误入池中。
   static void deallocate(uint8_t *buf, size_t size) {
     // 按分配时的边界区分池块和独立数组。
     if (LIKELY(size <= DefaultSize)) {
@@ -43,7 +43,7 @@ class Allocator {
  private:
   // 每个池对象都能容纳完整的默认缓冲区。
   using Memory = std::array<uint8_t, DefaultSize>;
-  // 同一模板实例的线程缓存按批次与共享池交换空闲块。
+  // NumTLSCachedItem 指每批块数，线程可暂存两批，全局缓存按整批收发。
   using Pool = ObjectPool<Memory, NumTLSCachedItem, NumGlobalCachedItem>;
 };
 

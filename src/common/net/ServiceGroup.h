@@ -31,9 +31,9 @@ class ServiceGroup : public folly::MoveOnly {
     CONFIG_ITEM(network_type, Address::RDMA);
     // 每轮巡检后重新读取休眠时长，默认间隔一分钟。
     CONFIG_HOT_UPDATED_ITEM(check_connections_interval, 60_s);
-    // 入站连接默认闲置一天后可被清理，零时长关闭闲置判定。
+    // 默认在距上次使用满一天后摘除入站连接，零时长只关闭闲置淘汰，仍检查 RDMA 连接。
     CONFIG_HOT_UPDATED_ITEM(connection_expiration_time, 1_d);
-    // 每个类型触发一次零地址巡检，连接管理器在该分支扫描全部入站连接。
+    // 每个类型都触发一次全量入站巡检，配置多个类型会重复扫描，空列表才跳过扫描。
     CONFIG_HOT_UPDATED_ITEM(check_connections_types, std::vector<Address::Type>{Address::RDMA});
     // 控制连接和收发事件处理，内部 IB 套接字配置也供监听器使用。
     CONFIG_OBJ(io_worker, IOWorker::Config);
@@ -53,7 +53,7 @@ class ServiceGroup : public folly::MoveOnly {
   // 将服务所有权交给组内注册表，允许监听器单独指定握手服务的网络类型。
   template <class Service>
   Result<Void> addSerdeService(std::shared_ptr<Service> &&obj, std::optional<Address::Type> type = {}) {
-    // RDMA 服务同时写入普通表和 RDMA 表，显式指定 TCP 时只写普通表。
+    // 成功注册的服务都有 TCP 表项和 HTTP 路由，只有选定 RDMA 才额外写入 RDMA 表。
     return serdeServices_.addService(std::move(obj), type.value_or(config_.network_type()) == Address::RDMA);
   }
 
@@ -66,11 +66,11 @@ class ServiceGroup : public folly::MoveOnly {
   Result<Void> start();
 
   // stop and wait.
-  // 关闭后台任务和监听入口，等已接纳请求处理完再停网络工作器。
+  // 停止后台任务和监听后等处理计数归零，再停网络工作器，此时未必已写完响应。
   void stopAndJoin();
 
   // set processor frozen.
-  // 仅调整组网络类型对应的二进制请求冻结位，默认开启冻结。
+  // RDMA 组只冻结 RDMA 请求，经 TCP 发来的 IBConnect 握手仍检查另一冻结位。
   void setFrozen(bool frozen = true) { processor_.setFrozen(frozen, config_.network_type() == Address::RDMA); }
 
   // get listening address list.

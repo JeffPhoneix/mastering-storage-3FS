@@ -8,7 +8,7 @@
 
 namespace hf3fs::net {
 
-// 未覆盖超时时，客户端默认给一次请求一秒等待预算。
+// 异步调用默认给获取连接和发送后等待应答各一秒，两阶段分别计时。
 constexpr Duration kClientRequestDefaultTimeout = 1000_ms;
 // 零时长关闭慢请求日志，不影响单独启用的延迟统计。
 constexpr Duration kClientRequestLogLongRunningThreshold = 0_ms;
@@ -19,7 +19,7 @@ constexpr uint32_t kDefaultMaxRetryTimes = 1;
 struct CompressionOptions {
   // 客户端按级别是否非零设置请求包的压缩协商标志。
   operator bool() const noexcept { return level; }
-  // 实际压缩还要求序列化后的字节数达到阈值，恰好相等也触发。
+  // 整包压缩比较 SerdeBuffer 的分配容量，单独压缩响应载荷则比较序列化后的载荷字节数。
   bool enable(size_t size) const noexcept { return level && size >= threshold; }
   // 零级别关闭压缩，即使大小超过阈值也不压缩。
   SERDE_STRUCT_FIELD(level, 0u);
@@ -30,7 +30,7 @@ struct CompressionOptions {
   // serde::EssentialFlags::CompressPayload), which lets the server cache the compressed payload bytes
   // instead of compressing each per-request packet. Old servers ignore the flag and fall back to
   // whole-packet compression, so enabling this is always safe.
-  // 开启时声明客户端能解压单独压缩的响应载荷，服务端可复用预压缩内容。
+  // 异步客户端在级别非零时用此位请求只压缩响应载荷，请求本身仍按整包决定是否压缩。
   SERDE_STRUCT_FIELD(payloadOnly, false);
 };
 
@@ -56,7 +56,7 @@ struct UserRequestOptions {
   // the request was never handed to a transport; true is deliberately
   // conservative, including send failures and lost replies. The pointed-to
   // value must outlive the call. It is not serialized or retained by WriteItem.
-  // 由异步调用者提供存活至调用结束的布尔值，置真仅表示请求可能已交给传输层。
+  // 异步调用开始时清零，在调用 Transport::send 前置真，即使发送立即失败也不会改回。
   bool *mayHaveBeenSent = nullptr;
 };
 
@@ -94,9 +94,9 @@ struct CoreRequestOptions {
     }
   }
 
-  // 作为客户端等待期限，并在有时间戳时提供服务端过期判断的预算。
+  // 支持提取用户信息的请求只要预算为正就会携带时间戳，服务端仅对换算后仍为正的微秒值判过期。
   SERDE_STRUCT_FIELD(timeout, kClientRequestDefaultTimeout);
-  // 写入 WriteItem 的重试上限由发送队列消费，不负责重试业务错误。
+  // 只限制写队列从失败连接提取请求的次数，首次取到连接后 send 立即退回写链时，异步调用直接报发送失败。
   SERDE_STRUCT_FIELD(sendRetryTimes, kDefaultMaxRetryTimes);
   // 默认级别为零，客户端不主动请求压缩响应。
   SERDE_STRUCT_FIELD(compression, CompressionOptions{});
@@ -118,7 +118,7 @@ struct CoreRequestOptions {
   // including pure-message/inline exemptions; see its timeout policy and rollback switch.
   // Keeping the transport also skips timeout-driven address failure marking, but
   // checkConnections() still verifies liveness on every timeout.
-  // 通过 IOWorker 发送且等待超时时，默认关闭已关联的传输并降低该地址的选择优先级。
+  // 经 IOWorker 等待应答超时且仍绑定连接时，默认等待 closeIB 并标记地址失败，closeIB 对非 RDMA 连接直接返回。
   SERDE_STRUCT_FIELD(closeTransportOnTimeout, true);
 };
 

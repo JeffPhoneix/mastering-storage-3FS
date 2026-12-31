@@ -19,7 +19,7 @@ if (pool->tryEnqueue(processSerdeRequest(std::move(buf), packet, tr, receivedAt)
   // 入队成功后改由请求协程退出守卫归还处理名额。
   guard.dismiss();
 } else {
-  // 池未接收协程时立即回送池满错误，入口守卫仍负责扣减。
+  // 普通入队只返回成败，即使因池停机拒收也统一记为池满，由入口守卫归还名额。
   refuseSerdeRequest(packet, std::move(tr), flags, RefuseReason::PoolFull);
 }
 // 专用池拒收也不回退到通用执行器，以免绕过其容量限制。

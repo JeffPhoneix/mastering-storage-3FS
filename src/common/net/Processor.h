@@ -47,13 +47,13 @@ class Processor {
     // pools, or saturated pools alone can starve non-pooled admission.
     // 无专用池时用全部在途数作准入判断，专用池请求也占这个计数。
     CONFIG_HOT_UPDATED_ITEM(max_processing_requests_num, 4096ul);
-    // 配置保留的协程数量上限，当前分发路径由外部选中的池管理实际容量。
+    // 分发入口未使用此值限制并发，专用池的执行容量取自池自身的协程数配置。
     CONFIG_ITEM(max_coroutines_num, 256ul);
     // 当前请求是否进池取决于选池回调的返回值，分发入口不直接读取此开关。
     CONFIG_HOT_UPDATED_ITEM(enable_coroutines_pool, true);
     // 客户端允许压缩响应时采用的服务端压缩级别，零表示关闭。
     CONFIG_HOT_UPDATED_ITEM(response_compression_level, 1u);
-    // 响应达到这个字节门槛才尝试压缩，默认一百二十八 KiB。
+    // 默认门槛为 128 KiB，整包比较分配容量，仅压缩载荷时比较编码后的载荷长度。
     CONFIG_HOT_UPDATED_ITEM(response_compression_threshold, 128_KB);
     // HTTP authentication token.  Every HTTP request must carry an
     // "Authorization: Bearer <token>" header that matches this value.
@@ -193,7 +193,7 @@ class Processor {
     auto flags = (isRDMA ? kFrozenRDMA : kFrozenTCP);
     // 冻结时保留其他协议状态和在途计数。
     if (frozen) {
-      // 原子置位，使后续命中该类型的二进制请求静默返回。
+      // 通过停机和容量检查后才按冻结位静默丢弃，已触发准入拒绝的请求仍走错误响应路径。
       flags_ |= flags;
     } else {
       // 解冻只清除选定位，不会撤销停机标记。
@@ -230,7 +230,7 @@ class Processor {
         unpackSerdeMsg(wrapper.cloneMessage(), wrapper.header().checksum, tr, currentExecutor, last);
         // 按含头长度前移批次游标，已移交的帧体视图仍然有效。
         wrapper.next();
-        // 单帧解码调用返回后继续检查批内剩余数据。
+        // 即使单帧校验失败并标记连接失效，外层仍按已知帧长继续检查本批剩余帧。
         continue;
       }
 
@@ -250,7 +250,7 @@ class Processor {
     // 1. check checksum. (without timestamp part)
     // 从校验字段最低位读取整包压缩标志。
     bool isCompressed = MessageHeader::isCompressed(checksumIn);
-    // 对传入帧体计算校验值，并组合协议标记及压缩位。
+    // 传入整个线上帧体计算 CRC32C，保留高 24 位，低字节写入协议标记和压缩位。
     auto checksum = Checksum::calcSerde(buf->data(), buf->length(), isCompressed);
     // 按线上字节校验，避免先解压或解析已损坏的内容。
     if (UNLIKELY(checksumIn != checksum)) {
@@ -291,7 +291,7 @@ class Processor {
     // 2. check this message is request or response.
     // The steady-clock receive time backs expiry decisions (CallContext::isExpired): unlike the
     // UtcClock timestamps below (kept for metrics), it never jumps with realtime clock adjustments.
-    // 以通用包解码完成时的单调时钟为起点，后续准备和排队都消耗预算。
+    // 服务端从通用包解码完成时起算，之前等待解包、校验和解压的时间不扣减包内预算。
     auto receivedAt = RelativeTime::now();
     // 只有对端携带时间戳时才补充用于统计的墙钟时间。
     if (packet.timestamp) {
@@ -313,7 +313,7 @@ class Processor {
     } else {
       // is response.
       XLOGF(DBG, "receive response {}:{}", packet.serviceId, packet.methodId);
-      // Waiter 按标识取走等待项并唤醒调用者，超时已移除的项会忽略迟到响应。
+      // Waiter 按 UUID 摘除等待项，保存缓冲和包后才发出 baton 信号，迟到或重复的响应找不到等待项。
       Waiter::instance().post(packet, std::move(buf));
     }
   }
@@ -598,7 +598,7 @@ class Processor {
       respond(403, "Forbidden", result->value().body);
     } else {
       // The handler always succeeds with a JSON string (Result<T> is serialized inside the handler).
-      // 业务错误和 JSON 解码错误也封在正常结果中，调用者需检查正文并按请求决定复用。
+      // JSON 解码失败和业务返回错误也用 200，客户端须检查正文中的 Result，连接复用沿用请求设置。
       respond(200, "OK", result->value().body, request.keepAlive);
     }
   }
@@ -646,7 +646,7 @@ class Processor {
  private:
   // 跨准备、排队、丢弃和执行阶段共享的请求对象在实现文件中定义。
   struct PreparedJob;
-  // 每个池为本处理器保存一份登记计数和定向停止回调。
+  // 本处理器按池登记准备任务，同一外部池可被多个处理器分别登记。
   struct KeyedPoolAdmission {
     // 统计已登记且尚未析构的任务，包含尚未进入队列的准备任务。
     size_t outstanding = 0;

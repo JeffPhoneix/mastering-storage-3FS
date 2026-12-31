@@ -43,11 +43,11 @@ class Server {
   // 只读访问组列表，保留构造时的配置顺序。
   auto &groups() const { return groups_; }
 
-  // 返回借用服务器的工厂，调用时要求服务器仍存活且存在首组。
+  // 管理服务用此工厂创建出站上下文，工厂和上下文都依赖服务器存活，且须有首组可用。
   auto serdeCtxCreator() {
     // 每次构造上下文时由调用方传入目标地址集合。
     return [this](AddressList addrs) {
-      // 复用首组的网络工作器和服务器持有的默认请求选项发起出站调用。
+      // 上下文借用首组工作器和选项槽，每次调用才从槽中复制默认选项。
       return serde::ClientContext(groups_.front()->ioWorker(), std::move(addrs), options_);
     };
   }
@@ -93,7 +93,7 @@ class Server {
   void stopAndJoin();
 
   // set processor frozen.
-  // 默认冻结各组对应传输类型的二进制请求，传假恢复分发。
+  // 逐组冻结或解冻配置类型对应的二进制请求，不影响 HTTP 请求和本地等待的应答。
   void setFrozen(bool frozen = true);
 
   // get the primary thread pool group.

@@ -6,7 +6,7 @@
 
 namespace hf3fs::net {
 
-// 存储端完成数据读取后向发送方反查原 RPC 是否仍在等待。
+// 启用 CHECK_RDMA_BUFFER 时，存储端持有整批块锁，在更新前反查原 RPC，内联写和纯元数据操作也要查。
 struct RequestStatusReq {
   // 携带原请求的标识，反向查询本身另有独立的 RPC 标识。
   SERDE_STRUCT_FIELD(uuid, uint64_t{});
@@ -14,7 +14,7 @@ struct RequestStatusReq {
 
 // 发送方返回查询瞬间的等待状态，供存储端决定能否继续批量更新。
 struct RequestStatusRsp {
-  // 未确认在途时默认为否，StorageOperator 将否定答复视作原请求过期。
+  // handleUpdate 收到否定答复就按 kRequestExpired 中止整批，查询本身失败则传回查询错误。
   SERDE_STRUCT_FIELD(pending, false);
 };
 
@@ -36,7 +36,7 @@ class RequestStatusImpl : public serde::ServiceWrapper<RequestStatusImpl, Reques
     // The waiter is removed before completion or timeout lets its caller proceed or reuse buffers.
     // A positive result confirms current request liveness and validates an already completed read;
     // it neither reserves the waiter until commit nor permits later access to those buffers.
-    // 在分片锁内同时匹配原标识和非空连接指针，超时或回包先移除等待项时返回否。
+    // 分片锁内要求原 UUID 仍绑定查询所用的非空连接，重发前已解绑或已换连接时也返回否。
     co_return RequestStatusRsp{Waiter::instance().contains(req.uuid, ctx.transport().get())};
   }
 };

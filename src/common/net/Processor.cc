@@ -13,7 +13,7 @@ monitor::CountRecorder compressedBytes{"common.rpc.compressed_bytes"};
 monitor::CountRecorder decompressedBytes{"common.rpc.decompressed_bytes"};
 
 // In-flight (admitted, not yet finished) request count. Non-reset: acts as a gauge.
-// 各处理器按进入和退出的增量共同维护在途量，采集后不清零。
+// 汇总各处理器的在途量，二进制请求从尝试准入就计数，HTTP 请求取得名额才计数。
 monitor::CountRecorder processingCount{"common.rpc.processing", {}, false};
 
 // 为普通拒绝和按用户排队的拒绝构造一致的原因标签。
@@ -85,7 +85,7 @@ struct Processor::PreparedJob {
 // 汇总 HTTP 和二进制路径的正负增量，停机判断另读实例状态字。
 void Processor::addProcessingSample(int64_t delta) { processingCount.addSample(delta); }
 
-// 先关闭准入并撤回本实例排队中的任务，再等待剩余处理结束。
+// 关闭准入后只定向撤回本实例仍在 UID 队列等待的任务，普通队列和已分配的任务自行收尾。
 void Processor::stopAndJoin() {
   // 原子设置停止位，保留冻结状态和仍待释放的请求数。
   flags_.fetch_or(kStopFlag);
@@ -109,7 +109,7 @@ void Processor::stopAndJoin() {
 
   // 回调可能已经释放一批任务，重新读取当前在途量。
   auto flags = flags_.load(std::memory_order_acquire);
-  // 仍有任务持有处理名额时继续等待，计数归零不代表对端已收到响应。
+  // 这里只等处理名额归还，尚未准入的解包任务和传输层待写响应都不在等待范围内。
   while (processingRequestsNum(flags) != 0) {
     XLOGF(INFO, "Waiting for {} requests to finish...", processingRequestsNum(flags));
     // 轮询间隔内不持有池表锁，允许任务析构完成注销。
@@ -169,7 +169,7 @@ bool Processor::authorizeSerdeCall(serde::CallContext &ctx, const serde::CallCon
   auto accessLevel = peerAccessLevel(tr);
   // 从请求包取得方法号，拒绝时也用它定位被拦截的调用。
   const auto &packet = ctx.packet();
-  // 二进制服务未挂载权限分类表时按读处理，已挂表则由方法编号决定。
+  // 未声明分类表的二进制服务按读处理，声明了表却未列入任何类别的方法按写处理。
   auto methodAccess = service.access != nullptr ? service.access(packet.methodId) : serde::MethodAccess::Read;
   // 排除拒绝级别、非管理员执行管理操作和只读用户写入，动态权限待解码后判断。
   if (accessLevel != AccessLevel::kDenied &&
@@ -189,7 +189,7 @@ bool Processor::authorizeSerdeCall(serde::CallContext &ctx, const serde::CallCon
   auto gidIP = tr.peerIPFromGID();
   // 同时保留连接地址和 GID 地址，缺失的 GID 明确标出。
   auto peerDesc = fmt::format("{} (gid {})", tr.peerIP().str(), gidIP ? gidIP->str() : "n/a");
-  // 用跨请求的原子序号控制拒绝日志频率，所有拒绝仍分别回包。
+  // 多个处理器共用拒绝日志序号，限频只影响日志，每次拒绝仍调用 onError。
   static std::atomic<uint64_t> deniedCnt{0};
   // 首次及此后每隔一千零二十四次打印一次拒绝详情。
   if ((deniedCnt.fetch_add(1) & 0x3ff) == 0) {
@@ -200,7 +200,7 @@ bool Processor::authorizeSerdeCall(serde::CallContext &ctx, const serde::CallCon
           packet.methodId,
           (int)accessLevel);
   }
-  // 通过当前服务的错误处理入口生成响应，沿原连接回送拒绝原因。
+  // 拒绝原因先交给服务的错误钩子，若响应和兜底错误都无法序列化，发送路径会标记连接失效。
   ctx.onError(makeError(
       code,
       fmt::format("Access control: peer {} denied method {}.{}", peerDesc, packet.serviceId, packet.methodId)));
@@ -237,11 +237,11 @@ CoTask<void> Processor::processSerdeRequest(IOBufPtr buf,
   auto &service = serdeServices_.getServiceById(packet.serviceId, tr->isRDMA());
   // 上下文接管连接引用并沿用原始接收时间，将排队耗时计入预算。
   serde::CallContext ctx(packet, std::move(tr), service, receivedAt);
-  // 拒绝分支已由鉴权函数回包，只有通过者继续。
+  // 鉴权失败已走错误响应路径，只有通过者继续。
   if (authorizeSerdeCall(ctx, service)) {
     // 在处理线程读取本次生效的过期检查和压缩配置。
     configureSerdeCall(ctx);
-    // 等待方法解码、动态鉴权和业务执行，框架仅在方法尚未自行响应时补发结果。
+    // 未注册的服务或方法在此走 invalidId，有效方法正常返回且尚未自行响应时由框架发送结果。
     co_await ctx.handle();
   }
 }
@@ -267,7 +267,7 @@ void Processor::tryToProcessSerdeRequest(IOBufPtr buf,
     // 退出时守卫抵消本次尝试占用的计数。
     return;
   }
-  // 按实际连接类型检查冻结位，冻结和显式过载拒绝的响应行为不同。
+  // 准入拒绝优先于冻结，两者都看加计数前的同一快照，之后切换冻结位不会改变本次决定。
   if (UNLIKELY(isFrozen(flags, tr->isRDMA()))) {
     // 静默丢弃并释放计数，此处不回包，发送方可能等到超时。
     return;
@@ -302,7 +302,7 @@ void Processor::tryToProcessSerdeRequest(IOBufPtr buf,
       // 入队成功后改由请求协程退出守卫归还处理名额。
       guard.dismiss();
     } else {
-      // 池未接收协程时立即回送池满错误，入口守卫仍负责扣减。
+      // 普通入队只返回成败，即使因池停机拒收也统一记为池满，由入口守卫归还名额。
       refuseSerdeRequest(packet, std::move(tr), flags, RefuseReason::PoolFull);
     }
     // 专用池拒收也不回退到通用执行器，以免绕过其容量限制。
@@ -337,9 +337,9 @@ void Processor::dispatchRequestPreparation(std::shared_ptr<PreparedJob> job,
 
   // With inline unpacking enabled this is an I/O thread. Bound the extra handoff
   // to the processor executor, where it is safe to decode the typed request.
-  // 以目标池的排队容量加执行容量作为本次准备投递的比较上限。
+  // 本次上限取目标池配置的队列长度加协程数，多个池共用本处理器的跨线程准备计数。
   const auto limit = size_t(job->pool.queueCapacity()) + job->pool.capacity();
-  // 原子预占一个准备名额，用处理器共享的旧计数判断是否已满。
+  // 用预占前的计数比较，刚好达到上限就拒绝本次投递。
   if (keyedPreparationPending_.fetch_add(1, std::memory_order_relaxed) >= limit) {
     // 超限时立即撤销预占，避免失败的请求永久占用准备额度。
     keyedPreparationPending_.fetch_sub(1, std::memory_order_relaxed);
@@ -379,7 +379,7 @@ void Processor::preparePooledRequest(std::shared_ptr<PreparedJob> job, serde::Ca
   auto &service = serdeServices_.getServiceById(packet.serviceId, tr->isRDMA());
   // 临时上下文沿用原接收时刻，让准备任务等待执行的时间也计入超时预算。
   serde::CallContext ctx(packet, tr, service, job->receivedAt);
-  // 在解析具体请求前执行静态鉴权，失败时已有错误响应。
+  // 在解析具体请求前执行静态鉴权，失败时由临时上下文尝试发送错误响应。
   if (!authorizeSerdeCall(ctx, service)) {
     // 未通过白名单或方法权限检查的请求不进入池。
     return;
@@ -408,7 +408,7 @@ void Processor::preparePooledRequest(std::shared_ptr<PreparedJob> job, serde::Ca
   }
   // 用户编号缺失时走普通队列，数值为零的有效编号仍参与按用户调度。
   if (!job->payload->uid) {
-    // 即便没有调度键也复用解码结果，尝试把执行协程交给同一个池。
+    // 无键任务复用解码结果，但不挂入 UID 等待队列，停机无法按归属撤回，出队后由执行协程复查。
     if (!job->pool.tryEnqueue(runPreparedRequest(job))) {
       // 普通入队失败按专用池满拒绝，仍由共享任务管理在途计数。
       refuseSerdeRequest(packet, tr, flags_.load(std::memory_order_acquire), RefuseReason::PoolFull);
@@ -427,7 +427,7 @@ void Processor::preparePooledRequest(std::shared_ptr<PreparedJob> job, serde::Ca
       const auto timeout = Duration(std::chrono::microseconds(ts->timeout));
       // 加法前验证起点仍有足够范围，无法表示时保留空截止时间。
       if (job->receivedAt <= RelativeTime(maxTime) - timeout) {
-        // 从原接收时刻计算绝对期限，准备和排队共享同一份预算。
+        // 从通用包解码完成时起算，期限一旦写入，后续关闭过期拒绝开关也不会撤销它。
         job->deadline = job->receivedAt + timeout;
       }
     }
@@ -439,7 +439,7 @@ void Processor::preparePooledRequest(std::shared_ptr<PreparedJob> job, serde::Ca
   using Enqueue = DynamicCoroutinesPool::KeyedEnqueueResult;
   // 回调保留共享任务，排队后被移除时仍能引用原包和连接。
   auto onDiscard = [this, job](Discard reason) {
-    // 按池异步移除任务的原因选择对应的错误应答。
+    // 池在队列锁外通知丢弃原因，回调可在提交调用返回前执行。
     switch (reason) {
       // 在等待可用工作协程期间超过截止时刻。
       case Discard::kExpired:
@@ -541,7 +541,7 @@ CoTask<void> Processor::runPreparedRequest(std::shared_ptr<PreparedJob> job) {
     configureSerdeCall(ctx);
     // 上下文只借用已解码对象，所有权始终保留在共享任务中。
     ctx.setPreparedRequest(*job->payload);
-    // 跳过重复解码，仍执行动态权限及过期检查，随后等待业务方法和响应处理。
+    // 复用解码结果后仍检查动态权限和期限，业务方法返回错误可正常回包，抛出异常则走致命日志分支。
     co_await ctx.handle();
   }
 }
@@ -596,7 +596,7 @@ void Processor::refuseKeyedRequest(PreparedJob &job, KeyedRefuseReason reason) {
 void Processor::refuseSerdeRequest(serde::MessagePacket<> &packet, TransportPtr tr, size_t flags, RefuseReason reason) {
   // 每次拒绝都累计，即使下方的限频日志被跳过。
   refusedCount(reason).addSample(1);
-  // 使用判定时的在途数构造说明，避免并发完成改变错误现场。
+  // 普通入口传入加计数前的快照，无 UID 的预解码任务入队失败时则重新读数，其中包含自身。
   auto msg = fmt::format("Refuse request {}:{}, reason: {}, processing: {}",
                          packet.serviceId,
                          packet.methodId,

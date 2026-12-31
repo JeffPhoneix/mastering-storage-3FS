@@ -28,7 +28,7 @@ Server::Server(const Config &config)
 
 // 在业务启动前完成所有组的地址选择和套接字创建。
 Result<Void> Server::setup() {
-  // 把逐组准备封装成一次可向外传播错误的操作。
+  // 内层记录失败的服务组，外层再记录整个服务器的准备结果。
   auto setupFunc = [&]() -> Result<Void> {
     // 顺序准备各组，使失败日志能定位到对应的服务名集合。
     for (auto &group : groups_) {
@@ -129,7 +129,7 @@ std::vector<flat::ServiceGroupInfo> Server::getServiceGroupInfos() const {
   std::vector<flat::ServiceGroupInfo> infos;
   // 遍历全部组，未显式列出服务名的组也会保留。
   for (auto &group : groups()) {
-    // 将一组里的服务名集合和可达地址列表配对保存。
+    // 此时业务注册可能尚未开始，快照只配对配置中的服务名和监听器给出的地址。
     infos.emplace_back(group->serviceNameList(), group->addressList());
   }
 

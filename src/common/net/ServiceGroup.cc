@@ -41,7 +41,7 @@ Result<Void> ServiceGroup::setup() {
 Result<Void> ServiceGroup::start() {
   // 采用集合首个服务名标识本组，空集合使用默认名称。
   auto name = config_.services().empty() ? "default" : *config_.services().begin();
-  // 在接收流量前尝试加载白名单，处理器启动失败则停止后续步骤。
+  // 首次加载白名单失败仍可启动，启用白名单但没有有效快照时拒绝受控请求。
   RETURN_AND_LOG_ON_ERROR(processor_.start(name));
   // 报告首次加载后的规则数，后续由重载任务刷新。
   processor_.accessControl().reportMetrics(name);
@@ -66,15 +66,15 @@ Result<Void> ServiceGroup::start() {
       [this, name]() -> CoTask<void> {
         // 重载与配置更新触发的加载在白名单内部串行，读请求继续使用已发布快照。
         auto result = processor_.accessControl().reload();
-        // 本轮错误仅记日志，后台执行器仍可在后续轮次重试。
+        // 加载失败保留上次成功发布的规则，后续轮次可重试。
         XLOGF_IF(ERR, result.hasError(), "AccessControlList reload failed: {}", result.error());
         // 无论本轮加载是否成功，都按当前生效状态报告规则数。
         processor_.accessControl().reportMetrics(name);
         co_return;
       },
-      // 每轮从配置取间隔，让热更新影响后续调度。
+      // 每轮结束后读取周期，按本轮开始时刻计算下次启动时间，读到零则退出周期任务。
       [this] { return config_.processor().access_control().reload_interval(); });
-  // 最后启动接收循环，若失败则已启动的后台任务仍需通过停机路径收回。
+  // RDMA 组在此检查设备并注册 TCP 握手服务，接收任务提交后即返回，失败时不会自动撤销后台任务。
   return listener_.start(*this);
 }
 
@@ -94,7 +94,7 @@ void ServiceGroup::stopAndJoin() {
   listener_.stopAndJoin();
   // 设置停止位并等待处理计数归零，期间保留网络工作器供在途请求使用。
   processor_.stopAndJoin();
-  // 最后停止连接管理和事件循环并清理连接。
+  // 先等发送重试和建连任务退出，再停事件循环并清空连接表，其他持有者仍可保留连接引用。
   ioWorker_.stopAndJoin();
 }
 

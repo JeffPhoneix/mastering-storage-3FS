@@ -97,11 +97,11 @@ auto guard = folly::makeGuard([&] { subProcessing(); });
 auto &service = serdeServices_.getServiceById(packet.serviceId, tr->isRDMA());
 // 上下文接管连接引用并沿用原始接收时间，将排队耗时计入预算。
 serde::CallContext ctx(packet, std::move(tr), service, receivedAt);
-// 拒绝分支已由鉴权函数回包，只有通过者继续。
+// 鉴权失败已走错误响应路径，只有通过者继续。
 if (authorizeSerdeCall(ctx, service)) {
   // 在处理线程读取本次生效的过期检查和压缩配置。
   configureSerdeCall(ctx);
-  // 等待方法解码、动态鉴权和业务执行，框架仅在方法尚未自行响应时补发结果。
+  // 未注册的服务或方法在此走 invalidId，有效方法正常返回且尚未自行响应时由框架发送结果。
   co_await ctx.handle();
 }
 ```
