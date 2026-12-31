@@ -15,7 +15,7 @@ class MgmtdService : public serde::ServiceWrapper<MgmtdService, MgmtdServiceBase
  public:
   // MgmtdServer 注册服务时传入已构造的操作层，所有方法共用该实例。
   MgmtdService(MgmtdOperator &opr)
-      // 借用关系要求服务器在服务调用期间保持操作层存活。
+      // 服务器等在途请求结束后才在 afterStop 中释放操作层。
       : operator_(opr) {}
 
 // 各入口借用本次调用上下文和只读请求，协程返回业务响应或供框架编码的错误。
@@ -30,11 +30,10 @@ class MgmtdService : public serde::ServiceWrapper<MgmtdService, MgmtdServiceBase
   // single-flight cache keyed by the routing info shared_ptr identity, writing the cached serialized
   // payload straight into the call context. The helper is a template so the cache-specific code is only
   // instantiated for the matching response type and discarded (uninstantiated) for every other method.
-  // 根据方法号和实际响应类型在编译期筛选可复用路由载荷的调用。
+  // 仅为两种路由查询尝试直接写回二进制载荷，返回 true 表示上下文已接管应答。
   template <uint16_t id, class Rsp>
-  // 返回值表示是否已接管应答，调用方在等待期间需保留上下文和操作结果。
   CoTask<bool> maybeServeRoutingInfoFromCache(serde::CallContext &ctx, const Result<Rsp> &result) {
-    // 客户端查路由和副本向主节点确认路由共用编码，其他方法不实例化下方缓存调用。
+    // 同时核对方法号和响应类型，其他方法在编译期跳过下方缓存调用。
     if constexpr ((id == MgmtdServiceBase<>::getRoutingInfoMethodId ||
                    id == MgmtdServiceBase<>::getRoutingInfoForRelayMethodId) &&
                   std::is_same_v<Rsp, GetRoutingInfoRsp>) {
@@ -47,15 +46,16 @@ class MgmtdService : public serde::ServiceWrapper<MgmtdService, MgmtdServiceBase
         // Clients that asked for payload-only compression (serde::EssentialFlags::CompressPayload)
         // can be served the cached ZSTD-compressed payload bytes directly, skipping the per-request
         // compression of the whole packet.
-        // 从当前调用读取双方使用的压缩模式及服务端压缩参数，缓存中不保存请求头。
+        // 压缩模式取自本次调用，级别和阈值不参与缓存键匹配。
         const auto &compression = ctx.responseOptions().compression;
         // 仅在对端要求只压缩载荷且压缩级别非零时尝试复用 ZSTD 字节。
         if (compression.payloadOnly && compression) {
-          // 同一快照首次压缩采用当次级别和字节阈值，后续请求共享这次计算的结果。
-          // 构建中抛出的异常会通知等待者并清除失败的共享任务，再向上传播，只有空结果才在此回退。
+          // 首个登记压缩任务的请求按原始载荷字节数判断，达到阈值才用本次级别压缩。
+          // 压缩任务抛出异常时通知等待者，只清除仍指向该任务的缓存记录。
+          // 异常会传到 CallContext 的致命错误分支，此处只对空指针回退。
           auto compressed =
               co_await routingInfoSerdeCache_.getCompressed(result.value(), compression.level, compression.threshold);
-          // 空快照、长度低于阈值或 ZSTD 报错都会返回空指针，继续走下方未压缩路径。
+          // 没有快照时直接回退，低于阈值或 ZSTD 报错产生的空结果则由同一条目的后续压缩请求复用。
           if (compressed != nullptr) {
             // 用本次请求的标识重建包头并标记载荷已压缩，发送层会跳过整包压缩。
             ctx.writeCompressedPayloadResponse(*compressed);
@@ -65,12 +65,13 @@ class MgmtdService : public serde::ServiceWrapper<MgmtdService, MgmtdServiceBase
         }
         // Fallback / legacy path: serve the cached uncompressed serialization; the send path still
         // compresses the whole packet per request when the client asked for compression.
-        // 同一快照的并发请求在缓存锁外等待共享的序列化结果，版本未变的空指针响应直接编码。
+        // 命中同一快照的请求在表锁外等待共享编码，压缩回退也可复用此前生成的原始字节。
+        // 同版应答的 info 为空，直接编码且不占缓存条目。
         auto bytes = co_await routingInfoSerdeCache_.getSerialized(result.value());
         // 写入普通载荷后，整包模式仍可按请求压缩，只压缩载荷的模式则原样发送。
-        // 两种写响应接口都由上下文处理封包失败，改发错误包也失败时会使连接失效。
+        // 两种写法封包失败时都只再构造一次错误包，仍失败就使连接失效。
         ctx.writeSerializedResponse(*bytes);
-        // 即使没有可缓存的快照，直接编码的小响应也已由上下文接管。
+        // 即使封包失败，上下文也已置位 responded_，框架不会再按原结果重发。
         co_return true;
       }
     }
@@ -80,7 +81,8 @@ class MgmtdService : public serde::ServiceWrapper<MgmtdService, MgmtdServiceBase
 
   // 业务操作先决定本次请求可见的路由版本，缓存只复用选定快照的编码。
   MgmtdOperator &operator_;
-  // 服务实例内按快照对象地址共享普通和压缩载荷，缓存项持有快照以防地址被新对象复用。
+  // 强制刷新重建的同版对象可能带有不同的心跳时间和用量，因此按快照地址共享载荷。
+  // 缓存项持有快照，防止条目存续期间新对象复用该地址。
   RoutingInfoSerdeCache routingInfoSerdeCache_;
 };
 }  // namespace hf3fs::mgmtd

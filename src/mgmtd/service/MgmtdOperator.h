@@ -14,7 +14,7 @@ class MgmtdTestHelper;
 // 管理请求和后台任务共用同一份状态，禁止移动对象以保持服务和任务所持引用有效。
 class MgmtdOperator : public folly::NonCopyableNonMovable {
  public:
-  // 后台心跳器用这个工厂按目标地址列表创建出站 RPC 上下文。
+  // 后台心跳器用租约中远端主节点的候选地址创建出站 RPC 上下文。
   using SerdeCtxCreator = MgmtdBackgroundRunner::SerdeCtxCreator;
   // 共享服务器环境并借用长期有效的服务配置，需要发送心跳时由服务器提供上下文工厂。
   MgmtdOperator(std::shared_ptr<core::ServerEnv> env, const MgmtdConfig &config, SerdeCtxCreator ctxCreator = {});
@@ -25,10 +25,10 @@ class MgmtdOperator : public folly::NonCopyableNonMovable {
   // start/stop background tasks
   // 有后台执行器时先启动续租，首轮等待有时限，返回时本机未必是主节点。
   void start();
-  // 等待后台任务释放回调，前台 RPC 协程池由 MgmtdServer 另行停止。
+  // 请求取消并等待后台循环退出，前台心跳池和路由池由 MgmtdServer 另行停止。
   CoTask<void> stop();
 
-  // 供 Core 热更新入口鉴权，成功返回已登记的节点 ID 或可写管理员的 UID。
+  // Core 热更新按登记端点确认节点 ID，未确认时要求可写管理员令牌，返回令牌持有者的 UID。
   CoTryTask<core::ConfigAdminAuth::Identity> authorizeConfigUpdate(uint32_t peerIP,
                                                                    const flat::UserInfo &user,
                                                                    Duration budget);
@@ -41,7 +41,7 @@ class MgmtdOperator : public folly::NonCopyableNonMovable {
 #include "fbs/mgmtd/MgmtdServiceDef.h"
 
  private:
-  // 操作从这里原子读取管理数据快照，配置等读改写操作通过内部写锁串行发布新快照。
+  // 操作原子读取管理数据快照，写者持有 writerMu_ 发布新快照，租约和心跳热数据另行维护。
   MgmtdState state_;
   // 运行器借用上面的状态，成员逆序析构时先销毁持有状态引用的各个任务。
   MgmtdBackgroundRunner backgroundRunner_;
