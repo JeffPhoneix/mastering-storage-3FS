@@ -56,7 +56,7 @@ void addStats(TableStats &out, const TableStats &part) {
 void scaleSample(TableStats &stats, const TableStatsScan &progress) {
   // 捕获本轮步长，用相同的抽样比例换算各项。
   const auto scale = [&](uint64_t &value, size_t chains) {
-    // 从零号链开始每隔指定步长取一条，最后不足一组也算一条。
+    // 从下标零开始抽样，例如五条链步长为二时抽中三条，倍率为 5/3。
     const size_t sampled = (chains + progress.sampleEvery - 1) / progress.sampleEvery;
     // 先扩宽乘积再整除，避免中间乘法在 64 位中回绕。
     value = static_cast<uint64_t>(static_cast<uint128_t>(value) * chains / sampled);
@@ -166,7 +166,7 @@ CoTryTask<std::optional<TableStats>> Client::scanTableStats(Uuid table,
   const auto scanRange = [&](TableStatsScan::Range &range) -> CoTryTask<void> {
     // 全扫持续取页至末页，分片达到单范围页数上限就让出执行机会。
     for (uint32_t pages = 0; !options.pagesPerChain || pages < options.pagesPerChain; ++pages) {
-      // 其他任务已报告失败时停止发新页，由汇总处返回原始错误。
+      // 全扫任务在页间看到失败标志才退出，已经发出的页仍可完成并计入进度。
       if (failed.load(std::memory_order_relaxed)) co_return Void{};
       // 每次取页前都重新检查停止信号和剩余时间。
       auto rpcDeadline = nextDeadline(deadline, stopRequested);
@@ -338,7 +338,7 @@ CoTryTask<std::optional<TableStats>> Client::scanTableStats(Uuid table,
   const auto scan = [&](TableStatsScan::Range &range) -> CoTryTask<void> {
     // 等待该范围完成本次允许的页数或报告错误。
     auto result = co_await scanRange(range);
-    // 失败只影响此范围尚未提交的页。
+    // 之前成功的页已写入进度，失败页的局部计数和新上界一起丢弃。
     if (!result) {
       // 记录本表统计步骤的失败原因。
       recordMaintenanceIssue(table, "stats", result.error());
@@ -372,7 +372,7 @@ CoTryTask<std::optional<TableStats>> Client::scanTableStats(Uuid table,
   if (stopRequested.load(std::memory_order_relaxed)) co_return makeError(StatusCode::kInterrupted);
   // 全扫在汇总前复查总期限，分片可保留已完成的进度。
   if (!options.pagesPerChain) CO_RETURN_ON_ERROR(nextDeadline(deadline, stopRequested));
-  // 任一范围未完成就返回空可选值，后台扫描器会继续本轮。
+  // 即使本步所有剩余范围都在退避，也返回空值让 StatsScanner 保留本轮进度。
   if (!progress.complete()) co_return std::nullopt;
   // 每次从原始范围重新汇总，避免目录重试时重复放大样本。
   TableStats stats;
@@ -388,7 +388,7 @@ CoTryTask<std::optional<TableStats>> Client::scanTableStats(Uuid table,
   }
   // 仅在抽样时换算 SSD 估值，保留 HDD 实测列表总量。
   if (progress.sampleEvery > 1) scaleSample(stats, progress);
-  // 首次完成后固定时间，保存目录失败再取结果也不会刷新它。
+  // 首次汇总成功才记完成时间，目录写入失败后重试只需重新汇总，两个时间戳都沿用原值。
   if (!progress.completedAtUs) progress.completedAtUs = UtcTime::now().toMicroseconds();
   // 返回完整观察值，后续写回由调用方负责。
   co_return stats;

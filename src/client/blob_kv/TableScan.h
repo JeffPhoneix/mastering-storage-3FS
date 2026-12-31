@@ -78,17 +78,17 @@ struct TableScanOptions {
 struct ChainScanCursor {
   // 未设置时从范围顶端开始，否则只取严格小于此键的记录。
   std::optional<storage::ChunkId> end;
-  // 处理完末页后置位，后续分片不再选择该范围。
+  // 置位后本轮不再调度，除正常扫完外，漏块巡检也会将本步失败的链标为跳过。
   bool done = false;
   // 用单调时钟记录最早重试时刻，默认值使新范围立即可选。
   SteadyClock::time_point retryAfter{};
 
   // 退避到期只恢复未完成范围的调度资格。
   bool ready() const { return !done && SteadyClock::now() >= retryAfter; }
-  // 失败后推迟十秒再调度，保留原边界供重读失败页。
+  // 只把最早重试时刻推后十秒，保留调用方已写入的边界。
   void retryLater() { retryAfter = SteadyClock::now() + std::chrono::seconds(10); }
 
-  // 限定续扫上界属于当前表和当前键类型。
+  // 只核对续扫上界是否落在指定区间，游标与链号的对应关系由调用方维护。
   Result<Void> validateRange(const storage::ChunkId &begin, const storage::ChunkId &rangeEnd) const {
     // 上界等于起点会排除全部记录，等于原始终点则可从头扫描。
     if (end && (*end <= begin || *end > rangeEnd)) {
@@ -99,7 +99,7 @@ struct ChainScanCursor {
   }
 };
 
-// 维护循环据此判断整轮结束，空游标集合也满足全称条件。
+// 全部游标都标为完成就结束本轮，空集合也返回真。
 inline bool scanComplete(std::span<const ChainScanCursor> cursors) {
   // 正在退避的范围仍未完成，不能据此开始下一轮。
   return std::all_of(cursors.begin(), cursors.end(), [](const auto &cursor) { return cursor.done; });
@@ -118,7 +118,7 @@ inline std::vector<size_t> selectScanChains(const Ranges &ranges, const TableSca
   // Even an expired retry must not repeatedly displace untouched ranges.
   // 按重试时间稳定排序，相同时间保留原顺序。
   std::stable_sort(active.begin(), active.end(), [&](size_t a, size_t b) {
-    // 默认时间排在曾失败的范围之前，避免重试反复占用分片名额。
+    // 退避到期后仍保留原时间，让默认时间的范围先占用有限的分片名额。
     return std::invoke(cursor, ranges[a]).retryAfter < std::invoke(cursor, ranges[b]).retryAfter;
   });
   // 分片只取一个窗口，全扫保留所有可运行任务，由执行端限制并发。

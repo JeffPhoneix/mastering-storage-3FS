@@ -122,7 +122,7 @@ CoTryTask<PendingScanPage> scanPendingPage(KeyStore &keyStore,
     std::string_view body = listOp.results[i].inlineData;
     // 先取列表版本标签，确认时必须使用与最终正文配套的版本。
     ETag etag = std::move(listOp.results[i].etag);
-    // 有补读槽时连同零号槽一起按下标取值。
+    // 槽号为零也要取补读结果，只有未分配槽的项才沿用列表正文和标签。
     if (readSlot[i]) {
       // 同一批中只有需要回源的项占用读取结果。
       auto &read = reads[*readSlot[i]];
@@ -174,7 +174,7 @@ CoTryTask<PendingScanPage> scanPendingPage(KeyStore &keyStore,
       // 跳过坏记录，继续处理同页其余任务。
       continue;
     }
-    // 将有效任务移入结果，候选维护完成涉及的全部块后才会确认。
+    // 此处只交付可解析的任务，collectPending 还要判龄、解析历史路由并等待关联块处理成功。
     scan.items.push_back(PendingItem{.pendingChunkId = std::move(pendingIds[i]),
                                      // 保存独立的解析结果，页内临时正文随后可释放。
                                      .record = std::move(*record),
@@ -267,7 +267,7 @@ CoTryTask<std::vector<ReadFooterResult>> batchReadFooters(ChunkStore &chunkStore
     if (!layouts.empty() && layouts[i].valid(chunkSize, footerReserved)) {
       // 复制布局，后续探测不改动调用者提供的数据。
       resolved[i] = layouts[i];
-      // 标记首次尾读使用了提示，出错时允许重新探测一次。
+      // 记下哪些块跳过了探测，只有这些块的单项错误能触发回退。
       hinted[i] = true;
     } else {
       // 缺省或不可信的长度都先向存储查询。
@@ -436,7 +436,7 @@ CoTryTask<std::vector<ReadFooterResult>> batchReadFooters(ChunkStore &chunkStore
 
   // A malformed hint must not become missing/unreferenced evidence. Retry once
   // using storage's length and the normal tail budget, without trusting the hint.
-  // 只为依赖外部布局且读取出错的项建立回退集合。
+  // 带提示的首读无论是单项 I/O 失败、长度冲突还是解析失败，都可去掉提示重试一次。
   std::vector<size_t> retry;
   // 检查真正进行过尾读的块，避免重复探测先前失败项。
   for (size_t i : toRead) {
@@ -514,7 +514,7 @@ Result<FooterDirectory> footerDirectory(const ReadFooterResult &read, Uuid table
   }
   // 补上最后一个排他终点，末尾填充不计入成员。
   directory.offsets.push_back(end);
-  // 非连续时只交付所有者键，压实等依赖连续边界的路径需另行拒绝。
+  // 有空洞仍可按键核算存活字节，但候选登记和压实都不能用空边界生成退役位图。
   if (!contiguous) directory.offsets.clear();
   // 返回校验后的目录，调用方须在读取结果有效期内消费键视图。
   return directory;
@@ -742,7 +742,7 @@ CoTryTask<std::vector<Result<ChunkInspection>>> inspectChunks(KeyStore &keyStore
     std::sort(ranges.begin(), ranges.end());
     // 保存前一存活区间的排他终点，相接的区间允许共存。
     uint64_t previousEnd = 0;
-    // 从零累计当前被引用的负载字节，排除空洞、填充和目录。
+    // 按当前键记录的区间长度求和，是否逐段吻合目录成员另在生成退役位图时判断。
     uint64_t liveBytes = 0;
     // 逐段核算当前记录实际覆盖的字节。
     for (const auto &[begin, end] : ranges) {
@@ -788,7 +788,7 @@ CoTryTask<std::vector<Result<ChunkInspection>>> inspectChunks(KeyStore &keyStore
         }
       }
       // Legacy hints can only become deletion bits when references match whole Footer entries.
-      // 有任何存活区间无法整段匹配时废弃整张位图，避免部分覆盖导致误判。
+      // 任一区间未匹配整段成员就清空位图，保留字节数，但 inspectUnreferenced 会拒绝这次退役。
       if (liveIndex != ranges.size()) references.unreferencedHintEntries.clear();
     }
   };
@@ -854,7 +854,7 @@ CoTryTask<std::vector<Result<ChunkInspection>>> inspectChunks(KeyStore &keyStore
     auto directory = footerDirectory(read, table);
     // 无有效目录时仍可利用已有提示查找正向引用。
     if (directory.hasError()) {
-      // 已确认缺块由专门标志表示，其余读错或目录错误使核查失效。
+      // 缺块本身只置 hddMissing，若提示键仍指向同链同块，后续核查才会报数据损坏。
       if (!inspection.hddMissing) inspection.status = std::move(directory.error());
     } else {
       // 用实际目录长度推导负载上界，检查当前引用是否侵入目录。

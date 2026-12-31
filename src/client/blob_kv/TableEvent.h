@@ -24,11 +24,11 @@ enum class TableEventKind : uint8_t {
   kUnarchive = 4,
   // 记录逻辑删除及保留期，数据清理另行执行。
   kDelete = 5,
-  // 已删除的表在标记清除前恢复为活跃状态。
+  // 只要仍是删除态，即使保留期已过也能撤销删除并恢复为活跃态。
   kUndelete = 6,
-  // 保留期已过的删除记录转为已清除状态。
+  // 保留期届满后写入不可撤销的清理标记，此时物理数据可能尚未删除。
   kMarkPurged = 7,
-  // 表名目录项移除后仍可通过事件键查询历史。
+  // 移除表名后尝试追加，随后按旧表 UUID 清理辅助记录时保留事件历史。
   kRemove = 8,
   // 记录 MetaChunk 内联阈值的调整。
   kSetMaxInlineMetaChunkSize = 9,
@@ -130,7 +130,7 @@ class TableEventLog {
   // Best-effort audit write after the primary Catalog change commits: skipped when `deadline` has already expired,
   // otherwise bounded by `min(deadline.remaining(), 3s)` and WARN-only on error so event logging never fails a
   // committed change or exceeds the caller's deadline.
-  // 目录主操作成功后等待一次尽力写入，审计失败不会改变主操作结果。
+  // 目录变更成功后等待追加，跳过或写失败都不回滚变更，不能用缺少事件推断操作失败。
   CoTask<void> append(TableEventKind kind,
                       Uuid tableId,
                       std::string_view tableName,
@@ -139,7 +139,7 @@ class TableEventLog {
                       Deadline deadline);
 
   // Lists Catalog table events across all key chains in descending `eventId` (UUIDv7) order (newest first).
-  // 各链降序取页并按事件键归并，满足匹配上限或全部耗尽后返回。
+  // 按事件键降序返回匹配项，跨进程的 UUIDv7 顺序不保证与目录提交顺序一致。
   CoTryTask<std::vector<TableEventRecord>> list(const TableEventFilter &filter,
                                                 const flat::UserInfo &user,
                                                 Deadline deadline) const;

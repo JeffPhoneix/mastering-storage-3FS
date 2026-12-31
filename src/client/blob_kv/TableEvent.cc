@@ -10,7 +10,7 @@
 namespace hf3fs::blob_kv {
 
 namespace {
-// 用目录命名空间和事件种类两个字节隔开表名索引、统计与审计记录。
+// 所有操作共用目录中的 TableEvent 前缀，建表、归档等操作类型只写在正文里。
 constexpr char kTableEventPrefix[] = {static_cast<char>(storage::ChunkIdPrefix::BlobKvCatalog),
                                       static_cast<char>(CatalogKeyKind::TableEvent)};
 // 固定键长包含两字节前缀及原始 UUID，解析前先检查长度。
@@ -151,7 +151,7 @@ CoTask<void> TableEventLog::append(TableEventKind kind,
   if (const auto remaining = deadline.remaining()) {
     // 用微秒与写入预算比较，转换为无符号数前先判断正负。
     const auto remUs = remaining->asUs().count();
-    // 两次检查间可能耗尽预算，不能把零当作无限超时。
+    // 两次取时之间可能已到期，剩余不足一微秒也会截为零。
     if (remUs <= 0) {
       XLOGF(WARN,
             "Skip {} event for table {} ({}): caller deadline expired",
@@ -209,7 +209,7 @@ CoTask<void> TableEventLog::append(TableEventKind kind,
                        .data = {reinterpret_cast<const uint8_t *>(bytes->data()), bytes->size()},
                        // 若键已存在则拒绝覆盖，保留原审计记录。
                        .failIfExists = true};
-  // 按目录路由等待单条写入，用前面裁剪出的预算创建期限。
+  // 此时才按先前取样的微秒预算创建新期限，组装和编码事件的耗时未从预算中扣除。
   auto written =
       co_await store_.batchWrite(kCatalogTableRouting, {&op, 1}, effectiveUser, Deadline::fromTimeout(budgetUs));
   // 批调用出错取外层原因，否则检查单项结果，两者都只告警。
@@ -265,7 +265,7 @@ CoTryTask<std::vector<TableEventRecord>> TableEventLog::list(const TableEventFil
   std::vector<ChainStream> streams;
   // 按固定键链数量预留状态空间。
   streams.reserve(store_.chains().size());
-  // 事件按键分布在各链，查询不能只访问某一表所在的链。
+  // 路由键中没有表名或表 UUID，指定单表也要从所有链取事件。
   for (auto chain : store_.chains()) {
     // 每条链都从事件区间顶端向下读。
     streams.push_back({.chain = chain, .nextEnd = end});
@@ -285,7 +285,7 @@ CoTryTask<std::vector<TableEventRecord>> TableEventLog::list(const TableEventFil
     // 初始容量至多一页，避免按过大的外部限额立即分配。
     events.reserve(filter.limit < kMaxCatalogPageSize ? filter.limit : kMaxCatalogPageSize);
   }
-  // 每轮消费一个全局最新事件，限额只统计匹配项。
+  // 每轮消费当前最大的事件键，只有匹配项才占用限额。
   while (filter.limit == 0 || events.size() < filter.limit) {
     // 先让每条未耗尽的链都有可比较的队首，坏记录占满一页时继续补页。
     while (true) {
@@ -359,7 +359,7 @@ CoTryTask<std::vector<TableEventRecord>> TableEventLog::list(const TableEventFil
         // 由批内下标找回原始链流。
         auto &stream = streams[needPage[k]];
         auto &op = ops[k];
-        // 只有还有后页且本页提供末键时才允许继续读取。
+        // KeyStore 已将声称有后页的空页判为错误，续扫时一定有末键可用。
         stream.more = op.moreChunksInRange && !op.results.empty();
         // 非空页才有可保存的边界。
         if (!op.results.empty()) {
@@ -433,7 +433,7 @@ CoTryTask<std::vector<TableEventRecord>> TableEventLog::list(const TableEventFil
       // 即使匹配数不足限额也结束查询。
       break;
     }
-    // 先移出最新正文，再销毁其队列节点。
+    // 先移出最大键对应的正文，再销毁其队列节点。
     TableEventRecord popped = std::move(streams[newestStream].ready.front().second);
     // 无论是否匹配都消费该项，队空时下一轮重新补页。
     streams[newestStream].ready.pop_front();

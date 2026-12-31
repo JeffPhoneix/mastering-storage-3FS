@@ -52,15 +52,15 @@ struct TableStats {
 
 /// Changes maintenance consumed since the last merge: closed Allocations add their published keys and chunks,
 /// RemoveRefs subtract the keys and bytes they retire, reclamation subtracts the Blobs it removes.
-// 维护轮次用有符号差量抵消发布和移除，启用内联值的表只合并 HDD 两项。
+// 维护按实际移除的 Pending 和回收的 Blob 记账，表带 kInlineValues 特性时目录只合并 HDD 两项。
 struct TableStatsDelta {
   // 发布增加活键，移除旧引用时扣回相应数量。
   int64_t liveKeys = 0;
-  // 按发布或退役的值长度增减逻辑字节。
+  // 闭合分配按发布字节增加，RemoveRef 只扣精确范围的长度，旧提示无范围时只扣键数。
   int64_t logicalBytes = 0;
-  // 新分配与实际回收的 Blob 数量在这里抵消。
+  // 闭合分配只计至少发布一项的块，未闭合分配无法从日志推断新增块数。
   int64_t hddBlobs = 0;
-  // 以完整 Blob 长度记录容量变化，回收对应负数。
+  // 分配记录有完整的块长数组才累加保留块的提交字节数，回收时扣减。
   int64_t hddCapacityBytes = 0;
 
   // 四项净变化都为零时，目录可省去一次读改写。
@@ -112,7 +112,7 @@ inline bool isCreationRecord(const TableStatsRecord &record, uint64_t createdAtU
   return record.startedAtUs == record.completedAtUs && record.completedAtUs == static_cast<int64_t>(createdAtUs);
 }
 
-// 后台扫描器跨分片持有这份进度，目录更新成功后才重置。
+// StatsScanner 跨分片保留进度，目录写入成功或已有扫描的开始时间不早于本轮时才重置。
 struct TableStatsScan {
   // 三类 SSD 前缀各自分页，HDD 范围按 Blob 键列举。
   enum class Kind { kMeta, kPending, kHdd, kCandidate };

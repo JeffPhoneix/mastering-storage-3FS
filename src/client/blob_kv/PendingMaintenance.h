@@ -32,7 +32,7 @@ struct PendingItem {
   ETag etag;               // From the listing or read that returned the body; acknowledges only this Pending revision.
   // When storage last wrote the record, by the storage clock (zero if unknown: an unclosed Allocation is then never
   // settled). An unclosed Allocation is written once.
-  // 保留列表中的存储端时间，零值不足以证明未闭合分配已过等待期。
+  // 即使补读了正文也沿用列表时间，结算未闭合分配时它和创建时间都须满足等待期。
   UtcTime storedAt{};
 };
 
@@ -62,7 +62,7 @@ struct PendingScanCursor {
 struct PendingScanPage {
   // 有效项为空也可能已扫描过失效或损坏记录。
   PendingScanResult records;
-  // 调用方完成本页处理后再采纳该断点。
+  // collectPending 在批量确认成功返回后推进游标，单项冲突留到下一轮重扫。
   PendingScanCursor next;
   // 仅当所有链耗尽时置位，单链结束可通过下一链下标判断。
   bool done = false;
@@ -72,7 +72,7 @@ struct PendingScanPage {
 /// with their read ETags. Errors do not advance the supplied cursor.
 /// Per-item read/decode errors are counted and omitted, not interpreted as absent;
 /// advancing past them requires another pass to retry them. No snapshot guarantee.
-// 按表和输入断点读取一条链的一页，整页失败时原游标仍可重用。
+// 每次只列一条链，整页失败可用原游标重读，采纳 next 后本轮就越过了失败单项。
 CoTryTask<PendingScanPage> scanPendingPage(KeyStore &keyStore,
                                            Uuid table,
                                            const PendingScanCursor &cursor,
@@ -111,7 +111,7 @@ struct ReadFooterResult {
 struct FooterDirectory {
   // 键视图借用读取结果内的字符串，销毁读取结果前必须完成查找。
   folly::F14FastSet<std::string_view> keys;  // Borrow the Footer.
-  // 连续的 N 个成员用 N 加一条边界表示，有空洞时仅保留键集。
+  // 从字节零开始连续的 N 个成员用 N+1 个边界表示，末成员之后的填充不影响连续性。
   std::vector<Varint64> offsets;             // N+1 boundaries; empty for non-contiguous payloads.
 };
 
@@ -125,7 +125,7 @@ Result<FooterDirectory> footerDirectory(const ReadFooterResult &read, Uuid table
 // All reads verify storage's returned Blob length; bad hints fall back to discovery.
 // 调用方可提供列表或分配记录中的布局以减少探测，最终仍以实际读取校验。
 struct FooterReadLayout {
-  // 完整提交长度以字节计，零要求先向存储探测。
+  // 完整提交长度以字节计，零或越界时先探测并舍弃目录长度提示。
   uint32_t blobLength = 0;    // Full committed Blob length, including padding and Footer.
   // 零表示按预算取尾部，非零表示精确的目录编码字节数。
   uint32_t footerLength = 0;  // Exact Footer size, not footer_reserved.
@@ -219,7 +219,7 @@ struct ReferenceInspection {
   // unreferenced.
   // Other Footer members stay unset, even if unreferenced.
   // Usable only with a complete observation and a contiguous layout.
-  // 按物理成员顺序每 64 位打包，完整检查后仅提示范围内未被引用的成员保留置位。
+  // 先按物理顺序置提示位，检查出错时可能仍有初值，须确认状态成功、用量已知且位图非空才能合并。
   std::vector<uint64_t> unreferencedHintEntries;
 };
 
@@ -232,7 +232,7 @@ struct ChunkInspection {
   // Present after a valid Footer was read. An empty vector means non-contiguous payload.
   // 未取得目录时无值，有目录但不连续时为有值的空数组。
   std::optional<std::vector<Varint64>> footerOffsets;
-  // 保存经目录验证的实际长度，后续查键失败不抹去布局。
+  // 目录有效时保存块和目录的实际字节数，单键检查失败仍保留，整批读取失败则不返回此对象。
   FooterReadLayout layout;  // Confirmed by a valid Footer, independently of subsequent key-check results.
   // Definite NOT_FOUND, not an IO error. A stale Pending hint may legitimately outlive its Chunk.
   // 仅存储明确报告块不存在时置位，读取故障不等价于缺失。
