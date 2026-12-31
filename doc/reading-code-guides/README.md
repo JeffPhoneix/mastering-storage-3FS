@@ -241,7 +241,7 @@
 | 049 | fuse · 用户缓冲区 | 4 | [IovTable.cc](../../src/fuse/IovTable.cc#L210) |
 | 135 | lib/api · 共享内存接口 | 2 | [FuseIo.cc](../../src/lib/api/FuseIo.cc#L509) |
 | 161 | lib/api · 高层接口 | 5 | [HighLevelFuseIo.cc](../../src/lib/api/HighLevelFuseIo.cc#L229) |
-| 175 | lib/py | 2 | [fuse_io_binding.cc](../../src/lib/py/fuse_io_binding.cc#L68) |
+| 175 | lib/py | 2 | [fuse_io_binding.cc](../../src/lib/py/fuse_io_binding.cc#L66) |
 | 188 | lib/common | 2 | [Shm.cc](../../src/lib/common/Shm.cc#L167) |
 | 192 | hf3fs_fuse | 3 | [io.py](../../hf3fs_fuse/io.py#L172) |
 

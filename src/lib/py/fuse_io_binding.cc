@@ -21,7 +21,7 @@ struct OSException {
   int errcode;
 };
 
-// 在 C 缓冲区描述符上附加所有权和完成信息，wait 会返回提交时的同一对象。
+// wait 把结果写回提交时的原生视图，同一视图用于多笔在途请求时无法分别保存结果。
 struct Hf3fsIovWithRes : public hf3fs_iov {
   // 切片和跨挂载句柄保留源对象，prepare 据此取得计算共享内存偏移的基址。
   std::shared_ptr<Hf3fsIovWithRes> base_iov;
@@ -52,14 +52,12 @@ struct Hf3fsIorWithIovs : public hf3fs_ior {
 static void requireLive(const Hf3fsIovWithRes &iov) {
   // an explicit iovdestroy() clears the owner's base; iovunshare() clears the
   // shared handle's own base while the owner is still alive, so check both.
-  // 注销共享句柄或销毁所有者都会清空当前句柄的基址。
+  // iovunshare 可单独清空共享句柄，此时源映射仍然有效。
   if (iov.base == nullptr) {
-    // 在把失效地址交给 Python 前终止访问。
     throw std::runtime_error("the iovec has been destroyed");
   }
   // 派生视图仍可能保存旧地址，还要检查它所引用的源对象。
   if (iov.base_iov && iov.base_iov->base == nullptr) {
-    // 源映射已被显式释放，不能再用切片中保留的地址。
     throw std::runtime_error("the owner iovec has been destroyed");
   }
 }
@@ -87,7 +85,7 @@ PYBIND11_MODULE(hf3fs_py_fuse_io, m) {
          char mp[4096];
          // 底层从进程挂载信息筛选候选项，再按规范化路径的目录分量匹配。
          auto res = hf3fs_extract_mount_point(mp, sizeof(mp), path.c_str());
-         // 未匹配到挂载点时底层返回负值，此时输出数组没有有效路径。
+         // 路径解析异常会向上传播，只有成功解析却未匹配挂载点时才返回负值。
          if (res < 0) {
            // 用 Python 的 None 表示没有匹配结果。
            return std::nullopt;
@@ -154,7 +152,7 @@ PYBIND11_MODULE(hf3fs_py_fuse_io, m) {
   // 通过已打开的文件请求 FUSE 强制同步文件长度。
   m.def(
       "force_fsync",
-      // FUSE 走 ForceFsync 路径并通知内核失效 inode 缓存，这里直接返回 ioctl 的状态值。
+      // 只读检查通过后 FUSE 才执行 ForceFsync，绑定直接返回 ioctl 的状态，失败时返回 -1。
       [](int fd) { return ioctl(fd, hf3fs::lib::fuse::HF3FS_IOC_FSYNC); },
       py::arg("fd"),
       R"(
@@ -193,7 +191,7 @@ PYBIND11_MODULE(hf3fs_py_fuse_io, m) {
         // 按单维无符号字节数组暴露原地址，长度以字节计且相邻元素间隔为一。
         return py::buffer_info(iov.base, 1, py::format_descriptor<uint8_t>::format(), 1, {iov.size}, {1});
       })
-      // 包装 make_iovec 已通过符号链接注册的外部共享内存，映射寿命由调用方管理。
+      // make_iovec 先建注册链接，外层 iovec 析构时会删链，持有原生切片不能延长外层对象的寿命。
       .def(py::init([](py::buffer base,
                        std::string_view id,
                        const char *hf3fs_mount_point,
@@ -245,23 +243,19 @@ PYBIND11_MODULE(hf3fs_py_fuse_io, m) {
             requireLive(*self);
             // 取得可写地址和元素信息，调用者负责保证视图连续。
             auto bufInfo = buf.request(true);
-            // 后续按字节计算该视图距当前起点的距离。
+            // 将地址转成字节指针，使地址差和下面的长度使用相同单位。
             auto ptr = (uint8_t *)bufInfo.ptr;
-            // 以总字节数确定子区间的右边界。
             auto bs = bufInfo.itemsize * (uint64_t)bufInfo.size;
 
             // 先拒绝起点在当前视图之前的缓冲区，避免负距离转成无符号偏移。
             if (ptr < self->base) {
-              // 起点越过左边界时不创建派生句柄。
               throw std::out_of_range("given buf is out of range");
             }
             // 这里相对当前切片检查范围，提交时才换算成相对源映射的偏移。
             size_t off = (uint8_t *)ptr - (uint8_t *)self->base;
-            // 将请求长度用于与当前视图大小同单位的上界检查。
             size_t bytes = bs;
             // 子区间可以恰好结束在当前视图末尾，但不能伸出该范围。
             if (off + bytes > self->size) {
-              // 超过右边界时拒绝把相邻内存带入请求。
               throw std::out_of_range("given buf is out of range");
             }
 
@@ -308,7 +302,6 @@ PYBIND11_MODULE(hf3fs_py_fuse_io, m) {
                throw py::error_already_set();
              // 环请求只描述一个起点和长度，无法表示跳读或倒序访问。
              } else if (step != 1) {
-               // 即使切片长度已算出也不能按连续区间提交非单位步长。
                throw std::invalid_argument("step not 1 when slicing iovec");
              }
 
@@ -342,12 +335,12 @@ PYBIND11_MODULE(hf3fs_py_fuse_io, m) {
              // 交回可直接传给 ioring.prepare 的视图，未复制数据内容。
              return iov;
            })
-      // read_file 根据完成后的值判断出错、零字节结束或应消费的有效长度。
+      // read_file 将负值转成 OSError，遇零结束，正值只消费相应字节，回调可用整数指定下一次文件偏移。
       .def_readonly("result", &Hf3fsIovWithRes::result, R"(
         操作结果返回值，如结果为正代表实际读写的字节数，如结果为负代表 -errno
         如读取字节数小于请求字节数，可能是文件已到末尾，或者读到文件中间空洞，这两种情况需用户自行区分
       )")
-      // 查询当前首地址相对源映射的字节距离，调用前需确保映射仍有效。
+      // base_off 不调用 requireLive，查询前须确保当前视图和源映射都有效。
       .def_property_readonly("base_off",
                              [](const std::shared_ptr<Hf3fsIovWithRes> &self) {
                                // 独立句柄从零开始，派生句柄通过地址差得到与请求中 bufOff 对应的值。
@@ -387,7 +380,7 @@ PYBIND11_MODULE(hf3fs_py_fuse_io, m) {
         {
           // 注册涉及目录查询和创建链接，等待系统调用期间允许其他 Python 线程运行。
           py::gil_scoped_release release;
-          // 底层拒绝无原生映射的来源和同一挂载，包装失败会撤销本次新建的共享链接。
+          // 源须持有原生映射且目标须为另一挂载，若目标不支持源使用的 memfd 注册则返回 -EOPNOTSUPP。
           res = hf3fs_iovshare(iov.get(), src.get(), hf3fs_mount_point);
         }
         // 重复分享返回负 EEXIST，已有注册保留给原来的使用方。
@@ -420,7 +413,7 @@ PYBIND11_MODULE(hf3fs_py_fuse_io, m) {
         {
           // 等待挂载点删除链接期间释放 GIL，调用者需避免并发使用正在注销的句柄。
           py::gil_scoped_release release;
-          // 底层按标识和块大小删除带 .s 后缀的链接，成功后仅清空传入的无所有权原生句柄。
+          // 按指定挂载点、UUID 和块大小删除 .s 链接，成功后仅清空传入的无 iovh 句柄，不遍历其切片。
           res = hf3fs_iovunshare(iov.get(), hf3fs_mount_point);
         }
         // 未注册或已注销时删除会返回负 ENOENT，失败路径不会清空传入句柄。
@@ -488,24 +481,20 @@ PYBIND11_MODULE(hf3fs_py_fuse_io, m) {
             // 在调用底层之前报告参数错误，避免误删其他句柄仍需使用的映射。
             throw std::invalid_argument("iovdestroy() only applies to an iovcreate handle");
           }
-          // 即使仍有派生视图持有描述符也会立即释放底层映射，此处不等在途请求。
+          // 即使删除注册链接失败也会释放本地映射，此处不等待在途请求或派生视图。
           hf3fs_iovdestroy(iov.get());
           // clear the handle even if Python still references it: otherwise a
           // later buffer-protocol access would dereference the unmapped buffer
           // 让后续 requireLive 检查看到映射失效，无法追回此前已导出的地址。
           iov->base = nullptr;
-          // 清空可传输字节数，失效句柄不再代表原有范围。
+          // 同步清零长度和分块参数，其他别名仍能看到这个描述符。
           iov->size = 0;
-          // 不再保留已撤销注册的分块参数。
           iov->block_size = 0;
-          // 清除映射管理对象的指针，防止再次沿它释放资源。
           iov->iovh = nullptr;
           // 撤销销毁权限，使最后一个引用的删除器跳过原生清理。
           iov->owned = false;
-          // 销毁后的描述符也不再标记为跨挂载共享句柄。
           iov->shared = false;
         }
-        // 放下本次调用持有的引用，其他别名仍可能指向已清空的描述符。
         iov.reset();
       },
       py::arg("iov"),
@@ -529,7 +518,7 @@ PYBIND11_MODULE(hf3fs_py_fuse_io, m) {
                        bool batch = false) {
              // 最后一个引用释放时一并回收原生环和按槽保存的视图。
              std::shared_ptr<Hf3fsIorWithIovs> ior(new Hf3fsIorWithIovs{}, [](auto p) {
-               // 底层撤销环注册并清空原生句柄，显式 destroy 后再次清理会跳过空指针。
+               // 底层尝试撤销注册并清空 iovh 和 iorh，显式 destroy 后再次清理会跳过这两个空指针。
                hf3fs_iordestroy(p);
                // 删除包装对象时才析构保存视图的向量。
                delete p;
@@ -557,7 +546,7 @@ PYBIND11_MODULE(hf3fs_py_fuse_io, m) {
                                       // 标志随环注册传给守护进程，可控制严格批次和读洞行为。
                                       flags);
              } else {
-               // 此入口强制开启严格批次并把深度和超时置零，由同一线程准备和提交整批。
+               // batch=True 忽略传入的深度和超时，严格批次要求调用方在同一线程准备并提交整批。
                res = hf3fs_iorcreate5(ior.get(), hf3fs_mount_point, entries, for_read, numa, flags);
              }
              // 两个入口都可能因挂载参数无效或共享内存注册失败而返回负值。
@@ -625,7 +614,7 @@ PYBIND11_MODULE(hf3fs_py_fuse_io, m) {
                                   // 将对象地址随提交项传递，FUSE 在完成项中原样带回。
                                   (void *)userdata.ptr());
             }
-            // 环槽或提交队列暂时已满会返回负 EAGAIN，可提交已有请求并回收完成项后重试。
+            // 槽位或提交队列满时返回 -EAGAIN，先提交并回收已有请求，再重试本次未入队的请求。
             if (res < 0) {
               // 准备失败不会产生对应完成项，恢复 GIL 后立即归还额外引用。
               userdata.dec_ref();
@@ -633,7 +622,7 @@ PYBIND11_MODULE(hf3fs_py_fuse_io, m) {
               throw OSException{-res};
             }
 
-            // 按槽号保留本次视图，表的读写没有额外锁，调用方应避免与同槽回收并发交错。
+            // 原生队列锁不保护视图表，普通环若并发 wait，可能在这里登记前就按槽号取到空指针。
             self->iovs[res] = iov;
             // 返回环供链式调用，字节数要等 wait 取到对应完成项才能读取。
             return self;
@@ -660,7 +649,7 @@ PYBIND11_MODULE(hf3fs_py_fuse_io, m) {
           [](const std::shared_ptr<Hf3fsIorWithIovs> &self) {
             // 发出跨进程通知期间不持有 GIL，离开作用域时恢复。
             py::gil_scoped_release gr;
-            // 严格模式标记批尾并推进队头，随后通过管道或信号量唤醒守护进程。
+            // 严格模式先发布非空批次，两种模式都尝试通知守护进程，管道写入或信号量通知失败不会反映在返回值中。
             auto res = hf3fs_submit_ios(self.get());
             // 原生环已销毁时提交返回负 EINVAL，此处不会回收已记录的视图。
             if (res < 0) {
@@ -709,7 +698,7 @@ PYBIND11_MODULE(hf3fs_py_fuse_io, m) {
                 throw OSException{-err};
               }
 
-              // 显式传零也会计算截止时间，此时只取已经就绪的结果。
+              // 零时长把截止时间设为起点，底层仍先扫完成队列，超时不会取消请求。
               if (timeout) {
                 // 从同一个实时时钟起点累加 Python 传入的相对时长。
                 ts = start;
@@ -741,7 +730,7 @@ PYBIND11_MODULE(hf3fs_py_fuse_io, m) {
                 XLOGF(DBG, "to wait for ios");
 
                 // if we got enough results, wait without timeout
-                // FUSE 在锁内写入整批完成项，解锁后通知信号量，底层先取现有结果再决定是否等待。
+                // FUSE 每批只通知一次，底层先取现有完成项，队列空且未达最低数量时才检查期限并等待。
                 auto res = hf3fs_wait_for_ios(self.get(),
                                               // 只有原子推进队尾成功的消费者才能带走完成项并归还对应槽位。
                                               cqes.data(),
@@ -749,7 +738,7 @@ PYBIND11_MODULE(hf3fs_py_fuse_io, m) {
                                               cqes.size(),
                                               // 只等待距离最低数量还缺的项数，已取回的结果跨轮保留。
                                               min_results - (int)out.size(),
-                                              // 达到最低数量后传入已过去的起点，只收集现成结果而不继续阻塞。
+                                              // 达到最低数量后底层遇空队列即返回，不再等待信号量。
                                               (int)out.size() < min_results ? tsp : &start);
 
                 XLOGF(DBG, "waited for ios with res {}", res);
@@ -772,7 +761,7 @@ PYBIND11_MODULE(hf3fs_py_fuse_io, m) {
                   // 使用完成项带回的槽号匹配请求，不能假设完成次序与准备次序一致。
                   auto idx = cqes[i].index;
                   XLOGF(DBG, "iov idx {}", idx);
-                  // 直接引用槽内的智能指针，稍后将其转移到返回数组。
+                  // 底层已归还参数槽，若并发 prepare 复用该槽，旧完成项可能取到新请求的视图。
                   auto &iov = self->iovs[idx];
                   // 空槽说明当前没有可匹配的视图，无法安全地写回这条结果。
                   if (!iov) {
@@ -785,7 +774,6 @@ PYBIND11_MODULE(hf3fs_py_fuse_io, m) {
                   out.emplace_back(std::move(iov));
                   // 保存与刚移入的视图对应的上下文，暂不接触 Python 引用计数。
                   userdataList.emplace_back(cqes[i].userdata);
-                  // 当前槽不再持有旧视图，原生槽位已在取出完成项时归还。
                   iov.reset();
                 }
 
@@ -839,7 +827,7 @@ PYBIND11_MODULE(hf3fs_py_fuse_io, m) {
         auto res = hf3fs_punchhole(fd, start.size(), start.data(), end.data(), flags);
         // 无论 ioctl 成败都尝试关闭本次打开的描述符，后续使用已保存的返回码。
         close(fd);
-        // 分批删除中途失败时先前已删除的块不会回滚，可按原区间重试。
+        // 分批删除中途失败时已删除的块不会回滚，绑定只报告错误，不返回进度或自动重试。
         if (res != 0) {
           // 打洞接口直接返回正错误号，不依赖 close 后的 errno。
           throw OSException{res};
