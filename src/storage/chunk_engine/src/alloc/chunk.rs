@@ -145,7 +145,7 @@ impl Chunk {
         is_remove: bool,
         old_access_timestamp: AccessTimestamp,
     ) {
-        // 采用引擎选定的提交版本，并保存这次请求使用的链版本。
+        // update_chunk 已把 out_commit_ver 从旧基线改为候选版本号，此时尚未提交。
         self.meta.chunk_ver = req.out_commit_ver;
         self.meta.chain_ver = req.chain_ver;
         // 同时记录请求号和客户端标识的两部分，供识别重复请求。
@@ -164,7 +164,7 @@ impl Chunk {
         self.meta.uncommitted = true;
         // 删除请求沿用已有时间字段，无需把删除记作一次内容访问。
         if !is_remove {
-            // 刷新内容更新时间，与下方双分量访问时间分别维护。
+            // 内容更新时间取 Unix 纪元以来的微秒数，下方两个访问时间分量以秒计。
             self.meta.timestamp = ChunkMeta::now();
             // 非零输入携带调用方指定的两个访问时间分量。
             let new_ts = if req.access_timestamp != 0 {
@@ -211,7 +211,7 @@ impl Chunk {
         self.copy_chunk_with_write_bytes(allocators, None, &mut 0)
     }
 
-    // 按布局决定整体合并或逐槽迁移，写入量包含物理填充。
+    // 迁移按整槽累计尝试写入的字节数，复制后若缓存对象已变，引擎会放弃副本但保留计数。
     pub(crate) fn copy_chunk_with_write_bytes(
         &self,
         allocators: &Allocators,
@@ -226,7 +226,7 @@ impl Chunk {
         }
         // A 64 KiB tail is added by the fixed-size growth path (and by the
         // first legacy doubling). Preserve the layout for future small writes.
-        // 末尾附加槽为小尺寸时保留分段布局，便于后续局部改写。
+        // 只看最后一个附加槽是否为 64 KiB，传统模式从 64 KiB 首次翻倍后也走逐槽迁移。
         if self
             .additional_blocks
             .last()
@@ -237,7 +237,7 @@ impl Chunk {
         }
 
         // 1. allocate new chunk.
-        // 按原总容量申请一个新槽，允许在没有空组时扩展空间。
+        // 其余布局按原总容量合并为一个新槽，即使指定了源组也会复制整块。
         let mut new_chunk =
             allocators.allocate_exact(self.owner, Size::from(self.capacity()), true)?;
 
@@ -305,7 +305,7 @@ impl Chunk {
                 if len != 0 {
                     // 读取向上对齐，随后以真实有效长度为界清零。
                     let aligned_len = len.next_multiple_of(ALIGN_SIZE.into());
-                    // 已知具体槽位，直接从该槽的文件起点读取。
+                    // 偏移零相对当前槽，文件内的起始字节由 pos 决定。
                     allocator
                         .clusters
                         .pread(pos, &mut buf[..aligned_len], 0, false)?;
@@ -364,7 +364,7 @@ impl Chunk {
         // 1. allocate new chunk.
         // For syncing or put (replace) writes, the chunk length is determined entirely
         // by the current write; old content is not preserved.
-        // 完整替换只按本次写入终点确定长度，非零偏移之前视为零。
+        // 替换后长度取本次写入终点，update_chunk 已拒绝非零偏移的同步请求，Put 可留出零前缀。
         let new_len = if is_syncing || is_put {
             offset + data.len() as u32
         // 截短后的前缀独占新位置，后续追加不会覆盖旧读者的尾部。
@@ -385,7 +385,7 @@ impl Chunk {
             // 精确档将长度向上对齐到 4 KiB，最小分配容量为 32 KiB。
             allocators.allocate_exact(self.owner, Size::from(new_len), allow_to_allocate)?
         } else {
-            // 常规档向上选择二次幂容量，禁止扩组时小请求还有大档回退路径。
+            // 常规档向上取二次幂，禁止扩组且新长度不超过 256 KiB 时，首档分配失败可改试一次 512 KiB 档。
             allocators.allocate(self.owner, Size::from(new_len), allow_to_allocate)?
         };
         // 记录成功分配的结束时刻，用微秒回填本次分配耗时。
@@ -527,7 +527,7 @@ impl Chunk {
                 // Either we read old data (!skip_read) and merged in-buffer,
                 // or skip_read with offset > 0 (e.g. is_put with offset) where
                 // the full content (zeros + data) is in the buffer.
-                // 合并或补零后的内容与输入不同，需按暂存区重新计算。
+                // 合并旧数据时已校验输入，非零偏移的 Put 则只重算补零后的整块和分片校验，不与请求值比较。
                 req.checksum_recalculate = 1;
                 // 只取新逻辑长度以内的字节，忽略容量尾部。
                 new_chunk
@@ -544,7 +544,7 @@ impl Chunk {
         Ok(new_chunk)
     }
 
-    // 在候选布局上先补足容量再追加，已有槽继续由旧版本和候选版本共同持有。
+    // 给旧块副本追加或扩展新块的首槽时，先领齐所需的附加槽再写数据。
     /// Grow a chunk without copying any existing data.
     /// All allocations are pinned before writing, so errors release only new blocks.
     pub fn append_growing(
@@ -589,7 +589,7 @@ impl Chunk {
         }
         // Initialize newly allocated capacity, including its padding, in the same
         // writes as the append. Existing logical bytes are never copied.
-        // 仅新增容量时要求写满剩余尾部，写失败由调用方丢弃候选版本。
+        // 扩容时写满新尾槽，失败后引擎丢弃候选块并释放引用，已写入共享槽的字节不会回滚。
         self.safe_write_impl(data, req, capacity > old_capacity)
     }
 
@@ -726,7 +726,7 @@ impl Chunk {
                     !has_write
                         && fragment_len != 0
                         && fragment_len == old_fragment_len
-                        // 有待写版本时排除可能被其占用的尾槽，避免后续追加覆盖待写数据。
+                        // 已提交块还有余量且写入表有同键记录时，排除已提交布局的末槽，即使记录已标记中止。
                         && Some(*pos) != pending_tail
                 });
                 // 满足共享条件时跳过新槽分配和磁盘写入。
@@ -735,7 +735,7 @@ impl Chunk {
                     let checksum = if read_all {
                         crc_fast::crc32_iscsi(&scratch[..fragment_len])
                     } else {
-                        // 旧表完整且内容未变，直接取对应分片的校验值。
+                        // 旧表项数匹配时沿用该片校验值，共享槽的内容在这条路径上没有读回验证。
                         old_checksums[index]
                     };
                     // 仅用旧位置构造单槽元数据，长度和校验在拼装后统一填写。
@@ -914,7 +914,7 @@ impl Chunk {
         assert!(!self.is_inline());
         // 新槽必须从零长度开始，避免把已写数据当成空白区域覆盖。
         assert_eq!(self.meta.len, 0);
-        // 传真使最后一段写入延伸到分配容量末尾。
+        // 开启尾部补零，逻辑末尾之后的填充不计入长度和校验。
         self.safe_write_impl(data, req, true)
     }
 
@@ -1031,7 +1031,7 @@ impl Chunk {
                     req.safe_write_read_tail_times = 1;
                     req.safe_write_read_tail_bytes = ALIGN_SIZE.0;
                     let begin = std::time::Instant::now();
-                    // 从对齐起点读取完整一页，稍后仅保留其中已有的有效前缀。
+                    // 读回旧末尾所在的 4 KiB 页，页首有效字节会原样写回，这里不重新校验旧内容。
                     let read_result = self.pread(
                         &mut vec[start as usize..][..ALIGN_SIZE.into()],
                         start,
@@ -1064,7 +1064,7 @@ impl Chunk {
                     vec[new_len..capacity].fill(0);
                     capacity
                 } else {
-                    // 普通路径只上取整写入终点，额外对齐字节不参与逻辑校验。
+                    // 普通追加只上取整写入终点，暂存区中随页写出的额外字节不保证为零，也不参与校验。
                     new_len.next_multiple_of(ALIGN_SIZE.into())
                 };
                 // 单独计时写回过程，不把前面的尾页读取算入写延迟。
@@ -1229,7 +1229,7 @@ impl Chunk {
             }
             // 当前写入最多到达槽尾，剩余输入留给下一轮。
             let len = remaining.len().min(capacity - skip);
-            // 底层循环补齐短写，发生错误时已写出的前缀不会撤销。
+            // 文件层遇短写只补写余段，遇中断重试，写入零字节或发生其他错误时终止，已写前缀不会撤销。
             allocator
                 .clusters
                 .pwrite(pos, &remaining[..len], skip as u32, use_normal_fd)?;

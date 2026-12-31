@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 // 写入表独立持有一份块引用，原写句柄退出后仍能保留待处理的数据。
 pub struct WritingHolder {
-    // 克隆块会逐位置增加引用，阻止未提交槽位被重新分配。
+    // 正常暂存时克隆候选块，重启时接管恢复出的块，两条路径都为每个磁盘槽保留引用。
     pub chunk: Chunk,
-    // 置位后允许后续持久化替换此项，也允许按前缀清理已中止的写入。
+    // 重启恢复或句柄未标记成功便析构时置位，后续暂存可替换此项，按前缀丢弃要求组内全部中止。
     pub abort: bool,
     // 恢复提交时据此区分删除旧映射与发布新版本。
     pub is_remove: bool,
@@ -26,7 +26,7 @@ pub struct WritingChunk {
     pub prefix_len: u32,
     // 删除请求提交时清理原映射，不把候选块插入缓存。
     pub is_remove: bool,
-    // 初始为假，提交或显式丢弃成功后才允许析构移除表项。
+    // 提交或显式丢弃写库成功后才置位，批量提交中置位先于该键的缓存切换。
     pub commit_succ: bool,
 }
 
@@ -52,20 +52,19 @@ impl WritingChunk {
         self.chunk.meta()
     }
 
-    // 准备提交用的元数据副本，此时数据库写入仍可能失败。
+    // 在当前句柄上准备提交，若写批失败，写入表中的独立副本仍保留未提交标记。
     pub fn set_committed(&mut self) {
         // 仅清除块内的未提交标记，不改变析构时的清理策略。
         self.chunk.set_committed();
     }
 
-    // 通知析构路径本次写入记录已可撤销。
+    // 允许析构时移除内存表项，调用本身不操作数据库或槽位。
     pub fn commit_succ(&mut self) {
-        // 成功标志也用于已从数据库删除待写记录的丢弃操作。
         self.commit_succ = true;
     }
 }
 
-// 无论正常返回还是错误提前退出，都由句柄统一更新写入表。
+// 析构只按完整键处理当时的表项，不比较版本或句柄身份，同键操作的先后顺序由调用方协调。
 impl Drop for WritingChunk {
     // 持有前缀分片的可变访问权期间完成查找与更新，避免中途被替换。
     fn drop(&mut self) {
@@ -73,13 +72,12 @@ impl Drop for WritingChunk {
         let prefix = &self.chunk_id[..self.prefix_len as usize];
         // 分组不存在时无需创建空表，已有分组的守卫在分支结束时释放。
         if let Some(mut map) = self.list.get_mut(prefix) {
-            // 只有调用方明确标记成功才撤掉表内的独立引用。
+            // 提交和显式丢弃共用这一分支，移除表项不会改变已提交布局的占用位。
             if self.commit_succ {
-                // 移除完整键对应的持有者，其他读者仍可继续引用同一位置。
                 map.remove(&self.chunk_id);
-            // 失败时只标记已经登记的同键记录，尚未登记则无须补建。
+            // 未标记成功时只查现有记录，句柄即使从未暂存也可能命中先前的同键写入。
             } else if let Some(holder) = map.get_mut(&self.chunk_id) {
-                // 保留块及其位置引用，后续可重新提交、替换或清理。
+                // 留下块和槽位引用，handle_uncommitted_chunks 可从表中克隆新句柄再提交。
                 holder.abort = true;
             }
         }
@@ -90,7 +88,7 @@ impl Drop for WritingChunk {
 impl From<&WritingChunk> for ChunkArc {
     // 转换不消耗写句柄，数据库操作结束后仍由它标记成功或执行中止。
     fn from(chunk: &WritingChunk) -> Self {
-        // 先克隆块以取得各位置引用，再用同一个 Arc 供缓存和返回值共享。
+        // 单块提交可让缓存与返回值共享此 Arc，批量提交则在发布非删除项时为缓存构造它。
         Arc::new(chunk.chunk.clone())
     }
 }

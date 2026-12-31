@@ -159,10 +159,10 @@ pub enum ReferenceKind {
     // 从已提交记录加载时允许重建被缓存淘汰的跟踪项。
     /// Metadata loaded from the committed store.
     Persisted,
-    // 克隆现有块必须找到同一所有者仍持有的引用。
+    // 克隆块或复用未改写的分片时，须有同一所有者的在用引用，提交位可为零。
     /// Another object referencing a position already held by this chunk ID.
     Shared,
-    // 启动恢复时为待写记录独占的位置建立临时引用。
+    // 启动恢复时仅待写版本独占的槽用此来源，与已提交版本共享的槽仍用 Persisted。
     /// An uncommitted position temporarily reserved during startup recovery.
     Recovered,
 }
@@ -296,7 +296,7 @@ impl ChunkAllocator {
         if let Some(&group_id) = self.active_set.iter().next() {
             // 有序集合中的组必须有对应位图且至少剩一个空槽。
             let state = self.active_groups.get_mut(&group_id).unwrap();
-            // 先在位图占位，再让返回的物理位置对调用方可用。
+            // 取组内下标最小的空槽并置位，直到登记完待提交引用才释放外层分配锁。
             let index = state.allocate().unwrap();
             // 最后一个空位被占用后，该组不能再参加分配。
             if state.is_full() {
@@ -319,7 +319,8 @@ impl ChunkAllocator {
 
         // No active groups available; take an empty group from the pool.
         // group_allocator.allocate() removes it from allocated_groups (empty pool).
-        // 外层先传假只取已有空组，耗尽时可等待在途扩组、解锁申请新组或返回空间不足。
+        // 前台持锁调用时只取现成空组，池空就把 NoSpace 交回 allocate_position_with。
+        // 即使本次禁止扩组，外层也会等待在途的前台扩组，醒来后重新选槽。
         let group_id = self.group_allocator.allocate(clusters, allow_to_allocate)?;
         // empty → active
         // 空组开始承载首个块，同时扣减一个可用槽。
@@ -397,14 +398,14 @@ impl ChunkAllocator {
 
         // 先只读检查已有跟踪项，失败时保留原所有者及状态。
         let tracked = self.position_rc.get(&pos);
-        // 只有仍有内存持有者时才能核对已有归属。
+        // 最后一个引用退出后表中不再保留指纹，重新加载时这里不会查磁盘反向索引核对完整键。
         if let Some(tracked) = tracked {
             // 最后一次释放应已移除表项，零计数留在表中属于内部错误。
             assert!(
                 tracked.state.rc() > 0,
                 "tracked position has no references: {pos:?}"
             );
-            // 指纹冲突时拒绝让其他块接管这个物理位置。
+            // 指纹不同就拒绝引用，指纹相同仍不能证明两个完整键相同。
             if tracked.owner != owner {
                 return Err(Error::MetaError(format!(
                     "position owner mismatch: {pos:?}, existing owner {:?}, new owner {owner:?}",
@@ -474,7 +475,7 @@ impl ChunkAllocator {
         let deallocate = tracked.state.should_deallocate();
         // 总持有数随每次释放减少，与位置是否仍在数据库中无关。
         self.counter.position_rc.fetch_sub(1, Ordering::AcqRel);
-        // 无内存持有者时撤销跟踪，即使持久位图仍需保留。
+        // 缓存淘汰可能使引用归零，已提交槽只移除跟踪项，组内占用位仍保留。
         if rc == 0 {
             // 移除所有者记录并扣减不同位置数，重新加载时再建立。
             self.position_rc.remove(&pos).unwrap();
@@ -487,7 +488,7 @@ impl ChunkAllocator {
         }
     }
 
-    // 引擎写入元数据成功后为新增位置建立持久归属。
+    // 提交写批成功后，publish_positions 只给新布局独有的槽置位，暂存待写记录不会触发此操作。
     /// Marks a referenced position as persisted. Its bitmap bit remains reserved
     /// after the last in-memory reference is released.
     pub fn mark_alive(&mut self, pos: Position, owner: ChunkOwner) {
@@ -499,7 +500,7 @@ impl ChunkAllocator {
         tracked.state.mark_alive();
     }
 
-    // 引擎撤销旧映射后，仍有读者的位置延迟到最后一次释放才回收。
+    // 旧布局独有的槽撤销提交归属后，旧读者或待写副本仍可把回收推迟到最后一次释放。
     /// Marks a position as deleted from RocksDB. With no in-memory references,
     /// the bitmap reservation is released immediately; otherwise it is retained
     /// until the last reference is dropped.
@@ -579,7 +580,7 @@ impl ChunkAllocator {
 
     // 当本尺寸档的空闲容量超过阈值时冻结一个迁移源组。
     pub fn get_compact_task(&mut self, max_reserved_bytes: u64) -> Option<GroupId> {
-        // 预留字节数等于槽宽乘空闲槽数，恰好达到上限也无需压缩。
+        // 按槽宽乘空闲槽数比较字节上限，空组和冻结组的余量也计入，恰好达到上限时跳过。
         if self.counter.reserved_size() <= Size::new(max_reserved_bytes) {
             return None;
         }
@@ -603,7 +604,7 @@ impl ChunkAllocator {
         None
     }
 
-    // 迁移任务结束时按冻结表中的实际剩余占用恢复分配资格。
+    // compact_groups 在扫描成功或报错后都会收尾，是否解冻只看组内是否还有占用。
     pub fn finish_compact_task(&mut self, group_id: GroupId) {
         // 仍有位图说明尚未清空，旧引用未释放也可能延迟清位。
         if let Some(state) = self.frozen_groups.remove(&group_id) {
