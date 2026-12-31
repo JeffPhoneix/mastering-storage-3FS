@@ -33,7 +33,7 @@ class MknodOp : public Operation<MknodRsp> {
     // 检查末段能否作为新名称，并限定节点类别为管道或套接字。
     CHECK_REQUEST(req_);
     // The reply holds the new inode: check before creating it, not when replying.
-    // 缺少特殊 inode 能力时直接拒绝，避免创建成功后客户端无法解释响应。
+    // 缺少 SpecialInode 能力时返回 kNotSupported，连同一 UUID 的重试也不会进入查名分支。
     if (!(req_.clientFeatures & uint8_t(ClientFeature::SpecialInode))) {
       co_return makeError(StatusCode::kNotSupported, "client lacks SpecialInode feature");
     }
@@ -44,9 +44,8 @@ class MknodOp : public Operation<MknodRsp> {
     CO_RETURN_ON_ERROR(resolveResult);
     // 名称已占用时先核对是否为原请求重试，不覆盖已有节点。
     if (resolveResult->dirEntry.has_value()) {
-      // 在解析结果的生命周期内借用已有目录项及其创建标识。
       auto &entry = *resolveResult->dirEntry;
-      // 只接受相同的非零请求标识，节点类别相同本身不足以判定重放。
+      // 非零 UUID 相同就按重放处理，这里不再比较请求的节点类别和权限。
       if (entry.uuid != Uuid::zero() && entry.uuid == req_.uuid) {
         // this may happens when FDB returns commit_unknown_result, or we failed to send response to client
         XLOGF(CRITICAL, "Mknod already created, dst {}, req {}, uuid {}", entry, req_, req_.uuid);
@@ -54,7 +53,7 @@ class MknodOp : public Operation<MknodRsp> {
         auto inode = co_await entry.snapshotLoadInode(txn);
         // 读取或类型核对失败时把错误交还驱动。
         CO_RETURN_ON_ERROR(inode);
-        // 重放直接返回原节点属性，无需再次变更父目录时间。
+        // 返回本次快照中的节点属性，跳过父目录写权限、锁检查和时间更新。
         co_return MknodRsp(std::move(*inode));
       }
       // 无法识别为原请求时以重名结束。
@@ -98,12 +97,11 @@ class MknodOp : public Operation<MknodRsp> {
     // 以创建者的用户和组初始化节点，权限只取模式中的权限位和特殊位。
     Inode inode =
         Inode::newSpecial(*inodeId, req_.kind, Acl(req_.user.uid, req_.user.gid, Permission(req_.perm & ALLPERMS)), ts);
-    // 父目录设置了置组位时才覆盖新节点的默认属组。
+    // 父目录带 S_ISGID 时继承其属组，节点模式仍从请求权限开始计算。
     if (parent->acl.perm & S_ISGID) {
       // like create: inherit the group of a set-group-ID directory
-      // 将节点归入父目录所属组，随后按这个组重新判断置组权限。
       inode.acl.gid = parent->acl.gid;
-      // 组信息可信且非特权创建者不在继承组时，若组可执行就去掉置组位。
+      // 组信息可信且非 root 创建者不在继承组时，仅在设置了组执行位的情况下清除 S_ISGID。
       inode.acl.perm =
           SetAttr::inheritedGroupPerm(inode.acl.perm, parent->acl.gid, req_.user, config().userGroupsTrusted());
     }
@@ -119,7 +117,7 @@ class MknodOp : public Operation<MknodRsp> {
     CO_RETURN_ON_ERROR(co_await SetAttr::touchParent(txn, *parent, ts, config().dir_time_granularity()));
 
     // create inode and dirEntry
-    // 先校验名称并将含类别的目录项写入事务，名称过长会在这里返回错误。
+    // 写入时复核名称并保存节点类别，父目录时间即使已暂存也不能在建项失败时单独提交。
     CO_RETURN_ON_ERROR(co_await entry.store(txn));
     // 将对应的特殊 inode 一并暂存，驱动只在操作成功时提交两项写入。
     CO_RETURN_ON_ERROR(co_await inode.store(txn));
@@ -146,7 +144,7 @@ class MknodOp : public Operation<MknodRsp> {
         },
         req_);
 
-    // 把最终属组和权限随节点移入响应，供客户端提取属性并回复内核。
+    // MetaClientImpl::mknod 从响应的 stat 取回节点类别和继承后的属组、权限。
     co_return MknodRsp(std::move(inode));
   }
 

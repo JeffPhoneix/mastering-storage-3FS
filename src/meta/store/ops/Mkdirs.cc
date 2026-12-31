@@ -37,16 +37,15 @@ class MkdirsOp : public Operation<MkdirsRsp> {
 
     // 按用户的搜索权限遍历已有目录，返回第一个缺失分量的父目录和剩余路径。
     auto resolveResult = co_await resolve(txn, req_.user).pathRange(req_.path);
-    // 遇到非目录中间项、无权搜索或符号链接解析失败时终止。
+    // 中间符号链接悬空时直接返回 kNotFound，递归选项也不会补建链接目标。
     CO_RETURN_ON_ERROR(resolveResult);
     // 迭代器指向解析结果持有的缺失后缀，从最靠近已有目录的一层开始。
     auto curr = resolveResult->missing.begin();
-    // 用同一后缀的尾后位置判断是否缺少中间目录以及何时到达叶子。
     const auto end = resolveResult->missing.end();
 
     // 后缀为空表示末项也已存在，递归模式同样要区分重放与重名。
     if (curr == end) {
-      // 路径已全部解析时应当有末项目录记录可供核对。
+      // pathRange 保留末项本身，已有文件或符号链接也会进入这里。
       assert(resolveResult->dirEntry.has_value());
       // 只有末项带有相同的非零创建标识，才把这次请求视为已完成。
       if (resolveResult->dirEntry->uuid != Uuid::zero() && resolveResult->dirEntry->uuid == req_.uuid) {
@@ -56,7 +55,7 @@ class MkdirsOp : public Operation<MkdirsRsp> {
         auto inode = co_await resolveResult->dirEntry->snapshotLoadInode(txn);
         // 已有记录与 inode 不一致时不能据创建标识直接报成功。
         CO_RETURN_ON_ERROR(inode);
-        // 重放路径与首次成功一样返回末级属性。
+        // 返回本次快照中的末级属性，不重建首次响应时的权限或布局。
         co_return MkdirsRsp(std::move(*inode));
       }
       // 其他请求已占用末项，即使允许递归创建也返回已存在。
@@ -116,10 +115,10 @@ class MkdirsOp : public Operation<MkdirsRsp> {
     CO_RETURN_ON_ERROR(co_await DirEntry(parentId, curr->native()).addIntoReadConflict(txn));
     // 各级新目录的初始时间与已有父目录的更新时间共用一次采样。
     auto ts = now();
-    // 仅在目录时间粒度允许时写回已有父目录的修改时间和状态变更时间。
+    // 间隔折算为正微秒数且父目录 mtime、ctime 中较早者距今已满该间隔时，才写回父目录。
     CO_RETURN_ON_ERROR(co_await SetAttr::touchParent(txn, *parent, ts, config().dir_time_granularity()));
 
-    // 各级共用创建者身份、请求中的权限位以及父目录允许继承的文件标志。
+    // 各层共用创建者身份、请求权限位和父目录可继承的文件标志，循环内不再对新建目录逐级鉴权。
     auto acl = Acl(req_.user.uid,
                    req_.user.gid,
                    Permission(req_.perm & ALLPERMS),
@@ -167,7 +166,7 @@ class MkdirsOp : public Operation<MkdirsRsp> {
         // 将分配结果填入本层布局，失败则不生成缺少映射的 Blob 目录。
         CO_RETURN_ON_ERROR(co_await chainAlloc().allocateChainsForLayout(dirLayout));
       } else {
-        // 普通目录允许只保存模板，已有链映射则逐条核对路由中是否存在可用目标记录。
+        // 普通目录可只存模板，已有映射则要求每条链都能查到且目标列表非空，不检查副本是否在线。
         CO_RETURN_ON_ERROR(co_await chainAlloc().checkLayoutValid(dirLayout));
       }
 
@@ -184,7 +183,7 @@ class MkdirsOp : public Operation<MkdirsRsp> {
       entry.uuid = req_.uuid;
 
       // create inode and dirEntry
-      // 按父编号和名称暂存目录项，名称过长等错误会中止本次事务尝试。
+      // 首次缺失之后的分量未经点查，写入时仍逐个检查名称字节数，超过 NAME_MAX 返回 kNameTooLong。
       CO_RETURN_ON_ERROR(co_await entry.store(txn));
       // 在同一事务内写入对应目录实体，避免只提交指向空编号的名称。
       CO_RETURN_ON_ERROR(co_await inode.store(txn));
@@ -198,7 +197,7 @@ class MkdirsOp : public Operation<MkdirsRsp> {
           .addField("host", req_.client.hostname)
           .addRequestIps(req_)
           .addField("chain_table", inode.asDirectory().layout.tableId);
-      // 为每个新目录记录父子关系及布局表编号，操作成功收尾时追加到跟踪日志。
+      // 每层另存一条跟踪记录，Operation::retry 只清普通事件，最终成功时可能一并追加此前尝试的记录。
       addTrace(
           MetaEventTrace{
               .eventType = Event::Type::Mkdir,

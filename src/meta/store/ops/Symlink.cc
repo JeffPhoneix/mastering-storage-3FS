@@ -29,7 +29,7 @@ class SymlinkOp : public Operation<SymlinkRsp> {
   CoTryTask<SymlinkRsp> run(IReadWriteTransaction &txn) override {
     XLOGF(DBG, "SymlinkOp {}", req_);
 
-    // 请求校验限定链接名称可创建，此处不解析目标路径。
+    // validForCreate 要求链接路径非空且末段可作新名称，目标文本不受这项限制。
     CHECK_REQUEST(req_);
 
     // 末段禁止跟随符号链接，即使已有链接指向不存在的目标也算占名。
@@ -38,7 +38,6 @@ class SymlinkOp : public Operation<SymlinkRsp> {
     CO_RETURN_ON_ERROR(resolveResult);
     // 末项存在时只允许恢复原请求的结果。
     if (resolveResult->dirEntry.has_value()) {
-      // 借用解析结果中的现有目录项核对创建标识。
       auto &entry = *resolveResult->dirEntry;
       // 标识非零且与请求一致才判为重放，目标文本相同也不能替代此判断。
       if (entry.uuid != Uuid::zero() && entry.uuid == req_.uuid) {
@@ -51,7 +50,7 @@ class SymlinkOp : public Operation<SymlinkRsp> {
         // 直接移交已创建的链接属性，跳过再次分配和写入。
         co_return SymlinkRsp(std::move(*inode));
       }
-      // 其他请求占用末项时返回已存在，保留旧链接或其他类型的节点。
+      // 标识为零或不匹配时返回 kExists，不覆盖已有目录项。
       co_return makeError(MetaCode::kExists);
     }
 
@@ -79,7 +78,7 @@ class SymlinkOp : public Operation<SymlinkRsp> {
     // 分配失败时没有可供目录项引用的编号，直接传回错误。
     CO_RETURN_ON_ERROR(inodeId);
 
-    // 请求校验已确保链接路径存在且有可用的末段。
+    // 请求中必须提供路径字符串，下面从中提取链接名。
     assert(req_.path.path.has_value());
     // 采用解析中间路径后得到的实际父编号作为目录项键的一部分。
     InodeId parentId = resolveResult->getParentId();
@@ -89,7 +88,7 @@ class SymlinkOp : public Operation<SymlinkRsp> {
     entry.uuid = req_.uuid;
     // 统一采样链接的初始时间和父目录的变更时间。
     auto ts = now();
-    // 按创建者身份和固定权限 0777 构造链接，原样保存目标以便以后解析相对路径。
+    // 链接使用创建者的用户、组和固定权限 0777，日后 PathResolveOp::symlink 从链接所在目录解析相对目标。
     Inode inode = Inode::newSymlink(*inodeId, req_.target, req_.user.uid, req_.user.gid, ts);
 
     // NOTE: add parent inode and dirEntry into read conflict set.
@@ -99,7 +98,7 @@ class SymlinkOp : public Operation<SymlinkRsp> {
     // add directory entry into read conflict set to prevent concurrent create
     // 对链接名称登记读冲突，避免两个事务从同一空缺位置提交不同节点。
     CO_RETURN_ON_ERROR(co_await entry.addIntoReadConflict(txn));
-    // 按配置的时间粒度更新父目录，未达到间隔时跳过父 inode 写回。
+    // 间隔非正或尚未到期时跳过父目录时间写回，前面登记的父目录读冲突仍然保留。
     CO_RETURN_ON_ERROR(co_await SetAttr::touchParent(txn, *parent, ts, config().dir_time_granularity()));
 
     // create inode and dirEntry
@@ -128,7 +127,7 @@ class SymlinkOp : public Operation<SymlinkRsp> {
         },
         req_);
 
-    // 响应携带链接自身的属性，驱动提交后由客户端用于构造内核目录项。
+    // MetaClientImpl::symlink 提取 stat，调用方拿到的是链接自身的编号和属性。
     co_return SymlinkRsp(std::move(inode));
   }
 
@@ -137,9 +136,8 @@ class SymlinkOp : public Operation<SymlinkRsp> {
   const SymlinkReq &req_;
 };
 
-// 向服务层提供符号链接操作的创建入口。
+// MetaOperator::runOp 持有符号链接操作直到驱动结束重试并返回结果。
 MetaStore::OpPtr<SymlinkRsp> MetaStore::symlink(const SymlinkReq &req) {
-  // 将操作对象的唯一所有权交给调用方，执行时再传入事务。
   return std::make_unique<SymlinkOp>(*this, req);
 }
 

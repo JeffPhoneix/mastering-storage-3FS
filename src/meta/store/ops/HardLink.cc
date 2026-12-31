@@ -34,19 +34,18 @@ class HardLinkOp : public Operation<HardLinkRsp> {
   CoTryTask<HardLinkRsp> run(IReadWriteTransaction &txn) override {
     XLOGF(DBG, "HardLinkOp: {}", req_);
 
-    // 校验目标名称与路径标志，失败时尚未读取源或目标。
+    // HardLinkReq 校验新名称，AtFlags::valid 当前不排斥同时设置跟随和禁止跟随。
     CHECK_REQUEST(req_);
     // check name valid
     // 再次限定新路径必须有可创建的末段，排除根、点和双点。
     CO_RETURN_ON_ERROR(req_.newPath.validForCreate());
 
-    // 按请求标志解析新路径，取得目标父目录和可能已存在的末项。
+    // 新旧路径共用跟随规则，只有设置 AT_SYMLINK_FOLLOW 且未设置 AT_SYMLINK_NOFOLLOW 才展开末段链接。
     auto resolveResult = co_await resolve(txn, req_.user).path(req_.newPath, req_.flags);
     // 中间目录缺失或无搜索权限时不能把解析失败当作名称空闲。
     CO_RETURN_ON_ERROR(resolveResult);
     // 先检查新名称是否已占用，重试成功时无需旧路径仍能解析。
     if (resolveResult->dirEntry.has_value()) {
-      // 借用解析结果中的目录项，以创建时记录的标识区分重试和重名。
       auto &entry = *resolveResult->dirEntry;
       // 仅非零且相同的请求标识能证明上次已建链，不能仅凭 inode 相同判定。
       if (entry.uuid != Uuid::zero() && entry.uuid == req_.uuid) {
@@ -59,7 +58,7 @@ class HardLinkOp : public Operation<HardLinkRsp> {
         // 直接交回已有 inode，跳过后续写入和本轮建链事件。
         co_return HardLinkRsp(std::move(*inode));
       }
-      // 不同请求占用了名称，返回已存在而不覆盖目录项。
+      // 标识为零或不匹配都报重名，即使新旧名称已经指向同一 inode。
       co_return makeError(MetaCode::kExists, fmt::format("hardlink exists, req {}, uuid {}", req_, entry));
     }
 
@@ -80,7 +79,7 @@ class HardLinkOp : public Operation<HardLinkRsp> {
     CO_RETURN_ON_ERROR(parent);
     // 新增名称需要对目标父目录有写权限。
     CO_RETURN_ON_ERROR(parent->acl.checkPermission(req_.user, AccessType::WRITE));
-    // 目录锁属于其他客户端时返回无锁错误，此处只核验持有者的 UUID。
+    // 父目录已锁且持有者 UUID 不同时返回 kNoLock，不等待解锁。
     CO_RETURN_ON_ERROR(parent->asDirectory().checkLock(req_.client));
     // 即使仍可按编号读取父目录，零链接数也表示它已被移除。
     if (!parent->nlink) {
@@ -99,13 +98,11 @@ class HardLinkOp : public Operation<HardLinkRsp> {
     // 源解析已检查链接数，进入构造阶段时源对象应仍有引用。
     assert(inode.nlink);
 
-    // 使用解析后的父编号定位新目录项所在的命名空间。
+    // 跟随末段链接后，父编号来自目标所在目录，构造目录项时仍取 newPath 的原末段。
     InodeId parentId = resolveResult->getParentId();
-    // 先按源类型填好新名称的记录，全部检查通过后才写入事务。
     DirEntry entry;
-    // 新目录项必须反映解析得到的源类型，便于后续查找按类型解释同一个编号。
+    // 后续按目录项加载 inode 时会核对类型，新名称须与源 inode 类型一致。
     switch (inode.getType()) {
-      // 普通文件的多个名称共享文件布局和数据。
       case InodeType::File:
         // 用新路径末段指向原文件编号，不复制文件内容。
         entry = DirEntry::newFile(parentId, req_.newPath.path->filename().native(), inode.id);
@@ -118,7 +115,6 @@ class HardLinkOp : public Operation<HardLinkRsp> {
         // 复用符号链接 inode，其中保存的目标路径保持不变。
         entry = DirEntry::newSymlink(parentId, req_.newPath.path->filename().native(), inode.id);
         break;
-      // 特殊节点还需在目录项内保留具体类别。
       case InodeType::Special:
         // 复制源节点的管道或套接字类别，供读取目录项时识别。
         entry =
@@ -156,7 +152,7 @@ class HardLinkOp : public Operation<HardLinkRsp> {
     // NOTE: add link count of inode, add inode into read conflict set since this is a read modify write
     // 目录分支已提前返回，下面只修改非目录对象的链接计数。
     assert(!inode.isDirectory());
-    // 新目录项增加一个引用，所有旧名称随后也能看到更新后的计数。
+    // 只在共享 inode 上加一，已有目录项无需逐个改写。
     inode.nlink++;
     // 链接数变化只推进源对象的状态变更时间，保留数据修改时间。
     SetAttr::advanceAuto(inode.ctime, ts);
@@ -188,7 +184,7 @@ class HardLinkOp : public Operation<HardLinkRsp> {
             .nlink = inode.nlink,
         },
         req_);
-    // 将更新后的 inode 移入响应，驱动提交成功后客户端才取得属性。
+    // 驱动提交后客户端从 stat 取共享 inode，若仍需探测文件长度，建链已生效也可能返回探测错误。
     co_return HardLinkRsp(std::move(inode));
   }
 
@@ -197,9 +193,8 @@ class HardLinkOp : public Operation<HardLinkRsp> {
   const HardLinkReq &req_;
 };
 
-// 为服务层创建由其独占持有的硬链接操作，事务由驱动传入。
+// MetaOperator::runOp 持有操作对象，驱动为每次尝试传入事务。
 MetaStore::OpPtr<HardLinkRsp> MetaStore::hardLink(const HardLinkReq &req) {
-  // 只构造操作对象，实际解析和写入在运行时进行。
   return std::make_unique<HardLinkOp>(*this, req);
 }
 
