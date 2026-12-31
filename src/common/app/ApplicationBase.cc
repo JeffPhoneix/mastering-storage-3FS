@@ -28,7 +28,7 @@ ApplicationBase *globalApp = nullptr;
 std::mutex loopMutex;
 // 信号处理函数和显式停止入口都通过它提示主循环重查退出条件。
 std::condition_variable loopCv;
-// 进程级信号退出标志，通知先于等待时仍可由谓词读到。
+// 信号退出请求由进程内的默认主循环共享，重新进入 run 也不会清零。
 std::atomic<bool> exitLoop = false;
 // 默认正常退出，收到 SIGUSR2 后保留对应的信号退出码。
 std::atomic<int> exitCode = 0;
@@ -95,13 +95,13 @@ int ApplicationBase::run(int argc, char *argv[]) {
   auto initRes = initApplication();
   // 初始化错误走致命日志路径，不会进入下方正常清理序列。
   XLOGF_IF(FATAL, !initRes, "Init application failed: {}", initRes.error());
-  // 发布初始化钩子完成状态，即使钩子已请求退出也会置位。
+  // 两阶段应用导出实际配置后也会成功返回，此时尚未创建服务器。
   initialized_ = true;
 
   // 保存派生事件循环的返回值，清理完成后再交还进程入口。
   auto exitCode = mainLoop();
 
-  // 先执行内存子系统的退出钩子，是否关闭采样和计数取决于分配器实现。
+  // 启用全局分配器重载时先请求插件停采并停止计数上报，仍保留分配器供停服释放内存。
   memory::shutdown();
   // 再由应用停止服务并等待其工作线程收尾。
   stop();
@@ -126,9 +126,9 @@ int ApplicationBase::mainLoop() {
     signal(SIGINT, handleSignal);
     // 管理端请求优雅停机时会向本进程发送 SIGTERM，沿用正常清理路径。
     signal(SIGTERM, handleSignal);
-    // 第一个用户信号只请求退出，保留已有退出码。
+    // 前面的线程掩码只涉及中断和终止信号，工作线程也可能收到这两个用户信号。
     signal(SIGUSR1, handleSignal);
-    // 第二个用户信号还要求设置可区分的退出码。
+    // 仅 SIGUSR2 会额外写入异常退出码。
     signal(SIGUSR2, handleSignal);
   }
 
@@ -140,7 +140,7 @@ int ApplicationBase::mainLoop() {
     // 纯 TCP 模式忽略 IB 故障，否则任一已累计的致命事件都触发此分支。
     if (!onlyUseTcp_ && net::IBDevice::fatalEvent) {
       XLOGF(DFATAL, "found IBDevice fatal event, app exit!");
-      // 若致命诊断后仍继续执行，让接下来的等待直接满足停止条件。
+      // 若 DFATAL 后继续执行，只请求本实例停止，保留原退出码。
       stopping_ = true;
     }
 
@@ -163,7 +163,7 @@ int ApplicationBase::mainLoop() {
 Result<Void> ApplicationBase::parseFlags(std::string_view prefix, int *argc, char ***argv, ConfigFlags &flags) {
   // 解析器按前缀取出键值并原地压紧其余参数，同时改写参数个数。
   auto res = config::parseFlags(prefix, *argc, *argv);
-  // 匹配到键却缺少值时无法得到完整的一组覆盖。
+  // 无等号的键会消费下一个参数，即使它看似另一选项，只有位于末尾才报缺值。
   if (!res) {
     XLOGF(ERR, "Parse config flags start with {} failed: {}", prefix, res.error());
     // 对外归类为配置值无效，保留前缀和底层错误以定位参数组。
@@ -213,12 +213,12 @@ Result<Void> ApplicationBase::updateConfig(const String &configContent, const St
   }
   // 管理器先渲染并应用模板，再应用环境覆盖，后一步失败不会撤销已写入的模板值。
   auto res = getConfigManager().updateConfig(configContent, configDesc, *globalApp->getConfig(), globalApp->info());
-  // 只有管理器报告成功才触发应用级收尾。
+  // 推送成功就通知应用，即使另行比对得到 DIRTY 或重建期望配置得到 FAILED。
   if (res) {
     // 两阶段应用在锁内按需保存快照，其写入结果不会改变推送返回值。
     globalApp->onConfigUpdated();
   }
-  // 将本次结果交还监听器调用方，作用域结束时释放应用锁。
+  // 心跳已获应答时，监听器失败只阻止配置版本推进，下一轮仍上报旧配置版本。
   return res;
 }
 
@@ -272,7 +272,7 @@ Result<Void> ApplicationBase::hotUpdateConfig(const String &update, bool render)
     // 直接向管理请求返回错误，不替换最近推送记录。
     return makeError(StatusCode::kNoApplication);
   }
-  // 按 render 决定是否先展开文本，成功后管理器重新比对期望配置。
+  // 手工热改成功后只在重建期望配置时叠加环境值，不向运行配置重放环境覆盖。
   auto res = getConfigManager().hotUpdateConfig(update, render, *globalApp->getConfig(), globalApp->info());
   // 更新失败时跳过应用级保存。
   if (res) {
@@ -313,7 +313,7 @@ Result<Void> ApplicationBase::validateConfig(const String &configContent, const 
     // 直接传播渲染错误，便于上层区分模板问题。
     RETURN_ERROR(renderRes);
   }
-  // 默认按热更新规则校验副本，不向运行配置写值。
+  // 只按热更新规则校验渲染文本，推送时另行应用的环境覆盖不在预检范围内。
   auto validateRes = cfg->validateUpdate(std::string_view(*renderRes));
   // 渲染成功仍可能遇到字段类型或取值校验错误。
   if (validateRes.hasError()) {
@@ -367,7 +367,7 @@ Result<Void> ApplicationBase::loadConfig(config::IConfig &cfg,
     // 表已解析仍可能因未知键或类型不符被配置对象拒绝。
     if (UNLIKELY(!updateResult)) {
       XLOGF(ERR, "Update config from file [{}] failed: {}", path, updateResult.error());
-      // 文件更新失败就返回，不继续应用参数。
+      // 文件值直接写入原对象，遇错停止，已写入的字段不会回滚。
       return makeError(StatusCode::kConfigInvalidValue);
     }
   }
@@ -421,18 +421,18 @@ ConfigStatus ApplicationBase::getConfigStatus() {
   return getConfigManager().configStatus;
 }
 
-// 在服务组和线程池停止后再关闭进程级公共组件。
+// 先调用服务器的停机入口，再依次关闭进程级监控和 IB 管理器。
 void stopAndJoin(net::Server *server) {
   XLOGF(INFO, "Stop the server...");
-  // 两阶段应用仅导出配置时可能尚未创建服务器。
+  // 两阶段应用导出实际配置和 FUSE 客户端收尾时都传入空指针。
   if (server) {
-    // 首次停止依次经过服务钩子、服务组和线程池，重复调用由服务器内部标志拦截。
+    // 只有首次调用会等待服务组和线程池退出，重复调用直接返回，不等待首个调用者。
     server->stopAndJoin();
   }
   XLOGF(INFO, "Stop server finished.");
   // 非测试环境即使没有服务器也会执行公共组件清理。
   if (!FLAGS_in_unittest_env) {
-    // 先停止监控，结束其后台工作。
+    // 唤醒监控采集和上报线程并等待它们退出。
     monitor::Monitor::stop();
     // 最后关闭 IB 管理器，服务停止期间仍可使用设备资源。
     hf3fs::net::IBManager::stop();

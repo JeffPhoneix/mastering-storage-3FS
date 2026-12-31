@@ -70,7 +70,7 @@ class TwoPhaseApplication : public ApplicationBase {
     // 引导失败直接终止，后面的加载重试不涵盖此步骤。
     XLOGF_IF(FATAL, !firstInitRes, "Failed to init launcher: {}", firstInitRes.error());
 
-    // 即使选用本地模板也先取得节点信息，供模板读取节点属性。
+    // 存储服务即使指定本地模板，启动器首次加载节点信息时也要刷新路由以查找标签。
     app_detail::loadAppInfo([this] { return launcher_->loadAppInfo(); }, appInfo_);
     // 存储服务据此选择绑定当前应用的 NewCoreService，启动后还会核对该指针。
     appInfo_.app = this;
@@ -84,7 +84,7 @@ class TwoPhaseApplication : public ApplicationBase {
       fmt::print("{}\n", config_.toString());
       // 提前置位停止标志，默认循环首次检查谓词即可退出。
       stop_app();
-      // 让 run 执行正常清理并返回 main，保留外层资源的析构顺序。
+      // 返回成功后 run 仍会置位 initialized_，随后由 stop 释放启动器。
       return Void{};
     }
     XLOGF(INFO, "Server config inited");
@@ -96,7 +96,7 @@ class TwoPhaseApplication : public ApplicationBase {
       // 保存注册凭据，使后续日志节更新能重新应用日志规则。
       onLogConfigUpdated_ = app_detail::makeLogConfigUpdateCallback(config_.common().log(), Server::kName);
     }
-    // 内存配置回调独立注册，以主机名区分采样输出。
+    // 此时内存节已加载，注册回调不会立即按启动值切换采样。
     onMemConfigUpdated_ = app_detail::makeMemConfigUpdateCallback(config_.common().memory(), appInfo_.hostname);
 
     XLOGF(INFO, "Full Config:\n{}", config_.toString());
@@ -117,7 +117,7 @@ class TwoPhaseApplication : public ApplicationBase {
     XLOGF_IF(FATAL, !startRes, "Start server failed: {}", startRes.error());
     XLOGF(INFO, "Start server finished");
 
-    // 服务已接管所需资源，释放仅供启动期使用的对象。
+    // 存储服务已启动自己的管理客户端，此处随启动器销毁的是引导阶段的客户端。
     launcher_.reset();
 
     // 通知基类初始化完成，随后进入默认主循环。
@@ -132,7 +132,7 @@ class TwoPhaseApplication : public ApplicationBase {
       // 在关闭进程公共组件前释放尚存的引导资源。
       launcher_.reset();
     }
-    // 服务器可为空，存在时先等待服务组和线程池收尾。
+    // 导出路径没有服务器，仍需关闭引导阶段启动的 IB 管理器。
     stopAndJoin(server_.get());
     // 等待结束后销毁服务器，成员配置此时仍有效。
     server_.reset();
@@ -142,7 +142,7 @@ class TwoPhaseApplication : public ApplicationBase {
   // 向管理接口提供包含公共节和服务节的运行配置。
   config::IConfig *getConfig() final { return &config_; }
 
-  // 仅远端模板模式接受推送，指定文件或选择本地默认值都会拒绝。
+  // 本地文件和本地默认值模式都拒绝心跳推送，管理端直接热改不检查此开关。
   bool configPushable() const final { return FLAGS_cfg.empty() && !FLAGS_use_local_cfg; }
 
   // 成功更新后按需保存完整快照，调用方不接收文件写入状态。
@@ -164,9 +164,9 @@ class TwoPhaseApplication : public ApplicationBase {
   Result<Void> startServer() {
     // 普通路径调用服务器启动，管理服务还可在此接收引导阶段的 KV 引擎。
     auto startResult = launcher_->startServer(*server_, appInfo_);
-    // 只有启动成功才允许读取服务器最终保存的节点信息。
+    // 后续组或启动后钩子失败时，先启动的组可能已接收请求，此处直接终止进程。
     XLOGF_IF(FATAL, !startResult, "Start server failed: {}", startResult.error());
-    // 取回含服务组地址的节点信息，供后续配置渲染等操作使用。
+    // Server::start 只在自己的副本中重建服务组地址，启动成功后再同步回应用。
     appInfo_ = server_->appInfo();
     // 若应用指针在交接中丢失或被替换，立即终止启动。
     XLOGF_IF(FATAL, appInfo_.app != this, "invalid appInfo.app ptr! {} != {}", fmt::ptr(appInfo_.app), fmt::ptr(this));

@@ -30,7 +30,7 @@ class ApplicationBase {
   // 仅请求默认主循环结束，实际停服由运行线程在循环返回后执行。
   void stop_app();
 
-  // 表示初始化钩子已成功返回，导出配置后请求退出也可能置位。
+  // 只表示初始化钩子已成功返回，不能据此判断服务是否正在接收请求。
   bool initialized() const { return initialized_; }
 
   // 将信号转换成退出请求，只有 SIGUSR2 会改写退出码。
@@ -38,7 +38,7 @@ class ApplicationBase {
 
   // 按命令行顺序保存去掉分组前缀的配置键和值。
   using ConfigFlags = std::vector<config::KeyValue>;
-  // 从参数数组移走指定前缀的选项，成功时替换该组输出。
+  // 成功时替换该组输出，失败时保留原输出，但 argc 和参数数组可能已改写。
   static Result<Void> parseFlags(std::string_view prefix, int *argc, char ***argv, ConfigFlags &flags);
 
   // 可直接打印当前配置并退出，否则先加载文件再应用命令行覆盖。
@@ -62,7 +62,7 @@ class ApplicationBase {
   // 供查询请求按键导出 TOML，键的解析错误原样返回。
   static Result<String> getConfigString(std::string_view configKey);
 
-  // 外层报告应用缺失或渲染错误，内层保留可选试更新的结果。
+  // 外层失败时没有预览，内层试更新失败时仍可取得渲染文本。
   static Result<std::pair<String, Result<String>>> renderConfig(const String &configContent,
                                                                 bool testUpdate,
                                                                 bool isHotUpdate);
@@ -70,7 +70,7 @@ class ApplicationBase {
   // 返回最近一次推送尝试的记录副本，尚未记录时为空。
   static std::optional<app::ConfigUpdateRecord> getLastConfigUpdateRecord();
 
-  // 供管理客户端读取当前配置与期望配置的比对状态。
+  // 返回静态管理器缓存的比对状态，首次比对前默认为 NORMAL。
   static ConfigStatus getConfigStatus();
 
  protected:
@@ -107,7 +107,7 @@ class ApplicationBase {
   // 更新成功后在应用锁内调用，默认无需额外保存配置。
   virtual void onConfigUpdated() {}
 
-  // 在启动前选择纯 TCP 模式，省略参数即启用。
+  // 省略参数即跳过单阶段的 IB 初始化和默认循环的 IB 巡检，两阶段启动器独立初始化设备。
   void setOnlyUseTcp(bool value = true) { onlyUseTcp_ = value; }
 
  private:

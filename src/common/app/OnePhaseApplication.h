@@ -27,14 +27,12 @@ DECLARE_bool(dump_default_cfg);
 namespace hf3fs {
 // 迁移服务等直接从本地配置构造服务器，无需额外的远端启动器。
 template <class T>
-  // 先在编译期检查模板所需的配置类型和名称表达式。
   requires requires {
     // 具体服务器提供嵌入服务配置节的类型。
     typename T::Config;
     // 名称必须能作为字符串视图使用，日志初始化也会用到它。
     std::string_view(T::kName);
   }
-// 将本地配置、节点身份和网络服务器接入基类运行流程。
 class OnePhaseApplication : public ApplicationBase {
  public:
   // 单阶段应用将集群信息和基础组件设置放在同一节。
@@ -117,7 +115,7 @@ class OnePhaseApplication : public ApplicationBase {
 
     // 未指定节点文件时连同该组命令行覆盖一起跳过。
     if (!FLAGS_app_cfg.empty()) {
-      // 先渲染节点文件，再叠加节点参数，导出逻辑已在上方完成。
+      // 节点文件使用缺省上下文渲染，随后才应用 --app_config.* 中的编号等字段。
       app_detail::initConfigFromFile(appConfig_, FLAGS_app_cfg, false, appConfigFlags_);
     }
     // 只有显式禁止空编号且实际编号为零才终止启动。
@@ -125,7 +123,7 @@ class OnePhaseApplication : public ApplicationBase {
 
     // 未指定服务文件时保留原配置，也不会单独应用服务参数。
     if (!FLAGS_cfg.empty()) {
-      // 在同一运行配置上先应用文件，再应用服务参数。
+      // 服务文件渲染时也不传入刚加载的节点身份，文件值只叠加 --config.* 覆盖。
       app_detail::initConfigFromFile(config_, FLAGS_cfg, false, configFlags_);
     }
 
@@ -180,7 +178,7 @@ class OnePhaseApplication : public ApplicationBase {
     // 容器名查询失败同样会终止启动。
     XLOGF_IF(FATAL, !podnameResult, "Get podname failed: {}", podnameResult.error());
 
-    // 将已校验的编号包装为节点标识。
+    // 到这里才组装传给服务器的节点信息，允许空编号时保留零值。
     info_.nodeId = flat::NodeId(appConfig_.node_id());
     // 从运行配置取得节点所属集群。
     info_.clusterId = config_.common().cluster_id();
@@ -200,7 +198,7 @@ class OnePhaseApplication : public ApplicationBase {
     XLOGF(INFO, "{}", server_->describe());
 
     // 5. start server.
-    // 把节点信息交给服务器，依次执行启动前钩子、各服务组启动和启动后钩子。
+    // Server::start 在自己的副本中重新汇总服务组，应用保留上面组装的列表。
     auto startResult = server_->start(info_);
     // 启动中途报错按致命错误处理，此处没有逐组回滚。
     XLOGF_IF(FATAL, !startResult, "Start server failed: {}", startResult.error());
@@ -212,7 +210,7 @@ class OnePhaseApplication : public ApplicationBase {
   // 管理接口借用运行配置，节点专属配置不在其中。
   config::IConfig *getConfig() final { return &config_; }
 
-  // 模板渲染读取启动时汇总的节点和服务组信息。
+  // 运行期渲染可读取实际节点编号、主机名和集群标识。
   const flat::AppInfo *info() const final { return &info_; }
 
   // 停止并等待服务器，实例仍持有服务器对象直至析构。

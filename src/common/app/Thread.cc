@@ -13,17 +13,15 @@ namespace hf3fs {
  * handler registered; so we need this to make sure that only the main thread (and not the worker
  * threads) receive a SIGINT, e.g. if a user presses CTRL+C.
  */
-// 在派生工作线程之前调整调用者的掩码，让新线程继承这两项屏蔽。
+// 应用在创建工作线程前屏蔽退出信号，FUSE 还会在会话循环返回时重新屏蔽它们。
 bool Thread::blockInterruptSignals() {
-  // 临时集合只描述本次要追加的信号。
   sigset_t signalMask;  // signals to block
 
   // 从空集开始，避免屏蔽无关信号。
   sigemptyset(&signalMask);
 
-  // 屏蔽终端中断，避免新建的工作线程接收进程级中断。
+  // 只把中断和终止加入待屏蔽集合，SIGUSR1 和 SIGUSR2 沿用原掩码。
   sigaddset(&signalMask, SIGINT);
-  // 终止请求也交给之后解除屏蔽的线程接收。
   sigaddset(&signalMask, SIGTERM);
 
   // 把两项并入当前掩码，不保存旧掩码供以后恢复。
@@ -38,21 +36,18 @@ bool Thread::blockInterruptSignals() {
  */
 // 默认主循环装好处理函数后，在本线程重新允许中断与终止信号。
 bool Thread::unblockInterruptSignals() {
-  // 单独构造要解除屏蔽的集合，无须访问工作线程的掩码。
   sigset_t signalMask;  // signals to unblock
 
   // 清空集合，以便保留其他信号原有的屏蔽状态。
   sigemptyset(&signalMask);
 
-  // 恢复接收终端中断的能力。
   sigaddset(&signalMask, SIGINT);
-  // 同时允许进程终止请求送达本线程。
   sigaddset(&signalMask, SIGTERM);
 
   // 直接移除两项，即使进入应用前它们已被屏蔽也会解除。
   int sigmaskRes = pthread_sigmask(SIG_UNBLOCK, &signalMask, nullptr);
 
-  // 返回零才表示解除成功，其他线程仍保留各自的掩码。
+  // 默认主循环忽略失败，FUSE 会话循环则在解除失败时返回 1。
   return (sigmaskRes == 0);
 }
 

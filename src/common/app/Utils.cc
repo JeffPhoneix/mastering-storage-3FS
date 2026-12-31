@@ -175,7 +175,7 @@ void je_logstatus(char *buf, size_t size) {
 
 }  // namespace
 
-// 在同一份可变参数列表上依次拆出三组配置覆盖。
+// 此辅助函数一次拆出三组覆盖，两阶段应用则由启动器和应用分别解析前两组和最后一组。
 Result<Void> parseFlags(int *argc,
                         char ***argv,
                         ApplicationBase::ConfigFlags &appConfigFlags,
@@ -219,7 +219,7 @@ void initCommonComponents(const ApplicationBase::Config &cfg, const String &serv
 
   // 启动监控并保留结果，失败时不继续启动服务。
   auto monitorResult =
-      // 零编号不附加名称，其他节点以 Node_ 加底层编号标识。
+      // 非零编号使监控在主机名后追加 (Node_编号)，零编号保留原主机名。
       monitor::Monitor::start(cfg.monitor(), nodeId == 0 ? "" : fmt::format("Node_{}", nodeId.toUnderType()));
   // 监控启动错误在此按致命错误处理。
   XLOGF_IF(FATAL, !monitorResult, "Start monitor failed: {}", monitorResult.error());
@@ -241,7 +241,7 @@ void persistConfig(const config::IConfig &cfg) {
   auto us = now.toMicroseconds() % usPerSecond;
   // 前缀后拼接日期、时分秒和微秒，同一微秒内没有额外序号。
   auto path = fmt::format("{}_{:%Y%m%d_%H%M%S}_{:06d}", FLAGS_cfg_persist_prefix, now, us);
-  // 将完整配置交给文件流写出，底层没有在此提供同步落盘确认。
+  // storeToFile 不检查输出流状态，返回成功也无法确认快照已完整写出。
   auto storeRes = storeToFile(path, cfg.toString());
   // 根据文件工具的返回状态选择日志级别。
   if (storeRes) {
@@ -283,13 +283,13 @@ Result<Void> applyEnvConfigOverrides(config::IConfig &cfg, bool isHotUpdate) {
         envOverrides.size(),
         fmt::join(overrideDescriptions, ", "));
 
-  // 逐键应用并沿用调用方的热更新限制，后项失败不会回滚此前已写的项。
+  // 按调用方指定的冷热规则逐键更新，每项成功后沿途配置节的回调已执行，后项失败也不回滚。
   return cfg.update(envOverrides, isHotUpdate);
 }
 
 // 为日志节注册重配动作，凭据析构时从该节移除回调。
 std::unique_ptr<ConfigCallbackGuard> makeLogConfigUpdateCallback(logging::LogConfig &cfg, String serverName) {
-  // 回调借用配置、持有服务名，配置节更新时在其锁内重新初始化日志。
+  // 日志节在持锁处理完输入后同步重配，即使值未变也会调用，注册本身不会触发。
   return cfg.addCallbackGuard([&cfg, serverName = std::move(serverName)] { initLogging(cfg, serverName); });
 }
 
@@ -332,9 +332,9 @@ String loadConfigFromLauncher(std::function<Result<std::pair<String, String>>()>
   constexpr auto maxRetryInterval = std::chrono::milliseconds(1000);
   // 含首次调用最多尝试二十次，成功立即结束循环。
   for (int i = 0; i < 20; ++i) {
-    // 每轮重新请求模板，由启动器决定访问管理服务还是存储。
+    // 普通服务向管理端取模板，管理服务自身通过 KV 事务读取，单次调用可含内部重试。
     auto loadConfigRes = launcher();
-    // 按结果状态判断成功，空内容本身不触发重试。
+    // 管理端没有新配置时获取器可返回空正文，仍按成功处理。
     if (loadConfigRes) {
       // 拆开模板正文与来源描述，描述只用于启动日志。
       const auto &[content, desc] = *loadConfigRes;
@@ -359,13 +359,13 @@ void loadAppInfo(std::function<Result<flat::AppInfo>()> launcher, flat::AppInfo 
   XLOGF(INFO, "Start load AppInfo from launcher");
   // 节点查询有自己的退避计时，从十毫秒起步。
   auto retryInterval = std::chrono::milliseconds(10);
-  // 将相邻查询之间的等待时间限制在一秒内。
+  // 每轮失败后最多请求休眠一秒，启动器内部查询另计耗时。
   constexpr auto maxRetryInterval = std::chrono::milliseconds(1000);
   // 最多执行二十次查询，与后续模板获取的次数分开计算。
   for (int i = 0; i < 20; ++i) {
-    // 重新调用启动器构造基础信息并补全节点属性。
+    // 存储启动器复用已初始化的管理客户端时只重查路由缓存，不强制刷新。
     auto loadRes = launcher();
-    // 只有完整查询成功才替换调用者提供的对象。
+    // 存储服务能读取路由但查不到本节点时也会成功，沿用基础信息中的标签。
     if (loadRes) {
       // 将结果复制到应用持有的存储，离开本轮后仍可使用。
       baseInfo = *loadRes;
@@ -396,7 +396,7 @@ String loadConfigFromFile() {
   auto res = loadFile(FLAGS_cfg);
   // 文件工具返回错误时终止，不尝试远端来源。
   XLOGF_IF(FATAL, !res, "Load config from {} failed: {}", FLAGS_cfg, res.error());
-  // 返回读取到的文本，此处未额外检查内容是否为空。
+  // loadFile 不检查输入流状态，打开失败也可能以空文本进入渲染，仍不会改用远端模板。
   return *res;
 }
 
@@ -460,7 +460,7 @@ void initConfigFromFile(config::IConfig &cfg,
     exit(0);
     __builtin_unreachable();
   }
-  // 从调用者提供的路径读入模板，函数本身不按空路径选择其他来源。
+  // 启动器即使传入空路径也会尝试读取，若得到空文本仍继续渲染并尝试应用参数。
   auto loadRes = loadFile(filePath);
   // 文件工具报告失败则终止，保留路径供定位。
   XLOGF_IF(FATAL, !loadRes, "Load launcher config failed: {}. filePath: {}", loadRes.error(), filePath);

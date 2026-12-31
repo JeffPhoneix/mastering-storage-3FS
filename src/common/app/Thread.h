@@ -7,7 +7,7 @@ class Thread {
  public:
   // 启动工作线程前屏蔽 SIGINT 和 SIGTERM，返回掩码操作是否成功。
   static bool blockInterruptSignals();
-  // 在负责接收退出信号的线程中解除这两项屏蔽，失败返回假。
+  // 解除当前线程对这两个信号的屏蔽，不恢复启动前的掩码，失败返回假。
   static bool unblockInterruptSignals();
 };
 
