@@ -9,13 +9,13 @@ namespace {
 
 // 各单位都用纳秒表示，解析时作乘数，输出时作除数。
 constexpr std::chrono::nanoseconds kUnitNanoSec = std::chrono::nanoseconds(1);
-// 一微秒对应一千个最小计数。
+// 每微秒对应一千纳秒。
 constexpr std::chrono::nanoseconds kUnitMicroSec = std::chrono::microseconds(1);
 // 一毫秒是输出亚秒余量时优先尝试的最大单位。
 constexpr std::chrono::nanoseconds kUnitMilliSec = std::chrono::milliseconds(1);
 // 以一秒为界，决定从整秒及以上单位还是从毫秒开始拆分。
 constexpr std::chrono::nanoseconds kUnitSec = std::chrono::seconds(1);
-// 分钟按固定六十秒折算，不涉及本地时区。
+// 整分钟从扣除天和小时后的余量中提取。
 constexpr std::chrono::nanoseconds kUnitMin = std::chrono::minutes(1);
 // 小时阈值用于从不足一天的余量中提取整小时。
 constexpr std::chrono::nanoseconds kUnitHour = std::chrono::hours(1);
@@ -50,7 +50,7 @@ const std::unordered_map<std::string_view, std::chrono::nanoseconds> kUnitMap = 
 
 }  // namespace
 
-// 逐段解析配置，任一段无效都拒绝整串输入。
+// 按单位从大到小解析配置，例如“1min 30s”，任一段无效都返回 kInvalidConfig。
 Result<Duration> Duration::from(std::string_view input) {
   // 先在局部累加，全部通过后才构造返回值。
   std::chrono::nanoseconds ns(0);
@@ -60,7 +60,6 @@ Result<Duration> Duration::from(std::string_view input) {
   auto remaining = folly::trimWhitespace(input);
   // 空白被清除后仍须至少有一段数值和单位。
   if (remaining.empty()) {
-    // 空输入没有时长含义，不能按零超时接受。
     return makeError(StatusCode::kInvalidConfig, "empty duration string");
   }
   // 每轮消费一个整数及单位，上一轮的单位限制本轮可选范围。
@@ -72,21 +71,18 @@ Result<Duration> Duration::from(std::string_view input) {
       // 将原始配置附在错误中，便于定位多段输入中的格式问题。
       return makeError(StatusCode::kInvalidConfig, fmt::format("wrong duration format '{}'", input));
     }
-    // 用完整单位串查表，取出该单位对应的纳秒长度。
+    // 单位按完整字符串查表，“1h30min”中的“h30min”不会拆成两段。
     auto it = kUnitMap.find(s);
-    // 未知拼写没有可用换算比例。
     if (it == kUnitMap.end()) {
       // 即使前几段合法，也不返回被截短的时长。
       return makeError(StatusCode::kInvalidConfig, fmt::format("wrong duration format '{}'", input));
     }
-    // 后续排序和累加都按实际长度进行。
     auto unit = it->second;
     // 单位相等表示重复，更大则表示顺序倒置。
     if (unit >= lastUnit) {
-      // 拒绝重复或逆序段，避免接受与输出顺序不符的配置。
       return makeError(StatusCode::kInvalidConfig, fmt::format("wrong duration format '{}'", input));
     }
-    // 将本段长度设为下一段不可达到的上界。
+    // 即使本段数量为零，也不能在后面再次使用这个单位。
     lastUnit = unit;
     // 数量按有符号值参与换算，此处没有额外的非负或溢出检查。
     ns += i * unit;
@@ -94,19 +90,17 @@ Result<Duration> Duration::from(std::string_view input) {
     assert(r.range().empty() || r.range().is_contiguous);
     // 本段已消费全部输入时无需再构造尾部视图。
     if (r.range().empty())
-      // 结束扫描并交付已累加的纳秒数。
       break;
     else
       // 跳过段间空白，若只剩空白则下一次循环判断自然结束。
       remaining = folly::trimWhitespace(std::string_view(r.range().data(), r.range().size()));
   }
-  // 所有段均有效才返回统一单位的间隔。
   return Duration{ns};
 }
 
 // 每轮输出余量能容纳的最大整单位，跳过数量为零的中间单位。
 std::string Duration::toString() const {
-  // 拆分使用无符号计数，负时长转换后会按大正数输出。
+  // 负数转为无符号计数后会按大正数拆分，不能靠这段文本还原负时长。
   uint64_t v = count();
   // 零值无法进入后面的拆分循环。
   if (v == 0) {
@@ -118,7 +112,6 @@ std::string Duration::toString() const {
   std::string result;
   // 只要还有未输出的纳秒就继续选择单位。
   while (v != 0) {
-    // 标签引用静态字符串，在本轮查表和格式化期间有效。
     std::string_view label;
     // 至少有一整秒时先检查更大的固定单位。
     if (v >= kUnitSec.count()) {
@@ -157,7 +150,6 @@ std::string Duration::toString() const {
     // 去掉最后一段多出的分隔符，保留段间空格。
     result.pop_back();
   }
-  // 返回按单位从大到小排列的完整文本。
   return result;
 }
 

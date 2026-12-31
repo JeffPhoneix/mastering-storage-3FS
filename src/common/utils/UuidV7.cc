@@ -49,7 +49,7 @@ Uuid makeFromTick(uint64_t tick) {
   // 每次重新取随机数，保留低六十二位后补上固定变体位。
   const uint64_t low64 = (folly::Random::secureRandom<uint64_t>() & kRandBMask) | kRfcVariantBit;
 
-  // 毫秒高位放在最前，使表事件键按字节比较时先比较时间。
+  // TableEventLog::list 按各链队首的键从大到小归并，大端前缀让毫秒数先于细分刻度参与比较。
   const uint64_t beHigh = folly::Endian::big(high64);
   // 后半部也转为大端，确保变体位位于第九字节开头。
   const uint64_t beLow = folly::Endian::big(low64);
@@ -59,7 +59,6 @@ Uuid makeFromTick(uint64_t tick) {
   std::memcpy(uuid.data, &beHigh, sizeof(beHigh));
   // 从第九字节开始放入变体和随机尾部。
   std::memcpy(uuid.data + sizeof(beHigh), &beLow, sizeof(beLow));
-  // 返回完整标识，尚未执行表事件构键或存储写入。
   return uuid;
 }
 
@@ -101,16 +100,16 @@ Uuid UuidV7Generator::next(UtcTime now) {
   uint64_t prev = lastTick_.load(std::memory_order_relaxed);
   // 直到条件更新成功才退出，竞争失败后依据新读到的刻度重新选择。
   while (true) {
-    // 每轮先尝试使用采样时间，时钟已经领先时无需人为递增。
+    // 采样刻度领先于已认领的刻度时可直接使用。
     uint64_t chosen = tick;
     // 跳过首次调用的哨兵，之后相同读数或时钟回拨都需要补偿。
     if (prev != kNoTick && chosen <= prev) {
-      // 尚有空间则前进一步，饱和后复用最大刻度，只靠随机尾部区分。
+      // 低十二位全满时加一会进到下一毫秒，只有整个六十位刻度饱和后才复用刻度。
       chosen = prev < kMaxTick ? prev + 1 : kMaxTick;
     }
     // 仅当前值仍等于预期时写入，失败时 prev 接收观察值，弱比较也允许偶发失败。
     if (lastTick_.compare_exchange_weak(prev, chosen, std::memory_order_relaxed)) {
-      // 认领成功后才填充随机尾部，后续事件写入失败也不会撤销刻度。
+      // 认领后才生成随机尾部，若后续事件写入失败，append 只记告警，不退回刻度。
       return makeFromTick(chosen);
     }
   }

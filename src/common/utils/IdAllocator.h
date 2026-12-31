@@ -64,23 +64,22 @@ class IdAllocator : folly::MoveOnly {
     std::shuffle(shardList_.begin(), shardList_.end(), std::mt19937_64(folly::Random::rand64()));
   }
 
-  // 返回已提交的编号，元数据层拿它作为一批 inode 号的高位。
+  // 提交确认后返回批号，InodeIdAllocator 校验其不超过 44 位后左移 12 位，逐个入队 4096 个 inode 号。
   CoTryTask<uint64_t> allocate() {
     // 本协程持有独立读写事务，取号提交与后续目录更新分开完成。
     auto txn = kvEngine_.createReadWriteTransaction();
-    // 等待执行器完成初始化、回调和提交，失败时由策略决定是否重试。
+    // 策略初始化失败直接返回，只有回调或提交失败才交给 onError 判断能否重试。
     auto result = co_await kv::WithTransaction<RetryStrategy>(strategy_).run(
         *txn,
-        // 重试会重新进入分配逻辑并再次选片，不沿用上次算出的候选编号。
+        // 每次重试都重新选片，若上次提交实际已生效但确认丢失，那个批号就会跳过。
         [&](kv::IReadWriteTransaction &txn) -> CoTryTask<uint64_t> { co_return co_await allocateTxn(txn); });
 
-    // 只有事务执行器最终返回错误时才在此记录分配失败。
     XLOGF_IF(ERR, result.hasError(), "Failed to allocate ID, error {}", result.error());
-    // 提交成功才交付编号，失败则把最终错误交还给补充号段的协程。
+    // 本轮最终失败时，InodeIdAllocator::allocateFromDB 会另排补号任务，等候出队的请求仍受自身超时限制。
     co_return result;
   }
 
-  // 按分片号查询下一次可取的局部计数，不推进分配游标。
+  // 下标是分片号，值是快照中的下一局部序号，查询期间其他事务仍可取号。
   CoTryTask<std::vector<uint64_t>> status() {
     // 同一轮查询的各分片共用一个只读事务。
     auto txn = kvEngine_.createReadonlyTransaction();

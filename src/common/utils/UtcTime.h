@@ -75,7 +75,7 @@ class UtcTime : public std::chrono::time_point<UtcClock> {
 
   // Floor, also before 1970: the greatest multiple of gran not above this time, or the next one up
   // where that multiple is below the int64 range.
-  // 元数据操作按配置粒度对齐时间，使同一时间桶内的读数相同。
+  // 元数据操作按配置粒度对齐时间，例如粒度为 1 毫秒时，纪元前 1 微秒对齐到纪元前 1000 微秒。
   UtcTime castGranularity(Duration gran) const {
     // 在时间戳的原生微秒尺度上处理余数。
     auto us = toMicroseconds();
@@ -134,7 +134,7 @@ class BootClock {
   static time_point now() noexcept;
 };
 
-// Blob 写入检查用此类型保存打开时刻，跨异步调用计算已用预算。
+// checkBlobPut 在目录复查前后沿用同一个 openedAt，上传总耗时恰好等于上限时仍通过 checkAge。
 using BootTime = BootClock::time_point;
 }  // namespace hf3fs
 

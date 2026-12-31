@@ -32,7 +32,7 @@ struct UuidV7 {
   static Uuid generate() { return generate(UtcTime::now()); }
 
   // True iff `uuid` carries RFC 9562 version 7 (`data[6] >> 4 == 7`) and the RFC variant (`(data[8] & 0xC0) == 0x80`).
-  // 表事件构键和解析都用此检查筛掉版本或变体不符的标识。
+  // 此处只检查版本和变体，TableEventLog::list 还会跳过键和值中 eventId 不一致的记录。
   static constexpr bool isValid(const Uuid &uuid) noexcept {
     // 第七字节高四位须为版本号 7，第九字节高两位须为变体值 0b10。
     return (uuid.data[6] >> 4) == 7 && (uuid.data[8] & 0xC0) == 0x80;
@@ -54,12 +54,12 @@ struct UuidV7 {
 // strictly increasing 60-bit tick (`(ms << 12) | sub_ms_12bit`), so sequential calls (including rapid sub-us bursts
 // and backward clock jumps) strictly satisfy `u1 < u2` and concurrent calls never share a tick. Once saturated at the
 // ceiling, calls clamp to the maximum tick and rely solely on the 62-bit random tail without monotonicity.
-// 每个表事件日志实例可独立维护发号顺序，实例之间不共享进度。
+// 每个 TableEventLog 独立维护发号顺序，跨实例的键序不能用来推断写入完成顺序。
 class UuidV7Generator {
  public:
   // 函数调用形式自动取当前时间，仍走同一原子分配路径。
   Uuid operator()() { return next(UtcTime::now()); }
-  // 接受外部采样时间，表事件可同时用该读数填写记录和生成键。
+  // append 用同一次采样填写 timestampUs 和生成键，时钟回拨时键中的毫秒数可能领先于记录时间。
   Uuid next(UtcTime now);
 
  private:

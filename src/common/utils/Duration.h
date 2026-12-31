@@ -21,14 +21,14 @@ class Duration : public std::chrono::nanoseconds {
 
   // 只取完整秒数，不足一秒的部分向零截断。
   auto asSec() const { return std::chrono::duration_cast<std::chrono::seconds>(*this); }
-  // 对接微秒时间戳或超时预算时舍弃不足一微秒的部分。
+  // 不足一微秒的正预算截为零，TableEventLog::append 遇到这种剩余预算会跳过写入。
   auto asUs() const { return std::chrono::duration_cast<std::chrono::microseconds>(*this); }
   // 将间隔截为整毫秒，供按毫秒统计耗时的调用方取值。
   auto asMs() const { return std::chrono::duration_cast<std::chrono::milliseconds>(*this); }
 
   // 将非负间隔按从大到小的单位拆成可读文本。
   std::string toString() const;
-  // 配置导出沿用同一套单位拼写，便于重新解析。
+  // 可读序列化沿用 toString 的无符号拆分规则，不保留负号。
   std::string serdeToReadable() const { return toString(); }
   // 配置读入直接转交解析器，保留格式错误的状态码。
   static Result<Duration> serdeFromReadable(std::string_view input) { return from(input); }
@@ -51,10 +51,10 @@ class Duration : public std::chrono::nanoseconds {
   // 按基类的纳秒计数比较，原始输入单位不参与排序。
   constexpr auto operator<=>(const Duration &) const = default;
 
-  // 解析带单位的有符号整数组合，各段单位必须严格递减。
+  // 各段用空白分隔，单位须严格递减，数量可带符号且不受进位基数限制。
   static Result<Duration> from(std::string_view input);
 
-  // 返回零间隔，调用方可用它为剩余预算设置下限。
+  // TokenBucketRateLimiter::reserveWithin 用零时长表示可立即放行，用空 optional 表示拒绝。
   static Duration zero() { return Duration(std::chrono::nanoseconds::zero()); }
 };
 
@@ -80,7 +80,7 @@ class RelativeTime : public std::chrono::nanoseconds {
   explicit constexpr RelativeTime(std::chrono::nanoseconds timestamp = {})
       : std::chrono::nanoseconds(timestamp) {}
 
-  // 读取稳定时钟，避免系统日历时间调整改变预算计算。
+  // 进程内令牌桶用此读数与预留队尾比较，两者都按同一单调时钟的纳秒数计量。
   static auto now() { return RelativeTime{std::chrono::steady_clock::now().time_since_epoch()}; }
   // 显式取得相对零点，不对当前时间采样。
   static auto zero() { return RelativeTime{std::chrono::nanoseconds::zero()}; }

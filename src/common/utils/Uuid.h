@@ -24,21 +24,18 @@ struct Uuid : boost::uuids::uuid {
 
   // 全零用作未设置标记，目录创建重放判断会排除这个值。
   static constexpr Uuid zero() { return {{0}}; }
-  // 新建逻辑请求时生成随机标识，重放匹配依赖调用方保留原值。
+  // 只生成候选标识，RDMAPullReceiver::prepare 在锁内尝试登记，发现同号在用才重新生成。
   static Uuid random() { return {uuidGenerator()}; }
-  // 构造字节序比较下的最大标识，文件会话扫描用它拼接范围边界。
+  // FileSession::scanPage 用全一的会话号构造排他下界，跳过边界 inode 的所有会话。
   static Uuid max() {
-    // 在本地准备一个完整标识，随后覆盖全部数据字节。
     Uuid uuid;
     // 每个字节均置为最大值，这个边界值不遵循特定 UUID 版本布局。
     memset(uuid.data, 0xff, sizeof(uuid.data));
-    // 按值返回，调用方可以直接将边界拼入键中。
     return uuid;
   }
 
   // 从块引擎给出的两个整数恢复客户端标识，按主机内存布局复制。
   static Uuid from(uint64_t low, uint64_t high) {
-    // 两个整数各占一半，合起来覆盖整个标识。
     Uuid uuid;
     // 低半部放在起始八字节，此处不做网络字节序转换。
     memcpy(uuid.data, &low, sizeof(low));
@@ -66,9 +63,8 @@ struct Uuid : boost::uuids::uuid {
       auto uuid = boost::lexical_cast<boost::uuids::uuid>(str);
       // 用解析出的字节初始化项目类型，保留输入携带的版本位。
       return Uuid{uuid};
-    // 文本不能转换成 UUID 时进入项目错误映射。
     } catch (boost::bad_lexical_cast &ex) {
-      // 携带转换诊断返回数据损坏，管理服务可按配置再映射为参数错误。
+      // 这里返回 kDataCorruption，续租时仅开启 only_accept_client_uuid 才因非空标识格式错误返回 kInvalidArg。
       return makeError(StatusCode::kDataCorruption, ex.what());
     }
   }

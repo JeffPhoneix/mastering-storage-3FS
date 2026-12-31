@@ -15,7 +15,7 @@ UtcTime UtcClock::now() noexcept {
   return UtcTime::fromMicroseconds(val);
 }
 
-// 将指定时间点缩减到本地日历转换所需的秒精度。
+// 截去不足一秒的部分，纪元前一微秒也会得到零秒。
 std::time_t UtcClock::to_time_t(const UtcTime &t) noexcept {
   // 直接对纪元间隔做整秒转换，此处不应用时区偏移。
   return std::time_t(std::chrono::duration_cast<std::chrono::seconds>(t.time_since_epoch()).count());
@@ -29,20 +29,19 @@ UtcTime UtcTime::now() noexcept { return UtcClock::now(); }
 
 // 提供含系统挂起时间的单调读数，用来核算跨等待的实际耗时。
 BootClock::time_point BootClock::now() noexcept {
-  // 先将接收秒数和纳秒余量的结构清零。
+  // 调用方只收到时间点，这里没有向上传递取时错误的通道。
   struct timespec ts {};
   // CLOCK_BOOTTIME cannot fail on Linux; keep this noexcept like UtcClock::now().
-  // 选择开机时钟，使休眠期间消耗的超时预算也能被观察到。
   clock_gettime(CLOCK_BOOTTIME, &ts);
   // 把整秒和余量合成纳秒，返回绑定 BootClock 的时间点。
   return time_point(duration(static_cast<int64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec));
 }
 
-// 可读序列化保留毫秒，往返转换会丢失更细的微秒部分。
+// 按本地时区输出到毫秒，零值也展开为日期，只有 YmdHMS 会把零值显示为 N/A。
 std::string UtcTime::serdeToReadable() const {
   // 先截到整毫秒，为整秒日历和小数部分提供同一份读数。
   auto ms = toMicroseconds() / 1000;
-  // 用本地时区展开秒数，非负毫秒余数按三位补零。
+  // 非负余数按三位补零，纪元前的负余数会带负号，不能按普通毫秒小数读回。
   auto ret = fmt::format("{:%Y-%m-%d %H:%M:%S}.{:03d}", fmt::localtime(ms / 1000), ms % 1000);
   // 返回不含时区偏移的文本，读回时依赖解析进程的本地时区。
   return ret;
@@ -52,18 +51,16 @@ std::string UtcTime::serdeToReadable() const {
 Result<UtcTime> UtcTime::serdeFromReadable(std::string_view str) {
   // 清零日历结构，未从输入取得的字段先保持默认值。
   std::tm tm = {};
-  // 点号后的数字按整数毫秒读取，不按十进制小数位数缩放。
+  // 毫秒字段用无符号整数接收，与日期字段分开解析。
   uint32_t ms = 0;
-  // 复制输入视图到流中，解析范围由视图长度决定。
   std::istringstream ss(std::string{str});
-  // 先匹配日期、时间和点号，再读毫秒，未额外要求流到达末尾。
+  // 日期后按整数提取毫秒，例如“.1”表示一毫秒，提取成功后不检查尾部是否还有字符。
   ss >> std::get_time(&tm, "%Y-%m-%d %H:%M:%S.") >> ms;
 
   // 任一字段提取失败都进入缺省值或错误分支。
   if (ss.fail()) {
-    // 仅完整匹配缺省标记时接受非日期输入。
+    // 仅在提取失败且原串恰好是 N/A 时回退到纪元零点。
     if (str == "N/A") {
-      // 恢复 YmdHMS 对零时间点使用的特殊表示。
       return UtcTime::fromMicroseconds(0);
     }
     // 其余提取失败将原串附在参数错误中返回。
@@ -72,7 +69,7 @@ Result<UtcTime> UtcTime::serdeFromReadable(std::string_view str) {
 
   // serdeToReadable() formats with fmt::localtime, so parse as local time and
   // let mktime determine whether DST is in effect for the given timestamp.
-  // 让系统根据输入日期推断夏令时，避免把所有日期固定为标准时间。
+  // 夏令时结束时同一本地时间可能出现两次，文本没有保留区分它们的时区偏移。
   tm.tm_isdst = -1;
   // 按本地时区换回纪元秒数，日历字段可由系统归一化。
   std::time_t tt = std::mktime(&tm);
@@ -81,7 +78,7 @@ Result<UtcTime> UtcTime::serdeFromReadable(std::string_view str) {
     // 日历转换失败时不再叠加毫秒字段。
     return makeError(StatusCode::kInvalidArg, fmt::format("invalid UTC string: {}", str));
   }
-  // 将秒和毫秒分别换算为微秒后相加，此处没有单独限制毫秒字段上界。
+  // 未限制毫秒为 0 到 999，例如“.1000”会加一整秒，过大的值还可能使 1000 * ms 回绕。
   return UtcTime::fromMicroseconds(1000000l * tt + 1000 * ms);
 }
 
