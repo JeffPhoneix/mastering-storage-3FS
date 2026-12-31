@@ -31,7 +31,7 @@ monitor::DistributionRecorder listDist("meta_server:list_entries");
 // 统一目录鉴权、分页和兼容性过滤，允许缓存实现替换目录定位与取页方式。
 class ListOp : public ReadOnlyOperation<ListRsp> {
  public:
-  // 为一次列目录请求保留操作上下文，后续各页共用请求参数。
+  // 一次请求返回一页可见项，客户端续读时会带着新游标另发请求。
   ListOp(MetaStore &meta, const ListReq &req)
       : ReadOnlyOperation<ListRsp>(meta),
         req_(req) {}
@@ -41,11 +41,9 @@ class ListOp : public ReadOnlyOperation<ListRsp> {
 
   // 把结果统计放在分页循环之外，每次成功执行只记录最终返回的一页。
   CoTryTask<ListRsp> run(IReadOnlyTransaction &txn) override {
-    // 等待目录定位、取页和过滤全部结束后再读取响应大小。
     auto result = co_await runImpl(txn);
-    // 失败没有可用的页大小，不能当作空目录样本。
+    // 只统计成功页，零条也可能表示余下的目录项都被过滤了。
     if (result)
-      // 按 UID 区分实际返回条数，空目录成功时也记录零值。
       listDist.addSample(result->entries.size(), {{monitor::TagKey::kUid, folly::to<std::string>(req_.user.uid)}});
     // 将原响应或错误交给操作驱动判断是否重试。
     co_return result;
@@ -83,7 +81,7 @@ class ListOp : public ReadOnlyOperation<ListRsp> {
     // (AsyncFuse.cc appendMetaDirPage).
     // 仅当请求附带属性且客户端不能解码特殊 inode 时才过滤，纯目录项请求保留这些名字。
     const bool hideSpecial = req_.status && !(req_.clientFeatures & uint8_t(ClientFeature::SpecialInode));
-    // 非正提示取服务端默认值，再将提示限制到 4096 以内并向上对齐缓存页大小。
+    // limit 按目录项计，非正值取服务端默认值，先截到 4096 再向上对齐，实际页长可超过 4096。
     const auto limit = DirEntryList::alignLimit(req_.limit > 0 ? req_.limit : config().list_default_limit(),
                                                 config().meta_cache().list_page_size());
     // 由循环外的字符串持有跳过页的末项名，使下一轮游标不依赖已销毁的页。
@@ -125,7 +123,7 @@ class ListOp : public ReadOnlyOperation<ListRsp> {
       // 已有可见项、到达末页或原页为空时结束，原页为空时没有可用于续读的名字。
       if (kept > 0 || !list->more || list->entries.empty()) {
         // an empty page never carries more
-        // 空响应必须清掉续页标志，否则客户端无法从末项生成新游标。
+        // 空页清掉 more，非空页沿用原页的续读提示，后面是否还有可见项要到续读时才知道。
         list->more = kept > 0 && list->more;
         // 裁掉已隐藏或已移走的尾部，只留下可见前缀。
         list->entries.resize(kept);
@@ -134,7 +132,7 @@ class ListOp : public ReadOnlyOperation<ListRsp> {
           // 同步移除尾部属性，防止隐藏的特殊 inode 进入响应。
           list->inodes.resize(kept);
         }
-        // 把目录项、对应属性和续页标志移入 RPC 响应，客户端可按末项名续读。
+        // 客户端按最后一个可见名字续读，原页末尾被隐藏的名字可能在下次请求中再次读到。
         co_return ListRsp(std::move(*list));
       }
 
@@ -179,7 +177,7 @@ class ListOp : public ReadOnlyOperation<ListRsp> {
 // ListOp over the meta cache: the directory inode when it is addressed by id,
 // every page of entries, and with status the inodes behind them. What the
 // cache cannot settle is read from FDB on the same transaction.
-// 用经过验证的缓存回答目录和分页查询，保留基础实现的权限与过滤规则。
+// 目录、目录页和子项属性可分别命中缓存，仍由 ListOp 统一鉴权和过滤。
 class CachedListOp : public ListOp {
  public:
   // 复用基础操作的请求引用，同时借用元数据服务持有的缓存。
@@ -246,7 +244,7 @@ class CachedListOp : public ListOp {
                                InodeId parent,
                                std::string_view prev,
                                int32_t limit) override {
-    // 按父编号和排他游标查询缓存范围，覆盖不足或验证失败时由缓存层回读。
+    // 缓存块必须从 prev 之后连续覆盖所需范围，遇到缺口时从原游标整页回读。
     auto cached = co_await cache_.list(txn, parent, prev, limit, access(MetaCache::Caller::List));
     // 整页是否命中也计入请求统计，包括随后可能被过滤掉的页。
     cacheHit_ &= cached && cached->hit;
@@ -255,13 +253,13 @@ class CachedListOp : public ListOp {
     // 只列名字时直接转交目录项和续页标志，属性数组保持为空。
     if (!req_.status) co_return DirEntryList{std::move(cached->entries), {}, cached->more};
 
-    // 编号数组保存目录项到批量结果的下标映射。
+    // 批量查询按输入顺序返回，后面用同一下标配对名字和属性。
     std::vector<InodeId> ids;
     // 按本页实际条数预留空间，避免收集编号时反复扩容。
     ids.reserve(cached->entries.size());
     // 按目录项顺序收集编号，同一 inode 的多个名字也各占一个位置。
     for (const auto &entry : cached->entries) ids.push_back(entry.id);
-    // 批量读取逐项属性，返回结果与传入编号顺序一致。
+    // 等待整批属性返回后再决定能否使用这页目录项。
     auto loaded = co_await cache_.inodes(txn,
                                          ids,
                                          // 缓存路径把属性读取并发度下限设为一，避免零并发。
@@ -275,7 +273,7 @@ class CachedListOp : public ListOp {
     for (const auto &item : loaded) {
       // 任一属性未命中都会使整次请求失去全命中标记。
       cacheHit_ &= item && item->hit;
-      // 将首个读取错误交给驱动，缓存审计不一致时由外层决定重试。
+      // 审计不一致会熔断缓存并返回可重试错误，驱动若重试就从请求的原始游标重新读。
       CO_RETURN_ON_ERROR(item);
     }
     // 另建属性数组，只接收能与目录项对应的有效对象。
@@ -294,7 +292,7 @@ class CachedListOp : public ListOp {
       if (!inode || inode->getType() != cached->entries[i].type) {
         // 即使先前各次读取都命中，这次整页重读也要记为未命中。
         cacheHit_ = false;
-        // 沿用原游标和页长重读整页及属性，放弃已经组装的部分结果。
+        // 只重读当前页及属性，若快照中的真实目录项仍缺 inode 或类型不符，基础路径返回 kInconsistent。
         co_return co_await ListOp::page(txn, parent, prev, limit);
       }
       // 仅将通过核对的属性按目录项顺序移入结果。

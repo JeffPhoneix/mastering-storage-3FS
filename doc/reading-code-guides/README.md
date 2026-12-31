@@ -112,7 +112,7 @@
 | 064 | meta/store · 文件与会话 | 4 | [Inode.cc](../../src/meta/store/Inode.cc#L221) |
 | 066 | meta/base | 3 | [RootAccess.h](../../src/meta/base/RootAccess.h#L27) |
 | 068 | meta/store/ops · 目录创建和链接 | 5 | [Mkdirs.cc](../../src/meta/store/ops/Mkdirs.cc#L32) |
-| 070 | meta/store/ops · 目录查询和清理 | 4 | [List.cc](../../src/meta/store/ops/List.cc#L56) |
+| 070 | meta/store/ops · 目录查询和清理 | 4 | [List.cc](../../src/meta/store/ops/List.cc#L54) |
 | 084 | fbs/meta · 通用类型和缓存 | 5 | [Utils.h](../../src/fbs/meta/Utils.h#L107) |
 | 085 | fbs/meta · 元数据编码 | 4 | [Schema.cc](../../src/fbs/meta/Schema.cc#L86) |
 | 086 | fbs/meta · 元数据服务协议 | 1 | [Service.h](../../src/fbs/meta/Service.h#L1826) |

@@ -21,7 +21,7 @@
 namespace hf3fs::meta::server {
 
 /** MetaStore::pruneSession */
-// 接收客户端批量上报的待清理会话，先登记标记，实际会话由 SessionManager 扫描删除。
+// 客户端无法确定打开失败后是否留下写会话时，可批量登记会话编号，交给 SessionManager 复扫。
 class PruneSessionOp : public Operation<PruneSessionRsp> {
  public:
   // 绑定本批请求，构造操作时无需查找会话所属文件。
@@ -29,7 +29,7 @@ class PruneSessionOp : public Operation<PruneSessionRsp> {
       : Operation<PruneSessionRsp>(meta),
         req_(req) {}
 
-  // 按请求类型和用户编号记录操作统计，清理匹配另用会话编号。
+  // 统计沿用请求头的用户编号，后台匹配只看会话 UUID，不要求客户端已超时。
   OPERATION_TAGS(req_);
 
   // 同一批标记共用一个读写事务，操作驱动在本轮成功后统一提交。
@@ -38,15 +38,15 @@ class PruneSessionOp : public Operation<PruneSessionRsp> {
     // 当前请求校验不限制批量大小，空列表会直接走到成功响应。
     CHECK_REQUEST(req_);
 
-    // 按客户端提交的会话 UUID 逐个登记，已废弃的 needSync 字段不参与处理。
+    // 逐个登记会话，清理后是否排队同步由服务端 sync_on_prune_session 决定，忽略请求中的 needSync。
     for (auto &sessionId : req_.sessions) {
-      // 用特殊 inode 编号 -1 和会话 UUID 定位标记，客户端信息保存在记录值中。
+      // 标记键用 InodeId(-1) 代替真实文件编号，客户端身份只写入值，不参与区分同一 UUID。
       auto session = FileSession::createPrune(req_.client, sessionId);
       // 同一 UUID 重写同一标记键，任一写入失败都会结束本轮且不提交此前的部分标记。
       CO_RETURN_ON_ERROR(co_await session.store(txn));
     }
 
-    // 空响应只确认登记流程，后台按 UUID 匹配真实会话并在扫描成功后分批删除标记。
+    // 驱动提交后客户端即可结束本批任务，后台逐条提交会话删除，扫完所有分片才分批清除本轮标记。
     co_return PruneSessionRsp();
   }
 

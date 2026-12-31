@@ -15,7 +15,7 @@ namespace hf3fs::meta::server {
 
 // 按路径分量消去点号和可抵消的上级引用，符号链接已由路径解析器处理。
 static Path simplifyPath(const Path &path) {
-  // 用末尾可弹出的序列保存尚未抵消的分量。
+  // 把尚未抵消的分量当作栈，根标记单独保存。
   std::vector<Path> components;
   // 遇到根标记前按相对路径处理，允许保留开头的上级引用。
   bool absolute = false;
@@ -76,9 +76,9 @@ class GetRealPathOp : public ReadOnlyOperation<GetRealPathRsp> {
     // 沿用统一的请求校验入口，当前请求类型未额外限制路径参数。
     CHECK_REQUEST(req_);
 
-    // 两种定位方式都要为绝对路径回溯提供起始目录项。
+    // 回溯需要末项的名字和父编号，同一文件的不同硬链接可能给出不同路径。
     DirEntry entry;
-    // 可选路径存在时由解析器解释起点和各级名字。
+    // 显式传入空路径也走解析器，返回 kNotFound，只有省略路径才按编号反查。
     if (req_.path.path.has_value()) {
       // 轨迹由本协程持有，解析器跟随链接时会用链接目标替换链接名。
       Path trace;
@@ -86,7 +86,7 @@ class GetRealPathOp : public ReadOnlyOperation<GetRealPathRsp> {
       auto result = co_await resolve(txn, req_.user, &trace).dirEntry(req_.path, AtFlags(AT_SYMLINK_FOLLOW));
       // 解析失败时轨迹可能只写了一部分，直接把错误交回驱动。
       CO_RETURN_ON_ERROR(result);
-      // 未要求绝对路径时可省去祖先查询，轨迹本身仍可能从根开始。
+      // absolute 为假时直接用轨迹，遇到绝对链接目标或从根查找名字时轨迹仍以斜杠开头。
       if (!req_.absolute) {
         // 消去解析轨迹中残留的点号后直接构造路径响应。
         co_return GetRealPathRsp(simplifyPath(trace));
@@ -94,7 +94,7 @@ class GetRealPathOp : public ReadOnlyOperation<GetRealPathRsp> {
       // 保留解析命中的具体名字，回溯时从该目录项的父编号继续。
       entry = std::move(*result);
     } else {
-      // 没有路径分量时把 parent 当作目标编号，快照中缺少该键转为未找到。
+      // 省略路径时 parent 就是目标编号，直接读目录元数据，不逐级检查祖先的搜索权限。
       auto inode = (co_await Inode::snapshotLoad(txn, req_.path.parent)).then(checkMetaFound<Inode>);
       // 读取或解码失败时无法确定目标类型。
       CO_RETURN_ON_ERROR(inode);
@@ -108,7 +108,7 @@ class GetRealPathOp : public ReadOnlyOperation<GetRealPathRsp> {
         co_return GetRealPathRsp("/");
       }
 
-      // 按父编号和目录名回查并核对编号，缺少名字时由下层分页扫描父目录。
+      // 仅当目录未记录自身名称时才分页扫描父目录，已有名称但查不到对应项时返回 kNotFound。
       auto result = co_await inode->snapshotLoadDirEntry(txn);
       // 目录项已消失或同名项已指向别处时，不能用旧名字拼路径。
       CO_RETURN_ON_ERROR(result);
@@ -135,7 +135,7 @@ class GetRealPathOp : public ReadOnlyOperation<GetRealPathRsp> {
       path = entry.name / path;
     }
 
-    // 补上树根并规整路径，返回值由 GetRealPathRsp 的路径构造函数接收。
+    // FUSE 递归删除会另发 remove 请求，快照中拼出的路径在两次请求之间仍可能被改名。
     co_return simplifyPath("/" / path);
   }
 

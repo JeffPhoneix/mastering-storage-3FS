@@ -12,7 +12,7 @@
 #include "meta/store/Utils.h"
 
 namespace hf3fs::meta::server {
-// 在目录 inode 中维护客户端锁，创建和删除等操作通过父目录的 checkLock 检查归属。
+// 锁随目录 inode 保存，创建和删除等操作会检查父目录的锁，列目录不检查锁归属。
 class LockDirectoryOp : public Operation<LockDirectoryRsp> {
  public:
   // 把一次锁动作绑定到元数据操作，锁的存续期独立于这个操作对象。
@@ -25,7 +25,7 @@ class LockDirectoryOp : public Operation<LockDirectoryRsp> {
     // 当前 valid 直接放行，未知动作仍需由下方分派兜底。
     CO_RETURN_ON_ERROR(req_.valid());
 
-    // 用普通读把目标 inode 纳入事务冲突检查，并发改锁导致冲突时重试会重读归属。
+    // 两个客户端同时读到空锁并写回时，普通读让后提交者检测到冲突，重试时重新判断归属。
     auto inode = (co_await Inode::load(txn, req_.inode)).then(checkMetaFound<Inode>);
     // 缺少目标键会返回未找到，读取或反序列化失败也在此退出。
     CO_RETURN_ON_ERROR(inode);
@@ -40,7 +40,6 @@ class LockDirectoryOp : public Operation<LockDirectoryRsp> {
     // Blob 目录下不由元数据服务创建普通目录项，所以拒绝全部锁动作。
     if (inode->asDirectory().isBlobDir()) {
       // meta never creates entries under a blob dir, locking it is meaningless
-      // 向客户端明确报告该类目录不支持加锁。
       co_return makeError(StatusCode::kNotSupported, "blob dir doesn't support directory lock");
     }
 
@@ -50,7 +49,7 @@ class LockDirectoryOp : public Operation<LockDirectoryRsp> {
       case LockDirectoryReq::LockAction::TryLock:
         // 已有锁且客户端 UUID 不同时立即拒绝，这里没有等待队列。
         if (inode->asDirectory().lock && inode->asDirectory().lock->client.uuid != req_.client.uuid) {
-          // 把当前持有者随错误返回，保留原锁。
+          // kNoLock 在这里表示锁被占用，错误消息中带有当前持有者。
           co_return makeError(MetaCode::kNoLock, fmt::format("lock hold by {}", *inode->asDirectory().lock));
         }
       // 直接抢占跳过持有者检查，普通申请通过检查后也从这里写入。
@@ -68,7 +67,7 @@ class LockDirectoryOp : public Operation<LockDirectoryRsp> {
       case LockDirectoryReq::LockAction::UnLock:
         // 空闲目录没有可供本次请求释放的锁。
         if (!inode->asDirectory().lock) {
-          // 重复普通解锁会得到无锁错误。
+          // 普通解锁不保存去重结果，若上次提交实际成功但结果未知，重试时也可能在这里返回 kNoLock。
           co_return makeError(MetaCode::kNoLock, "locked not owned");
         }
         // 按客户端 UUID 校验归属，防止旧持有者释放已被抢占的锁。
@@ -78,7 +77,7 @@ class LockDirectoryOp : public Operation<LockDirectoryRsp> {
         }
       // 强制清除无需匹配持有者，普通解锁通过两项检查后也走此分支。
       case LockDirectoryReq::LockAction::Clear:
-        // 只有锁存在才需要改写，直接清除空闲目录仍可成功。
+        // Clear 对空锁也成功，重试时若已有新持有者，也会清掉重读到的新锁。
         if (inode->asDirectory().lock) {
           // 移除可选锁记录，提交后再读到该状态的 checkLock 将放行其他客户端。
           inode->asDirectory().lock = std::nullopt;
