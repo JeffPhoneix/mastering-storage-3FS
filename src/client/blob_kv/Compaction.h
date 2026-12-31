@@ -36,7 +36,7 @@ struct CompactionOptions {
     // whose key has no KeyRecord, a tombstone, or a KeyRecord pointing elsewhere. Retiring trusts age instead of a
     // fence: safe only for chunks older than every publication that could still land (minChunkAge); see the
     // maintenance README.
-    // 对足龄 Blob 同时补记已无引用的条目，依赖年龄门槛排除迟到发布。
+    // 对足龄 Blob 补记无引用条目，调用方须让年龄门槛覆盖仍可能完成的键发布。
     kHddReconcile,
   };
 
@@ -49,7 +49,7 @@ struct CompactionOptions {
   // writer's batch clock) is at least this old, while relocating its live entries. Unset checks no source. For tables
   // whose sources wait for a full bitmap (reclaim=false): an entry nobody references and nothing will send a RemoveRef
   // for would keep the bitmap short. Safe from the same age as settling an unclosed Allocation.
-  // 仅候选扫描可设置，按写入方页脚时间判龄，未设置则不据缺失引用补位。
+  // 候选通过预筛后按页脚写入时间判龄，未设置时不因查不到引用而补记退役位。
   std::optional<Duration> retireUnreferencedAfter{};
   // Both live payload / payload capacity and live Footer bytes / Footer budget must be below this ratio (0, 1].
   // A Footer-limited pack is not sparse merely because its values are tiny.
@@ -57,20 +57,20 @@ struct CompactionOptions {
   // 数据区和页脚占用率均严格低于该值才算稀疏，等于阈值也不入选。
   double sourceUtilizationThreshold = 0.5;
   // HDD scans only: minimum physical metadata age at call start; zero includes newly written chunks.
-  // 物理扫描按调用起点与元数据时间之差筛选，零允许刚写成的块。
+  // HDD 扫描以本次调用起点判龄，设为零仍排除时间戳无效或晚于起点的块。
   Duration minChunkAge = 20_min;
   // Shared packing window target in bytes, including values, keys and serialized KeyRecords.
   // Workers publish full windows concurrently; not a process-memory cap. Must hold at least one physical chunk.
   // 按值、键及序列化键记录合计字节触发装包，整批加入后可能超过目标。
   uint64_t windowBytes = 64 * 1024 * 1024;
   // Maximum sources admitted for relocation across all workers in this call; 0 means unlimited.
-  // 跨工作协程共享的迁移源块名额，零表示不限，盘点模式不接受限额。
+  // 尾批重读和新扫描共用迁移名额，零表示不限，两种纯盘点模式只接受零。
   uint64_t maxSourceChunks = 0;
   // Wait after a complete zero-reference observation before reclamation; minimum 10 minutes.
   // 留给仍持有旧位置的读者的宽限期，至少十分钟。
   Duration reclaimGrace = kCandidateReclaimGrace;
   // Allow physical deletion on the Candidate path after reader grace and a fresh reference check.
-  // 允许候选路径委托回收检查，关闭时仍可更新候选和迁移键。
+  // 允许候选扫描删除符合条件的 Blob，关闭时仍可按版本清除数据已缺失的候选。
   bool reclaim = false;
   // With reclaim: delete only sources whose bitmap is full, never on a zero observation. For tables counted by the
   // journal, whose chunks are deleted on evidence alone.
@@ -82,7 +82,7 @@ struct CompactionOptions {
   bool collectReclaimHints = false;
   // Borrowed Candidate IDs returned by the previous step; re-read their current references and values.
   // Candidate scans only. Keep the input alive until this call completes.
-  // 借用上一步未装完的候选标识直到本次调用结束，重新读取版本和值。
+  // 借用上一步留下的候选标识至本次调用结束，部分发布失败的窗口也要重新核对引用。
   std::span<const ChunkId> tailSources;
 
   // TEST ONLY: callbacks must outlive the pass and support concurrent invocation.
@@ -110,7 +110,7 @@ struct CompactionResult {
   uint64_t chunksWritten = 0;
   // 位置切换成功的键数，按每个键的条件写结果统计。
   uint64_t keysMoved = 0;
-  // 已迁移值的净字节数，排除键名和记录开销。
+  // 条件发布成功的值长度之和，不扣除新块占用，也不代表回收的空间。
   uint64_t bytesMoved = 0;
   // 候选观测或键发布遇到的条件写冲突次数。
   uint64_t conflicts = 0;
@@ -126,7 +126,7 @@ struct CompactionResult {
   uint64_t candidatesUpdated = 0;
   // 核对当前引用后成功写入的新增退役位数。
   uint64_t entriesRetired = 0;  // Reconciliation and old sources: unreferenced entries whose bits were newly set.
-  // 由键迁移成功直接在旧候选中新置位的条目数。
+  // 成功迁移后直接在源候选中新置位的条目数，原已置位的条目仍参与统计增量结算。
   uint64_t movedRetired = 0;    // Moved entries whose bits were newly set in their sources' Candidates.
   // 直接退役未落实而转交提示路径的迁移条目数，提示仍可能写失败。
   uint64_t movedFallback = 0;   // Moved entries left to RemoveRef hints: their source could not be updated directly.
@@ -136,7 +136,7 @@ struct CompactionResult {
   // to its statsDelta argument.
   // 工作者暂存的统计增量，归并后转入客户端的独立输出参数。
   TableStatsDelta statsDelta{};
-  // 下次应重新读取的候选标识，避免跨片沿用旧值或旧版本。
+  // Compactor 在下一步或下一轮重读这些候选，跨调用只保留标识。
   std::vector<ChunkId> tailSources;  // Only IDs cross steps, never old ETags or value buffers.
   // Candidates that became fullyRetired or zeroObserved during this pass (waiting out reader grace in ReclaimQueue).
   // 供维护循环入队的候选及宽限期起点，最终回收仍依据持久记录。
@@ -144,19 +144,16 @@ struct CompactionResult {
 
   // 逐级合并源读取、发布任务和链扫描的独立结果。
   CompactionResult &operator+=(const CompactionResult &other) {
-    // 各工作者消费的扫描项相加，保留实际处理次数。
+    // 同一页中断后可能重读，扫描量按消费次数累计，不按标识去重。
     scanned += other.scanned;
     // 已获得名额的来源与实际写出的块分别计数。
     selected += other.selected;
     // 合并物理写入量，后续键冲突不撤销这一计数。
     chunksWritten += other.chunksWritten;
-    // 汇集各输出中独立成功的键发布。
     keysMoved += other.keysMoved;
-    // 按成功发布的值长度汇总迁移量。
     bytesMoved += other.bytesMoved;
-    // 冲突单列，便于巡检判断哪些记录未完成核对。
+    // HDD 对账结束后，absorbStep 会把候选写冲突和错误一并计入巡检失败数。
     conflicts += other.conflicts;
-    // 累加各阶段主动跳过的来源。
     skipped += other.skipped;
     // 保留局部失败次数，不能仅凭外层返回成功判断全部完成。
     errors += other.errors;
@@ -170,9 +167,8 @@ struct CompactionResult {
     entriesRetired += other.entriesRetired;
     // 直接更新只统计原位图缺少的位。
     movedRetired += other.movedRetired;
-    // 回退数量表示提示路径承担的工作量。
     movedFallback += other.movedFallback;
-    // 按参与核对的页脚条目衡量巡检工作量。
+    // 泄漏巡检用核对条目数作分母，计算新增退役位的比例。
     entriesChecked += other.entriesChecked;
     // 将子任务已经产生的统计变化传给上级，供最终单独提取。
     statsDelta += other.statsDelta;
@@ -180,7 +176,6 @@ struct CompactionResult {
     tailSources.insert(tailSources.end(), other.tailSources.begin(), other.tailSources.end());
     // 将各任务的回收提示交给维护循环统一入队。
     reclaimHints.insert(reclaimHints.end(), other.reclaimHints.begin(), other.reclaimHints.end());
-    // 返回当前汇总对象，支持继续合并其他任务。
     return *this;
   }
 };

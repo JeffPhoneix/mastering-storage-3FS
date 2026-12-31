@@ -106,7 +106,7 @@ class CompactionPass {
         stop_(stop),
         // 各链和尾批共享一次扫描总期限。
         deadline_(Deadline::fromTimeout(options.scan.timeoutUs)),
-        // 用统一的墙钟起点判龄，避免后扫的块因扫描耗时刚好达标。
+        // 同一次调用按同一时刻判龄，维护服务续扫下一片时会重新取时。
         startedAt_(UtcTime::now()),
         // 采用前台批写键数作为触发值，允许整块条目一起进入窗口。
         windowKeyLimit_(clientConfig.max_batch_put_count()),
@@ -116,7 +116,7 @@ class CompactionPass {
         packer_(packConfig_),
         // 输出记录使用客户端写入版本，读取源块另按历史版本定位。
         writeVersion_(writeVersion),
-        // 将借来的尾批标识复制到集合，去重并供正常扫描排除。
+        // 复制并去重尾批标识，普通扫描即使先读到同一候选也交给尾批任务处理。
         tailSources_(options.tailSources.begin(), options.tailSources.end()),
         // 所有链的源读取共用同一组许可。
         sourceReadSlots_(options.scan.chainConcurrency, options.scan.chainConcurrency),
@@ -265,7 +265,7 @@ class CompactionPass {
         // 将本轮读者宽限期传给真正判断删除资格的一方。
         .reclaimGrace = options_.reclaimGrace,
     };
-    // 重新读取候选，满足回收条件时先删数据再按版本移除索引。
+    // 重读候选后，满位图等足宽限期即可免查页脚，单凭零观测还须复查当前引用。
     auto reclaimed = co_await reclaimCandidates(keys_,
                                                 chunks_,
                                                 allocator_,
@@ -537,14 +537,14 @@ CoTryTask<std::optional<CompactionPass::SourceChunk>> CompactionPass::resolveSou
     // Packs of tiny values fill the Footer before the payload. With a saved Footer length, skip them here instead of
     // re-reading the Footer and every KeyRecord each sweep; a retirement lowers the estimate. Old records, and
     // lengths no Footer within this table's budget can have, use the full check below.
-    // 以未退役条目占比估算页脚开销，旧格式可能没有可用长度。
+    // 页脚固定开销全额保留，只有条目编码按未退役项数占比折算。
     auto estimatedFooterBytes = sourceChunk.candidate->estimatedLiveFooterBytes();
     // 超出本表页脚预算的长度不能作为排除依据。
     if (sourceChunk.candidate->footerLength > config_.footer_reserved()) {
       // 丢弃异常估算，让后续实际页脚检查有机会纠正判断。
       estimatedFooterBytes.reset();
     }
-    // 缺失页脚估算按零参与预筛，载荷本身过满仍会跳过。
+    // 即使已到空块复查时间也须通过预筛，缺少页脚估算时只看载荷。
     if (!isUnderutilized(estimatedLiveBytes, estimatedFooterBytes.value_or(0))) {
       // 任一空间维度不够稀疏时不花费后续读取成本。
       co_return std::nullopt;
@@ -855,7 +855,7 @@ CoTryTask<CompactionBatch> CompactionPass::load(const storage::ChunkMeta &meta,
   CO_RETURN_ON_ERROR(footers);
   // 本批只有一个来源，后续单独判断数据缺失和格式错误。
   const auto &footerResult = footers->front();
-  // 候选扫描确认数据已缺失且有原版本时，可单独清除悬空索引。
+  // 候选扫描读到缺块且持有原 ETag 时可清理悬空候选，此处不受 reclaim 开关限制。
   if (footerResult.isMissing() && !options_.scansHdd() && !sourceChunk.candidateEtag.empty()) {
     // The data chunk is gone: drop its Candidate, which nothing else would where only full bitmaps are reclaimed.
     // 带上旧版本，防止并发维护刚写入的候选被无条件移除。
@@ -921,7 +921,7 @@ CoTryTask<CompactionBatch> CompactionPass::load(const storage::ChunkMeta &meta,
   CO_RETURN_ON_ERROR(liveCheck);
   // 将单段存活键的快照移出，供窗口预算检查和批读使用。
   auto relocatableBatch = std::move(liveCheck->relocatableBatch);
-  // 原地去掉此前已经记录的退役位。
+  // 借用临时位图，稍后就地扣除候选中已有的退役位。
   auto &unreferencedBitmap = liveCheck->unreferencedBitmap;
   // 以当前引用字节数判断空块和实际载荷占比。
   const uint64_t liveBytes = liveCheck->liveBytes;
@@ -1019,7 +1019,7 @@ CoTryTask<CompactionBatch> CompactionPass::load(const storage::ChunkMeta &meta,
     if (KeyStore::isWriteConflict(op.result)) {
       // 单独统计冲突，供巡检识别未完成的核对。
       ++result.conflicts;
-      // 需要登记观测或本就不能迁移时跳过，单纯补位冲突仍可继续移动存活键。
+      // 只有候选扫描中可迁移且仅补位的写冲突能继续搬值，键发布另由各自的 ETag 保护。
       if (shouldObserve || !shouldRelocate) {
         co_return CompactionBatch{};
       }
@@ -1224,7 +1224,7 @@ CoTryTask<void> CompactionPass::flush(CompactionBatch &window, bool flushTail, C
     sources.insert(entry.sourceChunkUuid);
   }
   // A single source cannot save a Chunk; keep it for later input until the sweep ends.
-  // 还会有新输入时，单一来源先留在窗口等待跨块合并。
+  // 非最终刷新先保留单一来源，最终刷新时它会因无法减少块数而被跳过。
   if (!flushTail && sources.size() == 1) co_return Void{};
   // 依据本窗口内的值大小和页脚开销重新组合。
   auto planned = plan(reqs);
@@ -1242,7 +1242,7 @@ CoTryTask<void> CompactionPass::flush(CompactionBatch &window, bool flushTail, C
     // 按原请求下标累加尾组值、键和记录的内存开销。
     for (const auto &entry : tail.entries) retainedBytes += entries[entry.reqIndex].bufferedBytes;
     // A full or metadata-heavy tail cannot accept more entries within the window budget.
-    // 数据区、窗口字节和键数都还有余量时才让尾组等待新输入。
+    // 留尾只检查载荷、窗口字节和键数，能否再塞入新键还要等下次规划核算页脚。
     if (tail.dataBytes < config_.chunkDataCapacity() && retainedBytes < options_.windowBytes &&
         tail.entries.size() < windowKeyLimit_) {
       // 将最后一组排除在本轮发布任务之外。
@@ -1256,7 +1256,7 @@ CoTryTask<void> CompactionPass::flush(CompactionBatch &window, bool flushTail, C
   if (!publishCount) co_return Void{};
   // Require a net reduction, including the retained tail. chunkBudget accounts for output already
   // written from these sources, so carrying entries forward cannot count the same saving twice.
-  // 连同尾组在内的输出数必须同时小于实际来源数和剩余块额度。
+  // 连尾组一起算，计划块数须同时小于去重后的源块数和剩余额度，旧块能否回收另行判断。
   if (plan.writeGroups.size() >= sources.size() || plan.writeGroups.size() >= window.chunkBudget) {
     // 无法净减少块数时按不同来源统计跳过量。
     result.skipped += sources.size();
@@ -1444,7 +1444,7 @@ CoTryTask<void> CompactionPass::publishChunk(const WriteGroupPlan &group,
     // 通过请求下标找回该键的原始版本快照。
     const auto &source = entries[entry.reqIndex];
     // Preserve business time, CRC and tags; the input remains immutable until all outputs finish.
-    // 复制原记录保留业务时间、标签和校验信息，不改变用户写入顺序。
+    // 沿用原键的业务时间、标签和校验码，不能用本次装包时间替换业务时间。
     KeyRecord next = source.originalRecord;
     // 位置替换为新块中的单个字节范围。
     next.locations = {entry.buildLocation(packed->chunkUuid)};
@@ -1529,7 +1529,7 @@ CoTryTask<void> CompactionPass::publishChunk(const WriteGroupPlan &group,
       // 条件竞争与结果不确定的写错误分开统计。
       ++result.conflicts;
     } else {
-      // 其他错误保留未确定状态，阻止误报本组发布结果完整。
+      // 其他错误保留 kUncertain，buildOutcome 会放弃整组闭合，已成功的键仍可结算旧位置。
       ++result.errors;
       // 记录该键失败但继续处理其他已经返回的写结果。
       recordMaintenanceIssue(table_, metricWork(), op.result);
@@ -1555,7 +1555,7 @@ CoTryTask<void> CompactionPass::publishChunk(const WriteGroupPlan &group,
   }
   {
     monitor::ScopedLatencyWriter latency(publicationLatency, "remove_ref");
-    // 尽力合并写入提示，超时或写失败由提示路径统计，不回滚迁移。
+    // 回退仍共用发布期限，若已超时则直接丢弃提示，不回滚键迁移。
     co_await writeRemoveRefHints(keys_, table_, std::move(hints), user_, publicationDeadline);
   }
   // Close the output's Allocation like a writer does; maintenance registers it if it is small or partly published.
@@ -1608,7 +1608,7 @@ CoTask<std::vector<Uuid>> CompactionPass::retireSources(folly::F14FastMap<Uuid, 
   if (retirements.empty()) co_return unretired;
   // 同时捕获协程异常和业务失败，键已发布后仍需有机会生成回退提示。
   folly::Try<Result<std::vector<RetirementOutcome>>> retired = co_await folly::coro::co_awaitTry(
-      // 按最新候选版本合并区间，底层只对条件冲突的来源退避重试。
+      // 仅候选条件写冲突才退避重读，含首次最多尝试十轮，始终沿用本块发布期限。
       retireInCandidates(keys_,
                          table_,
                          config_,
@@ -1770,7 +1770,7 @@ CoTryTask<void> CompactionPass::scan(flat::ChainId chain,
                          table_,
                          meta.chunkId,
                          source.error());
-          // 单个源失败不阻止读取同页其他来源，后续轮次可再次发现。
+          // 本页仍可推进，失败来源不会单独进入尾批，需等以后重新扫到。
           continue;
         }
         // 已盘点、无需迁移或已回收的来源可能只返回空批。
@@ -1869,7 +1869,7 @@ CoTryTask<CompactionResult> CompactionPass::run(std::span<ChainScanCursor> curso
   }
   // Workers claim previous tail sources first, then chains, feeding the same packing window.
   // Tail reloads share these workers and this call's deadline; no value buffers survive across calls.
-  // 用原子序号分配工作，编号前段对应旧尾批，后段对应活动链。
+  // 原子序号先分配尾批再分配链，最后一个尾批被领取后，其他工作者无需等它读完。
   std::atomic<size_t> nextWork{0};
   // 为每个工作者保留一个独占发布窗口，数量不超过可用工作和并发上限。
   std::vector<CompactionBatch> windows(
@@ -1925,7 +1925,7 @@ CoTryTask<CompactionResult> CompactionPass::run(std::span<ChainScanCursor> curso
           handled[slot] = false;
           break;
         }
-        // 重新接纳的来源计入迁移量，单独重读不增加列表扫描数。
+        // 重读后获准入窗只增加选中数，尚未迁移任何键，也不增加列举数。
         ++result.selected;
         // 重读成功后送入与新扫描相同的窗口，允许跨片来源合并。
         CO_RETURN_ON_ERROR(co_await appendToPackingWindow(std::move(*source), window, result));
@@ -1938,7 +1938,7 @@ CoTryTask<CompactionResult> CompactionPass::run(std::span<ChainScanCursor> curso
       auto scanned = co_await scan(chains[chain], cursors[chain], window, result);
       // 列表或窗口发布失败时保留已提交的页边界。
       if (!scanned) {
-        // 推迟该链十秒，避免下一片立即反复遇到同一错误。
+        // 退避十秒只随外部游标延续，无游标调用结束时临时进度即丢弃。
         cursors[chain].retryLater();
         // 当前工作者退出，其他工作者是否停下取决于调用模式。
         co_return makeError(std::move(scanned.error()));
@@ -1992,7 +1992,7 @@ CoTryTask<CompactionResult> CompactionPass::run(std::span<ChainScanCursor> curso
   CompactionBatch tail = std::move(packingWindow_);
   // 合入各工作者尚未归还的窗口，包括部分发布后失败的批次。
   for (auto &window : windows) tail.append(std::move(window));
-  // 无外部游标时按最终刷新处理，分片则要求所有链都到末页。
+  // 无外部游标时即使因源块限额提前停止也按最终刷新处理，有游标则要等全部链到末页。
   const bool sweepComplete = !sliced || scanComplete(cursors);
   // 工作者出现硬错误时保留来源标识供下次重读，避免继续使用旧快照。
   if (!incomplete) {
@@ -2138,7 +2138,7 @@ CoTryTask<maintenance::CompactionResult> Client::compactTable(Uuid table,
   else
     // 主调用失败时记录错误，随后仍然汇出已经发生的统计变化。
     recordMaintenanceIssue(table, work, result.error());
-  // 维护循环会把增量加入表统计日志，不能因部分失败丢掉已生效的扣减。
+  // TableMaintainer::runPass 在检查本步结果前先收下增量，保留失败前已完成的退役和删除。
   statsDelta += pass.statsDelta();
   // 将整理结果或错误原样交回调用者，分片游标已就地更新。
   co_return result;

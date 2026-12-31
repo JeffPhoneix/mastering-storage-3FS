@@ -208,7 +208,7 @@ CoTryTask<Client::CleanupResult> processHddChain(ChunkStore &chunkStore,
   co_return result;
 }
 
-// 分片清理的单次存储调用最多等待三千万微秒。
+// 分片清理给每次列举或删除的预算上限为 30 秒，单位为微秒。
 constexpr uint64_t kCleanupRpcTimeoutUs = 30'000'000;
 
 // 每次发起新操作前检查停止信号，并从本片剩余时间划出调用预算。
@@ -268,7 +268,7 @@ Result<Void> Client::CleanupOptions::validate() const {
   return Void{};
 }
 
-// 对外部已停写的表执行一次完整扫描，默认只估算两层存储的记录数。
+// 调用方须让表在整个扫描期间保持静止，此入口默认只计数，不检查目录状态。
 CoTryTask<Client::CleanupResult> Client::cleanupTable(Uuid table, const CleanupOptions &options) {
   // 先拒绝无效表标识，避免据此构造删除范围。
   CO_RETURN_ON_ERROR(validateTableId(table));
@@ -290,7 +290,7 @@ CoTryTask<Client::CleanupResult> Client::cleanupTable(Uuid table, const CleanupO
     // 每个去重后的数据链只安排一个任务。
     std::vector<CoTryTask<CleanupResult>> chainTasks;
     // Refresh HDD routing first so chain table versions added after startup are not missed.
-    // 请求管理客户端刷新路由，失败即停止，防止漏掉扩容后的链。
+    // 先请求非强制刷新，失败即退出，成功后按客户端可见的版本建任务。
     CO_RETURN_ON_ERROR(co_await chunkStore_->mgmtdClient().refreshRoutingInfo(/*force=*/false, "blob_kv_cleanup"));
     // 使用运行时链表所有保留版本的链并集，覆盖旧布局。
     const auto chains = chunkStore_->allVersionChains(tableConfig_.chunk_chain_table_id());
@@ -370,7 +370,7 @@ CoTryTask<Client::CleanupResult> Client::cleanupTable(Uuid table, const CleanupO
   co_return result;
 }
 
-// TablePurger 标记表已清退后逐片调用，以调用方持有的进度续扫和验空。
+// TablePurger 确认目录状态为 kPurged 后逐片调用，按表范围删除，不逐键核对引用。
 CoTryTask<bool> Client::cleanupTable(Uuid table,
                                      const TableConfig &config,
                                      TableScanOptions options,
@@ -413,7 +413,7 @@ CoTryTask<bool> Client::cleanupTable(Uuid table,
     // 删除数据和最终验空都需要枚举历史数据链。
     if (progress.phase == Phase::kRemoveHdd || progress.phase == Phase::kVerifyEmpty) {
       // Refresh HDD routing before building remove/verify ranges so expanded chain table versions cannot be missed.
-      // 验空时再次刷新，纳入删除阶段后新出现的链版本。
+      // 验空时重新请求刷新，按此时可见的版本建范围，不沿用删除阶段的链集合。
       CO_RETURN_ON_ERROR(co_await chunkStore_->mgmtdClient().refreshRoutingInfo(/*force=*/false, "blob_kv_cleanup"));
       // 从传入布局指定的链表收集所有版本并去重。
       auto chains = chunkStore_->allVersionChains(config.chunk_chain_table_id());
@@ -427,7 +427,7 @@ CoTryTask<bool> Client::cleanupTable(Uuid table,
     }
     // 键层删除和联合验空都覆盖全部 SSD 记录种类。
     if (progress.phase == Phase::kRemoveSsd || progress.phase == Phase::kVerifyEmpty) {
-      // 分别枚举待处理提示、键记录和候选，防止不同前缀共用上界。
+      // 同一链的三个前缀各有游标，分片可并发处理，无需等一种前缀全部删完。
       for (auto kind : {Kind::kPending, Kind::kMeta, Kind::kCandidate}) {
         // 每种前缀都要检查所有键链。
         for (auto chain : keyStore_->chains()) {
@@ -498,7 +498,7 @@ CoTryTask<bool> Client::cleanupTable(Uuid table,
       // 为每个标识构造独立的精确删除操作。
       std::vector<KeyStore::RemoveOp> removeOps;
       removeOps.reserve(op.results.size());
-      // 逐项移交标识，不依赖范围删除支持键层标志。
+      // 范围删除无法携带 FromBlobClient，改由 KeyStore 为每项构造带此标志的精确删除。
       for (auto &meta : op.results) {
         // 不设置版本条件，按已清退表的标识删除。
         removeOps.push_back({.chunkId = std::move(meta.chunkId), .result = Status::OK});
@@ -607,7 +607,7 @@ CoTryTask<bool> Client::cleanupTable(Uuid table,
       // 保存当前前缀首页的记录数。
       counts.remainingSsd = page->found;
     }
-    // 有残留也标记探测完成，是否重清由 TablePurger 决定。
+    // 有残留也结束本范围的探测，TablePurger 等全部范围验完才决定是否重扫。
     range.cursor.done = true;
     // 成功探测后更新维护进度。
     recordMaintenanceProgress(table, kPurgeWork);
@@ -672,7 +672,7 @@ CoTryTask<bool> Client::cleanupTable(Uuid table,
                      : progress.phase == Phase::kRemoveSsd ? Phase::kVerifyEmpty
                                                            : Phase::kDone;
   }
-  // 返回真只表示探测已结束，调用者仍须检查两项残留量。
+  // 返回真后，TablePurger 仅在两项残留量均为零时尝试移除目录项，否则下轮从 HDD 重清。
   co_return progress.phase == Phase::kDone;
 }
 
