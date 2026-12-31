@@ -62,7 +62,7 @@ CoTryTask<void> persistNewVersionAndSelfInfo(core::ServiceOperation &ctx,
     auto persisted = flat::toPersistentNode(it->second.base());
     // 让即将发布的本机路由条目保留原标签。
     selfNodeInfo.tags = persisted.tags;
-    // 同步更新后续写节点及续租会使用的持久化副本。
+    // 此处直接改写后续续租使用的本机副本，事务提交失败也不会回滚标签。
     selfPersistentNodeInfo.tags = persisted.tags;
     // 忽略连接状态等运行期信息，比较需要落库的字段。
     if (persisted == selfPersistentNodeInfo) {
@@ -224,7 +224,7 @@ CoTryTask<void> onNewLease(MgmtdState &state, core::ServiceOperation &ctx, const
   // 将纠删码映射与本次读出的链表一起装入路由。
   CrEcMappingMap crEcMappingMap;
 
-  // 各输出容器由引用捕获，事务重试会再次向同一批容器写入。
+  // 同轮事务重试复用这些容器，重读会覆盖同键记录，但不会清除仅在上次尝试中读到的键。
   auto handler = [&](kv::IReadWriteTransaction &txn) -> CoTryTask<void> {
     // 按任务顺序接收七个结果，全部返回后再逐一检查业务错误。
     auto [rivRes, nodesRes, configsRes, chainTablesRes, chainsRes, utagsRes, crEcMappingRes] =
@@ -236,7 +236,7 @@ CoTryTask<void> onNewLease(MgmtdState &state, core::ServiceOperation &ctx, const
                                          loadAllConfigs(ctx, state.store_, txn, allConfigs),
                                          // 恢复各版本链表中的链编号列表。
                                          loadAllChainTables(ctx, state.store_, txn, chainTables),
-                                         // 由同一个任务填写链表项所指的链及对应目标，避免并发改写目标表。
+                                         // 直接从链记录派生目标索引，无须等待链表读取完成。
                                          loadAllChains(ctx, state.store_, txn, chains, targetMap),
                                          // 独立收集客户端通用标签，暂不修改在用快照。
                                          loadAllUniversalTags(ctx, state.store_, txn, universalTagsMap),
@@ -282,7 +282,7 @@ CoTryTask<void> onNewLease(MgmtdState &state, core::ServiceOperation &ctx, const
     XLOGF_IF(FATAL, !allConfigs.contains(flat::NodeType::MGMTD), "Found no config for MGMTD");
     // 取管理节点配置中版本号最大的一项。
     const auto &cfg = allConfigs[flat::NodeType::MGMTD].rbegin()->second;
-    // 跳过零版本，更新返回错误时保留旧配置版本并继续接任。
+    // 零版本跳过，配置回调报错仍继续接任，但低于本机已有版本会在 updateSelfConfig 中触发致命日志。
     if (cfg.configVersion && updateSelfConfig(state, cfg)) {
       // 记录本机已接受的版本，供后续配置更新检查。
       state.selfNodeInfo_.configVersion = cfg.configVersion;
@@ -325,7 +325,7 @@ CoTryTask<void> onNewLease(MgmtdState &state, core::ServiceOperation &ctx, const
     }
     // 在写锁下重建数据副本，回调结束后原子发布，此时租约仍标为装载中。
     state.rcuUpdateData([&](MgmtdData &data) {
-      // 绑定新租约起点，重置过程还会记录本地单调时间并让各链重新进入引导期。
+      // 持久租约起点用于校验写事务，重建时另记单调时间供路由响应计算启动窗口。
       data.reset(newLease.leaseStart,
                  // 发布已经提交的路由版本，供后续按版本拉取。
                  newRoutingInfoVersion,
@@ -335,7 +335,7 @@ CoTryTask<void> onNewLease(MgmtdState &state, core::ServiceOperation &ctx, const
                  std::move(allConfigs),
                  // 保留所有已装载的链表版本。
                  std::move(chainTables),
-                 // 让链与其目标索引在同一次快照替换中生效。
+                 // 重载的链重新进入保护期，期满后新链检查器会刷新成员时间供链更新器筛选。
                  std::move(chains),
                  // 移入尚待心跳补充本地状态的目标表。
                  std::move(targetMap),
@@ -351,7 +351,7 @@ CoTryTask<void> onNewLease(MgmtdState &state, core::ServiceOperation &ctx, const
     co_return Void{};
   } else {
     // retry in next round
-    // 向续租操作返回错误，保留装载中标记以便下轮重新尝试。
+    // 装载失败不会撤销已提交的租约，若下轮仍由本机持有，装载标记会触发重试。
     CO_RETURN_ERROR(loadRes);
   }
 }
@@ -368,7 +368,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", "ExtendLease", "bg"
     // 待命模式直接跳过存储访问，本轮既不竞争也不续展。
     if (state.config_.standby_mode()) {
       XLOG_OP_INFO(*this, "standby_mode is enabled, skip lease acquisition");
-      // 仅清空本地租约槽，存储中的租约仍按原到期时间生效。
+      // 只清除本地租约值，其他节点仍按存储中的截止时间判断能否接任。
       state.resetLease();
       // 主动待命属于正常完成，也会触发首轮完成通知。
       co_return Void{};
@@ -387,7 +387,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", "ExtendLease", "bg"
         co_return std::nullopt;
       }
 
-      // 存储层按现有租约决定新建、续展或返回原租约，返回成功未必由本机持有。
+      // 已有租约的截止时间严格早于当前时刻才算过期，相等时仍只允许原持有者续展。
       auto extendRes = co_await state.store_.extendLease(txn,
                                                          // 候选主节点使用本机可持久化的身份和服务地址。
                                                          state.selfPersistentNodeInfo_,
@@ -397,7 +397,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", "ExtendLease", "bg"
                                                          state.utcNow(),
                                                          // 候选记录携带当前程序的发布版本。
                                                          flat::ReleaseVersion::fromVersionInfo(),
-                                                         // 开启检查时，低于已有租约发布版本的程序只能取回原记录。
+                                                         // 版本检查先于过期判断，开启后较旧程序即使遇到过期租约也只能取回原记录。
                                                          state.config_.extend_lease_check_release_version());
       // 存储层读写失败交给外层事务重试策略处理。
       CO_RETURN_ON_ERROR(extendRes);
@@ -405,9 +405,9 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", "ExtendLease", "bg"
       co_return *extendRes;
     };
 
-    // 竞争阶段允许非主节点进入，等待事务封装完成提交或返回最终错误。
+    // 竞争无需主节点资格，外层每次重试前等一秒，retry_times_on_txn_errors 为 -1 时不限制重试次数。
     auto commitRes = co_await withReadWriteTxn(state, std::move(handler), /*expectSelfPrimary=*/false);
-    // 事务失败时不覆盖原本地租约，读者仍按原截止时间判断可信度。
+    // 最终报错时保留本地旧租约，即使提交结果未知也不据此延长本地期限。
     if (commitRes.hasError()) {
       // 保留底层错误码并补充事务失败原因，交给操作宏记录。
       co_return makeError(commitRes.error().code(), fmt::format("failed to commit: {}", commitRes.error().message()));
@@ -465,7 +465,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", "ExtendLease", "bg"
       // 装载失败即带错退出并释放写锁，租约槽仍拒绝认主，下轮会再次判定变化。
       CO_RETURN_ON_ERROR(co_await onNewLease(state, *this, newLease));
       // Clear the bootstrapping flag only after the data is published.
-      // 数据发布且旧会话清空后解除装载限制，读者还会检查租约剩余时间。
+      // 清表后解除装载限制，currentLease 仍要求剩余租期严格大于安全余量，路由响应的启动窗口也可能尚未结束。
       state.storeLease(LeaseInfo{newLease, false});
     }
 

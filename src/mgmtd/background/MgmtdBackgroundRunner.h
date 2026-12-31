@@ -44,7 +44,7 @@ class MgmtdBackgroundRunner {
 
   // 优先启动租约任务，首轮结束或等待超时后才调度其余任务。
   void start();
-  // 等待所有已调度循环释放回调，返回后可销毁任务对象。
+  // 等待已调度循环释放回调，停止后的调度器不再接受新任务。
   CoTask<void> stop();
 
  private:
@@ -69,7 +69,7 @@ class MgmtdBackgroundRunner {
   std::unique_ptr<MgmtdMetricsUpdater> metricsUpdater_;
   // 负责提交目标位置并在成功后更新已持久化记录。
   std::unique_ptr<MgmtdTargetInfoPersister> targetInfoPersister_;
-  // 保存已加载的任期标识，避免同一任期反复全量读取。
+  // 以本机重建快照的单调时间识别已完成加载的任期。
   std::unique_ptr<MgmtdTargetInfoLoader> targetInfoLoader_;
 
   friend class testing::MgmtdTestHelper;

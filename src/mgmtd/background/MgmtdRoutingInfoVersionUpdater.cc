@@ -14,16 +14,16 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", "BumpRoutingInfoVer
 
   // 在同一写锁内检查标记、提交版本，再发布内存快照。
   auto handle(MgmtdState &state) -> CoTryTask<void> {
-    // 跨事务等待持有写锁，避免其他写入者在读版本与清标记之间插入新变化。
+    // 持锁覆盖事务重试及退避，其他路由写方不能在读取标记与清除标记之间插入变化。
     auto writerLock = co_await state.coScopedLock<"BumpRoutingInfoVersion">();
     // 读取心跳超时或链检查等路径置位的标记，其他写入也可能已升版并清除它。
     bool needChange = state.loadData()->routingInfo.routingInfoChanged;
 
     // 仅在仍有未发布变化时访问存储，空轮次不消耗版本号。
     if (needChange) {
-      // 以快照版本加一写入事务，启用写租约校验时核对任期，失败则保留内存标记。
+      // 重试沿用快照版本加一和原租约起点，启用写校验时即使同一节点重新当选也会拒绝旧任期写入。
       CO_RETURN_ON_ERROR(co_await logAndUpdateStoredRoutingInfo(state, *this));
-      // 提交成功后才在副本中递增版本并清标记，旧版路由请求可据此获取更新。
+      // 提交成功才递增内存版本并清标记，getRoutingInfo 此后会为原本同版的请求返回整图。
       co_await updateMemoryRoutingInfo(state, *this);
     }
 
@@ -45,7 +45,7 @@ CoTask<void> MgmtdRoutingInfoVersionUpdater::update() {
 
   // 入口检查只反映当前可信租约，事务内校验另由写入配置控制。
   auto res = co_await doAsPrimary(state_, std::move(handler));
-  // 本轮失败不会结束周期循环，后续可再次检查待升版标记。
+  // 事务最终报错不会清除内存标记，后续轮次取得主节点资格后再检查。
   if (res.hasError()) {
     // 入口或事务发现已非主节点时按跳过处理，其余失败记为错误。
     if (res.error().code() == MgmtdCode::kNotPrimary)

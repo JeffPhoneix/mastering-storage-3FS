@@ -17,7 +17,7 @@ class MgmtdHeartbeater {
   // 在发送上下文定义完整的实现文件中释放独占资源。
   ~MgmtdHeartbeater();
 
-  // 检查发送条件后至多发起一次心跳，失败恢复留给后续轮次。
+  // 每轮至多调用一次心跳 RPC，收到序号过旧错误时校正下轮序号，不在本轮重发。
   CoTask<void> send();
 
   // 同一租约内复用的 RPC 上下文和待上报版本。
@@ -26,7 +26,7 @@ class MgmtdHeartbeater {
  private:
   // 生命周期由外层操作入口保证，发送期间可读取动态配置。
   MgmtdState &state_;
-  // 首次发现远端主节点或租约起点变化时调用。
+  // 缓存为空或租约起点改变时，找到 Mgmtd 服务地址才调用工厂。
   SerdeCtxCreator ctxCreator_;
 
   // 由串行发送循环独占，禁发、租约不可用或本机为主时清空。

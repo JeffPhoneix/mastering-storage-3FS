@@ -11,7 +11,7 @@ class MgmtdRoutingInfoVersionUpdater {
   // 借用服务状态以便同时访问持久化存储和本地路由。
   explicit MgmtdRoutingInfoVersionUpdater(MgmtdState &state);
 
-  // 尝试完成一轮存储与内存升版，无待发布变化时跳过写入。
+  // 有待升版标记才写版本键，提交成功后才推进内存版本并清除标记。
   CoTask<void> update();
 
  private:

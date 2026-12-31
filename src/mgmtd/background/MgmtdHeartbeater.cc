@@ -9,9 +9,9 @@
 #include "mgmtd/service/helpers.h"
 
 namespace hf3fs::mgmtd {
-// 将目标租约与心跳序号放在一起，切换任期时整组替换。
+// 地址、心跳序号和配置版本随发送上下文一起保留，重建时一起重置。
 struct MgmtdHeartbeater::SendHeartbeatContext {
-  // 保留建连时的租约副本，只比较起点以便普通续租复用上下文。
+  // 复用时只比较创建上下文时的租约起点，不检查主节点编号或地址列表是否变化。
   flat::MgmtdLeaseInfo lease;
   // 持有由主节点全部候选地址构造的 RPC 客户端上下文。
   serde::ClientContext ctx;
@@ -20,7 +20,6 @@ struct MgmtdHeartbeater::SendHeartbeatContext {
 
   // 接收工厂返回的上下文，租约与节点载荷由发送入口随后填入。
   SendHeartbeatContext(serde::ClientContext c)
-      // 把调用上下文转移到跨轮对象中，供异步请求使用。
       : ctx(std::move(c)) {}
 };
 
@@ -34,7 +33,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", "SendHeartbeat", "b
   auto handle(MgmtdState &state, MgmtdHeartbeater::SendHeartbeatContext &sendHeartbeatCtx) -> CoTryTask<void> {
     // 引用跨轮载荷，让成功或版本过旧时的修改在下轮可见。
     auto &info = sendHeartbeatCtx.info;
-    // 即使沿用同一连接，也要带上当前配置应用状态。
+    // 每轮重新读取配置应用状态，配置版本则沿用发送上下文中的值。
     info.configStatus = state.env_->getConfigStatus();
     // 为本次心跳单独指定网络请求策略。
     net::UserRequestOptions options;
@@ -50,7 +49,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", "SendHeartbeat", "b
         HeartbeatReq::create(state.env_->appInfo().clusterId, info, UtcClock::now()),
         // 请求选项保留在协程帧中直到本次调用返回。
         &options);
-    // 调用失败时只有序号过旧会主动调整下一轮载荷。
+    // 除序号过旧外，报错后保留原序号，即使接收端可能已在写节点事务前推进了序号。
     if (res.hasError()) {
       // 主节点拒绝不大于已记录版本的心跳，并在错误消息中返回当前版本。
       if (res.error().code() == MgmtdCode::kHeartbeatVersionStale) {
@@ -58,7 +57,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", "SendHeartbeat", "b
         uint64_t v = 0;
         // 按接收端约定从错误文本读取十进制版本。
         auto result = scn::scan(String(res.error().message()), "{}", v);
-        // 解析成功即可跨过服务端已见过的所有旧序号。
+        // 以错误应答中的版本为准，接收端若又处理了更高版本，下轮仍可能被拒绝。
         if (result) {
           // 从远端版本的下一号恢复，避免重启后逐号追赶。
           info.hbVersion = flat::HeartbeatVersion(v + 1);
@@ -83,7 +82,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", "SendHeartbeat", "b
           XLOG_OP_WARN(*this, "Update config failed: {}. version: {}", r.error(), res->config->configVersion);
         // 只有更新入口返回成功，才能向主节点报告新版本。
         } else {
-          // 改写发送载荷中的配置版本，后续同任期心跳会复用它。
+          // 只推进发送载荷中的配置版本，此处不改写接任时使用的 selfNodeInfo_。
           info.configVersion = res->config->configVersion;
           XLOG_OP_INFO(*this, "Update config succeeded and promote config version to {}", res->config->configVersion);
         }
@@ -122,7 +121,7 @@ CoTask<void> MgmtdHeartbeater::send() {
   }
   // 以服务环境提供的 UTC 时间判断本地租约可信度。
   auto start = state_.utcNow();
-  // 读取本地租约槽，临近到期或仍在装载主节点数据时得不到租约。
+  // currentLease 要求剩余租期严格大于安全余量，且本机不在装载主节点数据。
   auto lease = co_await state_.currentLease(start);
   // 当前无法确认目标时避免继续向旧主节点发送。
   if (!lease.has_value()) {
@@ -159,7 +158,7 @@ CoTask<void> MgmtdHeartbeater::send() {
     sendHeartbeatCtx_->info = flat::HeartbeatInfo(state_.env_->appInfo(), flat::MgmtdHeartbeatInfo{});
   }
 
-  // 等待发送和配置处理结束，操作宏记录错误，调度循环只等待本轮完成。
+  // 等待应答并处理配置，期间若本地租约变化，发送器到下轮才重新检查租约。
   co_await [&]() -> CoTryTask<void> { CO_INVOKE_OP_INFO(op, "background", state_, *sendHeartbeatCtx_); }();
 }
 }  // namespace hf3fs::mgmtd

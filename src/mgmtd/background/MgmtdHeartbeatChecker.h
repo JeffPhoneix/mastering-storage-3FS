@@ -11,7 +11,7 @@ class MgmtdHeartbeatChecker {
   // 复用心跳接收端维护的状态，无需单独保存上轮扫描结果。
   explicit MgmtdHeartbeatChecker(MgmtdState &state);
 
-  // 检查一轮超时并发布状态变化，路由升版由后续任务完成。
+  // 发布节点失联和目标本地离线状态，链的公开状态与路由版本由后续写入更新。
   CoTask<void> check();
 
  private:

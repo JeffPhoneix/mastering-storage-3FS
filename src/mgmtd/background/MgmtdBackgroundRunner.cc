@@ -69,7 +69,7 @@ void MgmtdBackgroundRunner::start() {
     // NotPrimary. Bounded so an FDB outage cannot block startup.
     // 启动线程只按当前配置等待两个续租周期。
     auto timeout = state_.config_.extend_lease_interval() * 2;
-    // 信号只表示首轮已返回，超时也只记日志并继续启动。
+    // 首轮报错也会发信号，等待超时则继续启动其余任务，不取消仍在执行的续租。
     if (!leaseExtender_->waitFirstRound(timeout)) {
       XLOGF(CRITICAL, "First lease-extend round did not complete within {}", timeout);
     }
@@ -97,7 +97,7 @@ void MgmtdBackgroundRunner::start() {
     // 按链更新周期让目标变化进入链重算。
     backgroundRunner_->start(
         "updateChains",
-        // 可变闭包按引用传入上次扫描时间，成功后更新并留给下一轮。
+        // 首次以注册任务的时刻为界，此后只在扫描成功时推进，失败后仍会检查同一段时间内的变化。
         [this, lastUpdateTs = SteadyClock::now()]() mutable { return chainsUpdater_->update(lastUpdateTs); },
         state_.config_.update_chains_interval_getter());
     // 定期消费路由变化标记，多次状态变动可共用一次版本提交。
@@ -126,7 +126,7 @@ void MgmtdBackgroundRunner::start() {
 CoTask<void> MgmtdBackgroundRunner::stop() {
   // 未创建调度器时没有在途循环需要等待。
   if (backgroundRunner_) {
-    // 请求取消并等待计数归零，循环在递减计数前已释放任务和间隔回调。
+    // 先禁止新任务并请求取消，再等各循环释放任务和间隔回调后将计数减到零。
     co_await backgroundRunner_->stopAll();
   }
 }

@@ -11,7 +11,7 @@ class MgmtdClientSessionsChecker {
   // 借用由操作入口持有的状态，构造时不扫描会话。
   explicit MgmtdClientSessionsChecker(MgmtdState &state);
 
-  // 执行一轮分片筛选与复查，非主节点跳过本轮。
+  // 仅在入口确认本机为主，逐片复查并删除超时会话，不同时锁住整张表。
   CoTask<void> check();
 
  private:

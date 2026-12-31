@@ -26,18 +26,17 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", "CheckClientSession
     for (size_t shard = 0; shard < ShardedClientSessionMap::kShardCount; ++shard) {
       // 共享锁允许会话查询并行读取，阻止同片续期改写时间或插入新项。
       auto clientSessionMap = co_await state.clientSessionMap_.coSharedLockShard<"CheckClientSessions">(shard);
-      // 同时取客户端标识与服务端维护的最近活动时间。
+      // 使用建项或成功续期时记录的单调时间，协议中的 UTC 字段 lastExtend 不参与判定。
       for (const auto &[clientId, sessionData] : *clientSessionMap) {
         // 创建或续期后严格超过有效期才列入候选，刚好到期仍保留。
         if (sessionData.ts() + timeout < now) timeoutedClients[shard].push_back(clientId);
       }
     }
 
-    // 另建跨片列表供日志使用，此时尚未执行删除。
+    // 日志汇总的是初筛候选，实际删除数可能因并发续期而减少。
     std::vector<String> timeoutedClientIds;
     // 按扫描顺序汇总各片候选，原分组仍用于选择写锁。
     for (const auto &clients : timeoutedClients) {
-      // 复制标识以便一次记录所有候选，包括稍后复查时已续期的会话。
       timeoutedClientIds.insert(timeoutedClientIds.end(), clients.begin(), clients.end());
     }
 
@@ -56,9 +55,9 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", "CheckClientSession
         for (const auto &clientId : timeoutedClients[shard]) {
           // 重新查找以容忍换主清表或同一标识重新建会话。
           auto it = clientSessionMap->find(clientId);
-          // 条目仍存在且最新活动时间仍早于本轮截止线才可删除。
+          // 用初筛时固定的 now 复查最新时间戳，保留两次加锁之间成功续期或重建的会话。
           if (it != clientSessionMap->end() && it->second.ts() + timeout < now) {
-            // 从内存表移除后，后续续期可按新会话重新建项。
+            // 连同旧续期版本一起移除，下次合法续期按新会话建项。
             clientSessionMap->erase(it);
           }
         }

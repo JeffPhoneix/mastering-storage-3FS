@@ -14,7 +14,7 @@ class MgmtdLeaseExtender {
   // 借用操作入口持有的状态，供每轮事务与本地发布使用。
   explicit MgmtdLeaseExtender(MgmtdState &state);
 
-  // 运行一次租约决策及必要的接任装载，首轮返回时通知启动线程。
+  // 执行一次租约决策及必要的接任装载，首轮操作返回错误也会通知启动线程。
   CoTask<void> extend();
 
   /// Blocks until the first extend round completes (regardless of outcome) or
@@ -25,7 +25,7 @@ class MgmtdLeaseExtender {
  private:
   // 经此引用访问租约存储、独立租约槽和受写锁保护的路由数据。
   MgmtdState &state_;
-  // 只在第一轮返回后置位，后续周期不重置也不重复通知。
+  // 首轮操作返回后、extend 退出前置位，后续周期不重置。
   folly::Baton<> firstRoundBaton_;
 };
 }  // namespace hf3fs::mgmtd

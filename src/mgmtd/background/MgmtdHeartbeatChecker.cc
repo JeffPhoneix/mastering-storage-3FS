@@ -24,7 +24,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", "CheckHeartbeat", "
 
   // 在同一写锁范围内筛选并发布超时状态，热数据仍可能被心跳快路径刷新。
   auto handle(MgmtdState &state) -> CoTryTask<void> {
-    // 节点与目标共用同一微秒级失效阈值。
+    // 将节点和目标共用的失效间隔换算为微秒，扫描周期由调度器另行配置。
     auto heartbeatFailInterval = state.config_.heartbeat_fail_interval().asUs();
     // 保留传给节点转换函数的 UTC 时刻，实际超时比较使用单调时钟。
     auto start = state.utcNow();
@@ -105,19 +105,19 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", "CheckHeartbeat", "
       auto writeNow = SteadyClock::now();
       // 回调改写当前数据的副本，返回后原子替换快照，旧读者仍可读旧值。
       state.rcuUpdateData([&](MgmtdData &data) {
-        // 以下变更集中在副本的路由部分。
+        // 路由副本在回调结束后才发布，目标热记录的写入则独立生效。
         auto &ri = data.routingInfo;
         // 逐个应用已筛出的目标，心跳快路径在扫描后更新的时间不会触发复查。
         for (auto tid : candidateTargetIds) {
           // 只设置目标本地离线状态，公开状态交给链重算。
           ri.updateTarget(tid, [](auto &ti) { ti.base().localState = flat::LocalTargetState::OFFLINE; });
-          // 刷新热记录中的时间戳，让链更新器能把该目标所属链列入候选。
+          // 链更新器按时间筛选候选链，此处写入的是离线处理时间，不能据此推断目标刚发过心跳。
           state.hotData_.getOrCreateTarget(tid).setSteadyTs(writeNow);
         }
 
         // 按节点编号替换基础信息，保留包装对象且此处不追加状态变更历史。
         for (auto &info : timeoutedNodes) ri.mutableNodeMap()[info.app.nodeId].base() = std::move(info);
-        // 标记路由待升版，当前操作没有向存储提交新版本。
+        // 此处只标记待升版，持有同版路由的客户端此时查询仍会得到空指针。
         ri.routingInfoChanged = true;
       });
     }
