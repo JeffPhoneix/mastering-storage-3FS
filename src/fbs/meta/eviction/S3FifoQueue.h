@@ -18,7 +18,7 @@ namespace hf3fs::meta::eviction {
 struct S3FifoOptions {
   // 小队列达到分片字节预算的这个比例时优先接受淘汰检查，入队时不强制截断。
   double smallRatio = 0.1;   // share of each shard's budget, in (0, 1)
-  // 小队列条目到达队尾时至少要命中这么多次才能晋升，首次插入不算命中。
+  // 淘汰检查小队列队尾时按累计命中次数决定能否晋升，插入和替换都不算命中。
   uint32_t promoteHits = 2;  // hits in the small FIFO to enter the main one, 1..3
   // 按驻留条目数折算可保留的历史位置数，设为零会在下次裁剪时清空历史。
   double ghostRatio = 0.9;   // ghost hashes per retained entry, in [0, 1]
@@ -71,7 +71,7 @@ class S3FifoQueue {
     std::atomic<double> ghostRatio_;
   };
 
-  // 分片索引命中只累积次数，条目保持原有位置直到轮到队尾检查。
+  // get 查到键就计命中，不移动节点，若服务端随后判旧并摘除同一节点，erase 也会算上这次访问。
   void hit(Entry &entry, const Tuning &) {
     // 低两位到三后停止递增，避免进位改变所属队列标志。
     if (hits(entry) < kMaxHits) Ops::state(entry) += 1;
@@ -79,17 +79,15 @@ class S3FifoQueue {
 
   // 分片为未驻留的键腾出空间后，在加入索引前确定新条目的起始队列。
   void insert(Entry &entry, size_t charge, uint64_t hash, const Tuning &tuning) {
-    // 用键哈希查询并消费近期记录，此时历史窗口按新条目加入前的驻留数计算。
+    // 分片已为新键腾出空间，按收缩后、插入前的驻留数裁剪历史，再尝试消费记录。
     const bool main = recall(hash, tuning);
     // 两种入队路径都从零次命中开始，历史记录只决定是否跳过小队列。
     Ops::state(entry) = main ? kMain : 0;
-    // 哈希仍在历史窗口内时允许直接晋入主队列，即使低位碰撞也只影响排序。
+    // 哈希低 32 位碰撞也会消耗另一个键的记录，但入队的仍是本次回填的值。
     if (main) {
-      // 放到主队列最新端，等排到队尾时再检查期间积累的命中。
       main_.push_front(entry);
-    // 没有可消费的记录时先在小队列观察该键是否会被重复访问。
     } else {
-      // 新键从队首进入，让更早到达的条目先接受晋升检查。
+      // 没有可消费的记录时从小队首进入，等排到队尾再检查命中次数。
       small_.push_front(entry);
       // 计入分配空间和索引份额，供淘汰时与小队列字节阈值比较。
       smallBytes_ += charge;
@@ -108,15 +106,15 @@ class S3FifoQueue {
     queue.insert(queue.iterator_to(old), fresh);
     // 旧节点交还分片移出索引，已有读者仍可通过句柄持有它。
     queue.erase(queue.iterator_to(old));
-    // 仅小队列需要换算新旧条目的计费差额，分片另行检查替换后的总预算。
+    // 小队列按差额更新字节数，分片随后若超预算，留在原队尾的新副本也可能立即被淘汰。
     if (!inMain(fresh)) smallBytes_ = smallBytes_ - oldCharge + freshCharge;
   }
 
-  // 显式失效或新值放不下时，按旧条目的热度决定是否让下次回填直入主队列。
+  // 显式失效或同键新值超出分片预算时，按旧条目的热度决定是否记录哈希。
   void erase(Entry &entry, size_t charge, const Tuning &tuning) {
     // 主队列成员已经取得资格，小队列成员则必须达到当前晋升门槛。
     if (inMain(entry) || hits(entry) >= tuning.promoteHits_.load(std::memory_order_relaxed))
-      // 在扣减驻留数之前记下键哈希，旧值内容不会保存在历史中。
+      // 此处按摘链前的驻留数裁剪历史，下次插入还会按当时的驻留数重新裁剪。
       remember(Ops::hash(entry), tuning);
     // 无论是否留下历史都必须摘链，随后分片才能复用挂钩暂存待释放条目。
     unlink(entry, charge);
@@ -147,7 +145,7 @@ class S3FifoQueue {
         smallBytes_ -= Ops::charge(oldest);
         // 晋升时清零已用来取得资格的命中，之后的访问才能换取主队列轮转机会。
         Ops::state(oldest) = kMain;
-        // 直接把原节点移到主队首，索引指针和驻留总数均无需改变。
+        // 晋升后继续选队，若分片只有这一个节点，下一轮就会从主队尾将它淘汰。
         main_.splice(main_.begin(), small_, small_.iterator_to(oldest));
       // 小队列为空或尚未达到阈值时，优先从非空的主队列回收。
       } else if (!main_.empty()) {
@@ -220,7 +218,7 @@ class S3FifoQueue {
   // 只有仍有效且尚未消费的历史哈希才能让本次插入跳过小队列。
   bool recall(uint64_t hash, const Tuning &tuning) {
     // A lowered ratio or a shrunk shard applies before the ghost is consulted.
-    // 先应用缩容或比例下调，避免已经超出窗口的记录影响这次入队。
+    // 即使刚为本次插入腾出空间时记下了哈希，若分片已空，窗口也会缩到零。
     trimGhosts(tuning);
     // The position stays in ghostOrder_ until it ages out.
     // 删除映射成功才算命中，保留顺序队列中的位置使后续序号不变。
@@ -235,7 +233,7 @@ class S3FifoQueue {
     const auto limit = size_t(double(entries_) * tuning.ghostRatio_.load(std::memory_order_relaxed));
     // 逐个移除超出窗口的最早位置，已消费和重复的位置也占用窗口。
     while (ghostOrder_.size() > limit) {
-      // 按最早位置的哈希查找当前映射，若已消费则查不到。
+      // 最早位置的哈希可能已被消费，也可能在此后再次被记录。
       auto found = ghosts_.find(ghostOrder_.front());
       // 只有映射仍指向这个旧位置才删除，防止误删相同哈希后来写入的记录。
       if (found != ghosts_.end() && found->second == ghostFront_) ghosts_.erase(found);
