@@ -2,20 +2,20 @@
 
 namespace hf3fs {
 
-// 将单次操作的失败转换为存储客户端可判定的编号，换码由 Status 保留原始诊断。
+// 此处只决定单次操作的错误码，sendOpsWithRetry 再按取消状态、永久错误重试开关和剩余预算筛选待发项。
 Status StatusCodeConversion::convertToStorageClientCode(Status status) {
   // 优先识别具有明确处置方式的公共、通信和存储错误。
   switch (status.code()) {
     // 参数错误归为永久失败，原样重发不会改变输入。
     case StatusCode::kInvalidArg:
       return status.convert(StorageClientCode::kInvalidArg);
-    // 服务端只读时终止本次写重试，文件系统仍可识别只读限制。
+    // 只读拒绝默认退出写重试，换码后仍映射为 EROFS。
     case StatusCode::kReadOnlyMode:
       return status.convert(StorageClientCode::kReadOnlyServer);
     // 客户端等待请求超时属于暂时不可用，不能由此断定远端是否已执行。
     case RPCCode::kTimeout:
       return status.convert(StorageClientCode::kTimeout);
-    // 单列建连超时，便于和发出请求后的等待超时区分。
+    // 单列建连超时，重试循环首次遇到它时可按配置放大后续超时预算。
     case RPCCode::kConnectTimeout:
       return status.convert(StorageClientCode::kConnectTimeout);
     // 发送失败归入通信故障，保留原码供定位失败阶段。
@@ -24,9 +24,9 @@ Status StatusCodeConversion::convertToStorageClientCode(Status status) {
     case RPCCode::kConnectFailed:
     // 连接层可换套接字重试的错误在操作层统一按通信故障处理。
     case RPCCode::kConnectRetryable:
-    // 服务端拒收请求也进入通信错误分支。
+    // 处理池已满和写信号量获取失败都可返回此码，换码后计入目标暂时不可用判断。
     case RPCCode::kRequestRefused:
-    // 排队时已过期的请求被服务端拒绝执行，区别于客户端本地计时到期。
+    // 排队超期或 RDMA 拉取被取消也归入通信错误，不能据此断定请求从未开始处理。
     case RPCCode::kRequestExpired:
       return status.convert(StorageClientCode::kCommError);
     // 请求校验失败归为协议不匹配，存储客户端将其视为永久错误。
@@ -47,7 +47,7 @@ Status StatusCodeConversion::convertToStorageClientCode(Status status) {
     // 校验不一致属于永久错误，不能把收到的数据作为成功结果。
     case StorageCode::kChecksumMismatch:
       return status.convert(StorageClientCode::kChecksumMismatch);
-    // 复制链版本不符转换为路由版本错误，供客户端快速重试。
+    // 链版本不符会缩短本轮等待，仍有待重试项时再异步请求刷新路由。
     case StorageCode::kChainVersionMismatch:
       return status.convert(StorageClientCode::kRoutingVersionMismatch);
     // 块尚未提交时可以快速重试，区别于元数据缺失。
@@ -56,19 +56,19 @@ Status StatusCodeConversion::convertToStorageClientCode(Status status) {
     // 更新通道锁未取得时报告资源忙，由操作层决定后续调度。
     case StorageCode::kChannelIsLocked:
       return status.convert(StorageClientCode::kResourceBusy);
-    // 对象标记不满足条件，保留独立编号以终止原条件下的重试。
+    // 保留 ETag 冲突供上层重新判断写入条件，存储操作默认不重发。
     case StorageCode::kChunkETagMismatch:
       return status.convert(StorageClientCode::kChunkETagMismatch);
     // 块内容比对失败与传输校验和错误分开报告。
     case StorageCode::kChunkDataMismatch:
       return status.convert(StorageClientCode::kChunkDataMismatch);
-    // 访问时间条件已变化，原条件操作按永久失败处理。
+    // 任一访问时间超过对应上限即为条件冲突，即使读取后没有新访问也可能发生。
     case StorageCode::kChunkAccessTimestampMismatch:
       return status.convert(StorageClientCode::kChunkAccessTimestampMismatch);
-    // 批内其他项失败导致本项中止，不能将此标志当成首个根因。
+    // 同批其他项失败使本项中止，重试循环将整轮额外等待置零，仍需检查剩余预算。
     case StorageCode::kAbortedByBatch:
       return status.convert(StorageClientCode::kAbortedByBatch);
-    // 已存在的块使条件创建失败，客户端无需重复同一创建。
+    // 条件创建遇到已有块，交给上层区分并发创建与先前尝试已写入的块。
     case StorageCode::kChunkAlreadyExists:
       return status.convert(StorageClientCode::kChunkAlreadyExists);
     // 目标离线属于暂时不可用，保留目标级故障信息。

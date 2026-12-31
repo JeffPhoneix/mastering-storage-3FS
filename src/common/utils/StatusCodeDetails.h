@@ -24,7 +24,7 @@
 #define MGMTD_STATUS(...) STATUS(Mgmtd, __VA_ARGS__)
 // 客户端排队和主节点发现错误与管理端的拒绝分开。
 #define MGMTD_CLIENT_STATUS(...) STATUS(MgmtdClient, __VA_ARGS__)
-// 文件系统代理在完成结果里可用负值传递这一组编号。
+// 文件系统代理可在内部结果中写入负状态码，发布到共享完成队列前还要换成负 errno。
 #define CLIENT_AGENT_STATUS(...) STATUS(ClientAgent, __VA_ARGS__)
 // 命令用法单独归类，不复用远端方法编号错误。
 #define CLI_STATUS(...) STATUS(Cli, __VA_ARGS__)
@@ -45,9 +45,9 @@ COMMON_STATUS(InvalidArg, 3)
 COMMON_STATUS(InvalidConfig, 4)
 // 多生产者队列头尾相等时没有可移交给消费者的元素。
 COMMON_STATUS(QueueEmpty, 5)
-// 已预占的槽位达到容量上限，入队者仍持有原对象。
+// MPSCQueue 入队时若预占数已达容量，生产者仍持有原对象；纠删码执行器也用此码报告任务登记表已满。
 COMMON_STATUS(QueueFull, 6)
-// 预占后尚未写入的槽位或入队竞争耗尽次数均可返回冲突。
+// 出队看到已预占但尚未填入的槽位、入队耗尽尝试次数或纠删码任务重复登记，都可返回冲突。
 COMMON_STATUS(QueueConflict, 7)
 // 队列拒绝空对象，避免把它与生产者尚未填入的槽位混淆。
 COMMON_STATUS(QueueInvalidItem, 8)
@@ -72,7 +72,7 @@ COMMON_STATUS(AuthenticationFail, 25)
 COMMON_STATUS(NotEnoughMemory, 26)
 // 公共中断码与元数据、存储客户端各自的请求取消码分别登记。
 COMMON_STATUS(Interrupted, 27)
-// 旧元数据服务缺少部分扩展方法时，客户端可将未知方法转换为此码。
+// 元数据客户端将 JsonReq 和 ReportReadSessionsReq 的未知方法错误换成此码，避免给旧节点累计故障。
 COMMON_STATUS(NotSupported, 28)
 // 输入表示不符合格式要求，尚不能按预期结构使用。
 COMMON_STATUS(InvalidFormat, 33)
@@ -141,7 +141,7 @@ COMMON_STATUS(OSError, 72)
 COMMON_STATUS(EarlyReturn, 997)
 // 内部不变量被破坏时单独标记，例如批量响应缺少后续结果。
 COMMON_STATUS(FoundBug, 998)
-// 已登记的未知错误仍属公共类，和完全未登记的编号不同。
+// 元数据策略不重试这个公共码；未登记编号则归为 Invalid，默认允许重试。
 COMMON_STATUS(Unknown, 999)
 
 /* 1xxx: transaction errors. */
@@ -193,11 +193,11 @@ RPC_STATUS(InvalidMethodID, 2009)
 RPC_STATUS(SocketError, 2010)
 // 监听失败意味着该入口不能据此确认已可接收连接。
 RPC_STATUS(ListenFailed, 2011)
-// 服务端拒绝接收本次请求，元数据客户端将其列入快速重试分支。
+// 服务端拒收后，元数据客户端取初始和快速等待的较小值，存储客户端则换成 CommError，未列入快速重试集合。
 RPC_STATUS(RequestRefused, 2012)
 // 套接字已关闭时原连接无法继续承载收发。
 RPC_STATUS(SocketClosed, 2013)
-// 建连失败可附本地重试耗尽标志，连接池会检查该载荷。
+// RDMA 建连遇到此码时，若载荷表明底层 TCP 协商已耗尽重试机会，连接池就停止重试该地址。
 RPC_STATUS(ConnectFailed, 2014)
 // 初始化高速网络资源失败，区别于找不到指定设备。
 RPC_STATUS(IBInitFailed, 2015)
@@ -229,7 +229,7 @@ RPC_STATUS(IBOpenPortFailed, 2027)
 RPC_STATUS(ConnectTimeout, 2028)
 // The request's client-side timeout already elapsed while it was queuing on the server, so the
 // server refused to process it. Distinct from kTimeout, which is generated on the client side.
-// 服务端排队超期或拉取任务已失效时可返回此码，存储操作层归入通信错误。
+// 服务端在排队、等待用户限流或准备 RDMA 传输时都可能发现请求过期，区别于客户端等待超时。
 RPC_STATUS(RequestExpired, 2029)
 // A connection attempt failed transiently; retry with a new socket within the caller's budget.
 // 短暂建连故障可在预算内换新套接字，传到存储操作层后归入通信错误。
@@ -273,7 +273,7 @@ META_STATUS(NameTooLong, 3017)
 META_STATUS(RequestCanceled, 3018)
 // 服务忙时元数据客户端会缩短本轮退避等待。
 META_STATUS(Busy, 3019)
-// 迭代结束虽是非零码，但不在预期区间内，通用重试判断按默认范围处理。
+// 迭代结束码低于预期区间起点，ErrorHandling::success 返回假，单独查询 retryable 则返回真。
 META_STATUS(IterEnd, 3020)
 // NOTE: add expected error code under Expected
 // 从此码起到 Retryable 之前，已登记的元数据码默认按预期结果接收。
@@ -357,7 +357,7 @@ STORAGE_STATUS(TargetOffline, 4030)
 STORAGE_STATUS(TargetNotFound, 4031)
 // 目标存在但尚未就绪等情况会阻止当前操作继续。
 STORAGE_STATUS(TargetStateInvalid, 4032)
-// 转发没有后继目标时，调用方可据此单独判断复制链的后续处理。
+// 存储更新路径将无后继目标识别为到达链尾，可继续本地提交。
 STORAGE_STATUS(NoSuccessorTarget, 4033)
 // 有后继却不能取得通信地址，无法建立本轮转发路径。
 STORAGE_STATUS(NoSuccessorAddr, 4034)
@@ -393,7 +393,7 @@ STORAGE_STATUS(ChannelIsLocked, 4090)
 STORAGE_STATUS(ChunkIsLocked, 4091)
 // 同批其他项失败导致连带中止，查找批次根因时应跳过此项。
 STORAGE_STATUS(AbortedByBatch, 4092)
-// 访问时间超过条件上限时原条件未命中，客户端不会自动重放同一操作。
+// 非同步更新指定非零上限时，主、次访问时间任一严格超过各自的秒级上限即拒绝，相等仍通过。
 STORAGE_STATUS(ChunkAccessTimestampMismatch, 4093)
 
 /* 5xxx: mgmtd errors. */
@@ -449,9 +449,10 @@ MGMTD_CLIENT_STATUS(Exit, 6003)  // internal used
 MGMTD_CLIENT_STATUS(RoutingInfoNotReady, 6004)
 
 /* 7xxx: storage client errors. */
+// 下文的永久错误按 sendOpsWithRetry 默认策略退出，开启 retry_permanent_error 后仍可重试，但已取消项始终退出。
 // 客户端初始化过程失败，区别于调用时尚未初始化。
 STORAGE_CLIENT_STATUS(InitFailed, 7000)
-// 客户端内存错误属于永久失败，原操作不自动重发。
+// 客户端内存错误属于永久失败，与目标暂时不可用分开统计。
 STORAGE_CLIENT_STATUS(MemoryError, 7001)
 // 范围等输入参数校验失败换码后仍按永久错误处理。
 STORAGE_CLIENT_STATUS(InvalidArg, 7002)
@@ -467,7 +468,7 @@ STORAGE_CLIENT_STATUS(CommError, 7006)
 STORAGE_CLIENT_STATUS(ChunkNotFound, 7007)
 // 等待请求超时被列为暂时不可用，区别于专门的建连超时。
 STORAGE_CLIENT_STATUS(Timeout, 7008)
-// 客户端配置不满足校验要求时停止原操作重试。
+// 客户端配置不满足校验要求时默认停止重试。
 STORAGE_CLIENT_STATUS(BadConfig, 7009)
 // 远端块打开或读写失败归入暂时不可用。
 STORAGE_CLIENT_STATUS(RemoteIOError, 7010)
@@ -477,17 +478,17 @@ STORAGE_CLIENT_STATUS(ServerError, 7011)
 STORAGE_CLIENT_STATUS(ResourceBusy, 7012)
 // 重复更新与普通写入失败分开标识，不能由编号本身推断提交进度。
 STORAGE_CLIENT_STATUS(DuplicateUpdate, 7013)
-// 复制链版本变化时允许快速重试，必要时由更新响应另带路由。
+// 复制链版本不符时将本轮等待压到初始间隔的一半以内，更新响应还可另带路由。
 STORAGE_CLIENT_STATUS(RoutingVersionMismatch, 7014)
-// 数据校验失败后禁止原操作自动重发，元数据层也不会重试此码。
+// 数据校验失败在存储层默认不重发，元数据层收到此码也不重试。
 STORAGE_CLIENT_STATUS(ChecksumMismatch, 7015)
 // 目标节点没有可选网络地址时提前返回，尚未发出本次请求。
 STORAGE_CLIENT_STATUS(NoRDMAInterface, 7016)
-// 请求或响应校验失败时停止重试，避免反复发送不兼容消息。
+// 请求或响应校验失败均属永久错误，原始编号仍可从换码后的消息中追溯。
 STORAGE_CLIENT_STATUS(ProtocolMismatch, 7017)
-// 发出请求前已检测到取消时直接返回，文件系统最终可报告 EINTR。
+// 发送协程被取消时，已成功项保留结果，其余待发项改为取消并退出重试，文件系统可报告 EINTR。
 STORAGE_CLIENT_STATUS(RequestCanceled, 7018)
-// 服务只读同时终止存储和元数据层对该错误的重试。
+// 只读拒绝在存储层属于永久错误，元数据层收到此码也不重试。
 STORAGE_CLIENT_STATUS(ReadOnlyServer, 7019)
 // 未提交的块可能随后可见，客户端将它列入快速重试集合。
 STORAGE_CLIENT_STATUS(ChunkNotCommit, 7020)
@@ -509,7 +510,7 @@ STORAGE_CLIENT_STATUS(AbortedByBatch, 7027)
 STORAGE_CLIENT_STATUS(TargetUnavailable, 7028)
 // 排除冷却中的目标后可能无候选可选，操作可单独检查此码。
 STORAGE_CLIENT_STATUS(ChainUnavailable, 7029)
-// 覆盖判断决定跳过已有对象时，不再重试相同写入。
+// 覆盖策略要求跳过已有对象时返回此码，与内部条件创建遇到已有块分开。
 STORAGE_CLIENT_STATUS(BlobAlreadyExists, 7030)  // kvcache: overwrite decision skipped
 // 条件删除或版本仲裁输给更新值时结束本次操作，文件系统可报告 ESTALE。
 STORAGE_CLIENT_STATUS(StaleVersion,
@@ -525,24 +526,24 @@ STORAGE_CLIENT_STATUS(WriteConflict, 7034)        // kvcache: write skipped due 
 STORAGE_CLIENT_STATUS(BandwidthThrottled, 7035)   // refused by bandwidth limiter; retry policy is caller-specific
 // 服务端报告目标离线时，客户端可以按暂时不可用处理。
 STORAGE_CLIENT_STATUS(TargetOffline, 7036)
-// 访问控制拒绝不能靠切换节点消除，存储和元数据策略均停止重试。
+// 访问拒绝在存储层默认不重试，透传给元数据客户端时也不会触发外层重发。
 STORAGE_CLIENT_STATUS(AccessDenied, 7037)
 // 观察预算耗尽仍未确定提交结果，下一次写入需使用新会话。
 STORAGE_CLIENT_STATUS(BlobCommitNotResolved,
                       7038)  // blobdir: observation budget exhausted; retry with a new put session
-// 内容比对失败在调用方可与标记不符区分，两者均终止原操作重试。
+// READ_LOCK 指定非空比对内容时，内联块的长度或任一字节不符均返回此码，ETag 冲突另报。
 STORAGE_CLIENT_STATUS(ChunkDataMismatch, 7039)
 // 对象事务要求快速重试时与路由版本变化共用快速判断。
 STORAGE_CLIENT_STATUS(TxnFastRetry, 7101)
 // 分片标记等尚不一致时要求等待后重试，不命中快速重试集合。
 STORAGE_CLIENT_STATUS(TxnWaitAndRetry, 7102)
-// 事务层已判定无法恢复的错误会阻止客户端重放。
+// 对象事务主动要求退出默认重试，与要求退避后再试的 TxnWaitAndRetry 分开。
 STORAGE_CLIENT_STATUS(TxnPermanentError, 7103)
 // 对象更新路径将缺块改为此码，避免被普通缺块的永久错误规则截断。
 STORAGE_CLIENT_STATUS(UpdateChunkNotFound, 7104)  // used by blob client, not perment (ChunkNotFound is permanent)
-// 访问时间条件不再满足，客户端停止使用原条件重试。
+// 缓存强删可在本地预检时直接拒绝，也可由存储端在更新时拦截预检之后发生的新访问。
 STORAGE_CLIENT_STATUS(ChunkAccessTimestampMismatch, 7105)
-// 客户端内部不变量出错时，存储与元数据重试策略均拒绝重试。
+// 存储客户端内部错误默认退出重试，元数据层也将此码列为不可重试。
 STORAGE_CLIENT_STATUS(FoundBug, 7999)
 
 /* 8xxx: client agent & fuse errors */

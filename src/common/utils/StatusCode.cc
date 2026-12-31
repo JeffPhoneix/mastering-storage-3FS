@@ -48,19 +48,19 @@ StatusCodeType typeOf(status_code_t code) {
   return StatusCodeType::Invalid;
 }
 
-// FUSE 和共享队列都在确认操作失败后调用这里，队列另行取负写入完成项。
+// FUSE 直接用正错误号回复，IoRing::completeSqes 保留非负字节数，只把负状态码换成负错误号。
 int toErrno(status_code_t code) {
   //  XLOGF(DBG, "error code to convert {}", code);
 
   // 仅原始通信码走统一映射，已转换为存储客户端码的错误按下方分支处理。
   if (StatusCode::typeOf(code) == StatusCodeType::RPC) {
-    // 即使原始原因是通信超时，这里也向内核报告远端输入输出失败。
+    // 同一次超时若先换成 StorageClientCode::kTimeout，则会落到下方默认的 EIO。
     return EREMOTEIO;
   }
 
   // 其他模块按具体编号匹配，允许不同来源共用一个系统错误号。
   switch (code) {
-    // 代理无法再分配打开文件的名额，向进程报告描述符达到上限。
+    // 向量缓冲区或环形队列的名额用尽也会报告 EMFILE。
     case ClientAgentCode::kTooManyOpenFiles:
       return EMFILE;
 
@@ -134,7 +134,7 @@ int toErrno(status_code_t code) {
     case MetaCode::kMoreChunksToRemove:
     // 读会话尚不具备判定条件，允许调用者稍后再试。
     case MetaCode::kReadSessionNotReady:
-    // 提交结果仍无法判定，与前两种暂时无法完成的情况一并返回可再试信号。
+    // 对象提交结果未知也返回 EAGAIN，重试写入需另开会话，不能推断上次提交已回滚。
     case StorageClientCode::kBlobCommitNotResolved:
       return EAGAIN;
     // 名称长度超限需要调用方修改输入。

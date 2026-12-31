@@ -12,7 +12,7 @@
 // 先用可变参数生成消息，再把指定错误码和消息封装为失败结果。
 #define MAKE_ERROR_F(code, ...) hf3fs::makeError((code), fmt::format(__VA_ARGS__))
 
-// 协程只求值一次，失败时改用上层错误码，并把原状态的名称、编号和消息附在上下文后。
+// 协程失败时改用指定错误码，原名称、编号和消息只保留在文本中，载荷不随之转移。
 #define CO_RETURN_ON_ERROR_WRAP(originResult, code, fmt_str, ...)                                                 \
   do {                                                                                                            \
     auto &&_sub_result = (originResult);                                                                          \
@@ -32,7 +32,7 @@
     }                                                                                               \
   } while (false)
 
-// 同步调用失败才格式化上下文，原码随完整状态写入消息，返回码由调用者指定。
+// 同步调用失败才格式化原错误，调用方按新码分支，原码仅供查阅，载荷不保留。
 #define RETURN_ON_ERROR_WRAP(originResult, code, fmt_str, ...)                                                 \
   do {                                                                                                         \
     auto &&_sub_result = (originResult);                                                                       \
@@ -41,7 +41,7 @@
     }                                                                                                          \
   } while (false)
 
-// 同步返回时沿用底层错误码，将补充说明和原消息合并为新状态。
+// 同步返回时保留底层错误码，用补充说明和原消息重建状态，丢弃原载荷。
 #define RETURN_ON_ERROR_MSG_WRAP(originResult, fmt_str, ...)                                     \
   do {                                                                                           \
     auto &&_sub_result = (originResult);                                                         \
@@ -78,7 +78,7 @@
     (void)_result;           \
   } while (0)
 
-// 在移走错误前记录完整状态，让上层仍能依据同一错误码决定如何恢复。
+// 日志只记名称、编号和消息，随后返回的状态仍携带本地载荷。
 #define RETURN_AND_LOG_ON_ERROR(result)         \
   do {                                          \
     auto &&_result = (result);                  \
@@ -96,7 +96,7 @@
   }                                        \
   auto &name = *name##Result
 
-// 传入已失败的稳定变量，空消息时按原码和调用位置重建状态并失去载荷，否则移动整个状态。
+// 宏会多次读取同一失败结果，须传入稳定变量；有消息时移交整个状态，空消息时按原码和调用位置重建，丢弃载荷。
 #define CO_RETURN_ERROR(result)                                                                      \
   do {                                                                                               \
     assert(result.hasError());                                                                       \
@@ -107,7 +107,7 @@
       co_return hf3fs::makeError(std::move(result.error()));                                         \
   } while (0)
 
-// 先绑定一次求值的结果，只有失败才经由协程错误出口补消息或转移原状态。
+// 表达式只求值一次，空消息错误补入的位置指向本次宏调用，文本中的变量名为 _result。
 #define CO_RETURN_ON_ERROR(result)      \
   do {                                  \
     auto &&_result = (result);          \
@@ -141,7 +141,7 @@
 #define INLINE_RUN(code_block) [&] code_block()
 
 namespace hf3fs {
-// 结果只持有成功值或失败状态之一，读值前先判断当前分支。
+// 分支由 Expected 区分，例如 Result<Status> 成功解码出的值本身仍可表示业务失败。
 template <typename T>
 using Result = folly::Expected<T, Status>;
 
@@ -163,7 +163,7 @@ template <typename... Args>
   return folly::makeUnexpected(Status(std::forward<Args>(args)...));
 }
 
-// 存储操作检查成败时可只读编号，避免复制错误消息和附加对象。
+// 只提取外层结果的编号，成功值即使是 Status 也不会再检查其内部编号。
 template <typename T>
 [[nodiscard]] inline status_code_t getStatusCode(const Result<T> &result) {
   // 成功分支没有可读取的错误对象，直接提供统一的零码。

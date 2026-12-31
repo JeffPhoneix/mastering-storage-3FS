@@ -14,7 +14,7 @@ namespace hf3fs {
 // - code
 // - (optional) message
 // - (optional) payload of any type
-// 状态对象独占可选的消息和载荷，跨进程序列化只保留编号与非空消息。
+// 状态独占可选记录，二进制 Serde 只编码编号和可选的非空消息，本地载荷不会随状态传输。
 class [[nodiscard]] Status {
   // 私有标记让调用者能显式表达成功而无需传裸整数。
   struct status_ok_t {};
@@ -116,17 +116,17 @@ class [[nodiscard]] Status {
   // 布尔条件为真表示成功，区别于结果的 hasError 判断。
   explicit operator bool() const { return isOK(); }
 
-  // 先确认有记录再检查其中是否存值，调用方可据此安全进入载荷取值路径。
+  // 返回真只说明记录中存有对象，读取时还需检查 payload<T>() 是否匹配类型。
   bool hasPayload() const { return rep() && rep()->payload.has_value(); }
 
-  // 可写访问要求记录已存在，纯编号状态应先调用 hasPayload。
+  // 直接解引用记录前须确认它存在，StorageService::update 先查 hasPayload，再将匹配的非空路由另填入响应。
   template <typename T>
   T *payload() {
     // 类型不匹配时返回空指针，匹配时借出的指针仅在该载荷仍有效时可用。
     return std::any_cast<T>(&rep()->payload);
   }
 
-  // 只读调用方也须先确认记录存在，例如转发更新前检查路由载荷。
+  // 只读访问也要求记录存在，连接池用此重载检查 TCP 协商是否已耗尽重试机会。
   template <typename T>
   const T *payload() const {
     // 返回记录内部的只读对象地址，类型不符时由调用方处理空指针。
@@ -136,7 +136,7 @@ class [[nodiscard]] Status {
   // 附加或替换本地对象，不改变现有编号和消息。
   template <typename T>
   void setPayload(T &&payload) {
-    // 按需补齐记录，将传入对象转发给类型擦除容器。
+    // 例如链版本检查拒绝旧请求时，保存当次快照的共享路由，避免回包时重新读取已换版的成员表。
     ensuredRep()->payload = std::forward<T>(payload);
   }
 

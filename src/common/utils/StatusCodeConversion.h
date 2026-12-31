@@ -6,10 +6,10 @@
 
 namespace hf3fs {
 
-// 存储操作写回结果时在这里统一错误域，供后续重试、选路和调用方检查。
+// OpBase::setResult 按响应类型转换 statusCode、lengthInfo 或整个 Result，保留已处理块数等其他字段。
 class StatusCodeConversion {
  public:
-  // 裸状态入口只接收失败状态，未单列且不属于存储客户端的编号会被归为服务端错误。
+  // 调用方须先确认失败，直接传 Status::OK 会得到 kServerError，成功值应走 Result 重载。
   static Status convertToStorageClientCode(Status status);
 
   // 保留调用方持有的结果，成功值须能复制到返回对象。
@@ -28,9 +28,9 @@ class StatusCodeConversion {
   // 接收操作记录交出的结果，成功时可把值移动到返回对象。
   template <typename T>
   static Result<T> convertToStorageClientCode(Result<T> &&result) {
-    // 即使参数是右值引用，具名变量上的 error 仍按左值取出。
+    // 先区分有效分支，只有成功路径会移动整个结果。
     if (UNLIKELY(result.hasError())) {
-      // 状态重载按值接收此错误，转换不会直接移走输入的载荷。
+      // 具名的 result 是左值，按值传给状态重载时仍复制错误记录及其中的载荷。
       return makeError(convertToStorageClientCode(result.error()));
     }
 

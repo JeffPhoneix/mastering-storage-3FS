@@ -27,9 +27,9 @@ using status_code_t = uint16_t;
 #undef STATUS
 #undef RAW_STATUS
 
-// 分类用于错误策略分派，枚举值和状态编号所属的千位段没有换算关系。
+// 分类由清单逐项指定，例如 11020 属于 KvService，编号除以一千得不到该枚举值。
 enum class StatusCodeType {
-  // 未登记的编号单独标记，防止误用公共错误策略。
+  // 未登记的编号落入 Invalid，元数据重试判断走默认分支，与已登记的公共码 kUnknown 不同。
   Invalid = -1,
   // 公共状态包含零码和跨模块错误，元数据重试判断对此类直接返回否。
   Common = 0,
@@ -62,7 +62,7 @@ std::string_view toString(status_code_t code);
 // 只按清单中实际登记的编号分类，未命中返回 Invalid。
 StatusCodeType typeOf(status_code_t code);
 
-// 将失败码映射为正的系统错误号，调用者须在成功时绕开本函数。
+// 返回正的 errno，调用方须先排除成功并还原负状态码，传入 kOK 也会得到 EIO。
 int toErrno(status_code_t code);
 }  // namespace StatusCode
 }  // namespace hf3fs
