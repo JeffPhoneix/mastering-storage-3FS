@@ -15,10 +15,10 @@
 
 namespace hf3fs::meta::server {
 
-// CopyTask 核对目标块数量和两端校验和后请求切换布局，此操作只更新元数据。
+// CopyTask 确认目标块数等于复制请求数、两端累计校验和相等后，才请求切换布局。
 class CompleteMigrationOp : public Operation<CompleteMigrationRsp> {
  public:
-  // 用 meta 初始化写操作，完成请求只指定文件号，待提升的布局从该文件读取。
+  // 完成请求只按文件号定位，未携带目标版本，待提升的布局取自本次事务读到的 inode。
   CompleteMigrationOp(MetaStore &meta, const CompleteMigrationReq &req)
       : Operation<CompleteMigrationRsp>(meta),
         req_(req) {}
@@ -28,7 +28,7 @@ class CompleteMigrationOp : public Operation<CompleteMigrationRsp> {
     // 当前 valid 固定返回成功，请求中没有供服务端复核的复制结果或校验和。
     CO_RETURN_ON_ERROR(req_.valid());
 
-    // 非快照读取待切换的 inode，使并发写入能与本次交换产生事务冲突。
+    // 非快照读让并发改写 inode 参与冲突检测，CopyTask 此前对块元数据的校验不在事务内。
     auto inode = (co_await Inode::load(txn, req_.inode)).then(checkMetaFound<Inode>);
     // 缺键返回 kNotFound，读取或解码失败则沿用底层错误。
     CO_RETURN_ON_ERROR(inode);
@@ -37,15 +37,15 @@ class CompleteMigrationOp : public Operation<CompleteMigrationRsp> {
     // 重新按当前 ACL 检查用户写权限，启动时的授权不会沿用到切换事务。
     CO_RETURN_ON_ERROR(inode->acl.checkPermission(req_.user, AccessType::WRITE));
 
-    // 文件以外的 inode 没有可交换的两套数据布局。
+    // 切换时仍要求普通文件，但不重复启动时的链接数和写会话检查。
     if (!inode->isFile()) {
       // 类型不符时先返回 kNotFile，避免按文件解释其他类型的数据。
       co_return makeError(MetaCode::kNotFile, fmt::format("{} is not file", inode->id));
     }
 
-    // 只有 MIGRATING 表示副布局是复制目标，切换后重放请求会看到 STALE。
+    // 只有 MIGRATING 才允许交换，驱动重试时也按重新读到的状态判断。
     if (inode->asFile().secondaryLayoutStatus != SecondaryLayoutStatus::MIGRATING) {
-      // 返回迁移失败及实际状态，防止再次交换把旧源恢复为主布局。
+      // 若上次提交结果未知，重试读到 STALE 会返回 kMigrationFailed，驱动不会重放上次的成功响应。
       co_return makeError(
           MetaCode::kMigrationFailed,
           fmt::format("{} is not migrating, status {}", inode->id, int(inode->asFile().secondaryLayoutStatus)));
@@ -54,7 +54,7 @@ class CompleteMigrationOp : public Operation<CompleteMigrationRsp> {
     // 启动操作应同时写入状态和目标映射，只有状态时无法取出新主布局。
     if (!inode->asFile().secondaryLayout.has_value()) {
       XLOGF(DFATAL, "{} is migrating, but no secondary layout found", *inode);
-      // 将元数据内部矛盾与普通的迁移阶段不匹配区分开。
+      // 缺少目标映射属于内部错误，区别于上方状态不符时的 kMigrationFailed。
       co_return makeError(MetaCode::kFoundBug,
                           fmt::format("{} is migrating, but no secondary layout found", inode->id));
     }
@@ -62,7 +62,7 @@ class CompleteMigrationOp : public Operation<CompleteMigrationRsp> {
     if (inode->asFile().dynStripe) {
       // Migration writes the secondary layout without a separate authorization watermark.
       // Keep the full range queryable, including sparse data and the stale old layout.
-      // 在交换前取目标的完整条带宽度，避免新主布局沿用源文件较小的查询上限。
+      // 按目标布局的全部槽位数重设查询上限，避免沿用源布局的较小上限而漏查稀疏数据。
       inode->asFile().dynStripe = inode->asFile().secondaryLayout->stripeSize;
     }
 
@@ -72,7 +72,7 @@ class CompleteMigrationOp : public Operation<CompleteMigrationRsp> {
     std::swap(inode->asFile().secondaryLayout.value(), inode->asFile().layout);
     // 一次写回条带范围、状态和两套布局，校验或写入失败时不返回切换成功。
     CO_RETURN_ON_ERROR(co_await inode->store(txn));
-    // 驱动提交后客户端才收到成功，CopyTask 据此将文件记为已复制。
+    // 提交成功后驱动才返回成功，CopyTask 在汇总单文件结果时另行写入 Copied。
     co_return CompleteMigrationRsp();
   }
 

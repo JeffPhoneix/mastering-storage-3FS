@@ -26,24 +26,24 @@ class RemoveSecondLayoutOp : public Operation<RemoveSecondLayoutRsp> {
     // 当前 valid 固定返回成功，请求没有携带旧布局版本供比对。
     CO_RETURN_ON_ERROR(req_.valid());
 
-    // 对 inode 键做非快照读，避免用清理任务此前 stat 的旧副本覆盖并发更新。
+    // 非快照读保护本次读取的 inode，CleanupTask 此前比对两套布局的校验和不在事务内。
     auto inode = (co_await Inode::load(txn, req_.inode)).then(checkMetaFound<Inode>);
-    // 文件已消失时返回 kNotFound，其他读取或反序列化错误也终止清理。
+    // inode 键缺失返回 kNotFound，读取或解码出错也不会继续清理。
     CO_RETURN_ON_ERROR(inode);
     // 即使即将丢弃旧映射，也先检查客户端对主布局和现存副布局的支持。
     CO_RETURN_ON_ERROR(req_.checkInodeFeatures(*inode));
-    // 过渡期结束后用户权限可能已变，按清理时的 ACL 再次检查写权限。
+    // 过渡时间由 CleanupTask 筛选文件时检查，服务端在此按当前 ACL 复查写权限。
     CO_RETURN_ON_ERROR(inode->acl.checkPermission(req_.user, AccessType::WRITE));
 
-    // 只有文件的副布局字段能记录迁移前的源映射。
+    // 先确认是普通文件，清理时不要求链接数仍大于零。
     if (!inode->isFile()) {
       // 将类型错误返回给清理方，避免继续访问文件字段。
       co_return makeError(MetaCode::kNotFile, fmt::format("{} is not file", inode->id));
     }
 
-    // 仅 STALE 允许移除，MIGRATING 仍需目标映射，INVALID 则没有待清理的布局。
+    // CleanupTask 要求 STALE 且副布局存在，服务端这里只判断状态，不解引用旧映射。
     if (inode->asFile().secondaryLayoutStatus != SecondaryLayoutStatus::STALE) {
-      // 已清理后重复执行也会返回迁移失败，调用方可从错误中看到当前状态。
+      // 若清理已提交，重试读到 INVALID 会返回 kMigrationFailed，驱动没有保存上次的成功响应。
       co_return makeError(
           MetaCode::kMigrationFailed,
           fmt::format("{} is not migrated, status {}", inode->id, int(inode->asFile().secondaryLayoutStatus)));
@@ -55,7 +55,7 @@ class RemoveSecondLayoutOp : public Operation<RemoveSecondLayoutRsp> {
     inode->asFile().secondaryLayout = std::nullopt;
     // 将两处变更写到同一个 inode 键，失败时交由驱动判断是否重试。
     CO_RETURN_ON_ERROR(co_await inode->store(txn));
-    // 提交成功后 CleanupTask 据空响应记录 Cleaned，该结果只确认元数据清理。
+    // 客户端收到成功后，CleanupTask 在汇总批次时另记 Cleaned，物理块是否释放不在响应中。
     co_return RemoveSecondLayoutRsp();
   }
 

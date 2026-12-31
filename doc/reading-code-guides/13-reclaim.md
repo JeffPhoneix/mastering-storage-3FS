@@ -156,7 +156,7 @@ inode->asFile().secondaryLayoutStatus = SecondaryLayoutStatus::INVALID;
 inode->asFile().secondaryLayout = std::nullopt;
 // 将两处变更写到同一个 inode 键，失败时交由驱动判断是否重试。
 CO_RETURN_ON_ERROR(co_await inode->store(txn));
-// 提交成功后 CleanupTask 据空响应记录 Cleaned，该结果只确认元数据清理。
+// 客户端收到成功后，CleanupTask 在汇总批次时另记 Cleaned，物理块是否释放不在响应中。
 co_return RemoveSecondLayoutRsp();
 ```
 

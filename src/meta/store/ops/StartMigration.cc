@@ -45,36 +45,36 @@ class StartMigrationOp : public Operation<StartMigrationRsp> {
 
     // 只有普通文件提供下方要修改的主副数据布局。
     if (!inode->isFile()) {
-      // 在访问文件专属字段前向调用方报告类型不符。
+      // 即使目录带有布局模板，也不能按普通文件迁移。
       co_return makeError(MetaCode::kNotFile, fmt::format("{} is not file", inode->id));
     }
 
-    // 即使具备写权限，采用延迟 EOF 的文件也不支持这条迁移路径。
+    // 延迟 EOF 依赖主布局解释尾块，存在迁移状态时 queryTailChunkLength 会拒绝探测。
     if (inode->hasLazyEof()) {
-      // 明确返回能力限制，保留原文件的长度语义和布局。
+      // 在分配目标链之前返回 kNotSupported。
       co_return makeError(StatusCode::kNotSupported, "layout migration is not supported for lazy EOF files");
     }
 
     // MIGRATING 的副布局是复制目标，STALE 的副布局是待清理的源，两者都不能覆盖。
     if (inode->asFile().secondaryLayoutStatus != SecondaryLayoutStatus::INVALID) {
-      // 将当前状态带回错误，CopyTask 即使启动失败也会重新 stat 判断能否续拷或跳过。
+      // CopyTask 启动报错后仍会 stat，见到 MIGRATING 且有副布局就按现有映射复制，见到 STALE 则跳过。
       co_return makeError(
           MetaCode::kMigrationFailed,
           fmt::format("{} is migrating, status {}", inode->id, int(inode->asFile().secondaryLayoutStatus)));
     }
 
-    // 按 inode 查询写会话，查空时登记该前缀的读冲突范围，以捕获先提交的并发会话创建。
+    // 先快照查一条写会话，查空才登记整个会话前缀的读冲突范围，以捕获先提交的并发写打开。
     auto exists = co_await FileSession::checkExists(txn, inode->id);
     // 查询或登记冲突范围失败都不能当作没有写会话。
     CO_RETURN_ON_ERROR(exists);
 
-    // 返回的可选值只要含有一条会话，就已有写方可能继续改动源数据。
+    // 只要查到一条记录就拒绝启动，不按会话时间戳推断写方是否仍活跃。
     if (*exists) {
-      // 本次直接拒绝启动，不在事务内等待写方关闭文件。
+      // kMigrationFailed 属于业务错误，事务驱动不会等会话关闭后再试。
       co_return makeError(MetaCode::kMigrationFailed, fmt::format("{} still has write session", inode->id));
     }
 
-    // 布局版本参与 ChunkId 编码，按主版本加一再对 32767 取模，为目标块选取新版本。
+    // 块号包含布局版本，主版本加一后对 32767 取模，因而 32766 的下一版是 0。
     auto nextLayoutVersion = ((uint32_t)inode->asFile().layout.version + 1) % std::numeric_limits<int16_t>::max();
     // 提交后普通和批量打开路径看到 MIGRATING 都会拒绝非只读打开。
     inode->asFile().secondaryLayoutStatus = SecondaryLayoutStatus::MIGRATING;
@@ -86,7 +86,7 @@ class StartMigrationOp : public Operation<StartMigrationRsp> {
     inode->asFile().secondaryLayout->resolveProgressiveStripeDisable();
     // 覆盖请求携带的版本，使复制端重新 stat 后按服务端选定的版本构造目标块号。
     inode->asFile().secondaryLayout->version = LayoutVersion(nextLayoutVersion);
-    // empty 区分待选链的布局模板和已经指定链映射的布局，与文件长度无关。
+    // 空布局仍可指定链表、块大小和条带宽度，缺的是槽位到链的映射。
     if (!inode->asFile().secondaryLayout->empty()) {
       // 保留指定映射，校验布局并逐链确认路由中存在对应链且链上有目标。
       CO_RETURN_ON_ERROR(co_await chainAlloc().checkLayoutValid(inode->asFile().secondaryLayout.value()));
@@ -96,7 +96,7 @@ class StartMigrationOp : public Operation<StartMigrationRsp> {
     }
     // 把迁移状态和补全的副布局序列化到同一 inode 键，写入失败交由事务驱动处理。
     CO_RETURN_ON_ERROR(co_await inode->store(txn));
-    // 驱动提交成功后才向客户端返回空响应，CopyTask 另行 stat 取得实际链映射。
+    // 启动响应不含链映射，CopyTask 在调用结束后另行 stat 取得实际布局。
     co_return StartMigrationRsp();
   }
 
