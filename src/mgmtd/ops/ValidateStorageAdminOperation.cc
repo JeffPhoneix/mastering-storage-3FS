@@ -17,7 +17,7 @@ template <class Handler>
 auto readAdminData(MgmtdState &state,
                    Duration budget,
                    Handler handler) -> std::invoke_result_t<Handler, kv::IReadOnlyTransaction &> {
-  // 用调用方预算和服务配置上限中较短的一项确定截止时间，重试不重新计时。
+  // 每次只读查询取传入预算与服务上限的较小值，事务重试共用这个截止点。
   const auto deadline = RelativeTime::now() + std::min(state.config_.storage_admin_validation_timeout(), budget);
   // 保留外层取消令牌，区分调用者中止与并发任务结束引起的内部取消。
   const auto cancellation = co_await folly::coro::co_current_cancellation_token;
@@ -73,7 +73,7 @@ auto readAdminData(MgmtdState &state,
   };
   // 使用管理服务的事务策略处理可重试错误，共用上面确定的截止时间。
   auto retry = kv::WithTransaction(state.createRetryStrategy());
-  // 并发等待读取与计时，先结束的一方触发另一方取消，双方收尾后才允许销毁事务。
+  // 先结束的一方请求取消另一方，仍须等双方退出才能销毁事务，截止时间不保证协程届时已返回。
   auto [read, timedOut] = co_await folly::coro::collectAnyNoDiscard(retry.run(*txn, readAttempt), watchdog());
   // 外层取消优先于计时状态和读取结果，即便已经读到身份也返回中断。
   if (cancellation.isCancellationRequested()) co_return makeError(StatusCode::kInterrupted);
@@ -96,7 +96,7 @@ CoTryTask<flat::Uid> validateAdminToken(MgmtdState &state, const flat::UserInfo 
   return readAdminData(state, budget, [&](kv::IReadOnlyTransaction &txn) -> CoTryTask<flat::Uid> {
     // 由令牌验证过程写回只读属性，管理员身份本身不足以授予写权限。
     bool readonly = false;
-    // 从令牌解析用户号，在当前事务中绕过用户缓存读取记录并校验令牌有效性。
+    // 从令牌解析用户号，绕过缓存读取用户记录，读完再按当时的 UTC 时间校验令牌。
     auto owner = co_await state.userStore_.getUserUncached(txn, user.token, &readonly);
     // 用户不存在、令牌无效或读取失败时不再访问用户属性。
     CO_RETURN_ON_ERROR(owner);
@@ -116,9 +116,9 @@ CoTryTask<flat::Uid> validateAdminToken(MgmtdState &state, const flat::UserInfo 
 CoTryTask<ValidateStorageAdminRsp> ValidateStorageAdminOperation::handle(MgmtdState &state) {
   // 先拒绝集群标识不符的凭据请求，不进入用户查询。
   CO_RETURN_ON_ERROR(state.validateClusterId(*this, req.clusterId));
-  // 服务端以配置超时限制此次校验，客户端另按自身请求期限筛除迟到响应。
+  // 请求体不携带客户端的剩余预算，服务端按自身配置计时，客户端另行丢弃迟到的应答。
   auto uid = co_await validateAdminToken(state, req.user, state.config_.storage_admin_validation_timeout());
-  // 将权限不足、事务失败、取消或超时原样交还调用方。
+  // 客户端在总预算内可因超时改问其他副本，收到 kNotAdmin 则直接结束。
   CO_RETURN_ON_ERROR(uid);
   // 将核实的用户号装入响应，存储端还会复查请求是否已过期。
   co_return ValidateStorageAdminRsp::create(*uid);
@@ -141,15 +141,15 @@ CoTryTask<core::ConfigAdminAuth::Identity> authorizeConfigUpdate(MgmtdState &sta
       auto nodes = co_await state.store_.loadAllNodes(txn);
       // 扫描失败先交给读取任务处理，外层仍可在剩余预算内改验令牌。
       CO_RETURN_ON_ERROR(nodes);
-      // 逐个检查已登记节点，遇到首个符合服务身份条件的记录即可结束。
+      // 多个节点可能共用同一 IP，取首个符合条件的节点号，不要求地址唯一。
       for (const auto &node : *nodes) {
-        // 要求服务类型受支持、无禁用标签、节点号非零且登记的有效 IP 端点匹配对端地址。
+        // 节点须属于允许的服务类型、编号非零且无禁用标签，登记的 IP 端点须有非零端口，但不比对源端口。
         if (core::matchesRegisteredServicePeer(peerIP, node)) co_return std::optional(node.nodeId);
       }
       // 遍历结束仍无匹配时返回空候选，不能凭来源地址放行。
       co_return std::nullopt;
     };
-    // 在服务超时上限和调用方预算内等待节点读取及其取消收尾。
+    // 节点查询受单次读取上限约束，超时后等取消收尾结束，再判断总预算是否还够验令牌。
     auto node = co_await readAdminData(state, budget, findNode);
     // 仅读取成功且找到匹配项时，以节点号构造身份并跳过用户令牌检查。
     if (node && node->has_value()) co_return core::ConfigAdminAuth::Identity{**node};

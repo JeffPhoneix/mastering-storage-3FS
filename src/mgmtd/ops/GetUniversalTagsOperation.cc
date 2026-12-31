@@ -19,7 +19,7 @@ CoTryTask<GetUniversalTagsRsp> GetUniversalTagsOperation::handle(MgmtdState &sta
     auto it = m.find(req.universalId);
     // 命中时复制标签到响应，使结果脱离快照独立存活。
     if (it != m.end()) co_return GetUniversalTagsRsp::create(it->second);
-    // 未命中时使用协议默认的空向量，与已登记但标签清空的结果相同。
+    // 未登记和已清空都返回空向量，FUSE 启动时仍会用它覆盖 AppInfo 中的标签。
     co_return GetUniversalTagsRsp::create();
   };
   // 等待主节点判定并转交查询结果，非主副本返回 kNotPrimary。

@@ -13,13 +13,13 @@ CoTryTask<GetConfigVersionsRsp> GetConfigVersionsOperation::handle(MgmtdState &s
   auto handler = [&]() -> CoTryTask<GetConfigVersionsRsp> {
     // 持有一次原子加载的快照，遍历中并发发布的版本留到下次查询可见。
     auto dataPtr = state.loadData();
-    // 按响应协议收集字符串到版本号的映射。
+    // 这里汇总各类型可供下发的版本，节点实际采用的版本要从各自的上报记录中取。
     RHStringHashMap<flat::ConfigVersion> versions;
     // 外层每项是一种节点类型及其按版本升序排列的配置历史。
     for (const auto &[k, vm] : dataPtr->configMap) {
       // 将类型转换成客户端用于查表的字符串键。
       auto key = hf3fs::toString(k);
-      // 已登记类型必须至少有一版配置，空表触发致命日志，不能解引用反向首项。
+      // onNewLease 已为每种类型预置零版，没有发布过配置也应返回零，空表会触发致命日志。
       XLOGF_IF(FATAL, vm.empty(), "Config version map empty! key: {}", key);
       // 从有序表末端直接取得最大版本，无需扫描历史内容。
       auto vit = vm.rbegin();

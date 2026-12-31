@@ -5,12 +5,12 @@
 namespace hf3fs::mgmtd {
 // 在全局写锁下完成指定标识的标签读取、合并、持久化和内存发布。
 CoTryTask<SetUniversalTagsRsp> SetUniversalTagsOperation::handle(MgmtdState &state) {
-  // 先核对目标集群，标识相同也不允许跨集群修改。
+  // 请求的 clusterId 必须与本机一致，通用标识只在该集群内查找。
   CO_RETURN_ON_ERROR(state.validateClusterId(*this, req.clusterId));
   // 启用鉴权时要求可写的管理员令牌，校验失败不进入标签更新。
   CO_RETURN_ON_ERROR(co_await state.validateAdmin(*this, req.user));
 
-  // 逐项检查传入的键，空列表会直接进入按模式合并的流程。
+  // 空列表也有含义，例如 REPLACE 传空列表会清除已有标签。
   for (const auto &tp : req.tags) {
     // 所有模式都要求非空键，删除模式对值的限制由 updateTags 检查。
     if (tp.key.empty()) {
@@ -31,22 +31,22 @@ CoTryTask<SetUniversalTagsRsp> SetUniversalTagsOperation::handle(MgmtdState &sta
       auto dataPtr = state.loadData();
       // 借用通用标签表，不读取路由节点自带的标签。
       const auto &m = dataPtr->universalTagsMap;
-      // 在独立的标识空间中精确定位待更新记录。
+      // 用完整标识查找，多个会话使用同一 universalId 时共享这组标签。
       auto it = m.find(req.universalId);
       // 只复制命中项，离开作用域释放快照后旧值仍可用于比较和日志。
       if (it != m.end()) oldTags = it->second;
     }
 
-    // REPLACE 只保留输入，UPSERT 优先取输入值，REMOVE 按键删除，结果按键排序。
+    // REPLACE 和 UPSERT 对重复键取请求中最后一个值，只有 UPSERT 补回未涉及的旧键，REMOVE 则按键删除。
     auto updateRes = updateTags(*this, req.mode, oldTags, req.tags);
     // 删除请求带有非空值时返回 kInvalidTag，写锁随协程退出释放。
     CO_RETURN_ON_ERROR(updateRes);
     // 借用合并结果中的向量，直到存储和快照都用完后再移交响应。
     auto &newTags = *updateRes;
 
-    // 按向量内容和顺序比较，相同则无需创建事务或发布副本。
+    // 合并结果已按键排序，若旧向量只有顺序不同也会重写。
     if (oldTags == newTags) {
-      // 直接返回旧集合，未登记标识上的空操作也不会创建记录。
+      // 未登记的标识仍不建项，这条路径也不会触发 storeUniversalTags 对空标识的检查。
       co_return SetUniversalTagsRsp::create(std::move(oldTags));
     }
 
@@ -59,7 +59,7 @@ CoTryTask<SetUniversalTagsRsp> SetUniversalTagsOperation::handle(MgmtdState &sta
       // 存储层拒绝空标识，并将整组标签序列化写入同一键，清空标签也会写入空向量。
       co_return co_await state.store_.storeUniversalTags(txn, req.universalId, newTags);
     };
-    // 写时租约校验开启时逐次核对租约，等待事务提交及必要重试，最终失败不改内存表。
+    // 持锁重试时始终写同一组标签，启用写时租约校验后每次都要核对原任期，最终失败不发布新表。
     CO_RETURN_ON_ERROR(co_await withReadWriteTxn(state, std::move(storeHandler)));
 
     XLOG_OP_INFO(*this,
@@ -68,7 +68,7 @@ CoTryTask<SetUniversalTagsRsp> SetUniversalTagsOperation::handle(MgmtdState &sta
                  serde::toJsonString(oldTags),
                  serde::toJsonString(newTags));
 
-    // 写锁内将新向量复制进数据副本再原子发布，已持有旧快照的读者仍可读旧值。
+    // 发布后，加载新快照的会话续期请求即可按标识读到新标签，无需等待路由版本变化。
     state.rcuUpdateData([&](MgmtdData &data) { data.universalTagsMap[req.universalId] = newTags; });
 
     // 发布后将完整结果移给客户端，响应与内存表各自持有标签。

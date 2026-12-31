@@ -6,7 +6,7 @@
 
 namespace hf3fs::mgmtd {
 
-// 普通客户端刷新路由的入口，按请求条件决定能否由从节点代答。
+// MgmtdClient 仅在非强制的周期刷新中尝试从节点，首次取图或强制刷新都向主节点请求。
 struct GetRoutingInfoOperation : core::ServiceOperationWithMetric<"MgmtdService", "GetRoutingInfo", "op"> {
   // 保存调用方已有的路由版本和允许从节点应答的标志，后者默认关闭。
   GetRoutingInfoReq req;
@@ -27,7 +27,7 @@ struct GetRoutingInfoOperation : core::ServiceOperationWithMetric<"MgmtdService"
 // 从节点使用独立方法号向主节点确认缓存，复用普通路由查询的请求与响应格式。
 struct GetRoutingInfoForRelayOperation
     : core::ServiceOperationWithMetric<"MgmtdService", "GetRoutingInfoForRelay", "op"> {
-  // 此处的版本来自中继持有的快照，不能当作终端客户端的版本。
+  // 中继尚无快照时向主节点报零取全图，此后上报自己的缓存版本，与触发本轮的客户端版本无关。
   GetRoutingInfoReq req;
 
   // 将本轮确认请求移入独立操作，等待主节点资格检查。

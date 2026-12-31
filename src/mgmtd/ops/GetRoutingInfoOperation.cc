@@ -36,7 +36,8 @@ CoTryTask<GetRoutingInfoRsp> answerAsPrimary(MgmtdState &state,
     CO_RETURN_ON_ERROR(dataPtr->checkRoutingInfoVersion(op, version));
     // 仅普通请求计入客户端版本分布，中继轮次传入 false。
     if (fromClient) recordRequestVersion(version);
-    // 同版返回空指针，旧版请求可复用与主节点当前版本一致的缓存，强制刷新还要检查缓存年龄。
+    // 同版直接返回空指针，即使最近一次心跳已改变用量也不重新取样。
+    // 启用缓存时，非零旧版请求可复用当前版缓存，报零时还要求年龄上限大于零且缓存未超龄。
     // 缓存不可用时从路由重建快照，并从热数据中补入可用的心跳时间和已用容量。
     cachedInfo = dataPtr->getRoutingInfo(version, state.config_, state.routingInfoCaches_, &state.hotData_);
   }
@@ -60,7 +61,7 @@ CoTryTask<GetRoutingInfoRsp> GetRoutingInfoOperation::handle(MgmtdState &state) 
   // 集群不匹配时直接失败，不向上游发起确认。
   CO_RETURN_ON_ERROR(state.validateClusterId(*this, req.clusterId));
 
-  // 把两条路径中本机为主节点时的应答逻辑收在同一个闭包中。
+  // 即使客户端允许从节点代答，接到请求的副本也可能已经接任主节点。
   auto handler = [&]() -> CoTryTask<GetRoutingInfoRsp> {
     // 传入客户端实际携带的版本并开启客户端版本采样。
     co_return co_await answerAsPrimary(state, *this, req.routingInfoVersion, /* fromClient = */ true);
@@ -82,13 +83,14 @@ CoTryTask<GetRoutingInfoRsp> GetRoutingInfoOperation::handle(MgmtdState &state) 
   // Not the primary: answer from the snapshot the primary confirmed after this request arrived, the
   // way the primary would. Without one, or when the requester is ahead of it, send the requester to
   // the primary.
-  // 到达时先记下轮次，再在中继互斥锁下复用到达后发起的确认或自行发起新一轮。
+  // confirm 在等锁前记下已启动的轮次，只能复用此后启动的轮次，排队者也会共享该轮的失败结果。
+  // 上游确认的是中继缓存的版本，主节点答复无变化时，confirm 交回中继已有的快照。
   auto confirmed = co_await state.routingInfoRelay_.confirm(state);
   // 确认失败或客户端比已确认快照更新时，从节点都不能给出有效答复。
   if (!confirmed || req.routingInfoVersion > confirmed->routingInfoVersion) {
     // 分开统计客户端版本超前和本轮未取得快照，便于区分回退原因。
     RoutingInfoRelay::recordAnswer(confirmed ? "hint_ahead" : "round_failed");
-    // 返还原来的 kNotPrimary 及可能的主节点提示，让客户端改走主节点刷新。
+    // 向客户端返回先前的 kNotPrimary 和可能的主节点提示，客户端在本次周期刷新中改走找主路径。
     CO_RETURN_ERROR(primary);
   }
   // 仅在从节点确定可以应答后采样，避免回退时两端重复计数。
@@ -97,7 +99,7 @@ CoTryTask<GetRoutingInfoRsp> GetRoutingInfoOperation::handle(MgmtdState &state) 
   if (req.routingInfoVersion == confirmed->routingInfoVersion) {
     // 单独统计无需传输完整路由的中继应答。
     RoutingInfoRelay::recordAnswer("null");
-    // 客户端收到空指针后复用原路由并更新刷新时间。
+    // 客户端沿用旧图并更新刷新时间，updateRoutingInfo 不通知路由监听器。
     co_return GetRoutingInfoRsp::create(nullptr);
   }
   // 剩下的请求版本较旧，计入返回完整快照的应答次数。

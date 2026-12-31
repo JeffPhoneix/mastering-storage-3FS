@@ -17,7 +17,7 @@ CoTryTask<SetConfigRsp> SetConfigOperation::handle(MgmtdState &state) {
 
   // 主节点检查成功后才进入写流程，外层协程等待闭包用完局部变量。
   auto handler = [&]() -> CoTryTask<SetConfigRsp> {
-    // 持有全局 writerMu_ 直到发布或出错退出，防止并发写者从同一旧版本分配相同的新版本。
+    // 本机写者从取号到发布共用 writerMu_，事务退避时也不释放，后来的写者只能在本次退出后取号。
     auto writerLock = co_await state.coScopedLock<"SetConfig">();
 
     // 在短生命周期的协程中只取出版本值，后续等待事务时无需保留整份旧快照。
@@ -42,7 +42,7 @@ CoTryTask<SetConfigRsp> SetConfigOperation::handle(MgmtdState &state) {
     // 取旧版本失败即退出写区并释放锁，不启动事务。
     CO_RETURN_ON_ERROR(oldVersionRes);
 
-    // 在事务回调外加一，重试时沿用同一个版本号。
+    // 事务重试复用这次分配的版本号，若应答丢失后客户端重发整个 RPC，则会按届时的最大版本重新取号。
     auto newVersion = nextVersion(*oldVersionRes);
     // 将版本、正文和请求说明组成完整记录，供存储和内存共用。
     auto newConfigInfo = flat::ConfigInfo::create(newVersion, content, req.desc);
@@ -51,14 +51,15 @@ CoTryTask<SetConfigRsp> SetConfigOperation::handle(MgmtdState &state) {
       // 以节点类型和配置版本组合成存储键，保留旧版本供精确查询。
       co_return co_await state.store_.storeConfig(txn, nodeType, newConfigInfo);
     };
-    // 启用写时租约校验后每次尝试都核对主节点及租约起点，提交最终报错则跳过内存发布。
+    // 开启 validate_lease_on_write 后，每次尝试都检查持有者、到期时间和取号所依据的任期起点。
+    // 提交结果未知也可能重试，最终报错只会跳过本次内存发布，不能据此断定存储中没有该版本。
     CO_RETURN_ON_ERROR(co_await withReadWriteTxn(state, std::move(storeHandler)));
 
     // 在写锁内复制当前数据，回调返回后才原子替换读者可见的快照。
     state.rcuUpdateData([&](MgmtdData &data) {
       // 先追加配置历史，即使下方本机应用失败，后续查询也能取到新版本。
       data.configMap[nodeType][newVersion] = newConfigInfo;
-      // 只有管理服务自身的配置才在这里尝试本地应用，其他类型可从心跳应答取得更新。
+      // 只在这里尝试应用本机管理配置，服务节点靠心跳、客户端靠会话续期获取新版。
       if (nodeType == flat::NodeType::MGMTD) {
         // 从服务环境取得可选的本机配置更新函数。
         const auto &updater = state.env_->configUpdater();

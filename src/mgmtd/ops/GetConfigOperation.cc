@@ -10,7 +10,7 @@ CoTryTask<GetConfigRsp> GetConfigOperation::handle(MgmtdState &state) {
 
   // 以节点类型选择独立的配置版本序列。
   auto nodeType = req.nodeType;
-  // 保留请求原值，精确查询时零也按实际版本号查找。
+  // onNewLease 为各类型预置零版，精确查零可取回这条记录，启动器报零则只取更新的配置。
   auto version = req.configVersion;
   // 先拒绝枚举范围外的值，合法类型是否有配置留给快照检查。
   if (!magic_enum::enum_contains(nodeType)) {
@@ -24,9 +24,9 @@ CoTryTask<GetConfigRsp> GetConfigOperation::handle(MgmtdState &state) {
     auto dataPtr = state.loadData();
     // 类型缺失或版本表为空时报参数错误，请求高于最新版本时报 kInvalidConfigVersion。
     CO_RETURN_ON_ERROR(dataPtr->checkConfigVersion(*this, nodeType, version));
-    // 取反后传入 latest，非精确模式只给出比请求更新的最新版，精确模式只查指定键。
+    // 非精确模式可跳过中间版本直取最新版，精确模式只查指定键，缺失时不回退到相邻版本。
     auto configInfo = dataPtr->getConfig(nodeType, version, !req.exactVersion);
-    // 将可选配置交给客户端，版本未变或精确查询未命中都可成功返回空值。
+    // 非精确查询同版或精确查询未命中都返回空值，启动器报零且只有零版时据此构造空配置。
     co_return GetConfigRsp::create(std::move(configInfo));
   };
   // 等待主节点检查与查询结束，无可信本机主租约时向调用者返回 kNotPrimary。

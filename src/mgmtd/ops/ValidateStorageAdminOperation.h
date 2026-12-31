@@ -7,7 +7,7 @@
 
 namespace hf3fs::mgmtd {
 // Local Core authorization. Every mgmtd replica can read the committed node registry.
-// 供本机 Core 热更新在给定预算内按对端 IP 查注册节点，未确认时改验用户令牌，返回节点号或用户号。
+// 本机 Core 优先按连接来源认定登记节点，未确认且仍有预算时才改验管理员令牌。
 CoTryTask<core::ConfigAdminAuth::Identity> authorizeConfigUpdate(MgmtdState &state,
                                                                  uint32_t peerIP,
                                                                  const flat::UserInfo &user,
@@ -24,7 +24,7 @@ struct ValidateStorageAdminOperation : core::ServiceOperationWithMetric<"MgmtdSe
 
   // 使用固定操作摘要，避免将请求中的令牌拼入操作日志。
   String toStringImpl() const final { return "ValidateStorageAdmin"; }
-  // 仅在令牌有效、可写且用户为管理员时返回其真实用户号。
+  // 即使关闭普通管理操作的 authenticate 开关，此 RPC 仍要求有效的可写管理员令牌。
   CoTryTask<ValidateStorageAdminRsp> handle(MgmtdState &state);
 };
 }  // namespace hf3fs::mgmtd

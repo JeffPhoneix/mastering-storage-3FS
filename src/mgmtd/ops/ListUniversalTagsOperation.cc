@@ -16,7 +16,7 @@ CoTryTask<ListUniversalTagsRsp> ListUniversalTagsOperation::handle(MgmtdState &s
     std::vector<UniversalTagsEntry> entries;
     // 持有只读快照，避免遍历过程中切换到并发写入的新表。
     auto dataPtr = state.loadData();
-    // 扫描所有通用标识，标签向量为空的记录也参与匹配。
+    // 清空标签后标识仍在表中，前缀列举能把它与从未登记的标识区分开。
     for (const auto &[universalId, tags] : dataPtr->universalTagsMap) {
       // 前缀作用于标识本身，空前缀对每一项都成立。
       if (universalId.starts_with(req.prefix)) {

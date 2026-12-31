@@ -27,9 +27,9 @@ CoTryTask<GetPrimaryMgmtdRsp> GetPrimaryMgmtdOperation::handle(MgmtdState &state
                  .run(state.env_->kvEngine()->createReadonlyTransaction(), std::move(handler));
   // 最终读取失败时传播错误，不能把失败解释成没有主节点。
   CO_RETURN_ON_ERROR(res);
-  // 存储中存在租约记录即可提供候选地址，这条路径未再比较到期时间。
+  // 即使存储租约已过期也返回其中的候选地址，后续路由请求仍须单独通过主节点检查。
   if (res->has_value()) {
-    // 返回记录中的主节点，客户端 probePrimary 会核对连接目标并按需继续探测。
+    // probePrimary 登记候选成功后，若受询地址对应的节点号与候选不同，还要向候选再探测。
     co_return GetPrimaryMgmtdRsp::create(std::move(res->value().primary));
   }
   // 租约键不存在时成功返回空候选，客户端停止这一条探测链。
