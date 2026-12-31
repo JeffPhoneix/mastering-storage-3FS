@@ -23,7 +23,7 @@ class SyncMetaKvWorker {
   class Config : public ConfigBase<Config> {
     // 旧元数据键值库的同步间隔已退出调度逻辑。
     CONFIG_DEPRECATED(sync_meta_kv_interval);
-    // 相邻两轮按开始时间计时，默认间隔三秒。
+    // 从上批开始计时，默认三秒到期，零间隔仍须等下一次 100 毫秒轮询。
     CONFIG_HOT_UPDATED_ITEM(flush_chunk_engine_interval, 3_s);
   };
 
@@ -48,7 +48,7 @@ class SyncMetaKvWorker {
   ConstructLog<"storage::SyncMetaKvWorker"> constructLog_;
   // 调度循环通过此引用读取最新同步间隔。
   const Config &config_;
-  // 组件持有协程按引用访问的引擎，必须晚于工作器停止使用这些资源。
+  // 组件须保留各盘引擎和路径，直到末批协程用完引擎并填完故障事件。
   Components &components_;
   // 同一线程池承担等待整批完成的循环和执行同步的协程。
   folly::CPUThreadPoolExecutor executors_;
@@ -63,7 +63,7 @@ class SyncMetaKvWorker {
   std::atomic<bool> started_ = false;
   // 末轮全部返回后置位，即使其中某盘失败也可退出。
   std::atomic<bool> stopped_ = false;
-  // 按盘号保存是否已报告故障，每盘独占一个字节，成功后重新允许报告。
+  // 每盘独占一个字节，记录是否尝试过告警，同步成功或引擎数量变化时重置。
   std::vector<uint8_t> chunkEngineFlushFailed_;
 };
 

@@ -20,15 +20,15 @@ class CheckWorker {
  public:
   // 这些热更新项分别控制容量判断、探测时效和周期维护。
   class Config : public ConfigBase<Config> {
-    // 到期刷新目标用量和盘状态，独立于三秒一次的磁盘检查。
+    // 到期采集目标用量并应用最近的盘级判断，磁盘检查另按三秒间隔调度。
     CONFIG_HOT_UPDATED_ITEM(update_target_size_interval, 10_s);
     // 旧紧急回收比例已废弃，当前按两个使用率阈值判断。
     CONFIG_DEPRECATED(emergency_recycling_ratio);
     // 使用率达到此比例就标记空间紧张，供目标心跳携带。
     CONFIG_HOT_UPDATED_ITEM(disk_low_space_threshold, 0.96);
-    // 达到此比例即限制引擎新增组，并在目标状态更新时标记拒绝新建。
+    // 达到此比例时先关闭整盘扩组许可，目标的拒绝标志等刷新用量时再合并。
     CONFIG_HOT_UPDATED_ITEM(disk_reject_create_chunk_threshold, 0.98);
-    // 距最后成功探测达到此时长，即使上次结果为真也视作异常。
+    // 从最近成功或启动时刻起算，达到时限就判异常，无需等阻塞的探测返回。
     CONFIG_HOT_UPDATED_ITEM(check_disk_writable_timeout, 60_s);
     // 配置变化时统一启停各引擎的分片校验和补算线程。
     CONFIG_HOT_UPDATED_ITEM(enable_fragment_checksums_backfill, false);
@@ -58,7 +58,7 @@ class CheckWorker {
   Result<Void> stopAndJoin();
 
   // check hf3fs path writable or not.
-  // 启动加载和后台巡检共用此接口，只有同步写入并读回相同内容才成功。
+  // 同步写入并读回一致才成功，启动加载直接检查返回值，后台探测则把结果交给主循环。
   static bool checkWritable(const Path &path);
 
  protected:
@@ -72,7 +72,7 @@ class CheckWorker {
                          std::atomic<bool> &writableFlag,
                          std::atomic<RelativeTime> &lastWritableTimestamp);
 
-  // 在目标表实现中筛选可重载目标，旧实例无人持有后才重新加载。
+  // 仅在本地离线、公开状态或迁移计划允许且旧实例已释放时尝试重载，盘错目标除外。
   void reloadOfflineTargets();
 
  private:

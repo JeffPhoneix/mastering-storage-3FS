@@ -49,7 +49,7 @@ Result<Void> AllocateWorker::stopAndJoin() {
 
 // 按模式调整空组或整理数据，有迁移进展时连续整理。
 void AllocateWorker::loop(bool isCompact /* = false */) {
-  // 首轮和没有整理进展的轮次都先短暂等待。
+  // 首轮先等 100 毫秒，之后只有上一批计入了完成组才跳过等待。
   bool hasWork = false;
   // 每轮开头观察停机请求，已提交的整理批次会先完成。
   while (!stopping_) {
@@ -94,7 +94,7 @@ void AllocateWorker::loop(bool isCompact /* = false */) {
       const auto maxReservedBytes = config_.max_reserved_bytes();
       // 大块使用独立阈值，同批任务按值保存所选阈值。
       const auto maxReservedUltraBytes = config_.max_reserved_ultra_bytes();
-      // 型号供下游按盘记录整理操作和写入字节数。
+      // 将厂商名和盘号一起交给整理指标，写入字节与完成组数分别统计。
       const auto &diskInfos = components_.storageTargets.diskInfos();
       // 每个盘号对应一个引擎，任务可跨盘并行。
       for (size_t diskIndex = 0; diskIndex < engines.size(); ++diskIndex) {
@@ -104,7 +104,8 @@ void AllocateWorker::loop(bool isCompact /* = false */) {
           auto threshold = ultraGroup ? maxReservedUltraBytes : maxReservedBytes;
           // 固定循环变量的值，计数器和完成信号由外层等待维持生命周期。
           executors_.add([&, diskIndex, ultraGroup, threshold] {
-            // 每种超阈值规格至多选一个活动组，扫描失败即使已写数据也不计入完成组数。
+            // 每档空闲字节超限时至多冻结编号最大的一个活动组，没有活动组就跳过。
+            // 完整扫描且至少迁移一块才计一组，中途失败不会撤销已发布的迁移。
             auto finished = ChunkEngine::compactGroups(*engines[diskIndex],
                                                        threshold,
                                                        ultraGroup,
@@ -112,7 +113,7 @@ void AllocateWorker::loop(bool isCompact /* = false */) {
                                                        diskInfos[diskIndex].manufacturer);
             // 仅有实际迁移进展时才需更新总数。
             if (finished > 0) {
-              // 累加本任务完成组数，批次完成顺序由剩余计数和信号协调。
+              // 先累加再扣减剩余任务数，最后一个任务发信号时统计已齐。
               totalFinished.fetch_add(finished, std::memory_order_relaxed);
             }
             // 无论是否迁移都交还一个份额，只有读到旧值一的任务负责通知。
@@ -126,7 +127,7 @@ void AllocateWorker::loop(bool isCompact /* = false */) {
 
       // 保留本轮栈上的共享状态，直到最后一个任务发出信号。
       baton.wait();
-      // 任一盘取得进展就跳过下一次休眠，否则退回定时扫描。
+      // 整批计数为零就等 100 毫秒再选组，即使失败的扫描已经写过数据。
       hasWork = totalFinished.load(std::memory_order_relaxed) > 0;
     } else {
       // 依次维护各盘，单个规格出错由引擎结束该规格的批次。
@@ -135,9 +136,9 @@ void AllocateWorker::loop(bool isCompact /* = false */) {
         if (stopping_) {
           break;
         }
-        // 每种普通规格最多调整一百二十八次，库存达标即可提前结束。
+        // 每档最多调整 128 次，引擎读到禁止扩容时将补组下限降为零，仍可回收。
         engine->allocate_groups(minRemainGroups, maxRemainGroups, 128);
-        // 大块每种规格最多调整三十二次，两次调用的完成数均不用于加速下一轮。
+        // 大块每档最多调整 32 次，入口重新读取扩容许可，可能与普通档看到的值不同。
         engine->allocate_ultra_groups(minRemainUltraGroups, maxRemainUltraGroups, 32);
       }
     }

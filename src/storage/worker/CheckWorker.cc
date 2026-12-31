@@ -58,7 +58,7 @@ monitor::ValueRecorder hotChunkCacheMemoryBytes{"storage.hot_chunk_cache.memory_
 struct Recorders {
   // 保存最近成功查询的文件系统总容量，供目标占比计算复用。
   monitor::ValueRecorder disk_capacity;
-  // 写探测失败、超时或共享目录故障时置一，表示检查判定的只读状态。
+  // 本盘或共享目录探测异常时置一，采集和后续探测成功都不清零。
   monitor::ValueRecorder disk_readonly;
   // 汇合文件系统可用字节与引擎内部预留字节后的估计值。
   monitor::ValueRecorder disk_available;
@@ -185,7 +185,7 @@ void CheckWorker::loop(const std::vector<Path> &targetPaths,
     // 交给主循环持有，退出时一并释放。
     return recorders;
   }();
-  // 缓存最近一次通过检查时的低空间判断，供较慢的目标刷新阶段使用。
+  // 保存最近一次通过检查时的低空间判断，两次检查之间的目标刷新复用该值。
   std::vector<bool> lowSpaceVec(targetPaths.size(), false);
   // 记录整盘的扩容限制，稍后还会合并各目标自身的占比限制。
   std::vector<bool> rejectCreateChunkVec(targetPaths.size(), false);
@@ -239,7 +239,7 @@ void CheckWorker::loop(const std::vector<Path> &targetPaths,
     hotChunkCacheMemoryBytes.set(hotChunkCache.totalBytes());
 
     // 1. reload offline targets.
-    // 跳过磁盘故障等不可恢复目标，符合重载条件且旧引用耗尽才加载并刷新路由。
+    // 每轮都检查可重载目标，旧实例仍在或加载失败就留待后续轮次，盘错目标直接跳过。
     reloadOfflineTargets();
 
     // 2. check disk status.
@@ -257,7 +257,7 @@ void CheckWorker::loop(const std::vector<Path> &targetPaths,
 
       // check the standalone meta rocksdb path. all chunk engines depend on it,
       // so a failure here offlines the targets on all disks.
-      // 共享目录故障只在本轮汇总中生效，下轮重新判定。
+      // 本轮各盘共用一次判定，下一轮会重查目录，但不会据此清除目标的盘错标记。
       bool metaPathBroken = false;
       // 未配置独立元数据目录时只需判断各盘自身状态。
       if (metaPathWritableFlag_ != nullptr) {
@@ -295,7 +295,7 @@ void CheckWorker::loop(const std::vector<Path> &targetPaths,
                 writable,
                 elapsed.asSec());
         } else {
-          // 恢复只重置告警位，不撤销已写入目标表的磁盘错误。
+          // 下次再失败时允许重新报告共享目录故障。
           metaPathFailureReported = false;
         }
       }
@@ -309,7 +309,7 @@ void CheckWorker::loop(const std::vector<Path> &targetPaths,
         boost::system::error_code ec{};
         // 先查询文件系统空间，失败时不能用返回值计算使用率。
         auto spaceInfo = boost::filesystem::space(targetPath, ec);
-        // 空间查询出错直接走读故障路径，跳过写探测和阈值更新。
+        // 空间查询出错就按读故障下线，本轮不取该盘的探测结果，独立探测线程仍继续运行。
         if (UNLIKELY(ec.failed())) {
           // 同一盘连续读失败只触发一次重要事件。
           if (!diskReadFailureReported[i]) {
@@ -329,7 +329,7 @@ void CheckWorker::loop(const std::vector<Path> &targetPaths,
             diskReadFailureReported[i] = true;
           }
           XLOGF(CRITICAL, "check disk failed {}, errno: {}", targetPath, ec.message());
-          // 目标表在更新锁内复制并发布新版本，将匹配目录的可处理目标标为磁盘错误和离线。
+          // 目标表按父目录匹配，跳过已有不可恢复标记的目标，其余置为 diskError 和 OFFLINE。
           components_.targetMap.offlineTargets(targetPath);
           // 本盘沿用此前的容量和限制状态，继续检查下一盘。
           continue;
@@ -348,7 +348,7 @@ void CheckWorker::loop(const std::vector<Path> &targetPaths,
         auto recordGuard = recorder.check_disk.record();
         // 读取本盘探测结果，避免汇总线程亲自执行可能阻塞的写入。
         bool writable = writableFlags_[i]->load(std::memory_order_acquire);
-        // 另读最近成功时刻，探测失败时该值不会推进。
+        // 成功时刻单独读取，可能读到新可写标志和旧时间戳的组合。
         auto lastWritableTimestamp = lastWritableTimestamps_[i]->load(std::memory_order_acquire);
         // 空间查询可能耗时，按此刻重新判断当前盘的超时。
         now = RelativeTime::now();
@@ -380,7 +380,7 @@ void CheckWorker::loop(const std::vector<Path> &targetPaths,
                 targetPath,
                 writable,
                 elapsed.asSec());
-          // 按父目录下线本盘目标，已有旧快照的请求仍可能持有原实例。
+          // 新快照中的盘错标记阻止自动重载，持有旧快照的请求仍可能引用原实例。
           components_.targetMap.offlineTargets(targetPath);
           // 跳过共享目录归因和空间阈值计算，优先保留本盘故障原因。
           continue;
@@ -403,7 +403,7 @@ void CheckWorker::loop(const std::vector<Path> &targetPaths,
         lowSpaceVec[i] = diskUsage >= diskLowSpaceThreshold;
         // 单独计算整盘拒绝标志，等于阈值也会触发。
         rejectCreateChunkVec[i] = diskUsage >= diskRejectCreateChunkThreshold;
-        // 立即将反向许可写入引擎，禁止新增组时仍可取已有空组。
+        // 关闭扩组许可后仍可用已有空组，后台补组下限降为零，回收上限不变。
         components_.storageTargets.engines()[i]->set_allow_to_allocate(!rejectCreateChunkVec[i]);
       }
       XLOGF(DBG9, "check disk status finished");
@@ -435,7 +435,7 @@ void CheckWorker::loop(const std::vector<Path> &targetPaths,
     if (now - lastUpdateTargetUsedSizeTime >= config_.update_target_size_interval()) {
       // 以本次刷新起点作为下一轮的计时基线。
       lastUpdateTargetUsedSizeTime = now;
-      // 目标表在更新锁内调用注册回调，节点据当前快照重建心跳载荷。
+      // 先在目标表锁内按现有快照刷新心跳用量，此时尚未应用本批空间标志。
       components_.targetMap.updateTargetUsedSize();
 
       // 每盘从零统计符合条件的本地目标。
@@ -461,22 +461,22 @@ void CheckWorker::loop(const std::vector<Path> &targetPaths,
           if (capacity) {
             // 分母为整盘总容量，分子只计当前目标的用量。
             const auto ratio = static_cast<double>(usedSize) / capacity;
-            // 达到目标自身的最大占盘比例也会限制该目标。
+            // 单个目标达到占盘上限只影响自身的拒绝标志，不关闭整盘扩组许可。
             bool targetSizeExceed = ratio >= target.storageTarget->maxDiskSpaceUsageRatio();
-            // 整盘或目标任一限制生效就标记拒绝创建，不改变同盘其他目标的配额。
+            // 即使本目标未达上限，也要继承整盘的拒绝标志。
             bool rejectCreateChunk = rejectCreateChunkVec[target.diskIndex] || targetSizeExceed;
             // 空间预警继承自所在盘，拒绝标志则是合并后的目标级判断。
             targetDiskState[target.path] = std::make_pair(lowSpaceVec[target.diskIndex], rejectCreateChunk);
           }
         }
       }
-      // 在目标表更新锁内按路径匹配并发布新快照，未列出的目标保留原有标志。
+      // 按路径发布两项标志，未列出的目标保留原值，心跳载荷只取其中的 lowSpace。
       components_.targetMap.batchUpdateDiskState(targetDiskState);
       // 按根目录遍历所有引擎，没有在线目标的盘也刷新指标。
       for (auto i = 0ul; i < targetPaths.size(); ++i) {
         // 盘号标签把整盘指标与下方分规格指标关联起来。
         auto tag = monitor::instanceTagSet(std::to_string(i));
-        // 上报通过筛选的目标数，零值表示本轮没有符合条件的目标。
+        // 没有符合条件的目标时把计数写为零，该记录器默认不发送零值样本。
         chunkEngineTargetCount.set(targetCounts[i], tag);
         // 从引擎汇总所有规格的分配器计数。
         auto rawUsedSize = components_.storageTargets.engines()[i]->raw_used_size();
@@ -528,7 +528,7 @@ void CheckWorker::loop(const std::vector<Path> &targetPaths,
     if (now - lastTriggerHeartbeatTime >= config_.heartbeat_interval()) {
       // 即使当前没有请求也推进下次检查时间。
       lastTriggerHeartbeatTime = now;
-      // 分别取出并清零心跳和路由刷新标志，只有存在请求才通知管理客户端。
+      // 分别取走心跳和路由刷新请求，额外心跳入队失败时不会把已清零的计数加回。
       components_.triggerHeartbeatIfNeed();
     }
 
@@ -557,7 +557,7 @@ void CheckWorker::loop(const std::vector<Path> &targetPaths,
         auto &engine = components_.storageTargets.engines()[i];
         // 获取切换前的补算状态，其中包含后台任务留下的错误。
         auto status = engine->raw_query_backfill_status();
-        // 剩余量为总数扣除已处理和已跳过的块数，最低为零。
+        // 用启动时扫描的总数扣除已处理和跳过的块数，估算值为零也不能断定线程已退出。
         totalRemain += status->remaining();
         // 引擎留有错误时按调试致命级别记录，此分支不主动重启任务。
         if (status->has_error()) {

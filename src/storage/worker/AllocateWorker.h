@@ -15,7 +15,7 @@ struct Components;
 // 用两条后台循环分别维护预分配空组库存和迁移分散的块。
 class AllocateWorker {
  public:
-  // 每种块大小独立计算空组数和空闲槽字节数，下一轮重读配置。
+  // 引擎按物理槽宽分别统计空组数和空闲字节，恰好 4 MiB 仍属普通规格。
   class Config : public ConfigBase<Config> {
     // 普通规格空组少于下限时补组，盘禁止扩容时引擎将下限置零。
     CONFIG_HOT_UPDATED_ITEM(min_remain_groups, 4ul);
@@ -23,7 +23,7 @@ class AllocateWorker {
     CONFIG_HOT_UPDATED_ITEM(max_remain_groups, 8ul);
     // 大于 4 MiB 的规格默认无需主动补组。
     CONFIG_HOT_UPDATED_ITEM(min_remain_ultra_groups, 0ul);  // greater than 4MiB
-    // 大块规格仍可保留释放后形成的空组，超过上限才回收。
+    // 禁止扩容时仍按此上限回收多余的大块空组。
     CONFIG_HOT_UPDATED_ITEM(max_remain_ultra_groups, 4ul);
     // Free slot bytes per size class, including preallocated empty groups.
     // 普通规格空闲槽总字节数严格超过此值才尝试整理。
@@ -44,7 +44,7 @@ class AllocateWorker {
   Result<Void> stopAndJoin();
 
  protected:
-  // 默认按盘调整空组库存，传入真值则并发整理各盘。
+  // 默认逐盘调整空组数，整理模式则按盘和规格类别派发任务并等待整批完成。
   void loop(bool isCompact = false);
 
  private:

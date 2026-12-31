@@ -77,7 +77,7 @@ void SyncMetaKvWorker::loop() {
     }
   }
 
-  // 即使刚完成定期同步也再尝试一次，覆盖其后新增的脏标记。
+  // 即使刚做过定期同步也再试一批，切换代次后的新写入仍可能留下脏标记。
   flushChunkEngines();
   XLOGF(INFO, "SyncMetaKvWorker@{}::loop stopped", fmt::ptr(this));
   // 只确认收尾尝试结束，磁盘错误由日志和事件反映。
@@ -108,7 +108,8 @@ void SyncMetaKvWorker::flushChunkEngines() {
                       std::string error;
                       // 原始错误类别仅在有错误文本时用于事件分类。
                       uint8_t rawErrorKind = 0;
-                      // 引擎先切换脏标记代次再同步文件系统，分批删除旧标记时失败可能已有部分批次写入。
+                      // 引擎先切换代次，syncfs 失败时保留旧标记，已推进的代次不回退。
+                      // 同步成功后每满 4096 条标记提交一次删除，后续出错不会回滚已提交的批次。
                       auto cnt = engine->raw_sync_and_clear_dirty_chunks(rawErrorKind, error);
                       // 零块既可能是成功也可能是失败，须以错误串区分。
                       if (error.empty()) {
@@ -124,7 +125,7 @@ void SyncMetaKvWorker::flushChunkEngines() {
                         // 仅数据库和输入输出错误进入重要事件通道。
                         const bool reportable =
                             errorKind == ChunkEngineErrorKind::RocksDB || errorKind == ChunkEngineErrorKind::Io;
-                        // 本盘首次遇到可报告错误才发事件，其他错误仍逐次写日志。
+                        // 同一盘首次出现这两类错误之一时尝试告警，随后两类共用同一个抑制标志。
                         if (!chunkEngineFlushFailed_[idx] && reportable) {
                           // 将数据库故障与磁盘写故障分开统计。
                           const auto eventType = errorKind == ChunkEngineErrorKind::RocksDB
@@ -139,13 +140,13 @@ void SyncMetaKvWorker::flushChunkEngines() {
                                 .addField("error", error)
                                 .addMetricTag(monitor::TagKey::kTag, "flush");
                           });
-                          // 记录本次报告尝试，成功同步前不再重复发送。
+                          // 即使报告未送达也抑制重复告警，后续批次仍照常同步此盘。
                           chunkEngineFlushFailed_[idx] = true;
                         }
                         XLOGF(ERR, "flush chunk engine {} failed: {}", idx, error);
                       }
 
-                      // 单盘错误已在本地记录，收集方只等待任务结束。
+                      // 单盘失败也返回 Void，本批不重试，末批失败也不传给停机方。
                       co_return Void{};
                     }).scheduleOn(&executors_));
     // 下一任务使用下一盘号，不改变已捕获的下标。
