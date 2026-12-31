@@ -17,7 +17,7 @@ class TypedStoreConfig : public ConfigBase<TypedStoreConfig> {
 #ifndef HF3FS_TEST
   // 两个后端都会执行建表语句，开启此项才会加上 IF NOT EXISTS 以复用已有表。
   CONFIG_ITEM(create_if_missing, false);
-  // 开启后创建连接内的临时表，默认使用普通表以便后续执行器读取进度。
+  // 临时表随连接结束而消失，后续执行器要复用普通表还需开启 create_if_missing。
   CONFIG_ITEM(temporary_table, false);
 #else
   CONFIG_ITEM(create_if_missing, true);
@@ -30,7 +30,7 @@ template <StrongTyped IdType, serde::SerializableToJson DataType>
 // 封装两类迁移记录共用的同步读写，具体状态字段由派生类选择。
 class TypedStore {
  public:
-  // 基类查询在未指定排序时按数据库行号升序返回。
+  // 两类记录都以数据库分配的主键作为默认排序键。
   const std::string kDefaultOrder = "id";
 
  public:
@@ -49,25 +49,25 @@ class TypedStore {
     DataType dup(obj);
     // 先序列化并插入，再用后端返回的行号更新副本，失败则记日志并返回错误。
     RETURN_AND_LOG_ON_ERROR(table_.insert(dup));
-    // 返回已分配编号的副本，此时执行器尚未启动复制和清理任务。
+    // submit 用副本的编号和当前状态组成回执，复制和清理另由 execLoop 调度。
     return dup;
   }
 
-  // 复制任务在保存目录扫描进度前调用此接口，整批插入没有共用事务。
+  // CopyTask 先逐行插入文件，再另写作业扫描进度，这些写入不在同一事务内。
   virtual Result<Void> batchInsert(std::vector<DataType> &objs) {
-    // 按引用逐项写入，后续文件状态更新直接使用回填到向量元素的行号。
+    // 首批中查回的旧记录也会插入新行，回填的新主键使后续状态更新指向新行，旧行仍保留原状态。
     for (auto &obj : objs) {
-      // 每项都执行新插入，遇错立即返回，已成功的行及其回填编号不会回滚。
+      // 遇错即返回，已插入的行和已回填的主键不会回滚，CopyTask 会跳过紧随其后的进度写入。
       RETURN_AND_LOG_ON_ERROR(table_.insert(obj));
     }
-    // 空向量也返回成功，复制任务在非空批次全部写入后才继续保存作业进度。
+    // 空向量也返回成功。
     return Void{};
   }
 
   // 将强类型编号还原为数据库主键，删除成功的返回值不区分是否命中记录。
   virtual Result<Void> remove(IdType id) { return table_.remove(id.toUnderType()); }
 
-  // 后端直接拼接筛选和排序表达式，表层逐行解析 JSON 并用主键列覆盖对象编号，解析失败则整次查询报错。
+  // 表层逐行解析 JSON，以主键列为准回填编号，任一行解析失败就返回错误，不交付部分结果。
   virtual Result<std::vector<DataType>> query(const std::string &filter, const std::string &orderBy = "") {
     // 空排序参数在此绑定基类的 id 排序，派生类的同名成员不会改变这个选择。
     return table_.query(filter, orderBy.empty() ? this->kDefaultOrder : orderBy);

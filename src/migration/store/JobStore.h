@@ -14,7 +14,7 @@ namespace hf3fs::migration {
 // 按作业编号保存请求和执行进度，供执行器轮询及复制、清理任务回写。
 class JobStore : public TypedStore<JobId, JobInfo> {
  public:
-  // 该表达式按请求优先级降序、行号升序排列，须显式传给查询才生效。
+  // 显式传入才按优先级降序、主键升序排列，execLoop 的两次查询都未指定此排序。
   const std::string kDefaultOrder = "data->'req'->>'priority' desc, id";
 
  public:
@@ -31,7 +31,7 @@ class JobStore : public TypedStore<JobId, JobInfo> {
   }
 
   // get jobs with cmd and status filters.
-  // 执行器先查停止请求再查启动请求，两次查询分别指定可处理的作业状态。
+  // execLoop 先查停止请求再查启动请求，两次查询都成功后才按拼接顺序处理作业。
   Result<std::vector<JobInfo>> find(std::span<Command> cmds,
                                     std::span<JobStatus> statuses,
                                     const std::string &orderBy = "") {
@@ -40,28 +40,28 @@ class JobStore : public TypedStore<JobId, JobInfo> {
 
     // 命令列表为空时不限制请求类型。
     if (!cmds.empty()) {
-      // 用命令枚举名匹配请求中的 cmd，列表内任一命令命中即可。
+      // 请求的 cmd 匹配列表中任一枚举名即可，执行器每次只传 Stop 或 Start。
       exprs.push_back(fmt::format("data->'req'->>'cmd' IN ('{}')", fmt::join(cmds, "', '")));
     }
 
     // 状态列表为空时保留所有执行阶段的作业。
     if (!statuses.empty()) {
-      // 按当前状态筛选，例如停止请求只选 Running 或 Pending 的作业。
+      // Stop 只查 Running 和 Pending，Start 除这两种状态外还查 Stopped 和 New。
       exprs.push_back(fmt::format("data->'state'->>'status' IN ('{}')", fmt::join(statuses, "', '")));
     }
 
     // 两组条件同时提供时必须都满足，若两组均为空则产生空串，后端仍会拼接 WHERE。
     std::string filter = fmt::to_string(fmt::join(exprs, " AND "));
-    // 执行器省略排序参数时各组按行号返回，查询失败会使本轮在安排下次轮询前退出。
+    // execLoop 默认在组内按主键升序处理，任一查询失败都会在安排下次轮询前退出。
     return query(filter, orderBy);
   }
 
   // update job state.
-  // 执行器和两个任务都按值传入作业快照，调用方负责先修改状态、扫描位置或统计值。
+  // 复制和清理任务共用运行表中的 JobInfo，调用时按值复制整份作业，存储层不为取快照加锁。
   Result<Void> updateState(JobInfo info) {
-    // 仅刷新待写副本的更新时间，调用方持有的作业对象不会同步得到这个时间。
+    // 只刷新传入副本的时间，stopJob 改的是运行表中的状态，传来的查询结果仍带原状态。
     info.state.updateTime = UtcClock::now();
-    // 按作业编号替换整个 state 并保留 req，未校验旧版本，并发写入的快照可能覆盖彼此的进度。
+    // 按主键替换整个 state 并保留 req，未校验旧状态，较晚写入的快照可能覆盖另一任务的进度。
     return table_.update<&JobInfo::state>(info);
   }
 };

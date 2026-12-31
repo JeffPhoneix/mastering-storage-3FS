@@ -14,7 +14,7 @@ namespace hf3fs::migration {
 // 以同步记录编号区分各行，同一作业的文件通过 jobId 归组，更新时使用行号而非 inode 编号。
 class FileStore : public TypedStore<FileSyncId, FileInSync> {
  public:
-  // 显式选用此表达式才会按作业、文件状态和行号分组排序。
+  // 显式传入此表达式才按作业、状态和主键依次排序，两个任务都沿用基类的主键顺序。
   const std::string kDefaultOrder = "data->>'jobId', data->'state'->>'status', id";
 
  public:
@@ -31,7 +31,7 @@ class FileStore : public TypedStore<FileSyncId, FileInSync> {
   }
 
   // get syncing files of a migration job.
-  // 复制任务查询可接续的记录，清理任务还会指定过渡期对应的时间上限。
+  // CopyTask 启动时查一次未完成的复制记录，CleanupTask 每轮按过渡期筛选清理候选。
   Result<std::vector<FileInSync>> find(const JobId &jobId,
                                        std::span<FileStatus> statuses,
                                        const UtcTime &maxUpdateTime = UtcTime{},
@@ -41,25 +41,25 @@ class FileStore : public TypedStore<FileSyncId, FileInSync> {
 
     // 状态列表为空时查询该作业下所有符合时间条件的文件。
     if (!statuses.empty()) {
-      // 按枚举名匹配任一状态，复制任务传入 Pending、Copying 和 CopyFailed。
+      // 复制任务选 Pending、Copying 和 CopyFailed，清理任务选 Copied 和 CleanFailed。
       exprs.push_back(fmt::format("data->'state'->>'status' IN ('{}')", fmt::join(statuses, "', '")));
     }
 
     // 默认时间表示不限更新时刻，清理任务则传入当前时刻减去过渡秒数。
     if (maxUpdateTime != UtcTime{}) {
-      // 按文本严格比较更新时间，上限格式化到秒，清理任务还会从结果中挑出已过期的 Copied 行。
+      // JSON 中的本地时间带毫秒，上限文本只到整秒，按字典序比较时同一秒内的记录也会被排除。
       exprs.push_back(fmt::format("data->'state'->>'updateTime' < '{}'", maxUpdateTime));
     }
 
     // 用 AND 连接作业、状态和时间约束，至少保留作业编号条件。
     std::string filter = fmt::to_string(fmt::join(exprs, " AND "));
-    // 按指定顺序返回匹配记录，未指定时按行号排列，查询错误交给相应任务提前返回。
+    // 查询失败时任务直接返回错误，成功时清理任务只将早于上限的 Copied 行组批，跳过 CleanFailed。
     return query(filter, orderBy);
   }
 
   // 复制和清理任务在调用前设置文件状态，按值传入以便单独标记本次写入时间。
   Result<Void> updateState(FileInSync file) {
-    // 给待写副本打上时间戳，后续清理查询据此判断复制完成后是否已过等待期。
+    // 清理过渡期从回写 Copied 时采样的时间算起，主副布局可能早已切换。
     file.state.updateTime = UtcClock::now();
     // 按同步记录编号替换整个 state，保留路径和长度等字段，后端更新行数不为一时返回错误。
     return table_.update<&FileInSync::state>(file);
