@@ -5,14 +5,19 @@
 #include "mgmtd/service/MgmtdState.h"
 
 namespace hf3fs::mgmtd {
+// 批量登记新链，已有链只允许重复声明相同成员。
 struct SetChainsOperation : core::ServiceOperationWithMetric<"MgmtdService", "SetChains", "op"> {
+  // 持有整批配置，校验时可直接借用其中的连续序列。
   SetChainsReq req;
 
+  // 接收服务入口移交的请求，避免为异步处理再复制整批配置。
   explicit SetChainsOperation(SetChainsReq r)
       : req(std::move(r)) {}
 
+  // 批量操作只显示方法名，新增链明细在提交后单独记录。
   String toStringImpl() const final { return "SetChains"; }
 
+  // 等待整批校验和必要的写入完成，响应不逐链返回结果。
   CoTryTask<SetChainsRsp> handle(MgmtdState &state);
 };
 }  // namespace hf3fs::mgmtd

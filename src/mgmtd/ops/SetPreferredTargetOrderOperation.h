@@ -5,15 +5,20 @@
 #include "mgmtd/service/MgmtdState.h"
 
 namespace hf3fs::mgmtd {
+// 修改链的偏好，实际调序由手动轮换或后台更新另行执行。
 struct SetPreferredTargetOrderOperation
     : core::ServiceOperationWithMetric<"MgmtdService", "SetPreferredTargetOrder", "op"> {
+  // 按优先次序列出部分或全部成员，不能用空列表清除偏好。
   SetPreferredTargetOrderReq req;
 
+  // 移入请求以保留原始排列，去重检查另用集合。
   explicit SetPreferredTargetOrderOperation(SetPreferredTargetOrderReq r)
       : req(std::move(r)) {}
 
+  // 按链号标识偏好变更，便于与后续轮换对应。
   String toStringImpl() const final { return fmt::format("SetPreferredTargetOrder {}", req.chainId); }
 
+  // 返回含新偏好的链记录，不等待成员完成调序。
   CoTryTask<SetPreferredTargetOrderRsp> handle(MgmtdState &state);
 };
 }  // namespace hf3fs::mgmtd
