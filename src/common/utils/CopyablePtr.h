@@ -11,7 +11,7 @@ class CopyablePtr : public std::unique_ptr<T> {
   // 允许反序列化器用 nullptr 表示线上缺失的后继。
   constexpr CopyablePtr(std::nullptr_t)
       : CopyablePtr() {}
-  // 复制包装指针时保留源节点，副本从新分配的节点开始。
+  // ReliableUpdate 把 IOResult 复制到通道记录时，缓存和本次返回值各自持有完整的后继链。
   CopyablePtr(const CopyablePtr &other)
       : std::unique_ptr<T>(clone(other)) {}
   // 移动构造沿用基类的所有权转移，无需复制整条链。
@@ -32,11 +32,10 @@ class CopyablePtr : public std::unique_ptr<T> {
       // 交换后临时指针持有旧对象，离开分支时自动释放。
       this->swap(copy);
     }
-    // 返回目标本身以支持连续赋值。
     return *this;
   }
 
-  // 批量写拆解结果链时通过移动赋值把游标推进到下一节点。
+  // 客户端先把 result->next 移给 remainingResults，再将已断开后继的当前结果交给对应写操作。
   CopyablePtr &operator=(CopyablePtr &&other) {
     // 自移动时保留原指针，避免先把自己的所有权移走。
     if (this != std::addressof(other)) {
@@ -45,14 +44,13 @@ class CopyablePtr : public std::unique_ptr<T> {
       // 目标接管新对象，原目标随临时指针析构。
       this->swap(copy);
     }
-    // 调用方拿到更新后的包装指针引用。
     return *this;
   }
 
  private:
-  // 集中实现两种指针来源共用的复制规则。
+  // 只负责复制当前对象，成员是否共享资源由 T 的复制构造决定。
   static std::unique_ptr<T> clone(const std::unique_ptr<T> &from) {
-    // 空源不分配对象，非空源用 T 的复制构造函数复制，链节点会继续复制其 next。
+    // IOResult 的复制会沿 next 递归到链尾，遇到空指针便停止分配。
     return from == nullptr ? nullptr : std::make_unique<T>(*from);
   }
 };

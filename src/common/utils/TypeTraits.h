@@ -73,7 +73,7 @@ inline constexpr bool is_optional_v = is_specialization_of_v<T, std::optional>;
 template <class T>
 inline constexpr bool is_unique_ptr_v = is_specialization_of_v<T, std::unique_ptr>;
 
-// CopyablePtr 虽继承 unique_ptr，模板身份不同，需要单独识别。
+// CopyablePtr 需单独识别，读到有值标记后与 unique_ptr 一样先替换指针再解码，失败可能留下部分内容。
 template <class T>
 inline constexpr bool is_copyable_ptr_v = is_specialization_of_v<T, CopyablePtr>;
 
@@ -85,7 +85,7 @@ inline constexpr bool is_shared_ptr_v = is_specialization_of_v<T, std::shared_pt
 template <class T>
 inline constexpr bool is_smart_ptr_v = is_unique_ptr_v<T> || is_copyable_ptr_v<T> || is_shared_ptr_v<T>;
 
-// 识别联合类型，以便解码器依据线上类型标识选择一个候选。
+// 识别 std::variant，解码器先把报文中的类型名映射为本地候选下标。
 template <class T>
 inline constexpr bool is_variant_v = is_specialization_of_v<T, std::variant>;
 
@@ -363,7 +363,7 @@ constexpr auto callByIdx(auto &&f, size_t idx) {
       if constexpr (63 < std::tuple_size_v<T>) return f(std::tuple_element_t<63, T>{});
     // 超出展开范围或从无效下标贯穿至此时，交给调用方处理未知类型。
     default:
-      // 反序列化回调据此为支持回退的联合类型保存未知标识，否则返回变体索引越界错误。
+      // Serde 允许回退时只保存类型名，不跳过二进制正文，否则返回 kSerdeVariantIndexExceeded。
       return f(nullptr);
   }
 }

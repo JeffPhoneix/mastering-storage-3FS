@@ -33,7 +33,7 @@ using Append_t = typename Append<Tuple, T>::type;
 // 首次登记时借助 Rank 所在命名空间找到零阶声明，在不求值的上下文取到空元组。
 [[maybe_unused]] static std::tuple<> CollectField(::hf3fs::refl::Rank<0>);
 
-// 用当前可见的最高匹配阶数取得累计类型表，无需实际调用 CollectField。
+// 从 Rank<64> 向下匹配当前可见的最高阶声明，超过 64 阶的重载不参与这次查询。
 #define REFL_NOW decltype(CollectField(::hf3fs::refl::Rank<>{}))
 // 追加 info 的类型并声明下一阶重载，阶数等于加入该项后的字段数。
 #define REFL_ADD(info)                                                   \
@@ -75,7 +75,7 @@ struct Helper {
     // 非空表且当前步仍在表内才允许实例化字段访问。
     requires(Size<T> > 0 && I < Size<T>)
   {
-    // 二进制写出逆序取字段，正向读取则直接使用步数作为下标。
+    // 二进制输出向缓冲区前端追加，逆序写入后，解码端就能按登记顺序读取。
     constexpr auto idx = Backwards ? Size<T> - 1 - I : I;
     // 构造只携带静态信息的描述对象，实际待编解码对象由回调捕获。
     auto t = FieldInfo<T, idx>{};
@@ -92,7 +92,7 @@ struct Helper {
         if constexpr (requires { bool(first()); }) {
           // 在访问当前字段之前切表，保留解析新表时可能返回的错误。
           auto result = first();
-          // 切表失败时不能继续用原表读取当前字段。
+          // 二进制解码允许旧表缺少尾字段，但下一张表的长度解析失败时必须在首字段前停下。
           if (UNLIKELY(!result)) {
             // 把切换回调的原结果逐层返回，保留错误码。
             return result;
@@ -140,7 +140,7 @@ struct Helper {
   // 按选定方向寻找首个能调用 f 的描述，服务发送接口用它匹配方法名和请求类型。
   template <typename T, bool Backwards = false, size_t I = 0>
   static auto visit(auto &&f)
-    // 非空表必须在界内找到匹配项，越过末尾没有可用的递归重载。
+    // 非空表若没有匹配项，递归到表尾后便无法编译，运行时不会发出请求。
     requires(Size<T> > 0 && I < Size<T>)
   {
     // 把搜索步数换成正向或逆向的登记下标。
@@ -149,7 +149,7 @@ struct Helper {
     auto t = FieldInfo<T, idx>{};
     // 用不求值表达式检查候选是否满足访问者的调用约束。
     if constexpr (requires { f(t); }) {
-      // 命中即返回访问者结果，后续候选不会被调用。
+      // 客户端用命中项的响应类型和方法号实例化 ctx.call，直接返回其任务，不按调用结果改试其他方法。
       return f(t);
     } else {
       // 当前候选不可调用时保留访问者的值类别，继续检查下一项。

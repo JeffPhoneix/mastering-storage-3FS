@@ -13,7 +13,7 @@ concept is_enum = std::is_enum_v<T>;
 
 FMT_BEGIN_NAMESPACE
 
-// 沿用字符串视图的格式说明解析接口，输出内容由枚举名称决定。
+// 继承字符串视图的格式解析接口，但下方用独立的 "{}" 输出名称，不沿用外层指定的宽度或对齐方式。
 template <hf3fs::is_enum T>
 struct formatter<T> : formatter<std::string_view> {
   // 将枚举值写入调用方的输出上下文，返回写完名称后的位置。
@@ -21,7 +21,7 @@ struct formatter<T> : formatter<std::string_view> {
   auto format(const T &t, FormatContext &ctx) const {
     // 去掉引用和顶层限定符，按枚举本身查询标志位配置。
     using E = std::decay_t<T>;
-    // 用默认字符串格式写名称，查不到名称时不会补写底层整数。
+    // 查不到名称时写入空串，不回退到底层整数。
     return fmt::format_to(ctx.out(),
                           "{}",
                           // 普通枚举查单个名称，标志枚举用竖线拼接各位，零掩码或含未知位时得到空串。

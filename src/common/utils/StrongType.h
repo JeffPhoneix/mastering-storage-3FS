@@ -46,7 +46,7 @@ struct StrongTypedef {
   using UnderlyingType = T;
   // 名称由标签提供，日志可据此区分数值相同的不同标识。
   static constexpr auto kTypeName = Tag::kTypeName;
-  // 让二进制序列化器识别 SerdeCopyable 标记，走直接写值和 parseCopyable 路径。
+  // 通用二进制编解码按 sizeof(Self) 读写对象表示，不传标签，接收方须按约定的字段类型还原。
   using is_serde_copyable = void;
 
   // 显式包装已有的底层值，调用者需写明目标业务类型。
@@ -60,7 +60,7 @@ struct StrongTypedef {
       // 将具名右值引用重新转为右值来初始化成员。
       : t(std::move(t_)) {}
 
-  // 默认构造对底层值执行值初始化，整数标识因此从零开始。
+  // 默认构造将整数标识初始化为零，不分配新的业务编号。
   template <class Enable = typename std::is_default_constructible<T>::type>
   constexpr StrongTypedef()
       // 零值是否代表有效标识由具体业务判断。
@@ -85,7 +85,7 @@ struct StrongTypedef {
   // 移动赋值的异常规格跟随 T 的移动赋值操作。
   Self &operator=(Self &&) noexcept(std::is_nothrow_move_assignable_v<T>) = default;
 
-  // 只读对象可隐式借出底层引用，传给接受 T 的接口时不再携带标签信息。
+  // 只读对象可隐式借出底层引用，接口若只接收 uint32_t，就无法区分 ChainId 和 ChainVersion。
   constexpr operator const T &() const { return t; }
   // 非只读对象可直接借出可写引用，修改会落到原成员上。
   constexpr operator T &() { return t; }

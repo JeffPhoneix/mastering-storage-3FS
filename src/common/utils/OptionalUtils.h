@@ -7,13 +7,13 @@ namespace hf3fs {
 // 把可空指针转成按值保存的可选项，调用方仍负责原对象的生命周期。
 template <typename T>
 inline std::optional<std::decay_t<T>> makeOptional(const T *ptr) {
-  // 指针有效时复制所指值，结果不依赖指针本身继续有效。
+  // 非空时复制所指值，若 T 本身是视图，副本仍借用原来的数据。
   if (ptr) return std::make_optional<T>(*ptr);
   // 空指针保留缺失语义，不构造默认的 T。
   return std::nullopt;
 }
 
-// 仅转换已有值，允许调用方区分没有输入和转换结果为假。
+// 输入有值才执行转换，返回 false 或零时目标仍有值。
 template <typename T>
 auto optionalMap(const std::optional<T> &src, auto &&tranformer) {
   // 在不执行转换的情况下推导结果类型，去掉引用以便 optional 按值持有。
@@ -34,7 +34,7 @@ struct OptionalFmt {
   explicit OptionalFmt(const std::optional<T> &val)
       : val_(val) {}
 
-  // 通过下方的格式化器生成独立字符串，空值表示与直接输出一致。
+  // 在被引用的可选项仍有效时生成独立字符串，返回后无需继续保留原值。
   std::string toString() const { return fmt::format("{}", *this); }
 
   // 引用指向外部 optional，格式化完成前原对象必须有效。
