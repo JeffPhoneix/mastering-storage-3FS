@@ -17,11 +17,10 @@ class Deadline {
   // 用最大时间点表示无限等待，传给分配器时仍可使用同一种时间类型。
   static Deadline infinite() { return Deadline(SteadyClock::time_point::max()); }
 
-  // 把调用方给出的可选微秒预算一次性换算成绝对期限。
+  // 前台批请求先由 ClientConfig::resolveTimeout 将零或缺省值换成默认微秒数，并限制最大时长。
   static Deadline fromTimeout(std::optional<uint64_t> timeout_us) {
-    // 未指定预算才走无限分支，显式传零会在当前时刻到期。
+    // 直接调用此工厂时，空参数表示无限，零微秒则立即到期。
     if (!timeout_us) {
-      // 无需读取时钟即可构造无限期限。
       return infinite();
     }
     // 固定起算点，让上限检查和实际加法使用同一时刻。
@@ -46,9 +45,8 @@ class Deadline {
 
   // 派发前重新计算剩余时间，用空值和零分别表示无限与用尽。
   std::optional<Duration> remaining() const {
-    // 无限期限无需对底层重试时长另设上限。
+    // 无限期限只解除本批预算的限制，存储客户端仍按配置限制重试。
     if (isInfinite()) {
-      // 让重试选项沿用配置中的等待时长。
       return std::nullopt;
     }
     // 取本次检查时刻，扣除先前排队和执行已花的时间。
@@ -67,7 +65,7 @@ class Deadline {
   explicit Deadline(SteadyClock::time_point timePoint)
       : timePoint_(timePoint) {}
 
-  // 按值复制期限即可在各协程间共享同一个时间上限。
+  // PreparedBatchGet 保存这个截止点，等待调用方绑定缓冲区和缺块后重查索引都消耗原预算。
   SteadyClock::time_point timePoint_;
 };
 

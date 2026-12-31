@@ -52,7 +52,7 @@ using hf3fs::storage::ChunkId;
 /// Server-side inline chunk threshold (chunk_engine CHUNK_SIZE_INLINE, constants.rs).
 /// KeyStore writes values up to this size inline and larger values as regular chunks;
 /// overwrites may cross it in either direction. A storage cost boundary, not a size limit.
-// KeyStore 根据整条记录是否超过 4096 字节选择存储标志，表内联值另有预算。
+// KeyStore 对不超过 4096 字节的整条记录设置 InlineChunk，值能否随索引存放则由表的内联预算决定。
 inline constexpr uint32_t kInlineValueMaxSize = 4096;
 
 /// Default max user key length in bytes.
@@ -175,7 +175,7 @@ inline constexpr uint8_t kHddBlobSubtype = static_cast<uint8_t>(storage::DataChu
 // 固定长度包含两个类型字节和表、块两个标识。
 inline constexpr size_t kBlobIdByteSize = kChunkStoreBlobIdByteSize;
 
-// 拆出数据块的归属表和块标识，供压缩扫描辨认归属。
+// Compaction 扫描 HDD 时从数据块地址还原所属表和块标识。
 struct ParsedBlobKvBlobId {
   // 表标识跨目录改名保持稳定。
   Uuid table;
@@ -437,7 +437,7 @@ DEFINE_SERDE_HELPER_STRUCT(KeyRecord) {
 
   // Original client batch timestamp for foreground PUT/DELETE LWW arbitration.
   // Never compare the storage-layer timestamp or use this as a GC safety token.
-  // 前台写删按原批次的微秒时间仲裁，已有记录时间相等时也不会被本次覆盖。
+  // 前台写删在 ETag 冲突后重读索引，仍用原批次的 UTC 微秒时间比较，时间相等时保留已有记录。
   SERDE_STRUCT_FIELD(createTimestampUs, uint64_t{});
 
   // Non-zero when the value payload is stored inline immediately after this KeyRecord's
@@ -548,7 +548,7 @@ inline Result<KeyRecord> decodeMetaChunkRecord(std::string_view bytes) {
 
 /// Validate and sum an ordered logical location list without trusting persisted
 /// arithmetic. Empty locations represent a zero-size value or a tombstone.
-// 按表的块大小、值上限和单块数据容量校验位置并返回外部分段总长度。
+// 返回外部分段的总字节数，校验失败时读计划报数据损坏，captureRemoveRef 仍可保留块和键提示。
 inline Result<uint64_t> validateLocations(const KeyRecord &record,
                                           uint64_t chunkSize,
                                           uint64_t maxValueSize,
@@ -591,7 +591,7 @@ inline Result<uint64_t> validateLocations(const KeyRecord &record,
     const uint64_t size = loc.size;
     // 先排除空段和越界起点，再按块内剩余空间检查长度，避免端点加法溢出。
     if (size == 0 || offset > chunkSize || size > chunkSize - offset) [[unlikely]] {
-      // 报告违规区间和物理块大小，停止构造读计划。
+      // 这里比较的是表配置的块长上限，尚未读取实际封块长度。
       return makeError(StatusCode::kDataCorruption,
                        fmt::format("invalid location range: offset={} size={} chunkSize={}", offset, size, chunkSize));
     }
@@ -632,15 +632,15 @@ inline constexpr size_t varint32WireSize(uint32_t n) {
 }
 
 /// Wire bytes needed to encode `n` as a Varint64.
-// 按最高有效位估算六十四位偏移或长度的变长编码字节数。
+// 按最高有效位计算偏移或长度的 Varint64 编码字节数。
 inline constexpr size_t varint64WireSize(uint64_t n) {
   // 一个字节足以表示零到一百二十七。
   if (n < (1ull << 7)) return 1;
   // 第二字节把可表示范围扩到十四位。
   if (n < (1ull << 14)) return 2;
-  // 三字节可覆盖小于两兆字节的长度。
+  // 长度小于 2 MiB 时至多占三个字节。
   if (n < (1ull << 21)) return 3;
-  // 四字节可覆盖小于二百五十六兆字节的长度。
+  // 长度小于 256 MiB 时至多占四个字节。
   if (n < (1ull << 28)) return 4;
   // 五字节最多承载三十五个有效位。
   if (n < (1ull << 35)) return 5;
@@ -683,7 +683,7 @@ inline size_t tagsSerdeWireSize(const std::map<std::string, std::string> &tags) 
 ///
 /// Every varint term is rounded up to its worst case independently (no term
 /// borrows slack from another), so the result is always >= actual.
-// 打包前根据实际标签和预期分段数保守估算索引，提前发现无法发布的值。
+// 打包时按标签和分段数估算索引上界，估算超预算就会拒绝外置方案，即使实际编码可能更短。
 inline size_t keyRecordMaxSerdeSize(const std::map<std::string, std::string> &tags, size_t numLocations) {
   // Location body: 16B uuid + varint32(len=16)=1B + 5B offset + 5B size.
   // offset/size use 5B (covers up to 32GiB — future-proof against larger chunk_size configs).
@@ -707,7 +707,7 @@ inline size_t keyRecordMaxSerdeSize(const std::map<std::string, std::string> &ta
 enum class PendingKind : uint8_t {
   // 写入组为计划中的新块登记分配信息，结果确定后可补写发布结论。
   kAllocation,
-  // 确认覆盖旧值后记录可能失效的引用，供维护端检查。
+  // LWW 在条件写前暂存旧引用，只有本次写成功才把这份提示交给后续写入路径。
   kRemoveRef,
 };
 
@@ -741,7 +741,7 @@ DEFINE_SERDE_HELPER_STRUCT(AllocationOutcome) {
   SERDE_STRUCT_FIELD(entryCounts, std::vector<uint32_t>{});  // Entries per chunk, indexed like chunkUuids.
   // Empty, or value bytes per entry, so maintenance can build a Candidate without reading the Footer. Writers fill
   // it only for groups with few entries; consumers must handle it empty.
-  // 可选的逐条值长度按组内编号排列，缺失时维护端不能直接据此推算大小。
+  // 组内条数不超过写入方给定上限时才保存各段字节数，维护端可用前缀和重建块内偏移。
   SERDE_STRUCT_FIELD(entryLengths, std::vector<uint32_t>{});
   // One bitmap for the whole group, indexed by group-wide entry number, not one per chunk. 1 = no KeyRecord
   // references the entry now or later, so it is as good as retired; 0 = published. A 1 usually means the write never
@@ -752,7 +752,7 @@ DEFINE_SERDE_HELPER_STRUCT(AllocationOutcome) {
   // k / 64, least significant bit first. ChunkCandidateRecord::retired packs bits the same way but per chunk: group
   // entry k of chunk c, whose range is [begin, end) in allocationEntryRanges, is bit k - begin of that chunk's
   // Candidate.
-  // 每个字从低位到高位标记未发布条目，空数组表示整组都已发布。
+  // 置位表示该条目可按已失效处理，也包括写成功但应答丢失、重试时已被其他版本替换的情形。
   SERDE_STRUCT_FIELD(unpublishedBitmap, std::vector<uint64_t>{});
   // 按已发布的用户键计数，跨块键仅在首段计一次。
   SERDE_STRUCT_FIELD(publishedKeys, Varint32{});
@@ -779,7 +779,7 @@ DEFINE_SERDE_HELPER_STRUCT(AllocationOutcome) {
 /// Fields by kind: both use kind, checkMode, createTimestampUs, chunkUuids and the chunk route. RemoveRef adds
 /// keys (hints) and optional refs. Allocation keeps keys and refs empty and adds blobLengths/footerLengths and,
 /// once its write group is closed, outcome.
-// 持久化一次维护检查所需的线索，表归属由任务地址提供。
+// 表归属由任务地址提供，分配记录先于 HDD 写入创建，发布结论齐全后再按原 ETag 尝试补写 outcome。
 DEFINE_SERDE_HELPER_STRUCT(PendingRecord) {
   // 默认记录新块分配，旧引用提示由覆盖路径显式改为移除类型。
   SERDE_STRUCT_FIELD(kind, PendingKind::kAllocation);
@@ -798,9 +798,9 @@ DEFINE_SERDE_HELPER_STRUCT(PendingRecord) {
   // 旧格式可缺少精确区间，此时仍可按普通提示核对所有权。
   SERDE_STRUCT_FIELD(refs, std::vector<PendingRef>{});  // Optional tail; old records use ordinary hint checks.
   // Optional Allocation layout hints, indexed exactly like chunkUuids. Not publication/existence evidence.
-  // 逐块记录计划中的完整块字节数，不能证明块已写成。
+  // 逐块记录含补零和页脚的计划封块字节数，不能证明块已写成。
   SERDE_STRUCT_FIELD(blobLengths, std::vector<Varint32>{});
-  // 与块长度配对给出页脚字节数，供维护端确定读取范围。
+  // 保存实际页脚字节数，候选维护只在两张长度表都与块数对齐时才取出对应的布局提示。
   SERDE_STRUCT_FIELD(footerLengths, std::vector<Varint32>{});
   // Allocation only: present once the write group is closed. Absent on RemoveRef and on Allocations that were never
   // closed, which maintenance handles the same way as Allocations from older writers.
@@ -972,7 +972,7 @@ inline Result<Void> validatePendingRecord(const PendingRecord &record) {
       return makeError(StatusCode::kDataCorruption, "invalid or duplicate Pending key");
     }
   }
-  // 新块分配只能描述本组布局和发布结果，不能同时声明退役引用。
+  // 分配记录禁止携带精确旧引用，这里并未要求提示键列表为空。
   if (record.kind == PendingKind::kAllocation && !record.refs.empty()) {
     // 两类语义混用时终止解析。
     return makeError(StatusCode::kDataCorruption, "Allocation cannot contain retired references");
@@ -1007,7 +1007,7 @@ inline Result<Void> validatePendingRecord(const PendingRecord &record) {
       return makeError(StatusCode::kDataCorruption, "conflicting Pending reference ranges");
     }
   }
-  // 旧记录和未关闭的分配可没有发布结果，基础校验到此结束。
+  // 缺少发布结果时直接通过，不能据此推断整组未发布或可以回收。
   if (!record.outcome) return Void{};
   // 带发布结果的任务只能来自新块分配。
   if (record.kind != PendingKind::kAllocation) {
@@ -1083,7 +1083,7 @@ Result<Record> deserializeMaintenanceRecord(std::string_view serialized) {
 inline Result<PendingRecord> deserializePendingRecord(std::string_view serialized) {
   // 先约束数组分配并完成兼容解码，失败时不进入业务校验。
   CHECK_RESULT(record, deserializeMaintenanceRecord<PendingRecord>(serialized));
-  // 再校验任务语义与各数组之间的关系，阻止损坏记录参与维护。
+  // 核对引用下标和发布结果，历史路由是否可用、布局提示是否匹配仍由维护端判断。
   RETURN_ON_ERROR(validatePendingRecord(record));
   // 交还拥有各字段内容的记录，扫描端可释放原始读取缓冲区。
   return record;
@@ -1095,9 +1095,9 @@ inline Result<PendingRecord> deserializePendingRecord(std::string_view serialize
 
 // 批量写入的一项，键和标签由请求持有，值字节向调用方借用。
 struct PutReq {
-  // 同批重复键由打包计划选取最后一次，较早项共享其结果。
+  // 批次字节限额计入所有重复项，打包时只校验同键最后一项，较早项也收到它的结果。
   std::string key;      // variable-length user key
-  // 非空值必须提供有效地址，调用方需保持字节可读且稳定直至异步写入不再使用。
+  // 规划时只检查非空值的指针是否为空，填块或内联编码才复制数据，调用方应保持内容稳定直到批写返回。
   const uint8_t *data;  // pointer to blob data
   // 按字节决定空值、内联或分块路径，零长度允许空指针。
   uint64_t size;        // blob size in bytes
@@ -1106,7 +1106,7 @@ struct PutReq {
 };
 
 // Status-only response; a PUT losing LWW to a live value succeeds without writing.
-// 成败由外层结果表达，覆盖写输给时间不早于自己的存活值时也可成功返回。
+// 允许覆盖时，遇到时间相同或更新的存活值会返回成功，关闭分配组时却要把本次外置条目标为未发布。
 struct PutRsp {};
 
 // 批量取值以键定位索引，是否只取元数据由批次读取模式决定。
@@ -1115,18 +1115,18 @@ struct GetReq {
   std::string key;
 };
 
-// 命中时返回元数据和取值结果，未命中由外层可选值为空表示。
+// 索引不存在或为墓碑时返回空可选值，存活的零字节值仍返回 GetRsp。
 struct GetRsp {
   // 保留本次读取所依据的索引版本内容，包含标签和位置。
   KeyRecord meta;
   // 仅承载本次响应自己持有的值，空向量不能单独说明键是否存在。
   std::vector<uint8_t> data;  // empty if metaOnly or readIntoOutputBuffer
-  // 存储层返回的索引版本标识，独立于值的校验和及写入时间。
+  // 这是索引的版本标识，批读缺块后重查一次索引，若仍指向外置数据且 ETag 未变就报告数据损坏。
   storage::ETag etag;
   // 记录完整值的逻辑字节数，只取元数据时也能据此确定输出空间。
   uint64_t logicalSize = 0;
   // The value was read into the buffer attached by PreparedBatchGet::setOutputBuffer instead of `data`.
-  // 为真时值已写到调用方附加的缓冲区，调用方从该处消费数据。
+  // 仅为真时才从附加缓冲区取值，缺块后重查得到的新值可能改由 data 持有。
   bool readIntoOutputBuffer = false;
 };
 
@@ -1136,7 +1136,7 @@ struct DeleteReq {
   std::string key;
 };
 
-// 只在删除仲裁成功时产生响应，冲突失败由外层结果返回。
+// 已有记录的时间不早于本次删除时，存活值使删除返回 kStaleVersion，墓碑则使删除成功跳过。
 struct DeleteRsp {
   // 仅实际覆盖存活值时为真，新建墓碑、覆盖或跳过已有墓碑均为假。
   bool found = false;  // whether the key existed before deletion

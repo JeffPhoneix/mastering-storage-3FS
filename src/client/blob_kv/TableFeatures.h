@@ -17,7 +17,7 @@ namespace hf3fs::blob_kv {
 // Records predating this field decode with all bitmasks 0. Binaries predating this field
 // drop it when rewriting a TableRecord; every Catalog writer (SDK, maintenance service, and
 // CLI) must be upgraded before a table relies on any feature bit.
-// 表目录把三组能力位随表记录持久化，缺失这些字段的旧记录按全零解释。
+// 旧表记录缺少特性字段时按全零读取，尚不认识该字段的旧程序重写目录记录时会丢掉整组特性。
 struct TableFeatures {
   // 未知的兼容位可以保留并继续读写。
   SERDE_STRUCT_FIELD(compat, uint64_t{0});
@@ -76,13 +76,13 @@ struct TableFeatures {
   }
 
   // Writers close Allocation outcomes and populate RemoveRef refs (required for journaled stats).
-  // 写入方需记录分配结果和旧引用，维护端据此计算统计增量。
+  // 此位要求写入方支持关闭分配组和记录被替换的引用，维护端用两类记录计算统计增量。
   static constexpr Feature kJournaledWrites{Category::kRoCompat, uint64_t{1} << 0, "journaled_writes"};
   // MetaChunks may store small value payloads inline after the KeyRecord (`KeyRecord.inlineSize > 0`).
-  // 读取方必须识别元数据尾部的值，关闭新增内联写后仍要保留此位。
+  // 内联预算调回零后旧值仍可能留在索引尾部，此位保留，mergeStats 仍跳过键数和逻辑字节增量。
   static constexpr Feature kInlineValues{Category::kIncompat, uint64_t{1} << 0, "inline_values"};
   // Table permits user keys longer than default `kMaxKeyLen` (128 bytes), up to `TableRecord.maxKeyLen` (<= 1024).
-  // 表键长上限超过默认值时置位，避免旧读者按短键限制解释长键。
+  // 目录要求此位与 129 至 1024 字节的扩展键长同时出现，默认上限 128 字节在目录中用零表示。
   static constexpr Feature kLongKeys{Category::kIncompat, uint64_t{1} << 1, "long_keys"};
 
   // Single source of truth for every feature supported by this binary.
@@ -115,7 +115,7 @@ struct TableFeatures {
     return 0;
   }
 
-  // 先选组再按位检测，避免把其他组的同号位当成已启用。
+  // 先选组再查位，例如日志化写入和内联值都使用各自组的第零位。
   constexpr bool has(Feature feature) const noexcept { return (slot(feature.category) & feature.bit) != 0; }
 
   // 仅追加指定特性，重复启用同一位不会改变其他目录能力。

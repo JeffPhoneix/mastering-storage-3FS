@@ -9,14 +9,14 @@
 
 namespace hf3fs::blob_kv {
 
-// 为 KeyStore 和 ChunkStore 的单次读写派发生成受当前预算限制的选项。
+// KeyStore 和 ChunkStore 在读、写、列举或删除前，按本次派发的剩余预算生成存储选项。
 template <typename Options>
 Result<Options> makeRetryOptionsForDispatch(Deadline deadline,
                                             const hf3fs::storage::client::RetryOptions &configured,
                                             std::string_view nextStep) {
   // 复制共享配置，避免某次请求的短期限缩短其他请求的重试时间。
   auto retry = configured;
-  // 初始等待、最大单次等待和总重试时长都必须显式非零，即使期限无限也要检查。
+  // RetryOptions::mergeWith 会用客户端配置填补零时长，这里即使没有截止期限也要求三个时长均非零。
   if (retry.init_wait_time() == Duration::zero() || retry.max_wait_time() == Duration::zero() ||
       retry.max_retry_time() == Duration::zero()) {
     // 在提交前报告配置错误，附上派发步骤和三个原始时长供定位。
@@ -35,7 +35,7 @@ Result<Options> makeRetryOptionsForDispatch(Deadline deadline,
     // when less than one usable millisecond remains.
     // 按存储客户端退避算法的整毫秒粒度向下取整。
     auto remainingMs = remaining->asMs();
-    // 即使尚有不足一毫秒的正余量，也无法提供一个可用时间单位。
+    // 即使 expired() 仍为假，余量不足一毫秒也拒绝本次派发。
     if (remainingMs <= std::chrono::milliseconds::zero()) {
       // 将未能开始的步骤写进超时状态，调用方可在创建存储请求前返回。
       return makeError(deadlineExceeded(nextStep));
@@ -46,7 +46,7 @@ Result<Options> makeRetryOptionsForDispatch(Deadline deadline,
     retry.set_init_wait_time(std::min(retry.init_wait_time(), cap));
     // 限制后续指数退避的单次等待上限。
     retry.set_max_wait_time(std::min(retry.max_wait_time(), cap));
-    // 同时限制总重试窗口，此处不会中断在途请求。
+    // 这里只设置初始重试窗口，底层遇到建连超时且倍率大于一时还可放大它。
     retry.set_max_retry_time(std::min(retry.max_retry_time(), cap));
   }
 

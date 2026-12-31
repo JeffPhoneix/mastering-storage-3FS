@@ -14,10 +14,10 @@ namespace hf3fs::blob_kv {
 /// submitted. Outcome-unknown execution is intentionally not representable;
 /// add an explicit state before using this type with a lower layer that cannot
 /// make one of these two guarantees.
-// 记录本轮覆盖的操作是否已有逐项结论，供缓冲区轮次决定能否推进。
+// 每次派发只描述本层覆盖的操作，外层可先把未派发原因写入逐项结果，再结束这一轮。
 class DispatchResult {
  public:
-  // 两种状态都要求调用方能确定本轮的提交情况，无法表达执行结果未知。
+  // 若已提交的操作仍有结果未知，两种状态都不能使用。
   enum class State {
     // 所有项已有终态，具体读写错误保留在各自的结果槽中。
     kResolved,
@@ -25,7 +25,7 @@ class DispatchResult {
     kNotDispatched,
   };
 
-  // 空批次或逐项回填完毕后返回，批级成功不保证每项成功。
+  // 即使整轮都失败，只要每项已有结论，runBufferedRounds 就会推进已完成前缀。
   static DispatchResult resolved() { return DispatchResult(State::kResolved, Status::OK); }
 
   // 只有确认整轮都未提交时才能把共同失败原因交给上层。
@@ -38,14 +38,13 @@ class DispatchResult {
 
   // 返回真时可以消费每一项的结果，包括短读等失败。
   bool isResolved() const { return state_ == State::kResolved; }
-  // 返回真时分轮执行器保留已完成前缀并停止领取下一轮。
+  // 维护端读页脚时将此状态传给分轮执行器，前台 executeReadRound 则用 failAll 逐项记错。
   bool isNotDispatched() const { return state_ == State::kNotDispatched; }
 
   // 借用未提交原因，跨越本对象生命周期保存时需复制。
   const Status &error() const {
     // 已决批次没有统一错误，误取会触发致命检查。
     XLOGF_IF(FATAL, !isNotDispatched(), "resolved dispatch has no batch error");
-    // 返回对象内部持有的状态，避免再次复制错误消息。
     return status_;
   }
 

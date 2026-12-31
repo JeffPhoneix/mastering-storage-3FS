@@ -6,10 +6,8 @@ namespace hf3fs::blob_kv {
 std::string TableFeatures::toString() const {
   // 全零时没有任何类别需要展开。
   if (empty()) {
-    // 用明确的空集标记区分无特性与遗漏输出。
     return std::string(kNoneName);
   }
-  // 在同一个字符串中累积各个非空组。
   std::string out;
   // 按预定顺序遍历三类掩码，保证相同记录的输出顺序稳定。
   for (const Category category : kCategories) {
@@ -17,14 +15,12 @@ std::string TableFeatures::toString() const {
     const uint64_t mask = slot(category);
     // 当前组没有置位时无需输出类别名。
     if (mask == 0) {
-      // 连同组间分隔符一起跳过空组。
       continue;
     }
     // 只有前面已经输出过非空组才需要空格。
     if (!out.empty()) {
       out.push_back(' ');
     }
-    // 写入组名，随后用冒号引出该组特性。
     out.append(categoryName(category));
     out.push_back(':');
     // 每组重新判断首项，避免在冒号后多写逗号。
@@ -39,7 +35,6 @@ std::string TableFeatures::toString() const {
         if (!first) {
           out.push_back(',');
         }
-        // 输出注册名称，便于按特性定位所需客户端能力。
         out.append(feature.name);
         // 清除已解释的位，防止它再次计入未知掩码。
         remaining &= ~feature.bit;
@@ -57,7 +52,6 @@ std::string TableFeatures::toString() const {
       out.append(fmt::format("{}{:#x}", kUnknownPrefix, remaining));
     }
   }
-  // 交给格式化器或错误消息直接使用。
   return out;
 }
 
@@ -74,17 +68,17 @@ Result<Void> TableFeatures::checkReadable(std::string_view tableName) const {
                                  TableFeatures{.incompat = unknownIncompat},
                                  supported()));
   }
-  // 读取门槛已满足，写权限仍由单独的检查决定。
+  // 目录允许继续打开，表句柄还需另查归档状态和写入所需的特性。
   return Void{};
 }
 
-// 表句柄根据检查结果保存拒绝后续写入的原因。
+// 非归档表的 Table::Impl 在打开时缓存检查失败的原因，已有句柄不会随目录变更自动刷新。
 Result<Void> TableFeatures::checkWritable(std::string_view tableName) const {
   // 优先传播读取格式不支持的错误，避免误报成只读表。
   RETURN_ON_ERROR(checkReadable(tableName));
   // 在可读前提下筛出写入方尚未实现的能力。
   const uint64_t unknownRoCompat = unsupported().roCompat;
-  // 未知只读兼容位会阻止 PUT 和 DELETE。
+  // 未知只读兼容位会使该句柄拒绝 batchPut、batchDelete 和 openWrite。
   if (unknownRoCompat != 0) {
     // 返回只读错误并列出缺失位，让调用方仍能通过读接口访问数据。
     return makeError(StatusCode::kReadOnlyMode,
