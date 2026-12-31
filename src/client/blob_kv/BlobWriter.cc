@@ -88,7 +88,7 @@ struct BlobWriter::Impl {
 
   /// Shared end-to-end deadline: caps the per-call deadline (`callEnd`) by `firstFlushAt_ + kBlobWriterMaxUploadWindow`
   /// once the first HDD flush starts.
-  // 将本次调用的截止点与从首次刷出起算的总窗口取交集。
+  // 每次刷出前按单次调用和上传窗口中较早的截止点计算预算，纯内存追加不走此检查。
   Result<Deadline> computeUploadDeadline(SteadyClock::time_point callEnd) const {
     // 尚未开始刷出时只有调用本身的时间限制。
     auto effectiveEnd = callEnd;
@@ -140,7 +140,7 @@ struct BlobWriter::Impl {
     }
     // 固定分配记录的 UTC 微秒时间，关闭时仍沿用它。
     allocTimestampUs_ = UtcTime(UtcClock::now()).toMicroseconds();
-    // 按完整计划及客户端的块链表编号和版本列出所有分片。
+    // 登记全部计划分片，链表版本取自客户端实际写入路由，可能与开表配置中的版本不同。
     const PendingRecord record = group_.buildPendingRecord(allocTimestampUs_,
                                                            client_.tableConfig_.chunk_chain_table_id(),
                                                            client_.tableConfig_.chunk_chain_table_version());
@@ -184,7 +184,7 @@ struct BlobWriter::Impl {
     if (!outcome.has_value()) {
       // 放弃本地版本，防止稍后的 abort 把可能已发布的数据标为未发布。
       allocEtag_.reset();
-      // 计入未关闭记录，等待维护端核对实际引用。
+      // 计入未关闭记录，启用未关闭分配结算时，维护端还需核对记录时间和存储时间是否都已到龄。
       allocation_unclosed.addSample(1);
       // 本地无需再关闭，真正的发布错误仍由提交路径返回。
       co_return Void{};
@@ -207,7 +207,7 @@ struct BlobWriter::Impl {
                                            deadline);
     // 关闭未获确认并不能推翻已经发生的键发布。
     if (res.hasError()) {
-      // 统计未关闭情况，并保留版本供仍可放弃的句柄重试。
+      // 保留创建版本，只有尚未进入提交终态的句柄才能通过 abort 再试关闭。
       allocation_unclosed.addSample(1);
       // 交由提交方记录警告或由放弃方向外返回错误。
       co_return makeError(std::move(res.error()));
@@ -268,7 +268,7 @@ struct BlobWriter::Impl {
           // 每个缓冲填充一片，全部完成后才统一派发。
           for (size_t i = 0; i < bufs.size(); ++i) {
             batch_buf_rounds.addSample(round);
-            // 全局批次起点加轮内外偏移定位原计划，复制后再调整源地址。
+            // 用此前刷出的片数、本批已处理片数和轮内下标定位原片，只改副本中的源偏移。
             PhysicalChunkPlan localPlan = group_.chunks[nextChunkIndex_ + cursor + i];
             // `req.data` points to `stagingBuf_` (current flush batch), so rewrite valueOffset relative to it.
             // 扣除此前已刷批次，仅按本批前面的满片数计算源字节偏移。
@@ -291,7 +291,7 @@ struct BlobWriter::Impl {
             partCrcs.push_back(packed->entries[0].crc32c);
           }
 
-          // 外层状态仅表示能否派发，逐片结果保存在操作数组中。
+          // 外层成功后仍须逐片检查，ChunkStore 按各写操作的 lengthInfo 回填状态。
           Result<Void> dispatchRes = Void{};
           {
             monitor::ScopedLatencyWriter lat(step_latency, tagCache().stepTag(BlobKvStepType::kHddWrite));
@@ -299,7 +299,7 @@ struct BlobWriter::Impl {
             dispatchRes = co_await client_.chunkStore_->batchWrite(tableId_, ops, userInfo, deadline);
           }
           StatusCodeCounts failures;
-          // 外层错误表示校验或派发前的期限检查未通过。
+          // 表标识或重试预算未通过派发前检查时，整轮都没有发给存储客户端。
           if (dispatchRes.hasError()) {
             failures.add(dispatchRes.error().code());
             failures.record(hdd_write_failed);
@@ -488,13 +488,13 @@ struct BlobWriter::Impl {
           // 沿用打开时确定的标签，不接受逐次追加修改。
           .tags = tags_,
       };
-      // 透传覆盖策略、调用超时和表配置，由批量路径负责分配及发布。
+      // 重新走批量入口，打开时的单项预检不代替这里的整批字节上限检查。
       auto results = co_await client_.batchPut(tableId_, {&req, 1}, overwrite_, timeoutUs, tableConfig_);
       // 批量接口按请求返回，单键只需检查首个槽位。
       if (results[0].hasError()) {
         // 写入失败后禁止再次提交同一暂存内容。
         state_ = State::kFailed;
-        // 直接向库封装层返回该键的错误。
+        // 单块分配由 batchPut 管理，句柄没有可供 abort 重试关闭的创建版本。
         co_return makeError(std::move(results[0].error()));
       }
       // 批量写已返回成功，可以丢弃本地副本。
@@ -572,7 +572,7 @@ struct BlobWriter::Impl {
     std::vector<Result<LWWOutcome>> published;
     {
       monitor::ScopedLatencyWriter lat(step_latency, tagCache().stepTag(BlobKvStepType::kPublish));
-      // 等待条件写和冲突重读结束，期间沿用同一提交时间和截止点。
+      // 先尝试只创建，遇到已有键再读取仲裁，条件写冲突后仍用原提交时间和截止点重读。
       published = co_await executeLWWProtocol(*client_.keyStore_,
                                               tableId_,
                                               tableConfig_,
@@ -586,7 +586,7 @@ struct BlobWriter::Impl {
 
     // 区分调用是否成功与本次值是否实际获得了键引用。
     const Publication pub = published[0].hasError()
-                                // 协议错误可能发生在写入生效之后，不能直接判为未发布。
+                                // 即使协议在派发前报错，这里也统一按发布不确定处理，禁止 abort 标记整组未发布。
                                 ? Publication::kUncertain
                                 // 只有确实写入记录才算发布，跳过和明确拒绝均不保留本次引用。
                                 : (lwwWroteRecord(*published[0]) ? Publication::kPublished : Publication::kUnpublished);
@@ -645,7 +645,7 @@ struct BlobWriter::Impl {
     // 用未发布结论关闭整组，若之前发布不确定则已没有版本可写。
     if (auto res = co_await closeAllocation(Publication::kUnpublished, Client::makeUserInfo(), deadline);
         res.hasError()) {
-      // 关闭失败时保留失败态和条件版本，允许再次调用放弃。
+      // 转入失败态，再次 abort 仍用原创建版本，若上次关闭已生效则可能遇到版本冲突。
       state_ = State::kFailed;
       // 向调用方反馈本次关闭错误，不宣称已完成清理。
       co_return makeError(std::move(res.error()));
@@ -684,7 +684,7 @@ struct BlobWriter::Impl {
   std::function<SteadyClock::time_point()> clock_;
   // 保存尚未刷出的连续字节，分片路径最多暂存四片数据。
   std::vector<uint8_t> stagingBuf_;
-  // 从首次追加起累计接收的字节数，清空暂存区不会扣减。
+  // 统计已复制的字节，包含失败调用已接收的前缀，放弃后也不扣减。
   uint64_t totalWrittenBytes_ = 0;
   // 按分片顺序保留成功轮次的校验值，提交时合成整值校验。
   std::vector<uint32_t> partCrcs_;
@@ -740,7 +740,7 @@ CoTryTask<BlobWriter> Client::openWrite(Uuid table,
   CO_RETURN_ON_ERROR(validateTableConfig(tableConfig));
 
   // `planPack` only inspects key/size/tags (never dereferences `data`), so a 1-byte sentinel suffices for planning.
-  // 规划只检查非空指针，不会按声明长度读取这个占位字节。
+  // 规划只校验数据指针是否为空，后续填充必须改用暂存区，不能从占位地址复制整个值。
   static constexpr uint8_t kSentinelByte = 0;
   // 用单项探测请求复用批量写的校验和分流规则。
   const PutReq probeReq{

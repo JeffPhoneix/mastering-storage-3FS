@@ -61,7 +61,7 @@ struct PackedChunk {
   uint64_t chunkSize;              // sealed Blob length captured in PhysicalChunkPlan.chunkSize
 };
 
-// 预检失败只终止对应请求，其余有效请求仍能打包。
+// 批量写按原下标回填拒绝原因，压实重打包遇到拒绝则终止本次窗口规划。
 /// A request rejected during planning with a per-request terminal error
 /// (e.g. oversized value, key too long for the footer).
 struct PackReject {
@@ -180,7 +180,7 @@ struct PackPlan {
   std::vector<WriteGroupPlan> writeGroups;
   // 空值和内联值的原下标，直接在 SSD 发布。
   std::vector<size_t> inlineIndices;                  // SSD-only writes (empty values + inline values)
-  // 最后一次出现的请求若不合法，在此保留其终态错误。
+  // 每个键只校验最后一次请求，拒绝原因也只记在该位置。
   std::vector<PackReject> rejected;                   // genuine terminal errors (never zero/inline/large)
   // 从较早的重复项指向最后一项，批量结束时复制其成功或失败。
   std::vector<std::pair<size_t, size_t>> superseded;  // Earlier request index -> last occurrence of the same key.
@@ -202,7 +202,7 @@ class PackEngine {
   // 借用表配置，调用方需保证配置比打包器存活更久。
   explicit PackEngine(const TableConfig &config);
 
-  // 根据表和原请求序列规划，尺寸自适应开关只影响封装长度。
+  // 按输入顺序向当前块追加完整值，自适应开关只改变封装长度，不改变切片步长或分组。
   /// Pure planning and classification: assign every request to exactly one of
   /// PackPlan's three buckets (writeGroups / inlineIndices / rejected), following
   /// `config_.max_inline_meta_chunk_size()` for inline routing.
@@ -213,7 +213,7 @@ class PackEngine {
   /// smallest 64KiB power-of-two class holding the data and actual Footer, capped at chunk_size.
   uint64_t sealedChunkSize(uint64_t dataBytes, uint64_t footerBytes, bool adaptiveChunkSize) const;
 
-  // 按计划从同序请求取值，接管缓冲并把表标识与本批微秒时间写入块尾。
+  // 调用方须保证请求下标有效且源区间可读，流式刷出可用暂存区替换原数据源并同步调整源偏移。
   /// Fill one planned chunk into an RDMA buffer: copy data, compute per-entry
   /// CRC32C, zero the gap, serialize the TailRecord footer at the chunk tail.
   /// The UUID and layout come from the immutable physical plan.

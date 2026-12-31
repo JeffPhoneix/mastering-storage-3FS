@@ -16,7 +16,7 @@ namespace hf3fs::blob_kv {
 // 读写双方用前缀界定已有逐项结果的计划，再处理未派发的后缀。
 struct BufferedRoundsResult {
   // Every plan in [0, resolvedPrefix) has a terminal per-plan result.
-  // 从零开始连续得到终态的计划数，其中可以包含失败项。
+  // 按写块或读箱计数，包含失败项，不能当作成功的键数或实际派发的操作数。
   size_t resolvedPrefix = 0;
 
   // Set only when the current round explicitly proved that none of its plans
@@ -26,7 +26,7 @@ struct BufferedRoundsResult {
   std::optional<Status> notDispatchedError{};
 };
 
-// 按缓冲池可用数量分轮执行固定计划，每轮从上次已决前缀之后接续。
+// 调用方须保证前几轮结束后剩余计划仍可直接执行，调度器只移动游标，不重新分组。
 /// Multi-round buffer allocation loop shared by the put and get paths.
 ///
 /// The caller holds a fixed sequence of `numPlans` buffer-sized plans (chunk
@@ -57,7 +57,7 @@ struct BufferedRoundsResult {
 /// When notDispatchedError is unset, plans in [resolvedPrefix, numPlans) were
 /// definitely not dispatched because the next buffer could not be obtained.
 template <typename ExecFn>
-// 各轮共用同一分配器和绝对期限，回调负责在返回前保存逐项结果。
+// 各轮等待首块时共用同一截止点，回调自行向存储层传递期限并保存逐项结果。
 CoTask<BufferedRoundsResult> runBufferedRounds(ChunkBufAllocator &allocator,
                                                Deadline deadline,
                                                size_t numPlans,
@@ -72,7 +72,7 @@ CoTask<BufferedRoundsResult> runBufferedRounds(ChunkBufAllocator &allocator,
     // Block for the first buffer of this round, up to the deadline.
     // 未持有本轮缓冲时才等待配额，避免占住部分配额再等齐全批。
     auto first = co_await allocator.alloc(deadline.timePoint());
-    // 期限已到或等待失败时，余下计划都没有进入回调。
+    // 到期、等待失败或池中新建缓冲失败都返回空值，余下计划未进入回调。
     if (!first) {
       // 保留之前各轮的终态，由调用者按前缀差额处理超时。
       break;
@@ -90,7 +90,7 @@ CoTask<BufferedRoundsResult> runBufferedRounds(ChunkBufAllocator &allocator,
     while (bufs.size() < numPlans - resolvedPrefix) {
       // 非阻塞地领取当前空闲的下一块。
       auto buf = allocator.tryAlloc();
-      // 池暂时耗尽就用已有缓冲执行，无需等到截止时间。
+      // 追加分配失败只缩小本轮规模，已取得的缓冲仍可交给回调。
       if (!buf) break;
       // 按领取顺序与本轮连续的计划逐一配对。
       bufs.push_back(std::move(*buf));
@@ -105,7 +105,7 @@ CoTask<BufferedRoundsResult> runBufferedRounds(ChunkBufAllocator &allocator,
       // 附带原始错误立即结束，保留此前各轮结果。
       co_return BufferedRoundsResult{.resolvedPrefix = resolvedPrefix, .notDispatchedError = result.error()};
     }
-    // 已派发且逐项有结论的失败也计入前缀，防止再次执行。
+    // 按本轮覆盖数推进，批量写中因所属组已放弃而跳过的块也已有结论。
     resolvedPrefix += got;
     // 一轮可能覆盖多项，轮号只增加一次。
     ++round;

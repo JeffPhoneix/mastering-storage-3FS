@@ -18,11 +18,11 @@ namespace hf3fs::blob_kv {
 // 写入器借用打开它的客户端，后续分配缓冲和提交都依赖该实例。
 class Client;
 
-// 暂存上限为四块的数据容量，恰好装满可等下次追加或提交再刷出。
+// 多片值最多暂存四块的有效数据，恰好装满时等下一次非空追加或提交再刷出。
 /// Number of full chunks (~64 MiB at 16 MiB chunk_size) buffered before flushing a concurrent HDD batch.
 inline constexpr uint32_t kBlobWriterFlushChunks = 4;
 
-// 首次准备刷出分片后共用十分钟窗口，后续调用不能重新起算。
+// 首次准备刷出分片时起算十分钟，包含创建分配记录的耗时，后续刷出和提交共用。
 /// Maximum elapsed time from the first HDD flush through `commit()` (10 min fits comfortably within
 /// maintenance defaults `pending.settle_unclosed_after = 30 min` and `leak_sweep.min_age = 1 day`).
 inline constexpr auto kBlobWriterMaxUploadWindow = std::chrono::minutes(10);
@@ -62,24 +62,25 @@ class BlobWriter {
   // 包含仍在暂存区的字节，不能据此判断 HDD 写入进度。
   /// Total logical bytes accepted by `write()` so far.
   [[nodiscard]] uint64_t writtenBytes() const noexcept;
-  // 仅提交成功或放弃完成返回真，失败后仍可调用 abort。
+  // 提交成功或放弃完成即返回真，不能据此判断新值是否赢得仲裁或分配记录是否已关闭。
   /// Whether `commit()` succeeded or `abort()` has completed cleanup.
   [[nodiscard]] bool isFinished() const noexcept;
 
-  // 借用输入直到协程返回，超出剩余长度会整次拒绝并保留原进度。
+  // 输入须保持有效至任务结束，超量可缩短后重试，刷出失败则可能已接收部分输入且只能放弃。
   /// Append bytes sequentially; buffers up to `kBlobWriterFlushChunks` chunks before flushing to HDD.
   /// Any failure other than byte-count overflow leaves the writer unusable (not retryable); call `abort()` to
   /// promptly close any open Allocation.
   CoTryTask<void> write(std::span<const uint8_t> data, std::optional<uint64_t> timeoutUs);
 
-  // 补齐声明长度后用本次微秒预算提交，分片路径还受上传窗口限制。
+  // 长度不足可补写再提交，分片提交的微秒预算还受上传窗口限制。
+  // 允许覆盖时，遇到时间戳相同或更新的活值会跳过键更新并返回成功。
   /// Flush remaining buffered bytes, publish KeyRecord (LWW), and close the Allocation.
   /// Must be called after writing exactly `size()` bytes and within `kBlobWriterMaxUploadWindow` of the first HDD
   /// flush. Any failure other than byte-count mismatch leaves the writer unusable (not retryable); call `abort()` to
   /// promptly close any open Allocation.
   CoTryTask<void> commit(std::optional<uint64_t> timeoutUs);
 
-  // 丢弃暂存数据，用独立超时尝试关闭仍持有版本的分配记录，失败可再试。
+  // 未完成时丢弃暂存数据，用独立的微秒预算尝试关闭仍持有版本的分配记录，失败可再试。
   /// Close any open Allocation as wholly unpublished so maintenance reclaims written HDD chunks after
   /// `pending_timeout_s`; idempotent once cleanup succeeds.
   CoTryTask<void> abort(std::optional<uint64_t> timeoutUs);

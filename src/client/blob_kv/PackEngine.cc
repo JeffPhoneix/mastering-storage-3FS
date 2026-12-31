@@ -112,7 +112,7 @@ PendingRecord WriteGroupPlan::buildPendingRecord(uint64_t createTimestampUs,
                                                  flat::ChainTableVersion chunkChainTableVersion) const {
   // 默认种类为分配记录，键和引用提示保持为空。
   PendingRecord pending;
-  // 维护端可从块尾发现所有键，无需依靠提示列表。
+  // 维护端可从已写成块的尾部枚举键，是否仍引用该块要另查键记录。
   pending.checkMode = PendingCheckMode::kAllKeys;
   // 创建时间是维护端判断记录年龄的起点，关闭时沿用原值。
   pending.createTimestampUs = createTimestampUs;
@@ -128,7 +128,7 @@ PendingRecord WriteGroupPlan::buildPendingRecord(uint64_t createTimestampUs,
   for (const auto &chunk : chunks) {
     // 复制最终分配的块标识，后续可由此构造数据块地址。
     pending.chunkUuids.emplace_back(chunk.chunkUuid.asStringView());
-    // 保存含补零和尾记录的封装长度，供推算尾读起点。
+    // 计划封装长度包含补零和尾记录，可用于定位块尾，不能证明对应块已存在。
     pending.blobLengths.emplace_back(chunk.chunkSize);
     // 保存尾记录实际长度，避免把整个预留区当作尾记录。
     pending.footerLengths.emplace_back(chunk.footerBytes);
@@ -242,7 +242,7 @@ std::optional<AllocationOutcome> WriteGroupPlan::buildOutcome(std::span<const Pu
   }
   // 至少有一项未发布才转移位图，空数组表示全部发布。
   if (anyUnpublished) outcome.unpublishedBitmap = std::move(unpublished);
-  // 保存去除重复分片后的键数。
+  // 多片值按首片统计一个键，位图若存在则每片各占一位。
   outcome.publishedKeys = publishedKeys;
   // 保存所有已发布片的有效字节和。
   outcome.publishedBytes = publishedBytes;
@@ -308,7 +308,7 @@ PackPlan PackEngine::planPack(Uuid table, std::span<const PutReq> reqs, bool ada
 
   // 结果分别保存物理组、内联项、错误和重复映射。
   PackPlan plan;
-  // 在校验前确定胜出的槽位，末次无效也不会回退到较早值。
+  // 此处去重只影响后续规划，batchPut 在此之前已将同键的每次输入都计入整批字节预算。
   const auto lastOccurrence = lastOccurrencesIfDuplicates(reqs);
 
   // ── Pass 1: validation. This is the single authority for the zero/inline/large/
@@ -472,7 +472,7 @@ PackPlan PackEngine::planPack(Uuid table, std::span<const PutReq> reqs, bool ada
     const size_t entryFooterBytes = ChunkFooter::entryWireSize(req.key.size(), tagsBytes, /*multiPart=*/false);
     // 单项已能放入空块，换块后无需循环试放。
     assert(entryFooterBytes <= footerBudget - footerBase);
-    // 数据区或尾部任一超限都要先结束当前块。
+    // 三项预算任一超限就封住当前块，后续小值不会再回填已封块的余量。
     if (current.dataBytes + req.size > chunkDataCapacity || footerUsed + entryFooterBytes > footerBudget ||
         // 即使 HDD 仍有空间，关闭后的 SSD 分配记录也必须能容纳新增条目。
         allocationRecordMaxSize(1, current.entries.size() + 1) > config_.key_max_meta_chunk_size()) {
@@ -516,7 +516,7 @@ Status PackEngine::validateRequestForPacking(const PutReq &req,
   auto checkKeyRecordSize = [&](size_t numLocations) -> Status {
     // 以标签和位置列表的保守编码上界估算 SSD 占用。
     const size_t keyRecordSize = keyRecordMaxSerdeSize(req.tags, numLocations);
-    // 超过键存储单块上限时，即使数据能写入也无法发布。
+    // 估算上界超过单块限制即拒绝，不再尝试按实际字段宽度编码。
     if (keyRecordSize > config_.key_max_meta_chunk_size()) {
       // 返回估算大小和限制，供调用方定位元数据超限。
       return Status(StatusCode::kInvalidArg,
@@ -582,7 +582,7 @@ Status PackEngine::validateRequestForPacking(const PutReq &req,
     const uint64_t partCount64 = 1 + (req.size - 1) / chunkDataCapacity;
     // 片数不能超出尾记录的十六位字段。
     if (partCount64 > UINT16_MAX) {
-      // 无法表示完整片序时拒绝规划。
+      // 这里尚未估算索引字节数，虽然报错同为元数据超限，触发条件是片数超过 65535。
       return Status(StatusCode::kInvalidArg, "multi-location KeyRecord exceeds key_max_meta_chunk_size");
     }
     // 多片共用一条键记录，所有位置必须能一起存储。
@@ -660,7 +660,7 @@ Result<PackedChunk> PackEngine::fillChunk(Uuid table,
   chunk.entries.reserve(plan.entries.size());
   // 严格按计划顺序填充，保持与关闭位图的编号相同。
   for (const auto &planned : plan.entries) {
-    // 用原下标取回源指针和可读字节数。
+    // 按计划直接索引请求，下方只校验源切片范围，目标空间依赖规划时的累计长度约束。
     const auto &req = reqs[planned.reqIndex];
     // 先排除空片和越界起点，再用剩余长度检查片尾，避免无符号下溢。
     if (planned.size == 0 || planned.valueOffset > req.size || planned.size > req.size - planned.valueOffset) {
