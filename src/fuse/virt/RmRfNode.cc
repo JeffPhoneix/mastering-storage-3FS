@@ -28,13 +28,10 @@ bool check_rmrf(pid_t pid) {
   // ensure that there are no extra spaces in the path entered by the user.
   // 按请求进程读取命令行，这一步只用于辅助判断，实际目标还会单独解析。
   std::ifstream f("/proc/" + std::to_string(pid) + "/cmdline");
-  // 用流缓冲完整保留参数之间的零字节。
+  // 整段读取以保留参数间的零字节，读不到命令行时无法命中下方的 ln 名单。
   std::stringstream buffer;
-  // 读到文件末尾，不按空白切分参数。
   buffer << f.rdbuf();
-  // 取出原始字节串供后面按参数边界拆分。
   auto cmdline = buffer.str();
-  // 逐项保存参数以便跨轮跟踪选项和路径。
   auto args = std::vector<std::string>();
   // 按 proc 中的零字节分隔符恢复参数列表。
   folly::split('\0', cmdline, args);
@@ -67,7 +64,7 @@ bool check_rmrf(pid_t pid) {
           // 取消此前待跳过的参数，确保紧随其后的路径接受检查。
           skip = false;
         } else {
-          // 其他选项统一跳过下一普通参数，这里没有逐个解析 ln 选项含义。
+          // 其他选项一律跳过下一普通参数，例如 ln -s 后的目标由 extractServerDirPath 单独校验。
           skip = true;
         }
         // 选项本身不作为待删路径。
@@ -256,7 +253,7 @@ CoTryTask<VirtAttrs> RmRfNode::symlink(meta::InodeId,
                         "rm-rf symlink cannot remove a direct child of the mount root; "
                         "rename it into 3fs-virt/rm-rf or use HF3FS_IOC_REMOVE");
   }
-  // 递归删除前客户端会先查目标编号，服务端据此校验重试时仍指向同一对象。
+  // removeImpl 在重试循环外查一次目标编号，同名项若已换成其他编号，服务端返回 kNotFound。
   auto res2 = co_await d.metaClient->remove(userInfo, res->inode.id, res->name, true);
   // 保留目标查询或递归删除失败的状态码。
   if (res2.hasError()) guard.reportWithCode(res2.error().code());
@@ -320,9 +317,9 @@ CoTask<void> RmRfNode::forget(meta::InodeId ino, uint64_t n) {
   // clamp instead of underflowing: forgets of the unrecorded mv: reply
   // symlink can land on a recorded rm-rf id (both derive their id from the
   // same parent dir)
-  // 存在记录时最多扣到零，兼容移动命令共用编号带来的额外归还。
+  // 同一父目录的 mv: 应答未记账却共用编号，扣减上限只防止下溢，无法区分归还的是哪次命令。
   if (it != locked->end() && (it->second.nlookup -= std::min(it->second.nlookup, n)) == 0) {
-    // 引用归零后释放链接文本，后续查询将返回不存在。
+    // 计数归零就删除文本，直到同编号再次登记前，getattr 都会返回未找到。
     locked->erase(it);
   }
   co_return;
@@ -343,7 +340,7 @@ CoTryTask<void> RmRfNode::renameInto(meta::InodeId srcParent,
 #else
   // 单独统计移入式删除，回复后的目标名称失效由上层排队。
   auto guard = recordRemoval("rmrf_rename", userInfo.uid.toUnderType());
-  // 源父编号与源名已经由重命名请求提供，无需再解析挂载路径。
+  // 直接用源父编号和源名删除，无需在应答前失效源名称，因此也接受根的直接子项。
   auto res = co_await d.metaClient->remove(userInfo, srcParent, srcName, true);
   // 按客户端结果记录成功或具体失败码。
   guard.reportWithCode(res.hasError() ? res.error().code() : StatusCode::kOK);

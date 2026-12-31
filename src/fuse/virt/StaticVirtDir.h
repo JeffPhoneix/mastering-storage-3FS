@@ -21,7 +21,7 @@ class StaticVirtDir : public VirtNode {
   // Returns the node so mounts can be chained.
   // 建树时接管子节点并返回借用指针，供按标签分派时直接访问。
   VirtNode *addChild(std::string name, meta::InodeId id, std::unique_ptr<VirtNode> node) {
-    // 按追加顺序保存名称和编号，向量扩容只移动智能指针。
+    // 扩容会移动整条 Child 记录，智能指针指向的节点地址保持不变。
     children_.push_back(Child{std::move(name), id, std::move(node)});
     // 返回堆上节点的地址，其有效期由目录持有的智能指针决定。
     return children_.back().node.get();

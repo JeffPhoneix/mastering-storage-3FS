@@ -58,7 +58,7 @@ CoTryTask<VirtAttrBatch> VirtNode::getChildrenAttrs(std::span<const meta::InodeI
       // 保留空位并继续下一项，避免后续属性和名称错配。
       continue;
     }
-    // 权限等其他错误直接终止整批查询。
+    // 例如 IOV 槽位已被其他 UID 复用时，statIov 返回权限错误，整页 READDIRPLUS 失败。
     CO_RETURN_ON_ERROR(attrs);
     // 将成功结果放回对应下标供上层打包。
     batch.attrs[i] = std::move(*attrs);
@@ -135,7 +135,7 @@ CoTryTask<void> VirtNode::ioctl(VirtFileHandle &, unsigned int, std::span<const 
   co_return makeError(StatusCode::kNotSupported, "ioctl not supported by this virtual node");
 }
 
-// 未实现专用轮询的节点按普通文件报告读写就绪，不保留通知回调。
+// 默认掩码与 replyDefaultPoll 一致，当前 FUSE 入口只对 poll-ior 调用节点的轮询钩子。
 CoTryTask<unsigned> VirtNode::poll(VirtFileHandle &, std::function<int()>) {
   co_return POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM;
 }

@@ -29,7 +29,7 @@ CoTask<Result<NameInode>> extractServerDirPath(const char *link, const meta::Use
 // 接收链接和移入两种递归删除命令，仅链接命令需要临时应答属性。
 class RmRfNode : public VirtNode {
  public:
-  // 查询固定目录或尚有内核引用的临时链接。
+  // 查询固定目录或结果表中仍有记录的临时链接。
   CoTryTask<VirtAttrs> getattr(meta::InodeId ino, const meta::UserInfo &ui) override;
   // 按链接目标解析待删路径，成功时预记临时链接的查询引用。
   CoTryTask<VirtAttrs> symlink(meta::InodeId parent,
@@ -37,7 +37,7 @@ class RmRfNode : public VirtNode {
                                const std::string &name,
                                const meta::UserInfo &userInfo,
                                const VirtCaller &caller) override;
-  // 用源父编号和源名直接删除，目标名只供上层清理缓存。
+  // handleRename 已排除只读用户、被接管的源目录和非零标志，目标名只供上层清理缓存。
   CoTryTask<void> renameInto(meta::InodeId srcParent,
                              const std::string &srcName,
                              const std::string &dstName,
@@ -58,7 +58,7 @@ class RmRfNode : public VirtNode {
   // through the clamp below), matching its long-standing throwaway behavior.
   // 同一源父目录的多次删除共用一个临时编号和计数。
   struct OneShot {
-    // 保留最近一次命令的链接目标，供 getattr 和 readlink 使用。
+    // 保留最后一次在写锁内登记的目标，并发命令的应答次序可能不同。
     VirtAttrs attrs;
     // 累计尚未由 forget 结算的引用数，初建为零。
     uint64_t nlookup{0};

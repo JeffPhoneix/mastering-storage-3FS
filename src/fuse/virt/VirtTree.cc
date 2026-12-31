@@ -51,13 +51,10 @@ class VersionNode : public VirtNode {
   static const VirtAttrs &versionAttrs() {
     // 局部静态初始化只执行一次，后续调用共享只读属性。
     static const VirtAttrs attrs = [] {
-      // 取得包含可能的展示前缀在内的版本文本。
+      // 链接目标只去掉开头完整的 “Version: ”，其余版本信息原样保留。
       auto ver = VersionInfo::full();
-      // 仅识别这段固定前缀，长度包含末尾空格。
       constexpr std::string_view prefix = "Version: ";
-      // 版本文本本身没有前缀时应完整保留。
       if (ver.starts_with(prefix)) {
-        // 推进视图起点，去掉展示标签。
         ver.remove_prefix(prefix.size());
       }
       // 复制剩余文本到链接属性中，目标长度也决定链接大小。
@@ -93,7 +90,7 @@ VirtTree &virtTree() {
         std::make_unique<MetaJsonNode>([](const meta::UserInfo &user, std::string payload) -> CoTryTask<std::string> {
           // 提交时取得当前挂载客户端，建树时不捕获请求对象。
           auto &clients = AsyncFuse::getFuseClientsInstance();
-          // 读取提交时对该用户生效的只读策略。
+          // 分段提交按打开者在提交时的只读策略执行，内联请求则由 handleIoctl 另取当次调用者身份。
           bool readonly = clients.userConfig.readonly(user);
 #ifdef FUSE_READ_ONLY
           // 只读构建强制限制服务端操作，用户配置不能放宽。
@@ -108,7 +105,7 @@ VirtTree &virtTree() {
           CO_RETURN_ON_ERROR(result);
           // 逐个处理服务端指出的属性变更对象。
           for (auto target : result->invalidatedInodes) {
-            // 仅通知内核刷新真实 inode 的属性，虚拟编号由节点自身解释。
+            // 只请求失效真实 inode 的属性缓存，通知失败不会改写 JSON 操作的结果。
             if (!target.isVirt()) notify_inval_inode(target);
           }
           // 通知后将响应正文交回会话保存，供后续分段读取。
@@ -182,7 +179,7 @@ VirtNode *virtNodeOfInode(const meta::Inode &inode) {
   // when off, no new content dispatch hits - blob dirs browse as empty
   // normal dirs; entry vinos the kernel already holds keep serving through
   // the tag dispatch above until their caches expire
-  // 同时满足 Blob 目录标记与挂载启用条件才接管新请求。
+  // 仅接管标记为 Blob 的目录，挂载还须启用该功能、支持原子截断且未开启写回缓存。
   if (inode.isBlobDir() && AsyncFuse::getFuseClientsInstance().blobDirActive()) {
     // 多个真实目录共享一个节点，由请求携带的父编号区分。
     return virtTree().blobDir.get();

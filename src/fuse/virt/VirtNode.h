@@ -28,7 +28,7 @@ struct DirHandle;
 // and user namespaces, before any root user mapping.
 // 保留内核报告的调用者身份，访问进程描述符时不能用映射后的业务用户替代。
 struct VirtCaller {
-  // 线程组编号用于定位进程和登记资源归属，零表示当前命名空间不可见。
+  // proc_tgid 从请求线程查进程号，查不到 Tgid 时沿用线程号，零表示调用者不可见。
   pid_t tgid = 0;  // 0 when the caller is not visible in the daemon's pid namespace
   // 请求线程编号用于选择它自己的描述符表。
   pid_t tid = 0;
@@ -52,7 +52,7 @@ struct VirtAttrs {
   gid_t gid = 0;
   // 链接目标同时供 readlink 和链接长度计算使用。
   std::string target;   // symlink target, empty otherwise; also a symlink's st_size
-  // 普通文件的逻辑字节数，也用于向上取整统计占用块数。
+  // 普通文件的逻辑字节数，按每块 512 字节向上取整得到 st_blocks。
   uint64_t length = 0;  // S_IFREG only: st_size
   // S_IFREG only: reported as st_blksize - a blob entry states its directory
   // layout's chunkSize. 0 = unstated: st_blksize stays 0. st_blocks is always
@@ -141,7 +141,7 @@ class VirtAttrBatch {
   // 未成功交付的批次离开作用域时统一回收。
   ~VirtAttrBatch() { release(); }
 
-  // 仅在内核成功接收整页后解除回收责任，以后由 forget 结算。
+  // handleReaddirplus 仅在 fuse_reply_buf 返回零时清除回调，随后由 forget 结算。
   void transferToKernel() { releaser_ = {}; }
 
   // 打包方按页内下标访问，空项仅保留快照中的编号和类型信息。
@@ -347,13 +347,13 @@ class VirtNode {
   // the rm-rf dir: its entries are one-shot command results rather than real
   // dentries, so after replying the handler tells the kernel to drop the
   // entry again
-  // 仅删除命令节点要求上层在成功回复后另行失效临时名称。
+  // 删除命令成功后，上层先调用应答函数再排队失效目标名，不检查应答是否送达。
   virtual bool isRmRf() const { return false; }
 
   // dir handle hooks, defaults: no-op (iovs uses them for owner bookkeeping)
   // 在目录打开时允许节点向句柄记录资源归属。
   virtual CoTask<void> opendir(DirHandle &dh);
-  // 释放同一目录句柄时撤销打开登记，必要时清理关联资源。
+  // 正常释放和打开应答失败都要撤销登记，后者由 handleOpendir 直接调用。
   virtual CoTask<void> releasedir(DirHandle &dh);
 };
 }  // namespace hf3fs::fuse

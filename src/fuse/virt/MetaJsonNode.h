@@ -27,7 +27,7 @@ class MetaJsonNode : public VirtNode {
   Result<Void> enterInline(VirtFileHandle &fh) const;
   // 只报告控制文件自身属性，响应大小属于各自句柄。
   CoTryTask<VirtAttrs> getattr(meta::InodeId ino, const meta::UserInfo &ui) override;
-  // 只读打开限用内联通道，读写打开可由首次操作选择模式。
+  // 只读打开限用内联通道，读写打开由内联请求、取得槽位的首次写入或零容量提交选定模式。
   CoTryTask<std::unique_ptr<VirtFileHandle>> open(meta::InodeId ino, int flags, const meta::UserInfo &ui) override;
   // 提交成功后按偏移读取响应，可分次读取或重读。
   CoTryTask<uint64_t> read(VirtFileHandle &fh,
@@ -35,7 +35,7 @@ class MetaJsonNode : public VirtNode {
                            uint8_t *data,
                            uint64_t len,
                            storage::client::IOBuffer *buffer) override;
-  // 按连续偏移追加请求正文，实际发送需另行提交。
+  // 从字节偏移零开始连续追加，单请求最多 16 MiB，写成功只确认本段已缓存。
   CoTryTask<uint64_t> write(VirtFileHandle &fh,
                             uint64_t off,
                             const uint8_t *data,

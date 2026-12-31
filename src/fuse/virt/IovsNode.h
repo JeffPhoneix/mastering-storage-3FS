@@ -16,7 +16,7 @@ class IovsNode : public VirtNode {
   CoTryTask<VirtAttrs> getattr(meta::InodeId ino, const meta::UserInfo &ui) override;
   // 返回提交信号量、当前用户的注册项及两个固定控制入口。
   CoTryTask<VirtEntries> list(meta::InodeId ino, const meta::UserInfo &ui) override;
-  // 用名称传入注册参数，链接目标可为共享内存路径或调用线程的描述符。
+  // 名称编码注册参数，目标可为路径或 fd:<内存描述符>，按描述符注册环还须追加逗号和门铃读端。
   CoTryTask<VirtAttrs> symlink(meta::InodeId parent,
                                const std::string &link,
                                const std::string &name,
@@ -26,7 +26,7 @@ class IovsNode : public VirtNode {
   CoTryTask<void> unlink(meta::InodeId parent, const std::string &name, const meta::UserInfo &userInfo) override;
   // 只允许以只读方式打开启用的 poll-ior 文件。
   CoTryTask<std::unique_ptr<VirtFileHandle>> open(meta::InodeId ino, int flags, const meta::UserInfo &ui) override;
-  // 用命令中的 UUID 把打开句柄一次性绑定到同用户的活动环。
+  // 按 UUID 找环并用打开者的 UID 核对归属，首次绑定失败可重试，成功后该句柄不能换环。
   CoTryTask<void> ioctl(VirtFileHandle &fh, unsigned int cmd, std::span<const char> input) override;
   // 查询完成队列是否可读，并按需接管内核唤醒回调。
   CoTryTask<unsigned> poll(VirtFileHandle &fh, std::function<int()> notify) override;

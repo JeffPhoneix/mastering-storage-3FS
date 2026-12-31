@@ -44,7 +44,7 @@ CoTryTask<VirtAttrBatch> StaticVirtDir::getChildrenAttrs(std::span<const meta::I
       if (child.id != inos[i]) {
         continue;
       }
-      // 命中后重新调用子节点，保留与按名查询相同的用户视图。
+      // 使用本次 READDIRPLUS 的用户身份，目录句柄的首读者可能是另一个用户。
       auto attrs = co_await child.node->getattr(child.id, ui);
       // 子节点报告不存在时留下空位，打包时对应的 nodeid 为零。
       if (attrs.hasError() && attrs.error().code() == MetaCode::kNotFound) {

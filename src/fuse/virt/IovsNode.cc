@@ -57,7 +57,7 @@ VirtAttrs featuresAttrs() {
 
 // registrations by protocol: instance "fd", "path", or "fd_rejected" (the
 // library then retries with a /dev/shm path)
-// 按注册协议或描述符拒绝原因类别累计本挂载的请求数。
+// 分别统计两种协议的成功次数，另计打开或校验描述符、接入门铃时的拒绝次数。
 void countRegistration(std::string_view how) {
   // 首次使用时固定挂载标签，后续注册共用计数器。
   static monitor::CountRecorder registrations("fuse.iov.register",
@@ -122,7 +122,7 @@ folly::Unexpected<Status> rejectFdRegistration(const std::string &name, const Vi
         error.describe());
   // 单独计入描述符拒绝次数，不算作成功注册。
   countRegistration("fd_rejected");
-  // 原样交回失败状态，本节点不自行改用共享内存路径。
+  // 原样交回错误，hf3fs_iovcreate_general 仅在描述符创建返回 -EOPNOTSUPP 时改走路径。
   return makeError(std::move(error));
 }
 }  // namespace
@@ -173,7 +173,7 @@ CoTryTask<VirtEntries> IovsNode::list(meta::InodeId, const meta::UserInfo &ui) {
   entries->push_back(VirtEntry{"poll-ior", pollAttrs()});
   // 追加能力链接，让客户端可发现描述符注册支持情况。
   entries->push_back(VirtEntry{std::string(kIovFeaturesName), featuresAttrs()});
-  // 把完整快照交给目录句柄，后续增强枚举会重新查询属性。
+  // 快照只复制名称和属性，不占住 IOV 槽位，READDIRPLUS 按编号重查时槽位可能已复用。
   co_return entries;
 }
 
@@ -206,7 +206,7 @@ CoTryTask<VirtAttrs> IovsNode::symlink(meta::InodeId,
     fdReg = std::move(*opened);
   }
 
-  // 解析注册名并映射内存，普通数据缓冲区还会经存储客户端注册供 I/O 使用。
+  // addIov 先映射共享内存并登记名称和 UUID，环要等下方 addIoRing 才能被扫描。
   auto res = d.iovs.addIov(name.c_str(),
                            // 路径协议按此目标打开文件，描述符协议保留原目标作为链接文本。
                            Path(link),
@@ -218,7 +218,7 @@ CoTryTask<VirtAttrs> IovsNode::symlink(meta::InodeId,
                            proc_starttime(caller.tgid),
                            // 以映射后的业务用户作为注册表属主。
                            userInfo,
-                           // 为普通缓冲区的存储注册提供后台执行器。
+                           // 普通数据区由后台任务逐块注册，链接创建成功时仍可能有块未就绪。
                            &d.client->tpg().bgThreadPool().randomPick(),
                            // 环内存只承载队列，普通数据内存才需要存储客户端注册。
                            *d.storageClient);
@@ -251,7 +251,7 @@ CoTryTask<VirtAttrs> IovsNode::symlink(meta::InodeId,
                                          fdReg.doorbellPipe.first,
                                          fdReg.doorbellPipe.second,
                                          sharedDoorbell);
-      // 监听无法建立时不能留下仅有映射的半成品环。
+      // 门铃接入失败时尚未分配环槽，只需尝试撤销 IOV 登记。
       if (!attached) {
         // 尝试撤销先前写入的 IOV 名称、UUID 索引和槽位。
         d.iovs.rmIov(name.c_str(), userInfo);
@@ -272,9 +272,9 @@ CoTryTask<VirtAttrs> IovsNode::symlink(meta::InodeId,
                                  ior->bufStart,
                                  // 用映射字节数确定环可容纳的条目数。
                                  ior->size,
-                                 // 把注册时校验过的批量深度交给环。
+                                 // 非严格模式下负值的绝对值是批长上限，严格模式按提交标记划分批次。
                                  ior->ioDepth,
-                                 // 传递环的超时和标志等附加参数。
+                                 // 注册名中的等待毫秒数已转换为 Duration，和执行标志一起交给环。
                                  *ior->iora,
                                  // 转移门铃引用，最后一个使用该管道的环释放后才可撤销监听。
                                  std::move(doorbell));
@@ -286,7 +286,7 @@ CoTryTask<VirtAttrs> IovsNode::symlink(meta::InodeId,
       CO_RETURN_ERROR(res2);
     }
     // record the ior index for later removal
-    // 环表发布成功后才写回索引，绑定和移除路径随后可据此定位环。
+    // 此时扫描线程已能看到环，按 UUID 绑定的 ioctl 在下标写回前仍会读到 -1。
     res->second->iorIndex = *res2;
     // one line per ring: tells which protocol each usrbio process uses
     XLOGF(INFO,
@@ -299,7 +299,7 @@ CoTryTask<VirtAttrs> IovsNode::symlink(meta::InodeId,
   } else {
     XLOGF(DBG, "iov {} registered by pid {} uid {} through {}", name, caller.tgid, caller.uid, link);
   }
-  // 两阶段均完成后再按实际使用的协议统计成功次数。
+  // 普通数据区登记成功或环已写回下标就计数，此时 AsyncFuse 还未发送链接应答。
   countRegistration(fdTarget ? "fd" : "path");
   // 应答使用 IOV 虚拟链接的属性，环表下标仅供守护进程内部使用。
   co_return attrs;
@@ -322,10 +322,10 @@ CoTryTask<void> IovsNode::unlink(meta::InodeId, const std::string &name, const m
   CO_RETURN_ON_ERROR(res);
   // 只有取回有效环映射才需要执行第二阶段清理。
   if (*res && (*res)->isIoRing) {
-    // 用注册时写回的索引关闭轮询并移除环槽，存量引用可延长对象寿命。
+    // rmIoRing 忽略尚未回填的 -1，合法下标则先关闭轮询再移除环槽。
     d.iors.rmIoRing((*res)->iorIndex);
   }
-  // 注册撤销完成，实际解除映射由最后一个共享引用的删除器负责。
+  // 最后一个共享引用释放时，删除器先调用 deregisterForIO 清理块句柄，再解除映射。
   co_return Void{};
 }
 
@@ -401,8 +401,9 @@ CoTryTask<unsigned> IovsNode::poll(VirtFileHandle &fh, std::function<int()> noti
   std::lock_guard lock(handle->mutex);
   // 尚未指定环时没有可等待的完成队列。
   if (!handle->ring) co_return POLLERR;
-  // 环内先安装非空回调再检查完成数，避免检查与订阅之间漏掉发布，关闭时返回错误和挂断。
-  // IoRing 写入完成项后在环锁外通知内核，旧回调返回时按订阅代次判断能否清除或重新等待。
+  // IoRingPoll 在同一把锁下先安装非空回调再检查完成数，环关闭后返回 POLLERR | POLLHUP。
+  // 发布方在锁外通知内核，若订阅代次未变，通知成功就清除回调，失败则保留到下次发布。
+  // 可读只表示检查时有完成项，hf3fs_wait_for_ios 仍需从共享队列领取结果。
   co_return handle->ring->poll.poll(std::move(notify), [&] { return handle->ring->cqeCount() > 0; });
 }
 
@@ -410,9 +411,9 @@ CoTryTask<unsigned> IovsNode::poll(VirtFileHandle &fh, std::function<int()> noti
 CoTask<void> IovsNode::opendir(DirHandle &dh) {
   // 标明这是 IOV 目录句柄，使归属判定区别于其他目录。
   dh.iovDir = true;
-  // 将请求线程号换成线程组号，使同一进程的线程共享计数。
+  // 从请求线程号查线程组号，读不到 Tgid 时 proc_tgid 沿用线程号。
   dh.pid = proc_tgid(dh.pid);
-  // 保存启动时间，迟到的释放请求仍可识别原进程。
+  // 保存 /proc 中自开机起的启动滴答数，迟到的释放请求仍按打开时的身份查表。
   dh.pidStartTime = proc_starttime(dh.pid);
   // if the owner can't be identified (pid from an unmappable pid ns, or gone from /proc
   // already), leave the handle unowned so its release never sweeps iovs of other processes
@@ -426,7 +427,7 @@ CoTask<void> IovsNode::opendir(DirHandle &dh) {
   co_return;
 }
 
-// 按打开时记录的进程身份结算目录引用，最后一次释放才扫描映射。
+// 正常释放和打开应答失败都在这里撤销计数，是否清扫取决于该进程剩余的目录句柄数。
 CoTask<void> IovsNode::releasedir(DirHandle &dh) {
   // 无法可靠识别打开者时跳过全部清扫，避免按无效 PID 删除他人资源。
   if (dh.knownIovOwner()) {
@@ -465,7 +466,7 @@ CoTask<void> IovsNode::releasedir(DirHandle &dh) {
       // 跳过空槽，只有进程号和启动时间都匹配才清理该项。
       if (iov && iov->pid == dh.pid && iov->pidStartTime == dh.pidStartTime) {
         XLOGF(INFO, "unlinking iov {} symlink from dead pid {}", iov->key, dh.pid);
-        // 以登记时的属主按名称撤销，返回对象用于决定后续资源清理。
+        // rmIov 按名称和属主重新查表，若同一用户并发替换同名项，取回的可能已是另一份映射。
         auto res = d.iovs.rmIov(iov->key.c_str(), meta::UserInfo{iov->user, meta::Gid{iov->user.toUnderType()}});
         // 撤销失败或未取回映射时跳过此项，继续清扫其余槽位。
         if (!res || !*res) {

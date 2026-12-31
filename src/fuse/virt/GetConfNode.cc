@@ -11,7 +11,7 @@ FuseClients &d = AsyncFuse::getFuseClientsInstance();
 
 // 把目录项名称交给配置表解析，查询和按编号取属性走同一套取值逻辑。
 CoTryTask<VirtAttrs> GetConfNode::lookup(meta::InodeId, const std::string &name, const meta::UserInfo &ui) {
-  // 前缀或键不在允许范围时直接返回解析错误，合法键按类别和下标编码。
+  // 缺少 sys. 或 usr. 前缀、键不在对应列表中都返回 kInvalidArg，合法键再转成编号查值。
   co_return d.userConfig.lookupConfig(name.c_str(), ui);
 }
 
@@ -25,7 +25,7 @@ CoTryTask<VirtAttrs> GetConfNode::getattr(meta::InodeId ino, const meta::UserInf
     // 目录允许列举和穿越，修改配置另走 set-conf。
     co_return makeVirtDir(ino, 0555);
   }
-  // 检查编号范围后在用户配置锁内取值，用户无独立配置时读取全局值。
+  // 编号不含 UID，系统键始终读全局值，用户键按本次 UID 取副本，没有副本时读全局值。
   co_return d.userConfig.statConfig(ino, ui);
 }
 

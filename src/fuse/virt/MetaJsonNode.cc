@@ -213,7 +213,7 @@ CoTryTask<uint64_t> MetaJsonNode::write(VirtFileHandle &fh,
   if (session.sealed) co_return makeError(MetaCode::kNoPermission, "meta-json session is sealed");
   // 仅首次写入申请会话槽，后续片段共用同一个槽。
   if (!session.hasSlot) {
-    // 满额时不封存也不改变模式，释放出槽位后可再次尝试。
+    // 满额时本次写不封存句柄，若期间未切到内联模式，槽位释放后可在原句柄重试。
     if (!session.state->tryAcquireSlot()) {
       co_return makeError(ClientAgentCode::kTooManyOpenFiles, "too many meta-json sessions");
     }
@@ -255,7 +255,7 @@ CoTryTask<uint64_t> MetaJsonNode::write(VirtFileHandle &fh,
     // 复制请求数据，写返回后不再依赖上层借出的注册缓冲区。
     session.bytes.append(reinterpret_cast<const char *>(data), len);
   }
-  // 返回已缓存的字节数，执行结果要等零容量 ioctl。
+  // AsyncFuse 用本段长度回复写请求，下一段偏移则按已缓存的总字节数校验。
   co_return len;
 }
 
@@ -304,7 +304,7 @@ CoTryTask<void> MetaJsonNode::ioctl(VirtFileHandle &fh, unsigned int cmd, std::s
     session.error = Status(StatusCode::kIOError, "meta-json dispatch interrupted; outcome unknown");
     try {
       // 把正文所有权交给回调并等待返回，原请求字节额度暂不归还。
-      // 封存只限制本句柄调用执行器的次数，元数据客户端内部仍可按请求策略重试。
+      // 封存限制的是本句柄调用执行器的次数，MetaClientImpl::jsonRequest 内部仍走 retry。
       auto result = co_await session.state->execute(session.user, std::move(session.bytes));
       // 执行器返回业务或传输错误时保存原始状态。
       if (result.hasError()) {
@@ -321,7 +321,7 @@ CoTryTask<void> MetaJsonNode::ioctl(VirtFileHandle &fh, unsigned int cmd, std::s
           const size_t extra = result->size() - session.accountedBytes;
           // 其他会话可能已占满剩余额度，扩容必须重新竞争。
           if (!session.state->tryReserveBytes(extra)) {
-            // 扩容失败时丢弃响应并保存错误，后续提交不会重发请求。
+            // 执行器已返回成功，扩容失败会丢弃响应并归还配额，重复提交仍返回该错误。
             session.fail(Status(StatusCode::kNotEnoughMemory, "meta-json memory budget exceeded"));
           } else {
             // 把增量计入本句柄，关闭时按完整响应长度归还。

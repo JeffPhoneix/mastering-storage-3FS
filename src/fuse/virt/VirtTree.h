@@ -25,7 +25,7 @@ extern const meta::Inode virtDirInode;
 // dir) + one addChild line in virtTree() (the dentry: name + the id of the
 // node's own tag, see the layout in fbs/meta/Common.h) + its tag case in
 // virtNodeOf. child order is the listing order of /3fs-virt.
-// 集中保存挂载入口与按编号分派所需的节点，根目录持有六个固定子节点。
+// 虚拟根独占六个固定子节点，树中对应的裸指针供标签分派借用，Blob 节点由树单独持有。
 struct VirtTree {
   // 虚拟根使用保留编号和只读遍历权限，注册次序决定子项顺序。
   StaticVirtDir root{makeVirtDir(meta::InodeId::virt(), 0555)};

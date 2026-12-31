@@ -27,14 +27,14 @@ CoTryTask<VirtAttrs> SetConfNode::symlink(meta::InodeId,
                                           const VirtCaller &) {
   // 系统键更新全局配置，用户键在锁内更新对应 UID 的副本并记录覆盖项。
   auto attrs = d.userConfig.setConfig(name.c_str(), link.c_str(), userInfo);
-  // 拒绝非法键值或不允许的只读变更时，调用方直接回复错误。
+  // 全局只读时 usr.readonly 只接受文本 true，校验或更新失败都直接交回 AsyncFuse。
   CO_RETURN_ON_ERROR(attrs);
   // Setting a config is a command, not a persistent directory entry. Force
   // the next symlink to revalidate the name through lookup (which returns
   // ENOENT), so consecutive updates do not fail with a cached EEXIST.
-  // 仅将本次名称缓存期限设为零，下次创建会重新查询这个空目录。
+  // 仅清零名称缓存期限，同名创建重新查找时由基类 lookup 返回 ENOENT。
   attrs->entryTimeout = 0.0;
-  // 成功属性使用 get-conf 的编号，后续按编号读取会重新生成链接目标。
+  // 返回属性用传入值计算链接长度，内核再凭 get-conf 编号执行 readlink 时才取得格式化的当前值。
   co_return attrs;
 }
 
