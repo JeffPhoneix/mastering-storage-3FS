@@ -29,7 +29,7 @@ namespace hf3fs::meta::server {
 // below them, but never removes the base directory itself. When lanes are idle after a commit, the unit hands out the
 // names after its cursor at its shallowest level that still has some, and the owner of that directory removes it only
 // after every such unit finished and a full listing finds it empty.
-// 一条执行队列记录可含多个已摘除的根，逐根并行清理子树，重启时从剩余目录项恢复。
+// 同一记录的根依次回收，只有当前树内的单元并行推进，重启时按剩余根和目录项重建分工。
 class GcDirectoryTask {
  public:
   // 借用执行协程持有的队列记录，并接管派发时通过检查的会话视图。
@@ -38,7 +38,7 @@ class GcDirectoryTask {
       : queues_(queues),
         // 所有根共用所属管理器的配置、许可池和事务入口。
         manager_(queues.manager_),
-        // 保存原始任务键及根列表，持久记录可能随每个根完成而缩短。
+        // 借用派发时的任务键及根列表，持久记录会随每个根完成而缩短。
         entry_(entry),
         // 接住快照引用，使排队后开始的批次仍能使用这次扫描结果。
         sessions_(std::move(sessions)) {
@@ -64,7 +64,7 @@ class GcDirectoryTask {
     // The fields below describe the unit's own levels: the base directory and every level under it.
     // 有值时本单元只处理不大于该名称的部分，不能据此删除整个目录。
     std::optional<std::string> bound;  // Names above it belong to other units.
-    // 连续处理过的前缀末名用于划分后缀，重新列目录时仍从责任范围起点读。
+    // 切分后缀时保留到此名称，已进入的子目录即使尚未清空也归原单元继续处理。
     std::string cursor;                // Last name of the handled prefix of this level.
     // 未列举时先假定有后缀，后续根据分页标志和页尾名称修正。
     bool tail = true;                  // The latest listing had names after the cursor; unknown counts as true.
@@ -97,11 +97,11 @@ class GcDirectoryTask {
     RangeDone,  // The unit's base names are gone.
     // 所有者已清完自己保留的前缀，等待其余区间结束再整目录复查。
     Parked,     // The owner of a shared directory has handled its own names there.
-    // 共享路径改变使多份栈同时失效，须从根重新划分。
+    // 失效路径涉及共享目录，其他单元的栈也可能过期，须从根重新划分。
     Replan,     // A path shared with other units changed; restart the tree from its root.
     // The root is retired, by this commit or by an earlier one whose reply was lost. Retiring the
     // last root removes the task as well.
-    // 当前根已从持久任务移除，可按原顺序处理下一个根。
+    // 本次已安排移除首根或重读确认它已完成，提交成功后才可推进到下一根。
     TreeDone,
     // The task key left this queue: the task moved to another node or was removed.
     // 原队列已没有此任务，本次执行不得继续处理后续根。
@@ -123,7 +123,7 @@ class GcDirectoryTask {
     std::vector<Inode> removed{};  // Publish audit records only after a confirmed commit.
   };
   // Why a run over a tree ended, in order of precedence.
-  // 多个协程可同时收尾，枚举顺序决定哪种结束原因优先。
+  // 多个批次先后收尾时取枚举值最小的原因，汇合后若有错误则优先返回错误。
   enum class End {
     // 任务已离开本队列，优先阻止再次交接或继续下一根。
     Gone,  // Nothing is left for this execution: no handoff, and no further roots.
@@ -290,7 +290,7 @@ class GcDirectoryTask::Attempt {
   // Advance the cursor over the handled prefix of the page. Leaves go first, so a leaf may be
   // handled before an earlier directory; the cursor must not pass that directory, or the
   // directory could never be handed out.
-  // 只推进连续前缀，避免把尚未进入的目录误划给其他单元。
+  // 先处理靠后的叶项时，游标须停在待进入的目录之前，才能把该目录随同后缀分出。
   void advanceCursor(size_t index);
   // 一旦已有调度结论就停止本次遍历，防止后续步骤覆盖结论。
   bool stopped() const { return result_.outcome != Outcome::Continue; }
@@ -452,7 +452,7 @@ class GcDirectoryTask::Tree {
   std::map<uint64_t, Unit> units_;
   // 从零递增分配单元编号，重规划后由新树重新编号。
   uint64_t nextUnit_ = 0;
-  // 按领取顺序存放可运行单元的非拥有指针。
+  // 单元就绪时排到队尾，领工时从队首移出，节点仍由 units_ 持有。
   std::deque<Unit *> ready_;
   // 用目录编号关联分段和所有者，恢复整目录扫描时移除记录。
   std::map<InodeId, Shared> shared_;
@@ -480,7 +480,7 @@ CoTryTask<void> GcQueues::directory(const Entry &entry,
   auto result = co_await task.run();
   // 仅失败且调用方提供接收位置时移出进度，早期错误可能没有当前根。
   if (!result && current) *current = std::move(task.failedRoot());
-  // 让 execute 根据结果决定是否需要延迟重试。
+  // execute 在非停机失败时尝试交接到 Retry，交接成功仍向工作池返回本次错误。
   co_return result;
 }
 
@@ -497,7 +497,7 @@ CoTryTask<void> GcDirectoryTask::run() {
   if (task.directories.empty()) co_return makeError(MetaCode::kInconsistent, "empty GC directory task");
   // Roots run one after another; only the units of one tree run in parallel. Retiring a root drops
   // it from the durable task, and the last one removes the task.
-  // 每次只启动一棵树，确保它与持久列表的首根对应。
+  // 按派发时的列表逐根启动，真正删除根时还要重读持久记录核对队首。
   for (const auto &root : task.directories) {
     // 新根重新计时计数，任务级已用配额仍保留。
     progress_ = Progress{};
@@ -539,7 +539,7 @@ CoTryTask<void> GcDirectoryTask::run() {
     }
     // A root finished in one execution within one interval was never reported; its removal has an
     // audit record.
-    // 只有报过进度或跨执行的根才补完成事件，短任务已有删除审计。
+    // 进度日志开启时，仅为本次已报过进度或有历史执行记录的根补发完成事件。
     if ((progress_.logged || root.progress.executions) && progressDue(false)) progressEvent(root, "done").log();
   }
   // 所有根均已完成，最后一根的事务已处理任务键。
@@ -555,7 +555,7 @@ void GcDirectoryTask::publish(const BatchResult &batch) {
   }
   // 按优先级记录已入文件执行队列的数量，实际删块另行执行。
   GcQueues::recordEnqueuedFiles(batch.files, "directory");
-  // 逐个为已移除的普通目录写审计，失败尝试不会进到这里。
+  // 只为本批带回的目录写审计，提交回执丢失后重试确认根已消失也不会补回原删除列表。
   for (const auto &inode : batch.removed) manager_.logDirectoryGc(inode);
   // 计入整个队列任务本轮配额，跨根延续。
   spent_ += batch.processed;
@@ -641,7 +641,7 @@ bool GcDirectoryTask::yieldAtQuota() {
   // Rotate when another task waits for a worker, or a hot shrink left more permits held than
   // allowed; otherwise keep the in-memory units and renew. A renewal also needs a session view
   // dispatch would accept, as the task bounds its staleness by a quota.
-  // 按最新配置检查能否取得可用于新派发的会话视图。
+  // 按当前配置复查派发条件，此处不替换本次执行沿用的会话模式和快照。
   const auto view = manager_.sessionView();
   // 查询管理器共享的许可池，判断其他目录任务的调度压力。
   const auto &permits = manager_.directoryPermits_;
@@ -651,7 +651,7 @@ bool GcDirectoryTask::yieldAtQuota() {
   spent_ = 0;
   // Only root retirement reads the task key otherwise. Check it once per quota, so an execution
   // whose task moved to another node or was removed does not run the rest of a large tree.
-  // 让下一批通过冲突读复查原任务键，限制迁移后继续工作的范围。
+  // 续期后首个领工者复查原任务键是否存在，其他在途批次不会等待复查结果。
   checkTask_ = true;
   // 返回假表示可以沿用本次执行，不触发停止。
   return false;
@@ -678,7 +678,7 @@ CoTryTask<GcDirectoryTask::End> GcDirectoryTask::Tree::run() {
 CoTryTask<GcDirectoryTask::BatchResult> GcDirectoryTask::Tree::runBatch(Work &work) {
   // 复制领取时的视图，重试更新快照不会改动其他在途批次。
   auto sessions = work.sessions;
-  // 事务包装器在回调成功后提交，可重试错误会重新进入回调。
+  // runReadWrite 最多重试十次，遇到提交结果不确定的事务错误也可能重放整个回调。
   auto result = co_await manager_.runReadWrite([&](IReadWriteTransaction &txn) -> CoTryTask<BatchResult> {
     // Every attempt checks sessions against the newest snapshot.
     // 内存模式每次尝试都可采用更新的完整会话扫描。
@@ -765,7 +765,7 @@ void GcDirectoryTask::Tree::spawn() {
 void GcDirectoryTask::Tree::donate(Unit &unit) {
   // 每次考虑拆分时读取当前最小工作量。
   const auto threshold = manager_.config_.gc().gc_directory_split_threshold();
-  // 阈值为零时不再拆分，原单元继续深度优先遍历。
+  // 阈值调为零只阻止本次拆分，已共享的目录仍可继续采样和派发区间。
   if (!threshold) return;  // Splitting is disabled: every tree runs as a single DFS.
   // 直接调整本单元的上界，领取下一批时立即生效。
   auto &stack = unit.stack;
@@ -1007,7 +1007,7 @@ void GcDirectoryTask::Tree::complete(Unit &unit, Result<BatchResult> batch) {
   // 周期到达时记录当前根累计进度和此刻仍在表中的单元数。
   if (task_.progressDue(true)) task_.progressEvent(root_, "progress").addField("units", units_.size()).log();
   // Checked for every outcome: a batch that invalidates shared work spends quota as well.
-  // 每种成功结论都消耗配额，需要轮换时先登记停止原因。
+  // 每个成功批次都检查累计用量，先登记轮换请求，后续 Gone 或 TreeDone 仍可覆盖它。
   if (task_.yieldAtQuota()) stop(End::Stopped);
 
   // 用已确认的路径栈替换旧栈，后续分段只依据该版本。
@@ -1135,7 +1135,7 @@ CoTask<void> GcDirectoryTask::Tree::guardedLane(bool base) {
 
 // 将仍属本队列的剩余根交回执行分片或延迟重试队列。
 CoTryTask<void> GcQueues::requeueDirectory(const Entry &entry, Type type, const GcDirectoryItem *root) {
-  // finish 负责检查源键、执行交接并同事务删源，失败退避时仍保留调用帧。
+  // finish 将写后继和删源放在同一事务，失败后保留在途登记，退避重试交接直至成功或停机。
   co_return co_await finish(entry, [&](IReadWriteTransaction &txn) -> CoTryTask<void> {
     // 重读最新任务，避免从派发时的旧副本恢复已完成的根。
     auto value = co_await txn.get(entry.taskKey);
@@ -1186,7 +1186,7 @@ CoTryTask<GcDirectoryTask::BatchResult> GcDirectoryTask::Attempt::run() {
   }
   // 按发起删除的用户加载组信息，供递归权限判断使用。
   auto user = co_await manager_.getGcUser(root_.info.user);
-  // 用户查询的未恢复错误会中止本次尝试。
+  // getGcUser 遇认证失败时以同号组补出用户属性，其他查询错误才中止本次尝试。
   CO_RETURN_ON_ERROR(user);
   // 本次访问的所有后代使用同一份用户属性。
   user_ = std::move(*user);
@@ -1396,7 +1396,7 @@ CoTryTask<void> GcDirectoryTask::Attempt::advance() {
   // 页外还有名称或游标尚未到页尾时，保留可拆分后缀的提示。
   frame.tail = page.more || frame.cursor < page.entries.back().name;
   // List again once handled: removed entries are gone, and the rest of the directory follows.
-  // 扫描和目录下钻均已完成才清页，下轮重新从责任区间起点读取。
+  // 扫完叶项且已逐个处理或进入所有目录即可丢页，最后进入的子树仍由栈记录。
   if (!hasPendingPage(depth - 1)) pages_[depth - 1].reset();
   // 当前步完成，外层根据预算和批次结论决定是否继续。
   co_return Void{};
@@ -1545,7 +1545,7 @@ CoTryTask<std::optional<size_t>> GcDirectoryTask::Attempt::validatePathOrPreserv
         // 反向关系异常时停止，避免回收错误的子树。
         co_return makeError(MetaCode::kInconsistent, fmt::format("invalid GC subdirectory {}", frame.dir));
       }
-      // 按发起用户权限判断是否移到孤儿目录，非不可变的普通空目录可获豁免。
+      // 递归权限不足时，未设不可变标志的普通目录若在本事务中确认为空，仍可原地删除。
       auto moved = co_await manager_.moveToOrphanIfNeeded(txn_,
                                                           *frame.dentry,
                                                           *inode,
@@ -1554,7 +1554,7 @@ CoTryTask<std::optional<size_t>> GcDirectoryTask::Attempt::validatePathOrPreserv
                                                           GcInfo{user_.uid, result_.stack[i - 1].path});
       // 权限检查、判空或迁移写入失败都会使本次尝试失败。
       CO_RETURN_ON_ERROR(moved);
-      // 已移到孤儿目录后原路径不再有效，立即报告该层。
+      // 本事务已改写名称绑定，按路径失效返回该层，迁移是否生效仍取决于提交。
       if (*moved) co_return i;
     }
     // 保存完整对象，后续判空删除可以复用同一事务内的验证结果。
@@ -1756,11 +1756,11 @@ CoTryTask<void> GcDirectoryTask::Attempt::unlinkLeaf(const DirEntry &child, Inod
   } else if (inode.isBlobDir()) {
     // 先保存零链接对象，让后续 Blob 任务仍能读取它。
     CO_RETURN_ON_ERROR(co_await inode.store(txn_));
-    // 携带用户和完整原路径调用入队接口，由类型选择 Blob 入口队列。
+    // add 对 Blob 只保存目录编号，以当前时间进入 EntryBlob，传入的用户和路径不写入墓碑。
     CO_RETURN_ON_ERROR(co_await queues_.add(txn_, inode, GcInfo{user_.uid, result_.stack.back().path / child.name}));
   } else {
     // Persist busy files unlinked; otherwise only their execution record survives this commit.
-    // 普通文件由 reclaim 检查会话，忙文件安排重试，其他文件移除 inode 并收集删块描述。
+    // reclaim 按开关和模式决定是否查写会话，判忙则单独重试，否则移除 inode 并收集删块描述。
     auto reclaimed = co_await queues_.reclaim(txn_, inode, files_, sessions_);
     // 文件状态不合法或会话读取、队列写入失败都阻止本批提交。
     CO_RETURN_ON_ERROR(reclaimed);
@@ -1804,7 +1804,7 @@ CoTryTask<void> GcDirectoryTask::Attempt::removeEmptyDirectory(const Inode &inod
   // steps can see these deletions and continue at the parent within this same transaction.
   // 以目录编号和空名称生成该目录所有子项键的公共前缀。
   auto beginKey = DirEntry::packKey(frame.dir, "");
-  // 对整个前缀显式登记读冲突，防止判空后并发插入与删除同时提交。
+  // 为全部子项登记读冲突，判空后若有插入先提交，本次删除就须重新验证目录。
   CO_RETURN_ON_ERROR(co_await txn_.addReadConflictRange(beginKey, kv::TransactionHelper::prefixListEndKey(beginKey)));
   // 在本事务内移除空目录对象，随后还须去掉引用它的记录。
   CO_RETURN_ON_ERROR(co_await inode.remove(txn_));

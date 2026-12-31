@@ -13,7 +13,7 @@
 namespace hf3fs::meta::server {
 
 // Owned by GcManager until all directory tasks and their child batches have joined.
-// 管理器用同一个池限制所有目录任务及其辅助批次的总并发。
+// 同一管理器下，每个执行中的目录任务占一个基础名额，辅助协程每批另借一个。
 class GcDirectoryPermits {
  public:
   // 一个有效句柄负责归还一个名额，移动时只转移归还责任。
@@ -28,7 +28,7 @@ class GcDirectoryPermits {
       if (this != &other) {
         // 覆盖前先交还旧名额，等待基础许可的任务此时可能获授。
         if (owner_) owner_->release();
-        // 取走源句柄的归还目标，池中的新名额无需重新计数。
+        // 源句柄已占用一个名额，转移归还责任时无需再增加计数。
         owner_ = std::exchange(other.owner_, nullptr);
       }
       return *this;
@@ -49,7 +49,7 @@ class GcDirectoryPermits {
     GcDirectoryPermits *owner_;
   };
 
-  // 初始上限取自目录并发配置，零上限会让基础申请等到扩容或关闭。
+  // 管理器用正数配置 gc_directory_concurrent 同时设置许可上限和目录工作协程数。
   explicit GcDirectoryPermits(size_t limit)
       : limit_(limit) {}
 
@@ -80,7 +80,7 @@ class GcDirectoryPermits {
     co_return std::nullopt;
   }
 
-  // 辅助协程只为当前批次尝试借用，拿不到就退出。
+  // 辅助协程在选取单元和采样前尝试借用，拿不到就退出，不排入基础申请队列。
   std::optional<Permit> tryBorrow() {
     // 与基础申请共用锁，使余量判断和占用不可分割。
     std::lock_guard lock(mutex_);
@@ -88,7 +88,7 @@ class GcDirectoryPermits {
     if (closed_ || held_ >= limit_) return std::nullopt;
     // 借用与基础许可一起计入池的总占用。
     ++held_;
-    // 返回的句柄随批次移交，事务重试结束即可归还。
+    // 未领到工作时随局部句柄归还，领到后由 runBatch 在合并结果前归还。
     return Permit(this);
   }
 
@@ -103,7 +103,7 @@ class GcDirectoryPermits {
 
   // Whether a directory task dispatched to the worker pool has not started yet. A base request
   // here needs no rotation: it receives the next permit a borrowed batch returns.
-  // 配额用尽时据此判断是否有其他任务还在等工作池调度。
+  // 配额耗尽时，当前任务可让出工作协程给未开工的作业，已排队的基础申请则靠 release 接收名额。
   bool queued() const {
     // 与派发及开工计数同步，结果只反映读取这一刻。
     std::lock_guard lock(mutex_);
@@ -115,7 +115,7 @@ class GcDirectoryPermits {
   bool overLimit() const {
     // 锁内对照最新上限和仍未归还的名额。
     std::lock_guard lock(mutex_);
-    // 恰好满额仍可续用，严格超额才需要收缩。
+    // 恰好满额不触发缩容轮换，是否续跑还取决于待开工作业和会话快照。
     return held_ > limit_;
   }
   // 派发方先登记再向工作池投递，避免开工回调早于登记。
@@ -131,7 +131,7 @@ class GcDirectoryPermits {
     std::lock_guard lock(mutex_);
     // 调试构建检查每次开工都有对应的派发记录。
     assert(queued_);
-    // 关闭断言时仍防止把零减成极大的排队数。
+    // 即使未启用断言，也避免排队数从零下溢。
     if (queued_) --queued_;
   }
 
@@ -148,7 +148,7 @@ class GcDirectoryPermits {
       while (held_ < limit_ && !waiters_.empty()) {
         // 协程尚未恢复也要计入占用，防止重复发放。
         ++held_;
-        // 通知前标记授权，使等待者能区分扩容和关闭。
+        // 标记已获授，等待者恢复时据此接管预留名额。
         waiters_.front()->granted = true;
         // 将队首移入本地通知链表，关闭路径不能再取到它。
         wake.splice(wake.end(), waiters_, waiters_.begin());
@@ -216,7 +216,7 @@ class GcDirectoryPermits {
   size_t limit_;
   // 已签发或已预留的名额数，包含尚未恢复的获授者，缩容时可暂时超限。
   size_t held_ = 0;
-  // 已派发但尚未进入工作池回调的目录作业数。
+  // 从 dispatch 投递前登记到工作回调调用 startTask 为止的作业数，不含等待基础许可的协程。
   size_t queued_ = 0;
   // 一旦关闭就拒绝基础申请和临时借用，直到池销毁。
   bool closed_ = false;
