@@ -1,38 +1,60 @@
 //! Persistent file-layout mapping shared by Rust clients and the WebUI.
+// 从元数据响应解码条带参数，链表内容由调用方从路由信息另取。
 use crate::types::InodeLayout;
 
 /// ReqBase::clientFeatures bit 0; keep in sync with C++ ClientFeature.
+// stat 和 batchStat 用最低位声明能按渐进条带定位，供元数据服务返回文件布局前检查。
 pub const PROGRESSIVE_STRIPE_LAYOUT: u8 = 1 << 0;
 
+// 只根据 inode 保存的参数计算位置，文件增长时无需维护已用链数。
 impl InodeLayout {
     /// Slot in the file's fixed chain order for a global chunk index.
     /// Widths grow 1,G,G²,...W. Stage [Q*A,Q*B) rotates over slots [A,B).
     /// After Q*W chunks every chain rotates. Existing chunks never move.
+    // 输入从零开始的文件内块号，输出固定链序列的下标，调用方还需用该位置取链索引。
     pub fn chain_slot(&self, chunk: u64) -> Result<usize, String> {
+        // 将最大槽数提升到块号的位宽，后续配额乘积可能超出 u32。
         let width = u64::from(self.stripe_size);
+        // 每个槽在全宽轮转前分到的块数与单块字节数无关。
         let quota = u64::from(self.stripe_quota_chunks);
+        // 增长因子乘在累计宽度上，决定下一阶段覆盖到哪个槽。
         let growth = u64::from(self.stripe_growth_factor);
+        // 没有槽时既不能轮转，也无法为第一个块选链。
         if width == 0 {
+            // 把无效布局交回上层，避免对零取余。
             return Err("stripeSize is zero".into());
         }
+        // 目录模板用成对的 255 强制禁用渐进条带，不能把它们当作普通配额和倍率。
         let force_disable = quota == 255 && growth == 255;
+        // 两个保留值都必须成对出现，倍率为一还会让阶段宽度停滞。
         if (quota == 255) != (growth == 255) || (quota == 0) != (growth == 0) || growth == 1 {
+            // 拒绝混合策略，静默改用旧映射可能把已有块定位到另一条链。
             return Err(
                 "stripe quota/growth must be (0,0), (255,255), or Q=1..254,G=2..254".into(),
             );
         }
+        // 旧布局缺少策略字段时反序列化为双零，与显式禁用共用全宽映射。
         if quota == 0 || force_disable {
+            // 从第零块起依次用完所有槽，再回到槽零。
             return Ok((chunk % width) as usize);
         }
+        // 每槽都拿满初始配额后，下一块的编号就是全宽轮转的起点。
         let full = quota * width;
+        // 边界块已属于全宽阶段，继续扩宽会让新旧宽度相等。
         if chunk >= full {
+            // 扣除所有初始块，按固定链序列从头循环。
             return Ok(((chunk - full) % width) as usize);
         }
+        // 第一阶段只使用槽零，两个边界分别表示已填满的槽数和当前累计槽数。
         let (mut previous, mut current) = (0, 1);
+        // 块号达到当前阶段的右开边界时，跳过这一整段已分配的块。
         while chunk >= quota * current {
+            // 下一阶段从旧宽度处起分配，先前已拿满配额的槽暂不参与。
             previous = current;
+            // 按倍率拓宽，最后一段截在实际槽数，即使宽度不是倍率的整数次幂也不会越界。
             current = width.min(current * growth);
         }
+        // 减去前几阶段的块数，在新增槽之间轮转，再加回这段槽的起始下标。
         Ok((previous + (chunk - quota * previous) % (current - previous)) as usize)
     }
 }
