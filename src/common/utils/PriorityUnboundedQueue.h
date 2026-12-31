@@ -20,7 +20,7 @@ class PriorityUnboundedQueue {
   // 调用方使用有符号优先级，数值越大对应的普通桶越靠前。
   using Priority = int8_t;
 
-  // 默认三个普通优先级，调用方应至少提供一个普通桶。
+  // 普通桶默认三个且至少需要一个，GcManager 的目录回收池只用一个普通桶接收优先级为零的任务。
   explicit PriorityUnboundedQueue(uint8_t numPriorities = 3)
       // 所有桶共用可读计数，初始没有任务。
       : sem_(0),
@@ -49,11 +49,11 @@ class PriorityUnboundedQueue {
   // enqueued ahead of all prioritized items, so that no backlog can delay it: addWithPriority
   // can never reach the reserved bucket. meant for control messages such as worker-exit
   // sentinels.
-  // 协程池缩容时用紧急入口投递空可选值，使工作协程优先退出。
+  // 协程池缩容或停机时投递空可选值，工作协程下次取件时优先退出，已在执行的任务不会被抢占。
   void addUrgent(T item) {
     // 直接写入第零桶，绕开普通优先级的限幅和偏移。
     queue_.at_priority(0).enqueue(std::move(item));
-    // 退出标记也占用一次读取，必须为其唤醒消费者。
+    // 每个退出标记也要补一份可读许可，否则共享计数会少于实际入队项数。
     sem_.signal();
   }
 
@@ -65,7 +65,7 @@ class PriorityUnboundedQueue {
     return dequeueImpl();
   }
 
-  // 不等待新任务，协程池停机后可用它清理剩余积压。
+  // PriorityCoroutinePool::stopAndJoin 等工作协程全部退出后反复取出并销毁积压任务，不再调用处理函数。
   std::optional<T> try_dequeue() {
     // 若所有可读许可都已用完，就不访问底层桶。
     if (!sem_.try_wait()) {

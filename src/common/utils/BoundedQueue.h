@@ -31,7 +31,7 @@ class BoundedQueue {
     enqueueSemaphore_.wait();
     // 取得许可后才转交元素，代码依赖空位计数与底层队列一致，未检查写入返回值。
     queue_.writeIfNotFull(std::forward<U>(item));
-    // 写入之后才放出一份可读许可，尚未等待任务被执行。
+    // 写入后发放一份可读许可，生产者无需等待消费者执行任务。
     dequeueSemaphore_.signal();
   }
 
@@ -40,9 +40,9 @@ class BoundedQueue {
   folly::coro::Task<void> co_enqueue(U &&item) {
     // 没有空位时挂起协程，等出队路径归还许可。
     co_await enqueueSemaphore_.co_wait();
-    // 恢复后把参数转发给队列，若元素是任务指针则只传递指针值。
+    // UpdateWorker 在这里仅入队 UpdateJob 指针，调用方还需让任务本身存活到工作线程用完它。
     queue_.writeIfNotFull(std::forward<U>(item));
-    // 通知消费者可以取走一项，存储更新的完成仍由工作线程另行通知。
+    // 这里只通知消费者取件，提交任务要等 StorageTarget::commitChunks 写好结果后逐项调用 wakeUp。
     dequeueSemaphore_.signal();
   }
 
@@ -68,7 +68,7 @@ class BoundedQueue {
     T item;
     // 从多消费者队列移出本轮领取的元素。
     queue_.readIfNotEmpty(item);
-    // 在唤回上层协程前归还写入额度。
+    // 普通协程池在这里腾出槽位，DynamicCoroutinesPool 随后才检查退出标记或等待任务执行。
     enqueueSemaphore_.signal();
     // 等待方拿到的是待执行的任务，后续仍需调用处理函数。
     co_return item;
@@ -94,14 +94,14 @@ class BoundedQueue {
     enqueueSemaphore_.signal();
   }
 
-  // 尝试立即入队，失败时尚未移动参数，FUSE 可在原工作协程继续执行该任务。
+  // 只尝试一次空位许可，失败时 FuseClients::ioRingWorker 仍能就地处理已认领的作业。
   template <typename U = T>
   bool try_enqueue(U &&item) {
     // 直接竞争空位许可，避免先查满再写入之间被其他生产者抢占。
     auto waitSuccess = enqueueSemaphore_.try_wait();
     // 此刻没有可领的空位时不进入等待路径。
     if (!waitSuccess) {
-      // 保留调用方的元素，也不向消费者发送通知。
+      // 此处未移动参数，但 DynamicCoroutinesPool::tryEnqueue 传入的临时独占指针会随表达式结束而销毁。
       return false;
     }
     // 成功占位后才按参数原有的值类别写入。
@@ -118,10 +118,10 @@ class BoundedQueue {
     T item;
     // 复用引用重载完成抢占许可、读取和归还空位。
     if (try_dequeue(item)) {
-      // 即使元素本身是空指针，外层可选值也处于有值状态。
+      // UpdateWorker::writeDB 凑批时若取到空指针，会先提交已收集的任务再退出。
       return item;
     }
-    // 当前无许可时返回空值，批量提交线程可据此决定是否再等一轮。
+    // 暂无许可才返回空值，writeDB 配置了非零延时时每批最多等待并重试一次。
     return std::nullopt;
   }
 

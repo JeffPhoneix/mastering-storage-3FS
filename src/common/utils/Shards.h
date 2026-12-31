@@ -19,11 +19,11 @@ class Shards {
   auto withLockAt(auto &&f, std::size_t pos) {
     // 只锁定目标下标，其他分片仍可并发访问，回调中不能再次锁定本片。
     auto lock = std::unique_lock(locks_[pos]);
-    // 持锁调用并按值返回结果，若带出指针，解锁后的生命周期和同步由调用方负责。
+    // 在锁内取得返回值，ReliableUpdate 用别名 shared_ptr 持有客户端状态，清扫删表后仍可访问通道记录。
     return f(array_[pos]);
   }
 
-  // 按键选片后再加锁，例如可靠更新用客户端编号定位其通道记录表。
+  // ReliableUpdate::update 按客户端编号选片，退出回调后另取目标通道锁才检查缓存序号。
   auto withLock(auto &&f, auto &&...args) { return withLockAt(f, position(args...)); }
 
   // 逐片执行维护操作，遍历期间其他线程仍可改变已访问过的分片。

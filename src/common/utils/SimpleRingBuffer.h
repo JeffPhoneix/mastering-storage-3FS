@@ -20,7 +20,7 @@ class SimpleRingBuffer {
 
   // 接收与元素类型匹配的值，写满后由调用者选择是否先淘汰旧项。
   template <typename U>
-    // 去掉引用和顶层限定后必须恰好是 T，其他构造方式可用 emplace。
+    // 参数类型经 decay 后必须恰好是 T，需要传递构造参数时可用 emplace。
     requires(std::same_as<T, std::decay_t<U>>)
   bool push(U &&v) {
     // 满环直接拒绝写入，不会隐式覆盖最旧记录或移动参数。
@@ -29,7 +29,6 @@ class SimpleRingBuffer {
     new (addr(head_)) T(std::move(v));
     // 构造完成才把新元素纳入可遍历区间。
     ++head_;
-    // 返回成功表示本轮新增了一项。
     return true;
   }
 
@@ -42,11 +41,10 @@ class SimpleRingBuffer {
     new (addr(head_)) T(std::forward<Args>(args)...);
     // 下一次写入使用后继逻辑位置，回绕留给地址换算。
     ++head_;
-    // 通知调用方原址构造已完成。
     return true;
   }
 
-  // 丢弃最旧项，管理节点记录状态变化前用它为满环腾出一格。
+  // NodeInfoWrapper::recordStatusChange 已存满 100 条时先弹出最旧一条，再追加本次状态。
   bool pop() {
     // 空环没有可析构的对象，读取位置保持不变。
     if (empty()) return false;
@@ -56,7 +54,6 @@ class SimpleRingBuffer {
     tail->~T();
     // 析构后再把空出的槽纳入可复用空间。
     ++tail_;
-    // 返回成功表示已经丢弃一条记录。
     return true;
   }
 
@@ -110,9 +107,7 @@ class SimpleRingBuffer {
     // Wrapping pos_ here would make it never compare equal to end().
     // 前置递增保留圈数，使跨越数组末端后仍能抵达逻辑终点。
     iterator_base &operator++() {
-      // 每次跳过一个已遍历的逻辑位置。
       ++pos_;
-      // 返回推进后的迭代器自身，支持连续递增。
       return *this;
     }
 
@@ -122,7 +117,6 @@ class SimpleRingBuffer {
       auto old = *this;
       // 复用前置递增以保持相同的跨圈行为。
       ++*this;
-      // 返回旧位置，当前迭代器已经指向下一项。
       return old;
     }
 
@@ -149,7 +143,7 @@ class SimpleRingBuffer {
   // 只读迭代器限制通过该位置写入槽内对象。
   using const_iterator = iterator_base<true>;
 
-  // 从最旧记录开始，NodeInfoWrapper 据此按写入顺序复制历史。
+  // NodeInfoWrapper::getAllStatusChanges 从最旧记录起复制到向量，遍历期间不会弹出记录。
   iterator begin() { return iterator(this, tail_); }
   // 下一写位置是遍历终点，不属于可读区间。
   iterator end() { return iterator(this, head_); }

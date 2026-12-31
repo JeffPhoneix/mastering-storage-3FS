@@ -34,11 +34,11 @@ struct AvailSlots {
       // 返回推进前的下标，首个顺序分配的槽号为零。
       return idx;
     } else {
-      // 无槽可分时由 IovTable::addIov 转成打开数量超限错误。
+      // IovTable::addIov 和 IoRingTable::addIoRing 都将槽位耗尽转为 kTooManyOpenFiles，不在表内等待。
       return std::nullopt;
     }
   }
-  // 归还预留的槽号，本函数不检查或清空表中的指针。
+  // 调用者只能归还自己仍占用的槽号，这里只检查范围，无法识别重复归还或已经复用的下标。
   void dealloc(int idx) {
     // 负数和容量以外的下标都不能放入复用集合。
     if (idx < 0 || idx >= cap) {
@@ -50,7 +50,7 @@ struct AvailSlots {
     std::lock_guard lock(mutex);
     // 只有归还紧挨边界的最后一项才尝试缩短扫描范围。
     if (idx == nextAvail - 1) {
-      // 先减边界再查集合，命中才继续回退，循环本身不删除集合项。
+      // 首次检查的是刚归还的 idx，正常情况下它不在 free 中，即使前一槽空闲也只回退一格。
       while (free.find(--nextAvail) != free.end()) {
         // move back next avail as much as possible
         ;
@@ -81,7 +81,7 @@ struct AtomicSharedPtrTable {
 
   // 仅预留槽号，调用者负责向对应表项发布共享指针。
   std::optional<int> alloc() { return slots.alloc(); }
-  // 预留后映射失败时可直接退号，无需先向空槽写入对象。
+  // IovTable::addIov 的退出守卫只退号，即使发布后的 statIov 失败，也不会在这里撤销指针和索引。
   void dealloc(int idx) { slots.dealloc(idx); }
   // 撤下已发布对象，只有实际取到旧指针的调用才归还下标。
   void remove(int idx) {
@@ -91,7 +91,7 @@ struct AtomicSharedPtrTable {
       return;
     }
 
-    // 一次交换完成清空和取得旧引用，后续加载只能看到空槽或重新发布的值。
+    // 交换只按下标清空当前表项，不比对对象身份，沿用过期槽号可能误删后来发布的对象。
     auto old = table[idx].exchange(std::shared_ptr<T>());
     // 若交换前已为空，本次没有撤下对象，也可能只是尚未发布。
     if (!old) {
@@ -99,7 +99,7 @@ struct AtomicSharedPtrTable {
       return;
     }
 
-    // 先清空再允许复用，局部旧引用在函数退出时才释放。
+    // 清空后即可复用槽号，若在途请求仍持有旧 ShmBuf，注销和解除映射就要等到最后一个引用释放。
     dealloc(idx);
   }
 

@@ -5,7 +5,7 @@
 namespace hf3fs {
 
 // Wrapper of atomic value, support copy.
-// 让配置对象可以复制基础类型的原子值，每份副本拥有独立存储。
+// config::StoreType 为不超过 8 字节且可平凡复制的配置值选择此包装，复制后各自独立更新。
 template <class T>
 class AtomicValue {
  public:
@@ -38,7 +38,7 @@ class AtomicValue {
   }
   // 包装对象间赋值分为源读取和目标写入，两者不构成跨对象的原子操作。
   AtomicValue &operator=(const AtomicValue &o) {
-    // 先取源值的快照，再覆盖当前对象，即使两者指向同一实例也会读写两次。
+    // 自赋值也会先读一次再写一次，期间其他线程写入的新值可能被先前读到的值覆盖。
     setValue(o.value());
     return *this;
   }

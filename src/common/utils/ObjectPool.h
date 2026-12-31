@@ -33,7 +33,7 @@ class ObjectPool {
   };
 
  public:
-  // 调用方用独占指针持有活对象，重置或销毁指针会调用池的删除器。
+  // RocksDBStore::createIterator 用 release 将对象交给接口指针，RocksDBIterator::destroy 再用 Ptr 接回并触发回收。
   using Ptr = std::unique_ptr<T, Deleter>;
   // 从当前线程取得一块空间并默认初始化 T，复用内存时不会额外清零。
   static Ptr get() { return Ptr(new (tls().get().release()) T); }
@@ -41,7 +41,7 @@ class ObjectPool {
   // 允许调用方直接传入构造参数，例如 RocksDB 迭代器接管底层迭代器。
   template <class... Args>
   static Ptr get(Args &&...args) {
-    // 释放临时存储指针的所有权，在原址转发参数构造对象并交给专用指针。
+    // 构造前就已交出存储所有权，若 T 的构造抛出异常，此时还没有 Ptr 负责回收这块内存。
     return Ptr(new (tls().get().release()) T(std::forward<Args>(args)...));
   }
 
@@ -70,7 +70,7 @@ class ObjectPool {
       // allocate a batch when local and global cache is empty.
       // 第一批也耗尽才尝试从全局取一批，取不到才向堆申请。
       if (first_.empty() && !parent_.getBatch(first_)) {
-        // 先按单批上限准备指针位置，确保下方可以从尾部取出一项。
+        // 本地和全局都取不到时一次补足整批指针位置，随后逐块分配存储。
         first_.resize(kThreadLocalMaxNum);
         // 每个位置独立分配，借出的存储不依赖批次数组的地址。
         for (auto &item : first_) {
@@ -139,7 +139,7 @@ class ObjectPool {
   bool getBatch(Batch &batch) {
     // 将判空、移出和弹栈放入同一临界区，避免两个线程领到同一批。
     auto lock = std::unique_lock(mutex_);
-    // 全局没有其他线程归还的批次时无法补充。
+    // 全局栈为空才需要另行分配，栈中批次也可能来自当前线程先前的归还。
     if (global_.empty()) {
       // 返回失败并释放锁，调用者在锁外分配新存储。
       return false;
