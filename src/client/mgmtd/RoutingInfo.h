@@ -19,7 +19,7 @@ class RoutingInfo {
   // 借用内部共享指针以直接访问版本和各表，若要跨越包装对象的生命周期需复制指针。
   const auto &raw() const { return info_; }
 
-  // 给出客户端记录的刷新时刻，版本未变化的成功响应也可以推进该时刻。
+  // 空应答复用旧表时也会记录新时刻，引导期新表被丢弃时则连包装对象和时刻都保持不变。
   SteadyTime lastRefreshTime() const { return lastRefreshTime_; }
 
   // 用实际链编号查链及其目标序列，缺失时由存储客户端判为路由错误。
@@ -46,7 +46,7 @@ class RoutingInfo {
         if (selector(info)) res.push_back(info);
       }
     }
-    // 返回全部匹配项，是否在空结果时沿用旧地址列表由选址方决定。
+    // 元数据客户端已有候选时，若这里筛不出活跃元数据节点，ServerList 会保留旧列表及其路由。
     return res;
   }
 
@@ -62,7 +62,7 @@ class RoutingInfo {
       for ([[maybe_unused]] const auto &[id, node] : info_->nodes) {
         // 先排除类型或状态不满足调用方条件的节点，避免为其构造地址表。
         if (nodeSelector(node)) {
-          // 汇总各服务组，同一服务名下依次追加所有声明该服务的组端点。
+          // 同名服务按组顺序追加端点，不去重也不按远端子网过滤，即使没有端点也会保留服务名。
           auto smap = node.getAllServices();
           // 每轮取一个服务名和它在本节点的完整地址列表。
           for (auto &[si, addrVec] : smap) {
@@ -86,7 +86,7 @@ class RoutingInfo {
         }
       }
     }
-    // 将服务列表交给调用方，例如元数据服务端会遍历其中的端点收集地址。
+    // 元数据服务端从活跃节点的 MetaSerde 端点提取非零 IP，去重后用于 root 访问策略。
     return res;
   }
 

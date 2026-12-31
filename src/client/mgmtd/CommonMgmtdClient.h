@@ -13,7 +13,7 @@ class CommonMgmtdClient : public Base {
       // 将传入的共享所有权留给角色包装对象，供公共方法和派生类复用。
       : client_(std::move(client)) {}
 
-  // 返回启动协程，调用方等待它完成后再向工作队列提交请求。
+  // 等待启动只确认工作队列已启用，文件系统客户端随后还要单独请求首次路由刷新。
   CoTask<void> start(folly::Executor *backgroundExecutor = nullptr, bool startBackground = true) final {
     // 首次启动用指定执行器调度队列，空指针沿用当前执行器，第二个参数决定是否同时启动周期任务。
     return client_->start(backgroundExecutor, startBackground);
@@ -22,7 +22,7 @@ class CommonMgmtdClient : public Base {
   // 底层在运行状态锁内检查队列已启动且尚无周期任务管理器，满足时才补启。
   CoTask<void> startBackgroundTasks() final { return client_->startBackgroundTasks(); }
 
-  // 转交停机协程，底层先等授权请求和异步刷新，再等退出工作项应答并停止周期任务。
+  // 发起停机的一方等鉴权请求和异步刷新收尾，再等退出项应答并停止周期任务，重复调用会提前返回。
   CoTask<void> stop() final { return client_->stop(); }
 
   // 底层以获取语义原子加载共享指针，读者持有的旧快照不会因下一次发布而失效。
@@ -33,9 +33,9 @@ class CommonMgmtdClient : public Base {
 
   // Repeat the default argument: defaults are not inherited through virtual overrides, and
   // some call sites hold the concrete CommonMgmtdClient type.
-  // 显式刷新走主节点路径，调用方等待协程时才开始处理刷新请求。
+  // 启动或等待返回的协程才会发起显式刷新，只有周期刷新会先尝试从节点。
   CoTryTask<void> refreshRoutingInfo(bool force, std::string_view reason = "manual", bool async = false) final {
-    // 透传强制标志和统计来源，异步模式只尝试调度，默认模式等待队列返回刷新结果。
+    // reason 是借用的视图，须保持有效直到刷新协程将它复制到待入队的请求中。
     return client_->refreshRoutingInfo(force, reason, async);
   }
 
@@ -50,7 +50,7 @@ class CommonMgmtdClient : public Base {
 
   // 将会话枚举交给管理服务，元数据服务检查续期时可选择精简响应。
   CoTryTask<mgmtd::ListClientSessionsRsp> listClientSessions(bool onlyHeartbeats = false) final {
-    // onlyHeartbeats 为真时服务端逐分片只拷贝客户端标识和续期时间，默认还返回会话详情及引用标签。
+    // 服务端逐个分片加读锁，两种模式下读到的会话都可能来自不同时刻。
     return client_->listClientSessions(onlyHeartbeats);
   }
 
@@ -58,7 +58,7 @@ class CommonMgmtdClient : public Base {
   CoTryTask<std::optional<flat::ConfigInfo>> getConfig(flat::NodeType nodeType,
                                                        flat::ConfigVersion version,
                                                        bool exactVersion = false) final {
-    // 服务端先拒绝超前版本，再按精确标志查指定版本或仅在有更新时给出最新版。
+    // 两种模式都先校验版本上界，超前会报错，只有通过校验后才可能成功返回空值。
     return client_->getConfig(nodeType, version, exactVersion);
   }
 

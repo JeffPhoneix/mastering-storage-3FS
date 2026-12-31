@@ -20,18 +20,19 @@ std::optional<flat::ChainInfo> RoutingInfo::getChain(flat::ChainId id) const {
     // 复制链信息和目标序列，避免把指向快照内部的指针交给调用方。
     return *c;
   }
-  // 缺少快照或链记录时返回空值，存储客户端据此报告路由错误。
+  // 无底层表或查无此链都返回空值，存储客户端在已有底层表的前提下将缺链报为 kRoutingError。
   return std::nullopt;
 }
 
 // 按布局给出的链引用查链，供元数据服务校验布局中的每个索引。
 std::optional<flat::ChainInfo> RoutingInfo::getChain(flat::ChainRef ref) const {
-  // 表号和版本均为零时索引就是链号，否则在非空链表中从一开始循环索引，版本零选最新表。
+  // 表号和版本均为零时直接把索引当链号，绕过表内的零索引检查。
+  // 查表时版本零选最新版，非零版本须精确命中，正索引从一开始按表长循环。
   if (auto *c = info_ ? info_->getChain(ref) : nullptr) {
-    // 返回解析出的链副本，布局校验还会拒绝目标列表为空的链。
+    // 布局校验还会拒绝目标列表为空的链，但不要求其中已有目标处于 SERVING 状态。
     return *c;
   }
-  // 无快照、缺表、表内索引为零或最终缺链时，布局校验可据此拒绝该引用。
+  // 包装对象内无底层表、引用解析失败或查无此链时，checkLayoutValid 都将空值转为 kInvalidFileLayout。
   return std::nullopt;
 }
 
@@ -39,10 +40,10 @@ std::optional<flat::ChainInfo> RoutingInfo::getChain(flat::ChainRef ref) const {
 std::optional<flat::TargetInfo> RoutingInfo::getTarget(flat::TargetId id) const {
   // 从当前快照的目标表取记录，尚无快照时不解引用空指针。
   if (auto *t = info_ ? info_->getTarget(id) : nullptr) {
-    // 复制目标状态以及可选的节点编号和磁盘下标，保留归属尚未确定的情况。
+    // 存储客户端即使跳过 SERVING 检查，也仍要求目标编号匹配且所属节点编号存在。
     return *t;
   }
-  // 缺少记录时不构造默认目标，避免把路由缺失当成某种目标状态。
+  // getTargetInfo 将缺项报为 kRoutingError，将未通过服务状态检查报为 kTargetUnavailable。
   return std::nullopt;
 }
 
@@ -50,7 +51,7 @@ std::optional<flat::TargetInfo> RoutingInfo::getTarget(flat::TargetId id) const 
 std::optional<flat::NodeInfo> RoutingInfo::getNode(flat::NodeId id) const {
   // 仅在有路由表时按节点编号定位记录，缺失时底层返回空指针。
   if (auto *n = info_ ? info_->getNode(id) : nullptr) {
-    // 复制节点应用信息和服务组，供调用方按协议类型提取地址。
+    // 存储客户端用副本中的应用编号核对查找键，再检查节点类型是否为 STORAGE。
     return *n;
   }
   // 返回空值让调用方识别节点不存在，避免使用默认节点参与选址。
@@ -64,7 +65,7 @@ std::optional<flat::CrEcMappingInfo> RoutingInfo::getCrEcMapping(flat::CrEcMappi
     // 将链表编号、版本及编码参数一起复制给映射查询方。
     return *n;
   }
-  // 没有快照或指定映射时返回空值，调用方需先判断映射是否存在。
+  // EC 重同步协调器在 ownsChain 中发现映射缺失时返回假，不再认领该链。
   return std::nullopt;
 }
 

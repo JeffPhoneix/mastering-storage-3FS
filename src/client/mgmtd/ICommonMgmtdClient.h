@@ -22,7 +22,7 @@ class ICommonMgmtdClient {
   // 实际客户端首次进入停机流程时等待在途异步刷新和后台任务收尾，默认实现无任务可等。
   virtual CoTask<void> stop() { co_return; }
 
-  // 只取当前共享快照，首次发布前可能为空，读取本身不会触发远程刷新。
+  // 只读本地缓存，首次使用前需同时检查返回的包装指针及其 raw()，读取不会触发刷新。
   virtual std::shared_ptr<RoutingInfo> getRoutingInfo() = 0;
 
   // Empty when unknown, as for test doubles.
@@ -33,17 +33,21 @@ class ICommonMgmtdClient {
   // async=true attempts nonblocking admission of one shared refresh, skipping overlaps.
   // Async calls return admission status; stop() waits for pending refreshes.
   // `reason` identifies the trigger in MgmtdClient.RefreshRoutingInfoCount.
-  // 强制刷新用版本零向主节点取快照，普通刷新携带已知版本，异步成功也可能表示跳过重叠请求。
+  // 显式刷新向主节点发送已知版本，强制时发送零，成功也可能因引导期快照不完整而沿用旧路由。
+  // 默认模式会返回队列关闭或已满等错误，入队后等刷新结束才返回结果。
+  // 异步模式抢锁失败就返回成功，拿到锁后先检查停机标志，已停机或正在停机则返回 kExit。
+  // 若上次异步刷新尚未结束，本次即使要求强制刷新也会跳过并返回成功。
   virtual CoTryTask<void> refreshRoutingInfo(bool force, std::string_view reason = "manual", bool async = false) = 0;
 
-  // 监听器按值接收已发布的共享快照，可在回调返回后继续持有该版本。
+  // 仅在应答带有路由表且该表已发布时同步通知，沿用旧表只更新刷新时间时不通知。
+  // 通知期间持有监听表读锁，回调内同步增删监听器会等待同一把锁的写权限。
   using RoutingInfoListener = std::function<void(std::shared_ptr<RoutingInfo>)>;
   // 按名称注册，重名返回假且保留原回调，注册本身不会回放当前快照。
   virtual bool addRoutingInfoListener(String name, RoutingInfoListener listener) = 0;
-  // 按名称注销，未找到返回假，实际实现持读锁通知期间不能在回调内同步注销。
+  // 按名称注销，未找到返回假，已交给监听器的共享快照仍可继续使用。
   virtual bool removeRoutingInfoListener(std::string_view name) = 0;
 
-  // 默认取完整会话及引用标签，只查心跳时每个会话仅填客户端标识和最后续期时间。
+  // 默认取完整会话、引用标签和引导状态，只查心跳时仅填客户端标识和最后续期时间，不能据此判断引导是否结束。
   virtual CoTryTask<mgmtd::ListClientSessionsRsp> listClientSessions(bool onlyHeartbeats = false) = 0;
 
   // 默认取比所给版本更新的该类节点配置，精确模式只查指定版本，成功时也可能没有匹配项。

@@ -7,7 +7,7 @@
 namespace hf3fs::client {
 // 表示一个节点上按服务名汇总的访问端点，供路由查询的第二层筛选器使用。
 struct ServiceInfo {
-  // 来自应用服务组声明的服务名，元数据服务据此筛出自己的 RPC 端点。
+  // 元数据服务端按服务名选出 MetaSerde，排除同一节点上仅供其他服务使用的端点。
   String name;
   // 数字服务编号默认是零，路由按名称汇总服务时不会填充该字段。
   uint16_t id{0};
@@ -15,7 +15,7 @@ struct ServiceInfo {
   flat::NodeId nodeId{0};
   // 初始状态为心跳连接中，交给服务筛选器前会覆盖为路由记录中的状态。
   flat::NodeStatus nodeStatus{flat::NodeStatus::HEARTBEAT_CONNECTING};
-  // 保存本节点所有声明该服务的组端点，可能同时包含多种网络类型。
+  // 汇集本节点声明该服务的各组端点，可能混有多种网络类型，服务名存在也可能没有地址。
   std::vector<net::Address> endpoints;
 
   // 按指定的网络地址类型提取端点，保留原列表供其他类型的查询复用。
