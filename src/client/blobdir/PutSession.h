@@ -40,24 +40,24 @@ namespace hf3fs::blobdir {
 // at most one call in flight at any moment. "Writes at arbitrary offsets and in any
 // order" above is about offsets, not concurrency. FUSE provides the serialization with
 // its per-open mutex plus the finalizing latch (fuse BlobDir.h).
-// 一次写入会话只构造一个新代，调用方须串行执行读写、提交和放弃，并让目录对象活到最后一次调用结束。
+// 每个会话只写一个新代，调用方须让目录对象比会话活得久，前一次异步调用结束后才能发起下一次。
 class BlobDirectory::PutSession : public folly::MoveOnly {
  public:
   // 已确认本代发布过，即便名称随后被替换，调用方仍可按成功处理。
   struct Published {
     // CAS predecessor; it may already be deleted when TagMatchOrCreate creates.
     // nullopt when the successful attempt used the pure creation arm.
-    // 保存成功条件写采用的前代属性供回收使用，纯创建时为空，允许缺失时创建的前代可能早已删除。
+    // 纯创建时为空，其他情况保存条件写指定的前代供清理，即使写入时名称已被删除也会返回这份属性。
     std::optional<BlobAttr> displaced;
   };
-  // 无条件覆盖期间观察到已有代发生变化，可将本次写排在该变化之前并省去再次发布。
+  // 仅 kReplace 可凭提交期间两次冲突返回的不同代，把本次写排在并发变更之前并按成功收尾。
   struct Superseded {
-    // 首次冲突确认存在的代供 FUSE 更新缓存，不能用打开时的提示替代。
+    // FUSE 只在名称缓存仍指向这个无修订号的旧代时标记待刷新。
     Uuid observedBefore;  // observed present during this commit, then gone
     // 后一次冲突返回的不同代只证明发生过变更，不保证返回时仍然有效。
     Uuid observedAfter;   // later existing generation, not necessarily still current
   };
-  // 两种结果都算提交成功，只有 Published 允许上层按本会话属性更新名称。
+  // 环接口对两种成功都返回写入字节数，FUSE 文件句柄仅在 Published 时把本代属性交给名称缓存。
   using CommitResult = std::variant<Published, Superseded>;
 
   // Write [offset, offset + size) of the blob; any offset, any order, rewrites of
@@ -70,7 +70,7 @@ class BlobDirectory::PutSession : public folly::MoveOnly {
   // Read this uncommitted generation, including buffered chunk 0 and sparse holes.
   // Does not publish or seal the session. Closed sessions reject reads; after a
   // successful publication use readBlob with this session's UUID and size instead.
-  // 在当前长度内把首块缓存和已写区间读到目标缓冲区，空洞补零，返回实际读取字节数。
+  // 读取范围按当前长度裁剪，未写块和未写尾部补零，已确认写入的范围若缺块或短读则报错。
   CoTryTask<uint64_t> read(uint64_t offset, uint8_t *data, uint64_t length, storage::client::IOBuffer *buffer);
 
   // Runs after the data phase completes (holes materialized, chunk 0 staged/flushed),
@@ -81,7 +81,7 @@ class BlobDirectory::PutSession : public folly::MoveOnly {
   // (hole materialization, staging-pool wait) for a directory checked alive at commit
   // entry to be rmdir'd and GC'd meanwhile, and an index must never land in a reclaimed
   // directory's namespace.
-  // 数据准备完毕后由提交协程等待此回调，拒绝时尚未发出索引写，可清理本代。
+  // 提交协程在数据准备后、进入索引重试循环前调用一次，拒绝时可清理本代，循环内不再复查。
   using PreIndexCheck = std::function<CoTryTask<void>()>;
 
   // The commit point: at most one commit per session; not retryable through the
@@ -94,7 +94,7 @@ class BlobDirectory::PutSession : public folly::MoveOnly {
   // not publish our UUID or invent a displaced-generation tombstone in that case.
   // With markers enabled, receipt AlreadyExists also returns Published: success
   // confirms publication, not that the name still refers to this generation.
-  // 提交流式写入，可选检查仅在首次尝试索引写前运行，结果不明时禁止再次提交或删除数据。
+  // 流式提交返回后会话即关闭，发布结果不明时保留本代数据，随后调用 abort 也不会删除。
   CoTryTask<CommitResult> commit(PreIndexCheck preIndexCheck = {});
 
   // write(0, data, size, buffer) + commit() on a fresh session, without any copy: chunk 0
@@ -102,7 +102,7 @@ class BlobDirectory::PutSession : public folly::MoveOnly {
   // lease, or, when it cannot join the index batch (another chain, or the blob backend's
   // direct-EC carve-out), is written with the other chunks. The caller keeps
   // [data, data + size) valid and unchanged until this returns.
-  // 新会话可直接借用注册区内的整段数据，调用方须保持内容不变直至条件写及其重试结束。
+  // 仅开放且长度为零的会话可提交整个对象，调用方须保持注册区和数据有效且内容不变直到返回。
   CoTryTask<CommitResult> commitWhole(uint8_t *data,
                                       size_t size,
                                       storage::client::IOBuffer *buffer,
@@ -159,7 +159,7 @@ class BlobDirectory::PutSession : public folly::MoveOnly {
   // chunk0View: commitWhole's chunk 0, in the caller's registered memory.
   // 合并两种提交入口，依次准备数据、复核提交条件、发布索引并按结果选择回收对象。
   CoTryTask<CommitResult> commitImpl(PreIndexCheck preIndexCheck, std::optional<storage::client::IOBuffer> chunk0View);
-  // 整块提交先决定是否保留首块视图，再将其余字节交给同一分段写路径。
+  // 整对象提交先决定是否保留首块视图，再将其余字节交给同一分段写路径。
   CoTryTask<CommitResult> commitWholeImpl(uint8_t *data,
                                           size_t size,
                                           storage::client::IOBuffer *buffer,
@@ -207,7 +207,7 @@ class BlobDirectory::PutSession : public folly::MoveOnly {
   // cleans the physically displaced generation or our own superseded generation.
   // On error the session is sealed in the right terminal state: definite
   // rejections are cleaned, an uncertain outcome leaves the scene untouched.
-  // 统一结束索引阶段，只对仍开放且明确失败的会话执行回收。
+  // 索引阶段返回前封闭会话，明确失败时先清理本代，成功时由 commitImpl 按结果选择清理对象。
   CoTryTask<CommitResult> commitIndex(std::optional<Chunk0Commit> &chunk0);
 
   // Run the index CAS loop; seal uncertain outcomes to prevent caller cleanup.
@@ -262,7 +262,7 @@ class BlobDirectory::PutSession : public folly::MoveOnly {
   // 所有终态共用此标志，尤其防止结果不明时由 abort 再次发起清理。
   bool closed_ = false;
   // Max end offset written so far == the blob length at commit (what size() reports).
-  // 记录非空写请求的最大排他结束偏移，批量写中途失败也能据此确定回收范围。
+  // 保存通过长度检查的非空写入的最大结束偏移（字节），部分写失败时仍据此选出可能需要清理的链。
   uint64_t length_ = 0;
   // Chunk 0 coalescing buffer, plain (unregistered) memory grown to the written extent
   // (≤ chunkSize; value-initialized growth keeps unwritten holes zero). Every write()
@@ -271,7 +271,7 @@ class BlobDirectory::PutSession : public folly::MoveOnly {
   // alongside the index.
   // 流式写首块使用普通内存合并乱序片段，提交时才借用注册缓冲区。
   std::vector<uint8_t> chunk0Buf_;
-  // 按块号记录成功直写的块内排他结束偏移，读路径据此识别空洞，提交时据此判断是否补长。
+  // 每块只记直写成功的最大块内结束偏移（字节），可判断缺块和尾部空洞，块内间隙随已写前缀一起读回。
   std::map<uint32_t, uint32_t> dataEnds_;  // directly written chunk index → max written end
 };
 

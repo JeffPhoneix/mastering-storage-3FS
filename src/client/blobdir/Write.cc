@@ -37,7 +37,7 @@ monitor::DistributionRecorder commitBlobSize{"blob_dir.commit.blob_size"};
 
 }  // namespace
 
-// 打开一个尚未发布的写入会话，在接收数据前检查写入条件和两套布局。
+// 创建会话前检查写入条件和布局，解析索引地址时不读取名称当前指向的代。
 CoTryTask<BlobDirectory::PutSession> BlobDirectory::beginPut(const flat::UserInfo &userInfo,
                                                              meta::InodeId dirId,
                                                              const meta::Layout &layout,
@@ -56,7 +56,7 @@ CoTryTask<BlobDirectory::PutSession> BlobDirectory::beginPut(const flat::UserInf
     // 普通写允许忽略可能过期的提示，提交时再由实际索引判定冲突。
     existingGeneration.reset();  // An unconditional put may have a stale hint. Check the actual index at commit.
   }
-  // 条件替换必须提供非零前代 UUID，否则无法区分匹配写与纯创建。
+  // 固定前代模式要求有效的非零 UUID，例如独占创建空对象后续写时只能匹配该空代或补建缺失名称。
   if (mode == PutMode::kReplaceIfMatchOrCreate &&
       (!existingGeneration || existingGeneration->putUuid == Uuid::zero())) {
     // 缺少有效前代时拒绝打开，避免空标签改变写入语义。
@@ -76,7 +76,7 @@ CoTryTask<BlobDirectory::PutSession> BlobDirectory::beginPut(const flat::UserInf
     // 拒绝当前数据寻址逻辑不支持的布局。
     CO_RETURN_ON_ERROR(detail::validateDataLayout(*dataLayout));
     // The record must fit the inline index chunk even at the largest blob length.
-    // 按最大块数计算最长对象的变长长度字段，连同布局试算内联记录大小。
+    // 按 65536 个数据块计算逻辑长度上限，用最长的变长长度字段和独立布局试算索引字节数。
     const auto recordSize =
         serde::serializeBytes(detail::makeIndex(uint64_t(kMaxDataChunks) * dataLayout->chunkSize, dataLayout)).size();
     // 超过索引块容量的布局无法安全编码到每个新代的索引中。
@@ -89,7 +89,7 @@ CoTryTask<BlobDirectory::PutSession> BlobDirectory::beginPut(const flat::UserInf
   // commit()'s data phase leases chunk 0's staging from the directory's pool — reject at
   // open instead of failing the eventual commit. Any buffer size works: a chunk 0 larger
   // than one buffer is written through it in pieces (commitDataPhase).
-  // 即使调用方随后可能整块直写，打开接口也统一要求具备首块暂存能力。
+  // 即使随后用 commitWhole 借用注册区或只提交空对象，打开会话时也要求配置暂存池。
   if (!stagingPool_) {
     // 缺少缓冲池时让调用方立即获知配置错误。
     co_return makeError(StatusCode::kInvalidArg, "blob put requires a staging buffer pool");
@@ -160,7 +160,7 @@ CoTask<void> BlobDirectory::PutSession::closeAndCleanup() {
     // 即使本来要发布空对象，此处也无需处理索引。
     co_return;  // nothing was ever written: no data chunks can exist
   }
-  // 用本代 UUID 限定清扫前缀，按长度和布局选链，删除失败只由目录记录。
+  // 长度和布局用于选链，每条链都清扫本代 UUID 对应的整个数据前缀，失败只记日志和计数。
   co_await dir_->cleanupGeneration(userInfo_, dirId_, layout_, dataLayout_, name_, putUuid_, length_);
   co_return;
 }
@@ -176,7 +176,7 @@ CoTryTask<void> BlobDirectory::PutSession::write(uint64_t offset,
   auto result = co_await writeImpl(offset, data, size, buffer);
   // 同时记录本地拒绝和存储侧返回的错误码。
   guard.reportWithCode(getStatusCode(result));
-  // 上层据此决定是否允许该会话继续提交。
+  // FUSE 将写错误存入句柄的 poison，收尾者据此中止会话并报告原错误。
   co_return result;
 }
 
@@ -204,7 +204,7 @@ CoTryTask<void> BlobDirectory::PutSession::writeImpl(uint64_t offset,
   const uint64_t maxLength = uint64_t(kMaxDataChunks) * chunkSize;
   // 先限制起点再用剩余容量检查长度，避免加法回绕绕过上限。
   if (offset > maxLength || size > maxLength - offset) {
-    // 越界时尚未改动会话长度或发出请求，直接返回参数错误。
+    // 越界只拒绝本次写入，底层会话仍开放，先前写出的数据留给调用方决定是否放弃。
     co_return makeError(StatusCode::kInvalidArg,
                         fmt::format("blob {}/{} exceeds {} chunks", dirId_, name_, kMaxDataChunks));
   }
@@ -240,7 +240,7 @@ CoTryTask<void> BlobDirectory::PutSession::writeImpl(uint64_t offset,
     // chunk direct-EC write otherwise (commit()). Either way the deferral is what makes
     // a single-chunk put a single storage round trip. commitWhole opts out when chunk 0
     // cannot join the index anyway.
-    // 流式首块暂留本地，整块直写或分片刷出时可显式绕过缓存。
+    // 流式写暂存首块，commitWhole 直接发送首块或提交时分片刷出首块才会关闭此选项。
     if (index == 0 && deferChunk0) {
       // 仅在写过已有末尾时增长，保留乱序写入的后续字节。
       if (chunk0Buf_.size() < cur + segLen) {
@@ -339,7 +339,7 @@ CoTryTask<void> BlobDirectory::PutSession::completeDataChunks() {
   // trip each would put hours on the commit path — ops go out through extendChunks in
   // groups (the client batches per node and runs them concurrently); the group size only
   // bounds the op vector, not the parallelism.
-  // 每组最多积累 4096 个操作，限制稀疏对象一次占用的请求空间。
+  // 每组最多收集 4096 个补长操作，这个上限约束请求数组大小，实际并发度由存储客户端决定。
   constexpr size_t kExtendBatch = 4096;
   // 按逻辑长度向上取整，使不足整块的尾段也参与检查。
   const uint64_t numChunks = folly::divCeil(length_, uint64_t(chunkSize));
@@ -401,7 +401,7 @@ CoTryTask<BlobDirectory::PutSession::CommitResult> BlobDirectory::PutSession::re
     CoTryTask<CommitResult> commit) {
   // 两种提交入口共用同一操作统计口径。
   auto guard = detail::recordOp("commit");
-  // 消费一次性协程任务，得到包含清理结果处理在内的最终返回值。
+  // 计时覆盖提交路径等待的回执和数据清理，尽力清理失败不会改写提交结果。
   auto result = co_await std::move(commit);
   // 按最终状态记录成功或失败，冲突重试不另算一次提交。
   guard.reportWithCode(getStatusCode(result));
@@ -422,7 +422,7 @@ CoTryTask<BlobDirectory::PutSession::CommitResult> BlobDirectory::PutSession::co
     PreIndexCheck preIndexCheck) {
   // 已封闭或已有非空写入的会话不能再把输入视为完整的新对象。
   if (closed_ || length_ != 0) {
-    // 拒绝混用两种写入路径，避免绕过已有首块缓存。
+    // 只拒绝本次整对象提交，已有流式写入的开放会话仍保留原数据。
     co_return makeError(StatusCode::kInvalidArg, fmt::format("blob {}/{} put session is not fresh", dirId_, name_));
   }
   // 只有可以合并提交时才保留调用方首块的注册内存视图。
@@ -435,7 +435,7 @@ CoTryTask<BlobDirectory::PutSession::CommitResult> BlobDirectory::PutSession::co
     const auto len0 = uint32_t(std::min<uint64_t>(size, chunkSize));
     // 先解析数据首块，准备同名称索引所在链比较。
     auto data0 = resolveData(0);
-    // 数据链不可用时尚未发送任何分段。
+    // 此处寻址失败时还未写出数据，直接返回错误，会话仍开放。
     CO_RETURN_ON_ERROR(data0);
     // 独立按目录布局和名称求出条件写的目标链。
     auto index = dir_->resolveIndex(dirId_, layout_, name_);
@@ -490,7 +490,7 @@ CoTryTask<BlobDirectory::PutSession::CommitResult> BlobDirectory::PutSession::co
     // the caller's commit-point gate, after the (possibly long) data phase and before
     // anything conditional went out: a refusal here is a definite pre-index failure —
     // the generation can never become visible, cleanup is safe (layer 1)
-    // 等待调用方复核目录存活与时限，拒绝时尚无索引写在途。
+    // FUSE 的 commitPut 已在提交入口检查过时限和目录存活，补洞或等待池槽后在此复查一次。
     if (auto checked = co_await preIndexCheck(); checked.hasError()) {
       // 先释放随索引提交的首块视图或池中租借的缓冲区。
       chunk0->reset();
@@ -509,7 +509,7 @@ CoTryTask<BlobDirectory::PutSession::CommitResult> BlobDirectory::PutSession::co
   chunk0->reset();  // the index commit was the lease's last user (fused path);
                     // don't hold the pool slot through the displaced cleanup
 
-  // 只回收已确认发布所携带的前代，并防止误将本代当作被替换对象。
+  // 发布成功且条件指定了不同的前代时才清理它，即使写入实际走了名称缺失时的创建分支。
   if (auto *published = std::get_if<Published>(&*committed);
       published && published->displaced && published->displaced->putUuid != putUuid_) {
     // 按前代自己的布局、UUID 和字节长度选链清扫，不能套用新代的布局。
@@ -565,7 +565,7 @@ CoTryTask<std::optional<BlobDirectory::Chunk0Commit>> BlobDirectory::PutSession:
     // One transient staging lease from the directory's pool for chunk 0's RDMA payload —
     // the only registered memory the session touches (the index record rides the RPC
     // inline).
-    // 等待可用池槽，FUSE 非空提交期间由 finalizing 排除并发访问。
+    // FUSE 持锁设置 finalizing 后解锁再等池槽，让已借缓冲区的并发写能取得句柄锁、退出并归还缓冲区。
     auto stagingBuf = co_await dir_->stagingPool_->allocate();
     // 未取得有效注册区时不能继续复制或提交首块。
     if (!stagingBuf.valid()) {
@@ -617,7 +617,7 @@ CoTryTask<std::optional<BlobDirectory::Chunk0Commit>> BlobDirectory::PutSession:
     co_return makeError(resolved.hasError() ? resolved.error() : index.error());
   }
   // The atomic batch is single-chain: a recorded data layout places chunk 0 by the uuid.
-  // 同链且不需让出直接纠删码写路径时才把首块留到索引批。
+  // 同链才可合批，若对象后端开启直接 EC 写且满首块达到阈值，则留给数据客户端另行判断能否直写。
   if (resolved->first == index->first && dir_->combinedCommitEligible(len0, chunkSize)) {
     // Keep the staged payload alive until all index attempts have completed.
     // 将块键、容量、有效长度和注册区一起移交，保持载荷有效直到最后一次索引尝试。
@@ -726,7 +726,7 @@ CoTryTask<BlobDirectory::PutSession::CommitResult> BlobDirectory::PutSession::co
                                                    expectedTag,
                                                    chunk0 ? &*chunk0 : nullptr,
                                                    commitMarker);
-    // 该接口以错误表示未能取得明确的成功或冲突结论，不能据此删除本代。
+    // putIndexRecord 返回的所有错误都按结果不明处理，包括在本地校验批内键时直接返回的错误。
     if (committed.hasError()) {
       // Transport/independent data errors and batch-abort echoes cannot prove that
       // an earlier storage attempt did not commit. Seal to prevent outer cleanup.
@@ -792,14 +792,14 @@ CoTryTask<BlobDirectory::PutSession::CommitResult> BlobDirectory::PutSession::co
 
     // 从已验证长度的冲突标签中还原当前占用名称的代。
     auto winner = detail::etagUuid(winnerTag);
-    // 两次冲突证实不同的已有代，才足以将无条件写排在并发变更之前。
+    // 只有两次条件拒绝分别返回已有代 A 和 B 才能判为被取代，首次创建撞到 A 可能只是独占创建先成功。
     if (observedDuringCommit && winner != *observedDuringCommit) {
       // 单独统计无需再次覆盖竞争者的成功请求。
       commitSuperseded.addSample(1);
       // 交还两次观察到的 UUID，外层只回收本代，不能发布本代缓存。
       co_return CommitResult(Superseded{*observedDuringCommit, winner});
     }
-    // 只有无法证明已被取代时才检查八次尝试的上限。
+    // 最多调用八次 putIndexRecord，最后一次仍可判为被取代，存储客户端内部重试不占这里的次数。
     if (attempt + 1 >= kMaxCasAttempts) {
       // Keep a defensive bound; exhaustion alone is not evidence of a successful overwrite.
       // 耗尽次数不会自动变成成功，返回未解决错误并由外层清理。
@@ -812,11 +812,11 @@ CoTryTask<BlobDirectory::PutSession::CommitResult> BlobDirectory::PutSession::co
     // inline index before arming a replacement CAS, so successful cleanup always has
     // the length belonging to that CAS predecessor. A read error follows a definite
     // rejection and may safely abandon our generation.
-    // 拒绝响应只有标签，须重读索引补齐下一轮前代的长度、布局和时间。
+    // 重读时名称可能已换代，若改选前代，须从同一份属性取得期望标签、清理所需的长度和布局以及前代时间。
     auto current = co_await dir_->readIndexRecord(userInfo_, indexChainId, indexId);
     // 重读发生在明确拒绝后，读取失败可以放弃尚未发布的本代。
     CO_RETURN_ON_ERROR(current);
-    // 普通读取看见自己也不能作为本循环的发布凭据或下一轮前代。
+    // 普通重读只用于选择下轮条件，读到其他代不能证明被取代，读到本代也不能证明发布成功。
     if (*current && (*current)->putUuid == putUuid_) {
       // Reads only supply cleanup geometry, not commit/supersession evidence.
       // Keep the previous CAS arm so an own-etag echo or receipt confirms success;
@@ -1033,7 +1033,7 @@ CoTryTask<std::optional<storage::ETag>> BlobDirectory::putIndexRecord(const flat
   if (chunk0) {
     // 有回执时首块位于第二项，否则它就是首项。
     const auto &result = ops[commitMarker ? 1 : 0].result.lengthInfo;
-    // 只有连带取消可继续查看索引条件，真实数据错误优先返回。
+    // 首块若报错，只有随批取消才继续检查索引，独立错误优先返回。
     if (result.hasError() && !isAbortedByBatch(result.error().code())) {
       // 上层收到此错误后会封闭会话并保留可能生效的数据。
       co_return makeError(result.error());
@@ -1048,7 +1048,7 @@ CoTryTask<std::optional<storage::ETag>> BlobDirectory::putIndexRecord(const flat
     const auto &error = index.lengthInfo.error();
     // 仅名称已存在或标签不匹配提供可用于冲突判定的现有标签。
     if (isAlreadyExists(error.code()) || isETagMismatch(error.code())) {
-      // 条件拒绝必须带回标签，空标签无法区分创建与代际冲突。
+      // 条件拒绝却缺少现有标签视为致命协议错误，不能把空标签当作名称缺失继续重试。
       XLOGF_IF(FATAL, index.etag.empty(), "blob {} index conflict returned an empty etag", indexId);
       // 把现有标签移交重试循环，由它判断自身回声、拒绝或改选前代。
       co_return std::optional(std::move(index.etag));

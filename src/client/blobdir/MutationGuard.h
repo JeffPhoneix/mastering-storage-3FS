@@ -34,7 +34,7 @@ inline bool hasExpectedInode(std::string_view bytes, meta::InodeId expectedInode
 
 // Validate at mutation boundaries, independently of the chunk-id builders. In
 // particular, Data alone is insufficient: ordinary files share its first byte.
-// 在写入、扩展和单键删除前拦截类型、长度或目录归属不符的块。
+// 写入、补长、按名删除和清理回执时，按调用方指定的键种类和目录号核验目标。
 inline Result<Void> validateMutationChunkId(const storage::ChunkId &id,
                                             MutationChunkKind kind,
                                             meta::InodeId expectedInode) {
@@ -69,10 +69,10 @@ inline Result<Void> validateMutationChunkId(const storage::ChunkId &id,
                                id,
                                int(kind));
     XLOGF(CRITICAL, "{}", message);
-    // 把拒绝原因传回调用点，让本次变更在访问存储前停止。
+    // 拒绝发送包含该键的操作，调用方仍可能另行清理此前写出的数据。
     return makeError(StatusCode::kInvalidArg, std::move(message));
   }
-  // 这里只确认键结构和目录归属，代际是否仍匹配由索引条件写判断。
+  // 数据键和回执中的 UUID 只检查所占字节数，此处没有传入会话 UUID 可供比对。
   return Void{};
 }
 
@@ -88,11 +88,11 @@ inline Result<Void> validateMutationRange(const std::pair<storage::ChunkId, stor
   const std::string_view begin = range.first.data();
   // 只有数据命名空间允许再用 UUID 限制到单代。
   const bool data = hasBlobDirPrefix(begin, storage::ChunkIdPrefix::Data);
-  // 整目录清扫还需覆盖同一索引前缀下的名称和回执。
+  // 索引范围只能按目录清扫，名称和回执都在其内。
   const bool index = hasBlobDirPrefix(begin, storage::ChunkIdPrefix::BlobDirIndex);
   // 十字节限定整个目录，二十六字节则在数据目录号后再限定一个 UUID。
   if (((data || index) && begin.size() == 10) || (data && begin.size() == 26)) {
-    // 同时核对目录、严格递增和精确的大端后继，允许进位但禁止扩大右界。
+    // 只从起点核对目录号，右端须严格更大且等于前缀加一，UUID 全为 0xff 时进位可改变目录号。
     if (hasExpectedInode(begin, expectedInode) && range.first < range.second &&
         range.second == range.first.incrementedAsBigEndian()) {
       // 两端均匹配后才允许调用方在选定的链上按此前缀删除。
