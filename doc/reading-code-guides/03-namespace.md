@@ -34,7 +34,7 @@ co_return ResolveResult(std::move(*result), std::move(loadEntryResult.value()));
 std::unique_ptr<meta::client::WriteLease> lease;
 // 只有写入或读写访问模式才调用远端打开。
 if ((fi->flags & O_ACCMODE) == O_WRONLY || (fi->flags & O_ACCMODE) == O_RDWR) {
-  // 将当前名称的免会话资格交给元数据客户端。
+  // 打开只带节点号，后缀判断沿用该节点最近登记的名称，硬链接间共用此标记。
   auto res = co_await withRequestInfo(req, d.metaClient->openV2(userInfo, ino, fi->flags, sessionlessWrite(*ptr)));
   // 远端打开失败不再尝试截断。
   if (res.hasError()) {

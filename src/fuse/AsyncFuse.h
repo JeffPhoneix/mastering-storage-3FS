@@ -32,7 +32,7 @@ class AsyncFuse {
 
   // 根据挂载配置创建并启动消费请求的协程池。
   void init(const FuseConfig &config);
-  // 等待工作池退出再停止通知，多次调用只执行一次。
+  // 只执行一次停机流程，先调用工作池的停止等待接口，再关闭挂载通知。
   void stop();
 
   // 建立连接时协商内核能力、请求容量和时间粒度。
@@ -54,7 +54,7 @@ class AsyncFuse {
                              std::optional<MetadataRequestObserver::Ticket> ticket = std::nullopt,
                              std::optional<double> attrTimeout = std::nullopt);
 #ifndef FUSE_READ_ONLY
-  // 按掩码应用权限、长度和时间变更并返回最终属性。
+  // 真实节点按权限、长度、时间的顺序修改，后续步骤失败不撤销已成功的变更。
   CoTask<void> handleSetattr(fuse_req_t req,
                              fuse_ino_t fino,
                              struct stat attr,
@@ -92,18 +92,18 @@ class AsyncFuse {
   bool tryHandleOpen(fuse_req_t req, fuse_ino_t fino, struct fuse_file_info &fi);
   // 打开真实或虚拟文件，成功时把句柄地址交给内核保存。
   CoTask<void> handleOpen(fuse_req_t req, fuse_ino_t fino, std::optional<struct fuse_file_info> fi);
-  // 查询就绪事件，可选等待句柄随订阅保留到通知或释放。
+  // 轮询入口可接管等待句柄以便日后唤醒内核，本次应答只返回当前就绪事件。
   CoTask<void> handlePoll(fuse_req_t req,
                           fuse_ino_t fino,
                           std::optional<struct fuse_file_info> fi,
                           std::shared_ptr<fuse_pollhandle> ph);
-  // 从指定字节偏移读取，按打开模式决定空洞补零和末端裁剪。
+  // 普通文件按字节偏移读取，启用末尾补零时再区分页缓存读与直接读的返回边界。
   CoTask<void> handleRead(fuse_req_t req,
                           fuse_ino_t fino,
                           size_t size,
                           off_t off,
                           std::optional<struct fuse_file_info> fi);
-  // 接管独立载荷，缓冲写应答时尾段可能尚未提交存储。
+  // 接管回调复制的载荷，普通文件直写可返回短写，缓冲写全长应答时尾段可能仍在内存中。
   CoTask<void> handleWrite(fuse_req_t req,
                            fuse_ino_t fino,
                            WritePayload buffer,
@@ -115,9 +115,9 @@ class AsyncFuse {
   bool tryHandleFlush(fuse_req_t req, fuse_ino_t fino, const struct fuse_file_info &fi);
   // 尝试直接回收无异步清理责任的只读句柄，成功后不可再释放。
   bool tryHandleRelease(fuse_req_t req, fuse_ino_t fino, const struct fuse_file_info &fi);
-  // 接回句柄所有权，执行虚拟释放或关闭可写状态。
+  // 接回句柄并在退出时销毁，普通文件只回收空缓冲，可写打开还要归还写租约。
   CoTask<void> handleRelease(fuse_req_t req, fuse_ino_t fino, std::optional<struct fuse_file_info> fi);
-  // 非零参数选择数据同步，是否更新长度还取决于挂载配置。
+  // 真实文件的 datasync 非零且关闭 fdatasync_update_length 时只刷缓冲，虚拟文件统一走显式同步。
   CoTask<void> handleFsync(fuse_req_t req, fuse_ino_t fino, int datasync, std::optional<struct fuse_file_info> fi);
   // 为本次目录打开分配独立句柄，首次枚举才加载内容。
   CoTask<void> handleOpendir(fuse_req_t req, fuse_ino_t fino, std::optional<struct fuse_file_info> fi);
@@ -126,7 +126,7 @@ class AsyncFuse {
   // 返回当前文件系统容量、可用块数和名称长度上限。
   CoTask<void> handleStatfs(fuse_req_t req, fuse_ino_t fino);
 #ifndef FUSE_READ_ONLY
-  // 按名称解释值缓冲，提交目录锁动作或文件物理大小。
+  // 按名称把值解释为目录锁命令或物理字节数，此处不区分创建和替换标志。
   CoTask<void> handleSetxattr(fuse_req_t req,
                               fuse_ino_t fino,
                               const std::string cname,
@@ -135,7 +135,7 @@ class AsyncFuse {
 #endif
   // 获取扩展属性值，零容量只查询所需字节数。
   CoTask<void> handleGetxattr(fuse_req_t req, fuse_ino_t fino, const std::string cname, size_t size);
-  // 以零字节分隔可枚举的属性名，也支持仅查询列表长度。
+  // 列出以零字节结尾的目录属性名，普通文件可单独查询的物理大小不在列表中。
   CoTask<void> handleListxattr(fuse_req_t req, fuse_ino_t fino, size_t size);
 #ifndef FUSE_READ_ONLY
   // 清除目录锁或取消文件物理大小记录。
@@ -156,7 +156,7 @@ class AsyncFuse {
                            unsigned flags,
                            std::vector<char> in_buf_vec,
                            size_t out_bufsz);
-  // 按句柄和续读偏移返回可容纳的名称及类型，不增加查找引用。
+  // size 限制应答字节数，off 是同一句柄的续读位置，普通枚举不增加查找引用。
   CoTask<void> handleReaddir(fuse_req_t req,
                              fuse_ino_t fino,
                              size_t size,
@@ -169,7 +169,7 @@ class AsyncFuse {
                                  off_t off,
                                  std::optional<struct fuse_file_info> fi);
 
-  // 移交协程给已启动的池，入队完成时内核请求仍可能未应答。
+  // 向已启动的工作池移交协程，队满时可能等待，返回不代表内核请求已应答。
   void enqueue(CoTask<void> &&task) { pool_->enqueue(std::move(task)); }
 
  private:

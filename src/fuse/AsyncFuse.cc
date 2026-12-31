@@ -229,7 +229,7 @@ void fillLinuxStat(struct ::stat &statbuf, const VirtAttrs &attrs) {
     // 占用按实际逻辑长度折算，避免小对象被算成整块。
     statbuf.st_blocks = folly::divCeil(attrs.length, uint64_t(512));
   }
-  // 有修改时间时用它填充三种时间戳。
+  // 修改时间换算为微秒后非零才用于三种时间戳，零值走固定时间分支。
   if (attrs.mtime.toMicroseconds() != 0) {
     setTime(statbuf.st_atim, attrs.mtime);
     setTime(statbuf.st_mtim, attrs.mtime);
@@ -468,7 +468,7 @@ void prepareFileOpen(const UserInfo &user,
                      std::unique_ptr<meta::client::WriteLease> lease = nullptr) {
   // 缓存选择来自打开用户的配置。
   const auto &config = d.userConfig.getConfig(user);
-  // 显式直接读写始终绕过页缓存，关闭读缓存时还要考虑非阻塞标志。
+  // O_DIRECT 总是绕过页缓存，否则仅在禁用读缓存且未指定 O_NONBLOCK 时绕过。
   fi.direct_io = (fi.flags & O_DIRECT) || (!config.enable_read_cache() && !(fi.flags & O_NONBLOCK));
   XLOGF(DBG, "{}opened in o direct mode", fi.flags & O_DIRECT ? "" : "not ");
   // 启用读会话时按节点固定一份引用，其余情况保留空凭据。
@@ -581,7 +581,7 @@ CoTryTask<ssize_t> flushBuf(const flat::UserInfo &user,
   size_t done = 0;
   // 各轮按同一份节点布局拆块。
   auto inode = pi->inode.load()->inode;
-  // 至少执行一批，要求完整刷出时继续发送未完成后缀。
+  // 直写只组一批，刷节点缓冲时才会为短写剩余的字节重新组批。
   do {
     auto start = SteadyClock::now(), overallStart = start;
 
@@ -612,7 +612,7 @@ CoTryTask<ssize_t> flushBuf(const flat::UserInfo &user,
     prepareLatency.addSample(now - start, monitor::TagSet{{monitor::TagKey::kUid, uids}});
     start = now;
 
-    // 等待 StorageClientImpl 批写和重试结束，批调用成功仍需逐块汇总。
+    // 本轮只调用过 addWrite，没有前置截断，批写返回后仍需检查各片结果。
     auto retExec = co_await ioExec.executeWrite(user, d.config->storage_io().write());
     now = SteadyClock::now();
     submitLatency.addSample(now - start, monitor::TagSet{{monitor::TagKey::kUid, uids}});
@@ -623,7 +623,7 @@ CoTryTask<ssize_t> flushBuf(const flat::UserInfo &user,
       CO_RETURN_ERROR(retExec);
     }
 
-    // 按原逻辑区间合并块结果，写路径不会用空洞填补失败。
+    // 末片短写可返回已写长度，若短写后还有片段写入数据，合并时就报 kHoleInIoOutcome。
     ioExec.finishIo(true);
 
     now = SteadyClock::now();
@@ -644,11 +644,11 @@ CoTryTask<ssize_t> flushBuf(const flat::UserInfo &user,
     }
 
     bwCount.addSample(res[0], monitor::TagSet{{monitor::TagKey::kUid, uids}});
-  // 完整刷出模式补写剩余部分，允许短写时直接返回当前进度。
+  // 整段刷写只看累计字节数，若本轮成功返回零字节，下轮仍从同一偏移开始。
   } while (flushAll && done < len);
 
   // success
-  // 全部轮次共用一次完成登记，更新动态长度和写时间。
+  // 各轮共用一张票据，直写按累计字节数发布末端，刷缓冲只发布其中已应答的范围。
   co_await pi->finishWrite(user, std::move(ticket), off, done, buffer, true);
 
   // 返回确认写入的总字节数供上层应答。
@@ -899,7 +899,7 @@ CoTryTask<SyncOutcome> sync(flat::UserInfo userInfo,
   auto issuedAt = SteadyClock::now();
   // 一并提交最近读时间、本地写时间和带版本的长度提示。
   auto res = co_await d.metaClient->sync(userInfo, inodeId, flags, inode.readAtime.latestRead(), mtime, hint);
-  // 查找和属性查询之外的同步即使失败也通知内核失效。
+  // 除查找和取属性外，发过同步请求就尝试让内核属性过期，即使同步返回错误。
   if (type != SyncType::GetAttr && type != SyncType::Lookup) {
     // NOTE: shouldn't call inval inode during get_attr or lookup, otherwise fuse may think the result of get_attr or
     // lookup is invalid.
@@ -922,7 +922,7 @@ CoTryTask<SyncOutcome> sync(flat::UserInfo userInfo,
     uint64_t replyLength;
     // 数据同步分别处理长度确认与时间确认。
     if (dataSync) {
-      // 依据服务端的时间提交位推进相应代次，并取得展示长度。
+      // 数据确认总是推进到采样代次，只有时间也已提交才同时推进 synced 和 fsynced。
       replyLength = co_await inode.updateDataSync(res->stat, writever, res->timesCommitted, mtime);
       // 尚有时间未提交时仍需后续完整同步。
       if (!res->timesCommitted) {
@@ -984,7 +984,7 @@ CoTryTask<SyncOutcome> close(flat::UserInfo userInfo,
 
   // 记录关闭请求的快照时间。
   auto issuedAt = SteadyClock::now();
-  // 将租约所有权转交元数据客户端，后续重试会话关闭由其负责。
+  // closeV2 消费本句柄的租约，共享组还有其他引用时保留会话，按需同步写入。
   auto res = co_await d.metaClient->closeV2(userInfo,
                                             std::move(lease),
                                             updateLength,
@@ -1002,7 +1002,7 @@ CoTryTask<SyncOutcome> close(flat::UserInfo userInfo,
     // Closing only changes metadata; a failed close leaves the write hint usable. The background
     // closer only ends the session, so this mount commits the length and write time: pendingCommits
     // keeps the RcInode past FORGET and is synced even with periodic sync disabled.
-    // 需要补交且错误允许接管时，由挂载端保留长度和时间责任。
+    // 本次要求更新长度且错误允许重试时，由挂载端补交长度和写时间，后台关闭只负责结束会话。
     if (updateLength && shouldOwnFailedClose(res.error())) {
       auto id = inode.inode.load()->inode.id;
       // 待提交集合阻止最后一次遗忘删除节点。
@@ -1180,10 +1180,10 @@ CoTask<bool> flushAndSync(fuse_req_t req,
   }
 
   auto userInfo = d.requestUserInfo(req);
-  // 查找与属性查询是否下刷由用户配置决定。
+  // 只有查找和取属性受 flush_on_stat 控制，其余入口都检查写缓冲。
   auto issync = syncType != SyncType::Lookup && syncType != SyncType::GetAttr;
   // These commits take the length from storage (see SyncOutcome); others find out in sync() whether they do.
-  // 强制同步或显式同步禁用提示时，首轮直接排除并发写。
+  // 仅刷数据时先取共享锁，否则强制同步或禁用长度提示的显式同步从独占锁开始。
   auto exclusive =
       !flushOnly && (syncType == SyncType::ForceFsync ||
                      ((syncType == SyncType::Fsync || syncType == SyncType::Flush || syncType == SyncType::DataSync) &&
@@ -1280,7 +1280,7 @@ CoTask<bool> statMergeOrSync(fuse_req_t req,
                              MetadataRequestObserver::Ticket *observation = nullptr) {
   static monitor::CountRecorder statMergeCount("fuse.stat_merge");
 
-  // 合并成功即可复用原查询，省去额外元数据往返。
+  // 合并成功时保留调用方预先算好的应答长度，其中可包含尚未刷出的缓冲写。
   if (co_await pi.mergeStat(statResult, d.config->time_granularity())) {
     statMergeCount.addSample(1, {{monitor::TagKey::kInstance, "merged"}});
     co_return true;
@@ -1619,7 +1619,7 @@ CoTask<void> RcInode::finishWrite(flat::UserInfo userInfo,
   // 缓冲里可能混有尚未向内核应答的当前写入。
   if (buffer) {
     // A full buffer in a write's copy loop ends with part of that write, not acknowledged yet.
-    // 完整刷出只证明此前已应答的那部分长度。
+    // 满缓冲可能含当前请求的部分数据，先只发布早先请求已应答的末端。
     if (flushed) {
       end = meta::VersionedLength{buffer->ackedEnd, version};
     // 失败丢弃也要保留已经对外承诺过的范围。
@@ -1638,7 +1638,7 @@ CoTask<void> RcInode::finishWrite(flat::UserInfo userInfo,
   }
   // Under the lock, so the write time kept for this inode is its latest. A failed write may have
   // changed data; a zero-byte write did not.
-  // 先更新长度和非零写入的时间，再发布边界并结束票据和尾段。
+  // 零进度不记写时间，负值表示数据可能已变，也要记时并在发布边界后结清计数。
   finishWriteLocked(*guard,
                     userInfo,
                     std::move(ticket),
@@ -1764,7 +1764,7 @@ CoTask<void> FuseClients::periodicSync(InodeId inodeId) {
       if (wb && wb->len) {
         // 周期刷写失败保留数据及待结算尾段。
         auto result = co_await flushWriteBuffer(userInfo, pi, *wb, wb->off + wb->len, true);
-        // 本轮写出失败时停止后续长度同步。
+        // 失败就跳过本轮同步，若在 beginWrite 阶段失败，保留缓冲的路径不会调用 finishWrite 重新登记脏项。
         if (result.hasError()) {
           XLOGF(WARN, "{} flush buf failed", inodeId);
           co_return;
@@ -1871,7 +1871,7 @@ void AsyncFuse::handleInit(void *userdata, struct fuse_conn_info *conn) {
   // the negotiated outcome gates blob dir support: its replace
   // activation protocol only reads open flags, which requires the kernel to
   // deliver O_TRUNC in FUSE_OPEN
-  // 记录内核支持且实际请求的交集，供打开路径判断是否自行截断。
+  // 对象目录靠打开标志识别替换，只有内核支持且挂载请求了原子截断才可启用。
   d.atomicOTruncEnabled = (conn->capable & FUSE_CAP_ATOMIC_O_TRUNC) != 0 && (conn->want & FUSE_CAP_ATOMIC_O_TRUNC) != 0;
   // 写回模式也取协商结果，不能只看配置值。
   d.writebackCacheEnabled =
@@ -1904,9 +1904,9 @@ void AsyncFuse::stop() {
   // 多个停机来源只执行一次清理。
   std::call_once(stopped_, [&] {
     // Handlers may await notification tasks, so keep the notifier running.
-    // 初始化过工作池才等待其停止，避免任务仍在使用通知资源。
+    // 已建池时先请求停机并等待，若 stopAndJoin 返回错误仍继续关闭通知。
     if (pool_) pool_->stopAndJoin();
-    // 工作池退出后关闭通知通道。
+    // 未创建工作池也要关闭挂载通知。
     d.stopFuseNotifications();
   });
 }
@@ -2082,7 +2082,7 @@ CoTask<void> AsyncFuse::handleLookup(fuse_req_t req,
         co_return;
       }
     }
-    // 将最终查找结果交给内核并结束观测。
+    // 真实项在同步前已登记引用，此处忽略发送结果，发送失败也不扣回该引用。
     observedReplyEntry(req, &e, observation);
   }
 }
@@ -3179,11 +3179,11 @@ CoTask<void> AsyncFuse::handleOpen(fuse_req_t req, fuse_ino_t fino, std::optiona
     co_return;
   }
 
-  // 只读或免会话打开可以没有写租约。
+  // 只读打开不取写租约，免会话写仍由 openV2 签发独立租约供关闭时识别。
   std::unique_ptr<meta::client::WriteLease> lease;
   // 只有写入或读写访问模式才调用远端打开。
   if ((fi->flags & O_ACCMODE) == O_WRONLY || (fi->flags & O_ACCMODE) == O_RDWR) {
-    // 将当前名称的免会话资格交给元数据客户端。
+    // 打开只带节点号，后缀判断沿用该节点最近登记的名称，硬链接间共用此标记。
     auto res = co_await withRequestInfo(req, d.metaClient->openV2(userInfo, ino, fi->flags, sessionlessWrite(*ptr)));
     // 远端打开失败不再尝试截断。
     if (res.hasError()) {
@@ -3289,7 +3289,7 @@ CoTask<void> AsyncFuse::handleRead(fuse_req_t req,
     auto lock = co_await pi->wbMtx.co_scoped_lock();
     needsFlush = pi->writeBuf && pi->writeBuf->len;
   }
-  // 存在待写数据时先保证存储读能看到本地写入。
+  // 首次检查发现待写数据才进入刷写路径，门锁和缓冲锁都不会持有到后面的存储读。
   if (needsFlush) {
     // 只读身份不能替其他写入者下发缓冲。
     if (d.userConfig.readonly(userInfo)) {
@@ -3426,7 +3426,7 @@ CoTask<void> AsyncFuse::handleRead(fuse_req_t req,
   auto *fh = (FileHandle *)fi->fh;
   // 显式直接读、缺少句柄或内核绕过页缓存时自行约束文件末端。
   auto direct = (fi->flags & O_DIRECT) || !fh || fh->fopenDirectIo;
-  // 禁用补零时保留存储汇总出的原始长度。
+  // 关闭末尾补零时直接采用汇总长度，finishIo 仍会填补后续有数据的内部空洞。
   if (!config.read_hole_zerofill()) {
     // 若读协程已发送错误应答则立即退出。
     if (!co_await readStorage()) co_return;
@@ -3444,7 +3444,7 @@ CoTask<void> AsyncFuse::handleRead(fuse_req_t req,
   } else {
     // A direct read is replied up to the length sampled before storage (DirectReadState). Holes below it read as
     // zeros, while data beyond it is only replied when no local write may have put it there.
-    // 直接读首轮无锁，检测到截断交错时转入持锁重读。
+    // 直接读首轮不取门锁，若发现截断正在进行或跨过读操作，再持共享门锁读取。
     for (auto slow = false;; slow = true) {
       // Overlapped this mount's truncate: read again with the truncate kept out.
       InodeIoGate::WriteLock ioLock;
@@ -3607,7 +3607,7 @@ CoTask<void> AsyncFuse::handleWrite(fuse_req_t req,
     co_return;
   }
 
-  // 是否绕开用户态写缓冲取决于显式直接写标志。
+  // 这里看打开时的 O_DIRECT，仅因禁用读缓存而设置的 direct_io 不会绕过节点写缓冲。
   auto odir = ((FileHandle *)fi->fh)->oDirect;
   // 获取同一文件各打开句柄共用的节点。
   auto pi = co_await inodeOf(*fi, ino);
@@ -3630,7 +3630,7 @@ CoTask<void> AsyncFuse::handleWrite(fuse_req_t req,
     fuse_reply_err(req, EROFS);
     co_return;
   }
-  // 显式直接写或未配置缓冲时走单次下发路径。
+  // 显式直接写或未启用缓冲时，当前载荷只组一批，批内仍可跨块拆片并由存储客户端重试。
   if (odir || !writeBufSize) {
     // 没有既有缓冲就无需为下发当前数据持续持有缓冲锁。
     if (!wb) {
@@ -3734,7 +3734,7 @@ CoTask<void> AsyncFuse::handleWrite(fuse_req_t req,
           // 此票据只维持在途计数，实际截断版本由各批刷写取得。
           inFlight = WriteTicket::start(pi->directRead, 0);
         }
-        // 已应答末端最多算到本次写起点，不能提前承诺刚复制的部分。
+        // 仅首批混有旧写时才确认到本次起点，整批都来自本次写时用零表示没有旧前缀。
         auto flushed =
             co_await withRequestInfo(req, flushWriteBuffer(userInfo, pi, *wb, fullFlushAckedEnd(wb->off, off), false));
         // 刷出失败已丢弃缓冲，本次写也必须以错误结束。
@@ -3781,7 +3781,7 @@ CoTask<void> AsyncFuse::handleWrite(fuse_req_t req,
       }
       // 空写不能把偏移当成新的文件末端。
       if (size) {
-        // 合并本次将应答的末端与已有记录，按截断版本区分新旧。
+        // 属性回复要覆盖同代已接受的缓冲写，避免后续追加覆盖尾段，直接读补零不采用这个末端。
         attr->bufferedAckedEnd =
             joinVersionedLength(attr->bufferedAckedEnd,
                                 meta::VersionedLength{off + size, attr->confirmedLength.truncateVer});
@@ -4070,7 +4070,7 @@ CoTask<void> AsyncFuse::handleRelease(fuse_req_t req, fuse_ino_t fino, std::opti
       }
     }
 
-    // 可写打开即使没有租约也进入关闭决策。
+    // 只读句柄无需关闭写状态，可写句柄即使免建会话也要交回租约。
     if (writable) {
       // 在当前锁模式下提交关闭，必要时附带长度与时间。
       auto res = co_await withRequestInfo(req, close(userInfo, *ptr, lease, exclusive));
@@ -4190,7 +4190,7 @@ CoTask<void> AsyncFuse::handleStatfs(fuse_req_t req, fuse_ino_t fino) {
     // 未提供的文件系统统计字段保持零值。
     memset(&buf, 0, sizeof(buf));
     // to see if we enlarge the block size and reads/writes will be merged to bigger blocks
-    // 以两兆字节作为容量和剩余空间的换算单位。
+    // 容量和剩余空间均按 2 MiB 一块换算，不使用单个文件的布局块长。
     buf.f_bsize = buf.f_frsize = 2 << 20;  // 512 << 10;
     // 以整块数分别报告总容量和剩余容量。
     buf.f_blocks = res.value().capacity / buf.f_bsize;
@@ -4300,7 +4300,7 @@ CoTask<void> AsyncFuse::handleCreate(fuse_req_t req,
     handle_error(req, res);
   } else {
     struct fuse_entry_param e;
-    // 仅能确定是新建文件时使用默认属性期限，否则立即过期。
+    // 独占创建成功或可写打开要求截断却无需清零时才认定为新文件，其他回复的属性立即过期。
     init_entry(&e,
                createdByRequest(fi->flags, res->needTruncate) ? d.userConfig.getConfig(userInfo).attr_timeout() : 0,
                d.userConfig.getConfig(userInfo).entry_timeout());
@@ -4331,7 +4331,7 @@ CoTask<void> AsyncFuse::handleCreate(fuse_req_t req,
       fillLinuxStat(e.attr, res->inode);
     }
 
-    // 禁用读缓存或显式直接打开都会令内核绕开页缓存。
+    // 创建时禁用读缓存就绕过页缓存，这里没有普通打开对 O_NONBLOCK 的例外。
     fi->direct_io = (!d.userConfig.getConfig(userInfo).enable_read_cache() || fi->flags & O_DIRECT) ? 1 : 0;
     // 允许并行直接写，节点内缓冲仍由互斥锁保护。
     fi->parallel_direct_writes = true;
@@ -4704,7 +4704,7 @@ CoTask<void> AsyncFuse::handleIoctl(fuse_req_t req,
     }
     // 至少一个非零参数表示调用者要指定布局。
     auto explicitLayout = chunkSize || stripeSize || chainTableId;
-    // 自定义布局必须同时提供块大小、条带大小和链表编号。
+    // 显式布局要求块长（字节）、条带槽位数和链表编号全部非零。
     if (explicitLayout && !(chunkSize && stripeSize && chainTableId)) {
       fuse_reply_err(req, EINVAL);
       co_return;
@@ -4739,7 +4739,7 @@ CoTask<void> AsyncFuse::handleIoctl(fuse_req_t req,
     // negative dentry seeded by another user, or before a config change, is still cached.
     // 把父编号、名称和请求交给通知任务，原协程不再回复。
     d.notifier.add([parent = ino, name, req]() {
-      // 先撤销可能由其他用户或旧配置留下的负目录项。
+      // 先尝试让同名负目录项过期，通知失败不会撤销创建或改变下方应答。
       notify_inval_entry(parent, name.string());
       // 通知调用返回后才确认目录创建成功。
       fuse_reply_ioctl(req, 0, nullptr, 0);
@@ -4942,7 +4942,7 @@ CoTask<void> AsyncFuse::handleIoctl(fuse_req_t req,
       }
       // This only selects a per-file client policy. Later DataSyncs carry it to
       // Meta, which owns the persistent state and may decline it.
-      // 标记写入共享节点，后续数据同步可读取，当前调用不提交长度。
+      // 同一驻留节点的其他句柄也能使用此许可，服务端仍可在数据同步时拒绝延迟更新。
       handle->rcinode->allowLazyEof.store(true, std::memory_order_relaxed);
       // 只确认许可已设置。
       fuse_reply_ioctl(req, 0, nullptr, 0);
@@ -4958,7 +4958,7 @@ CoTask<void> AsyncFuse::handleIoctl(fuse_req_t req,
       auto userInfo = d.requestUserInfo(req);
       // 在同步期间保留查找到的节点引用。
       auto pi = co_await inodeOf(ino);
-      // 不依赖打开句柄，按编号进入强制刷写和同步路径。
+      // 仅驻留普通文件会强制同步，缺少节点或类型不符时也允许下方回复成功。
       auto res = co_await flushAndSync(req, linux_ino(ino), false, SyncType::ForceFsync, nullptr);
       // 即使同步失败也通知内核重新获取属性。
       notify_inval_inode(ino);
@@ -5495,7 +5495,7 @@ CoTask<void> AsyncFuse::handleReaddirplus(fuse_req_t req,
   // a real dir: entries are materialized from the meta service a page at a
   // time; each offset continuation extends the same listing on the dir handle
   // rather than taking a whole-directory snapshot on the first call
-  // 真实目录按当前下标补页，不必为一次应答取回整个目录。
+  // 增量模式只补到当前下标可读，关闭增量模式则先拉到目录末尾。
   auto state = co_await ensureReaddirState(req, did, ino, userInfo, off);
   // 拉页失败已发送错误，不再构造目录结果。
   if (!state) {
