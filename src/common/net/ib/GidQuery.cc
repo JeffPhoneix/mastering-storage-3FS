@@ -21,7 +21,7 @@
 namespace hf3fs::net {
 namespace {
 
-// 缺少驱动编号或 ioctl 查询失败时，从同一设备、端口和槽位的 sysfs 属性补查类型。
+// 无驱动编号或 ioctl 因 ENODATA 以外的错误失败时，从同一端口的 sysfs 属性补查槽位类型。
 Result<uint32_t> querySysfsType(const ibv_device &device, uint8_t port, int index) {
   // 以 verbs 设备的 sysfs 路径定位端口属性目录，读失败时还需单独检查此目录。
   auto attributes = fmt::format("{}/ports/{}/gid_attrs", device.ibdev_path, port);
@@ -33,9 +33,8 @@ Result<uint32_t> querySysfsType(const ibv_device &device, uint8_t port, int inde
   if (folly::readFile(path.c_str(), contents)) {
     // 去掉文件末尾换行等空白，避免合法名称比较失败。
     auto type = folly::trimWhitespace(contents);
-    // 识别能进入以太网端口候选表的版本。
+    // 与 ioctl 路径共用类型码，扫描方无需区分类型来源。
     if (type == "RoCE v2") {
-      // 返回与扩展 verbs 查询一致的 RoCE v2 类型码。
       return kGidTypeRoCEv2;
     }
     // 内核用同一文本表示原生 IB 或第一版 RoCE。
@@ -43,7 +42,7 @@ Result<uint32_t> querySysfsType(const ibv_device &device, uint8_t port, int inde
       // 此处按第一版返回，扫描方会跳过这个槽位。
       return uint32_t{1};
     }
-    // 未知名称不能据此判断版本，带上原始名称和路径向上报告开端口失败。
+    // 未知名称会使整次扫描失败，错误中保留去掉首尾空白后的名称和文件路径。
     return makeError(RPCCode::kIBOpenPortFailed, fmt::format("unknown GID type '{}' at {}", type, path));
   }
 
@@ -51,9 +50,8 @@ Result<uint32_t> querySysfsType(const ibv_device &device, uint8_t port, int inde
   auto error = errno;
   // Old kernels without gid_attrs only support RoCE v1. A missing individual
   // entry or an unreadable directory must not be mistaken for that case.
-  // 单独准备目录元数据缓冲区，只使用 stat 的成功与失败信息。
   struct stat attr {};
-  // 只有整个属性目录查询返回 ENOENT 才按旧内核兼容路径处理。
+  // 要检查的是端口的 gid_attrs 目录，单个 types 文件缺失不足以判定内核只支持 RoCE v1。
   if (stat(attributes.c_str(), &attr) != 0 && errno == ENOENT) {
     // 缺少类型属性目录时按第一版处理，不选作 RoCE v2 地址。
     return uint32_t{1};
@@ -131,19 +129,17 @@ std::optional<uint32_t> receiveGidNetlinkReply(int fd,
   std::optional<uint32_t> result;
   // 多段枚举尚未命中时继续接收，直至找到目标或发现终止及异常消息。
   while (!result) {
-    // 每轮都允许本次数据报使用整个缓冲区。
+    // 每次 recvmsg 都从缓冲区起点写入，上一包的长度不限制本包。
     iovec iov{buffer->data.data(), buffer->data.size()};
     // 单独接收发送端地址，后续检查是否来自内核。
     sockaddr_nl sender{};
     // 重建消息描述符，避免沿用上一包的标志和地址长度。
     msghdr msg{};
-    // 让接收调用把来源地址写入本轮的 sender。
+    // 提供来源地址缓冲区及容量，供接收后检查 Netlink 端口号。
     msg.msg_name = &sender;
-    // 告知内核可写入的地址结构大小。
     msg.msg_namelen = sizeof(sender);
-    // 将消息正文指向本轮准备好的连续接收区。
+    // 一段连续缓冲区承接整个数据报，包内可有多条消息。
     msg.msg_iov = &iov;
-    // 一段缓冲区即可承接包含多条消息的数据报。
     msg.msg_iovlen = 1;
     // 使用调用方提供的接收函数读一包，实际字节数限定后续遍历范围。
     auto length = recvFn(fd, &msg, 0);
@@ -172,13 +168,12 @@ std::optional<uint32_t> receiveGidNetlinkReply(int fd,
       size_t remaining = h->nlmsg_len - NLMSG_HDRLEN;
       // 每条消息重新收集数值，避免把上一设备的索引配给当前设备名。
       std::optional<uint32_t> value;
-      // 字符设备已在请求中指定索引，只有枚举阶段还需核对设备名。
+      // 次轮请求已指定设备索引，解析时不再核对回复中的索引或设备名。
       bool matches = chardev;
       // 剩余空间够读一个属性头才进入下一轮，循环结束后再检查尾部残片。
       while (remaining >= NLA_HDRLEN) {
-        // 使用局部属性头副本读取长度和类型。
+        // 复制到局部对象再读长度和类型，避免直接把载荷地址当作属性指针。
         nlattr attr;
-        // 按字节复制头部，避免直接将载荷地址解引用为属性对象。
         memcpy(&attr, data, sizeof(attr));
         // 下一属性从对齐边界开始，步长需包含本项尾部填充。
         size_t step = NLA_ALIGN(attr.nla_len);
@@ -217,16 +212,15 @@ std::optional<uint32_t> receiveGidNetlinkReply(int fd,
         // 即使前面已找到编号，也不采纳这条残缺消息。
         return {};
       }
-      // 必须在当前消息内同时满足目标匹配和编号存在两个条件。
+      // 枚举时设备名与索引必须来自同一条消息，查 uverbs 时有驱动编号即可。
       if (matches && value) {
         // 只保存数值，返回结果不依赖接收缓冲区的生命周期。
         result = value;
         // 命中后停止扫描本包，外层也不再等待枚举结束消息。
         break;
       }
-      // 单段回复未给出所需值时，不会再有后续分段可供查找。
+      // 未标记多段且本条未命中时立即失败，即使包内还有其他消息也不再扫描。
       if (!(h->nlmsg_flags & NLM_F_MULTI)) {
-        // 以未找到结束，避免无意义地等待接收超时。
         return {};
       }
     }
@@ -251,18 +245,16 @@ std::optional<uint32_t> queryGidDriverId(std::string_view deviceName) noexcept {
   for (bool chardev : {false, true}) {
     // 每轮新建独立的 RDMA Netlink 套接字，避免上一轮未读完的枚举回复混入。
     auto fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_RDMA);
-    // 内核不支持该协议或无法创建套接字时跳过驱动查询。
+    // 任一轮建套接字失败都放弃解析驱动编号，本次设备打开不重试 Netlink。
     if (fd < 0) {
-      // 无可用描述符时直接返回空值。
       return {};
     }
     // 本轮结束或中途返回都会关闭描述符，下一轮不会继承残留数据报。
     SCOPE_EXIT { close(fd); };
-    // 将单次阻塞接收的超时设为一秒。
+    // 一秒限制的是单次阻塞接收，多包枚举和第二轮查询没有共用的总时限。
     timeval timeout{1, 0};
-    // 在发送前设置接收超时，避免缺失回复时无限等待。
+    // 先设超时再发请求，设置失败时由作用域守卫关闭套接字。
     if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout))) {
-      // 无法设置等待上限就退出，作用域守卫负责关闭套接字。
       return {};
     }
     // 首轮以零占位且不发送索引，次轮带上刚查到的设备编号。
@@ -295,7 +287,7 @@ Result<uint32_t> queryGidType(ibv_context *context,
                               int index,
                               std::optional<uint32_t> driverId,
                               GidIoctl ioctlFn) {
-  // 只有拿到驱动编号才能构造 ioctl 请求，缺失时直接转至 sysfs。
+  // 只检查缓存中是否有值，驱动编号为零也会尝试 ioctl。
   if (driverId) {
     // 在栈上保留内核回填区，直到同步调用结束并取出类型。
     detail::GidEntry entry{};

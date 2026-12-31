@@ -7,48 +7,45 @@ namespace hf3fs::net {
 // Used only by the CQ polling thread. A CQE without an event can be a normal race;
 // require several consecutive productive periodic polls (each finding completions
 // before rearming, with no channel event in between) before retiring the CQ.
-// 每个套接字由轮询线程独自记录通知缺失的轮次，避免把一次正常的通知竞态判成故障。
+// 每个 IBSocket 各自计数，只有轮询该连接的事件循环线程读写 polls_。
 class CQNotificationWatchdog {
  public:
   // `required` consecutive productive periodic polls retire the connection; values
   // below kMinPolls (including zero) disable detection.
-  // pollWith 每轮调用一次，返回真时由调用方停用连接并尝试将队列对转入错误态。
+  // 返回真时由 pollWith 标记本地通知停滞并尝试将 QP 置错，在途 RDMA 仍须等到末项完成。
   bool observe(size_t required, bool receivedEvent, bool periodicPoll, bool hadCompletions) {
-    // 阈值小于二时停用检测，非 READY 时调用方传零，实际取到通道事件也会打断计数。
+    // 两次轮询结束后若连接不处于 READY，pollWith 就传入零阈值，清除之前的计数。
     if (required < kMinPolls || receivedEvent) {
-      // 清掉之前积累的轮次，重新启用检测后从头判断。
+      // cqGetEvent 实际取到通知也会打断计数，无需等套接字向设备批量确认。
       reset();
-      // 本轮已有通知或检测已停用，无需触发恢复。
       return false;
     }
-    // 有 epoll 事件驱动但没取到通道通知时，不能当作周期补查。
+    // 只有 handleEvents(0) 对应周期补查，普通 epoll 回调没读到通知时保留原计数。
     if (!periodicPoll) {
-      // 保留已有轮次，等待下一次周期补查或真实通知。
       return false;
     }
-    // 只看重新订阅前的完成项，订阅后第二次轮询才发现的完成项不计入。
+    // hadCompletions 只反映重新订阅前的第一次轮询。
     if (!hadCompletions) {
-      // 周期补查为空会打断连续命中，即使通道一直没有事件。
+      // 第一次轮询为空就打断连续命中，第二次读到的完成可能刚好在重新订阅期间到达。
       reset();
-      // 空队列本身不能证明通知停滞。
       return false;
     }
-    // 已达到当前阈值就停止累加，避免计数持续增长。
+    // 阈值可热更新，调低后若已有轮数足够，本轮无需再递增。
     if (polls_ < required) {
       // 同一轮读到多个完成项也只算一次。
       ++polls_;
     }
-    // 达标后 pollWith 会尝试强制 QP 进入错误态，失败则留待下轮重试，仍须轮询终态完成项。
+    // 达标后若 QP 置错失败，IBSocket 通过 cqRecoveryPending_ 在后续轮询中重试，无需重新累计。
     return polls_ >= required;
   }
 
  private:
-  // 轮询线程直接清零，通道事件的批量确认由套接字另行管理。
+  // 只清除连续命中记录，已上报的停滞标志仍由 IBSocket 保留。
   void reset() { polls_ = 0; }
 
-  // 至少两轮才能排除仅一次补查命中的情形。
+  // 单次补查可能恰好先于通知到达，阈值小于两轮时停用检测。
   static constexpr size_t kMinPolls = 2;
-  // 保存连续有完成项却无通知的周期轮数，初始尚无命中。
+  // 按本连接被补查的轮次计数，事件循环轮到其他桶时不会推进。
   size_t polls_ = 0;
 };
 

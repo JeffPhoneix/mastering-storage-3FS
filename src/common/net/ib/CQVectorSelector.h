@@ -9,7 +9,7 @@
 
 namespace hf3fs::net {
 
-// 套接字可固定选零、轮询、固定用设备打开时的随机选择，或继承设备策略。
+// 套接字默认继承设备策略，也可在创建 CQ 时指定零号、轮流分配或复用设备的随机向量。
 enum class CQVectorStrategy { ZERO, ROUND_ROBIN, PROCESS_RANDOM, INHERIT };
 
 // One selector per process-wide IBDevice, shared by all ports and client/server
@@ -23,9 +23,8 @@ class CQVectorSelector {
   // A non-empty `configured` list takes precedence over skipZero; otherwise all vectors,
   // or 1..n-1 with skipZero (vector 0 when the device has only one). Returns empty when numVectors is
   // invalid or `configured` names a vector the device does not have.
-  // 设备打开时按硬件向量总数和配置生成候选表，有可用端口却得到空表会使初始化失败。
+  // IBDevice::open 对有可用端口的设备校验候选表，即使默认策略为 ZERO，显式编号越界也会使设备打开失败。
   static std::vector<int> candidates(int numVectors, bool skipZero, const std::vector<uint32_t> &configured = {}) {
-    // 先保留空表作为无可用向量的返回值。
     std::vector<int> result;
     // 硬件未提供正数个向量时，连编号零也不可用。
     if (numVectors <= 0) {
@@ -53,10 +52,8 @@ class CQVectorSelector {
     }
     // 自动枚举时仅在还有其他向量可选的情况下跳过零。
     for (int vector = skipZero && numVectors > 1 ? 1 : 0; vector < numVectors; ++vector) {
-      // 每个可用编号占一个候选位置。
       result.push_back(vector);
     }
-    // 返回按硬件编号递增的默认候选表。
     return result;
   }
 
@@ -78,10 +75,10 @@ class CQVectorSelector {
 
   // Device/config validation normally rejects these inputs before CQ creation.
   // Keep failures explicit so no invalid vector is ever passed to libibverbs.
-  // qpCreate 传入套接字策略，设备提供继承值，空结果会在创建完成队列前终止建连。
+  // IBDevice::selectCQVector 把结果交给 IBSocket::qpCreate，空值使本次建连在调用 ibv_create_cq 前失败。
   std::optional<int> select(CQVectorStrategy strategy,
                             CQVectorStrategy globalStrategy = CQVectorStrategy::ROUND_ROBIN) const {
-    // 仅套接字未指定具体策略时才读取设备策略。
+    // 套接字配置可热更新，继承时采用设备打开时保存的策略。
     if (strategy == CQVectorStrategy::INHERIT) {
       // 只替换一次，设备策略若仍为继承则交给下方分支拒绝。
       strategy = globalStrategy;
@@ -97,11 +94,10 @@ class CQVectorSelector {
       case CQVectorStrategy::ZERO:
         // 直接使用硬件的首个向量，不消耗轮询次数。
         return 0;
-      // 每次创建队列都从设备共享的轮询序列取一个位置。
+      // 轮询在选定向量时就消耗一个序号，后续创建 CQ 失败也不回退。
       case CQVectorStrategy::ROUND_ROBIN:
-        // 空表无法计算轮询下标。
+        // 空表时在取号前返回，避免对零取余。
         if (candidates_.empty()) {
-          // 取号前退出，失败不会推进计数。
           return std::nullopt;
         }
         // 原子递增返回旧序号，取余后查不可变表，无需借计数器同步其他数据。
@@ -110,14 +106,12 @@ class CQVectorSelector {
       case CQVectorStrategy::PROCESS_RANDOM:
         // 空表时构造阶段留下的零下标不可解引用。
         if (candidates_.empty()) {
-          // 没有随机候选就报告失败，不能擅自改选零。
           return std::nullopt;
         }
         // 按固定下标取真实向量号，不受轮询进度影响。
         return candidates_[randomIndex_];
       // 继承后仍无具体策略，无法决定向量。
       case CQVectorStrategy::INHERIT:
-        // 将无效的继承配置交给建连方处理。
         return std::nullopt;
     }
     // 未识别的枚举值同样不传给底层建队列接口。

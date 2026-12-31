@@ -221,7 +221,7 @@
 | 107 | common/net · 事件循环与监听 | 8 | [EventLoop.cc](../../src/common/net/EventLoop.cc#L210) |
 | 108 | common/net · 连接与探测 | 7 | [AccessControlList.cc](../../src/common/net/AccessControlList.cc#L269) |
 | 109 | common/net/ib · 注册内存池 | 2 | [RDMABuf.cc](../../src/common/net/ib/RDMABuf.cc#L260) |
-| 110 | common/net/ib · 寻址和完成队列 | 6 | [GidQuery.cc](../../src/common/net/ib/GidQuery.cc#L114) |
+| 110 | common/net/ib · 寻址和完成队列 | 6 | [GidQuery.cc](../../src/common/net/ib/GidQuery.cc#L112) |
 | 111 | common/net/tcp | 2 | [TcpSocket.cc](../../src/common/net/tcp/TcpSocket.cc#L306) |
 | 112 | common/net/http | 2 | [HttpParser.cc](../../src/common/net/http/HttpParser.cc#L191) |
 | 113 | common/net/sync | 3 | [ConnectionPool.cc](../../src/common/net/sync/ConnectionPool.cc#L9) |

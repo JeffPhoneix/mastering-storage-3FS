@@ -27,9 +27,9 @@ static_assert(sizeof(GidNetlinkRequest) == NLMSG_HDRLEN + NLA_ALIGN(NLA_HDRLEN +
 
 // 接收回调沿用 recvmsg 的描述符、消息缓冲区和标志约定，返回实际接收字节数或错误。
 using GidRecvmsg = ssize_t (*)(int, msghdr *, int);
-// chardev 为假时枚举设备，为真时按 index 查询该设备的 uverbs 驱动。
+// 调用方按 header.nlmsg_len 发送，只有 chardev 为真时才把 index 和 uverbs 类型传给内核。
 GidNetlinkRequest makeGidNetlinkRequest(bool chardev, uint32_t index) noexcept;
-// 从 fd 逐包解析回复，首阶段匹配 deviceName 返回设备索引，次阶段返回驱动编号，失败返回空值。
+// 首轮按 deviceName 匹配设备索引，次轮直接取驱动编号，命中即返回，未读完的消息随本轮 fd 关闭而丢弃。
 std::optional<uint32_t> receiveGidNetlinkReply(int fd,
                                                bool chardev,
                                                std::string_view deviceName,

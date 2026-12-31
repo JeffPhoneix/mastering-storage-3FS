@@ -7,7 +7,7 @@
 namespace hf3fs::net::detail {
 
 // Only gidType is consumed. The remaining fields preserve the kernel ABI.
-// 按内核回填布局接收单个槽位，地址本身已由端口扫描方通过 verbs 读取。
+// queryGidType 只取回填的类型，未将这里的 GID 与先前 ibv_query_gid 读出的地址做一致性校验。
 struct alignas(8) GidEntry {
   // 为完整的十六字节 GID 留位，保持后续字段的偏移。
   uint8_t unusedGid[16]{};
@@ -48,7 +48,7 @@ struct GidIoctlRequest {
   uint16_t length, objectId, methodId, numAttrs;
   // 头部保留八字节零值，确保驱动编号落在内核约定的位置。
   alignas(8) uint64_t reserved1;
-  // 填入从 uverbs 查到的驱动编号，后一个保留字段保持为零。
+  // 填入第二轮 Netlink 返回的 uverbs 驱动编号，首轮设备索引不能替代它。
   uint32_t driverId, reserved2;
   // 前三项传入查询条件，最后一项指向调用栈上的 GidEntry。
   GidIoctlAttr attrs[4];
