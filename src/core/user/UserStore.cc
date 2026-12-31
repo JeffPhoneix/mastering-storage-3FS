@@ -19,11 +19,11 @@ String packUid(Uid uid) {
   static constexpr auto prefix = kv::KeyPrefix::User;
   // 让返回的字符串持有完整二进制键，可包含零字节。
   String buf;
-  // 按前缀与用户号底层类型的总宽度预留空间。
+  // 键共八字节，前缀和用户号各占四字节。
   buf.reserve(sizeof(prefix) + sizeof(Uid::UnderlyingType));
   // 序列化器将字段的原始字节依次追加到缓冲区。
   Serializer ser(buf);
-  // 先写前缀，确保所有用户键可按共同前缀扫描。
+  // 按小端内存布局写出前缀时，前四字节正好是 listUsers 扫描的 USER。
   ser.put(prefix);
   // 再写用户号的底层数值，与列举时的解码顺序一致。
   ser.put(uid.toUnderType());
@@ -130,7 +130,7 @@ CoTryTask<UserAttr> UserStore::addUser(IReadWriteTransaction &txn,
 
   // 序列化整条属性并等待事务接受写入，失败时不向外返回新用户。
   CO_RETURN_ON_ERROR(co_await txn.set(key, serde::serialize(attr)));
-  // 返回本次尝试的属性，管理命令在外层提交成功后才展示。
+  // 返回本次尝试的属性，外层重试时若用户仍不存在且未指定令牌，会重新生成令牌。
   co_return attr;
 }
 
@@ -186,7 +186,7 @@ CoTryTask<UserAttr> UserStore::setUserAttr(IReadWriteTransaction &txn,
     // 整体替换附加组，不改变主组号。
     newUser.groups = *gids;
   }
-  // 可选值检查的是是否指定，显式传入假值也会生效。
+  // 判断可选值是否存在，显式传入 false 也会进入分支。
   if (isRootUser) {
     // 按请求授予或撤销代理其他用户的资格。
     newUser.root = *isRootUser;
@@ -204,7 +204,7 @@ CoTryTask<UserAttr> UserStore::setUserAttr(IReadWriteTransaction &txn,
     auto mask = capabilities->toUnderType();
     // 根据管理命令指定的模式决定如何合并新旧权限。
     switch (capsOperation) {
-      // 替换模式以输入集合为完整权限列表。
+      // 替换只涉及能力位，不改变上面单独设置的 root 和 admin 标志。
       case CapsOperation::Replace:
         // 输入零掩码时撤销全部能力。
         newUser.capabilities = *capabilities;
@@ -262,8 +262,9 @@ CoTryTask<UserAttr> UserStore::setUserToken(IReadWriteTransaction &txn,
     // 空输入表示为目标用户重新生成读写令牌。
     newTokenStr = encodeUserToken(uid);
   }
-  // 失效标志为真时跳过旧主令牌入列，已有历史列表仍保留。
-  // 保留旧主令牌时按当前 UTC 加宽限期计算截止时间，含新主令牌的数量达到上限即返回错误。
+  // 换成不同令牌时，失效标志为真会原样保留历史列表，跳过旧主令牌延期和数量检查。
+  // 需要延期时先剔除过期项和与新令牌相同的历史项，再以当前 UTC 加宽限期（微秒）作为旧主令牌的截止时间。
+  // 延期后连同新主令牌在内的总数达到或超过上限即返回 kTooManyTokens，丢弃副本，不写事务。
   CO_RETURN_ON_ERROR(
       newUser.addNewToken(newTokenStr, UtcClock::now(), invalidateExistedToken, maxTokens, tokenLifetimeExtendLength));
   // 重复设置当前主令牌会保持属性不变，无需重新写入。
@@ -290,7 +291,7 @@ CoTryTask<std::vector<UserAttr>> UserStore::listUsers(IReadOnlyTransaction &txn)
     kv::KeyPrefix keyPrefix;
     // 按写键时的底层整数宽度接收用户号。
     Uid::UnderlyingType uid;
-    // 按前缀、用户号的顺序解包，键格式错误时终止列举。
+    // 前缀范围已由扫描限定，这里按字段宽度解包，键过短或有多余字节都会终止列举。
     CO_RETURN_ON_ERROR(Deserializer::deserRawArgs(kv.key, keyPrefix, uid));
 
     // 每轮使用新的属性对象，避免混入上一条记录的字段。

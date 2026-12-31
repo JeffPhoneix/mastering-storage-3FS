@@ -11,7 +11,7 @@ namespace hf3fs::core {
 using flat::Gid;
 // 用户号同时用作桶选择参数和桶内查找键。
 using flat::Uid;
-// 正向缓存保存完整用户属性，供后续逐次校验令牌。
+// 查到用户时缓存整份属性，令牌校验和按用户号查询组信息共用这份记录。
 using flat::UserAttr;
 // 请求身份由认证层填充，缓存只按用户号存储属性。
 using flat::UserInfo;
@@ -25,7 +25,7 @@ class UserCache {
     CONFIG_ITEM(buckets, 127u, ConfigCheckers::isPositivePrime<uint32_t>);
     // 默认五分钟内可重复使用已查到的属性，期间数据库变更可能尚不可见。
     CONFIG_HOT_UPDATED_ITEM(exist_ttl, 5_min);
-    // 用户不存在的结论默认只保留十秒，缩短新用户被旧结果拒绝的时间。
+    // 缺失标记默认十秒后过期，期间即使已创建用户，查询仍可能返回不存在。
     CONFIG_HOT_UPDATED_ITEM(inexist_ttl, 10_s);
   };
 
@@ -42,7 +42,7 @@ class UserCache {
   struct GetResult {
     // 有值时持有属性副本，离开桶锁后仍可供调用方使用。
     std::optional<UserAttr> attr;
-    // 仅在属性为空时用此位决定能否直接拒绝该用户。
+    // 属性为空时，true 表示已查过且不存在，false 表示还需查库。
     bool marked = false;
 
     // 未缓存或已过期时允许调用方重新查询。
@@ -73,7 +73,7 @@ class UserCache {
     if (expired(entry, now)) {
       // 在锁内删除旧项，避免误删并发写入的新值。
       bucket.erase(it);
-      // 过期的缺失标记也必须重新查库。
+      // 两类记录过期后都按未命中返回，由调用方在锁外查库。
       return GetResult::unmarkedNotExist();
     }
 
@@ -92,7 +92,7 @@ class UserCache {
     auto lock = lockManager_.lock(id);
     // 只改动该用户哈希对应的映射。
     auto &bucket = buckets_[lockManager_.idx(id)];
-    // 首次写入创建条目，已有结果则在原位置替换。
+    // 同一用户的并发查库可能乱序完成，最后写回的结果覆盖前值，不比较事务读版本。
     auto &entry = bucket[id];
     // 从本地写入时刻起计算有效期，不计入此前的事务等待。
     auto now = SteadyClock::now();
@@ -157,7 +157,7 @@ class UserCache {
         for (auto id : uids) {
           // 用户号属于其他桶或已被清除时，查找会返回尾迭代器。
           auto it = bucket.find(id);
-          // 此处未检查查找是否命中，未命中时解引用尾迭代器存在风险。
+          // 此处直接解引用查找结果，即使没有并发删除，跨桶查找未命中也会解引用尾迭代器。
           if (expired(it->second, now)) bucket.erase(it);
         }
       }

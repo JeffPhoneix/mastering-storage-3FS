@@ -6,7 +6,7 @@
 #include "fdb/FDBRetryStrategy.h"
 
 namespace hf3fs::core {
-// 元数据服务和管理服务分别构造实例，各自维护用户缓存。
+// MetaOperator 与 GcManager 共享同一实例，MgmtdState 另建实例，两端的用户缓存独立。
 UserStoreEx::UserStoreEx(kv::IKVEngine &kvEngine,
                          const kv::TransactionRetry &transactionRetry,
                          const UserCache::Config &cacheCfg)
@@ -32,7 +32,7 @@ CoTryTask<flat::UserAttr> UserStoreEx::getUser(std::string_view token, bool *rea
   CO_RETURN_ON_ERROR(user);
   // 按当前 UTC 核对主令牌、限时令牌或对应的只读派生值。
   auto res = validateUserToken(*user, token, UtcClock::now());
-  // 过期和不匹配都会进入拒绝路径。
+  // 即使查到的是轮换前的缓存副本，令牌不匹配也直接失败，不会绕过缓存再查一次。
   if (res.hasError()) {
     XLOGF(ERR, "Token validate failed: {}, uid {}", res.error(), *uid);
     // 对外统一报告认证失败，具体校验原因只在此处记录。
@@ -43,7 +43,7 @@ CoTryTask<flat::UserAttr> UserStoreEx::getUser(std::string_view token, bool *rea
     // 成功结果为真代表只读派生令牌，为假代表读写令牌。
     *readonly = *res;
   }
-  // 返回令牌持有者属性，管理调用方还需自行检查管理资格。
+  // MgmtdState::validateAdmin 还要求持有者具有 admin 标志且令牌可写。
   co_return *user;
 }
 
@@ -62,14 +62,14 @@ CoTryTask<void> UserStoreEx::authenticate(flat::UserInfo &userInfo, bool allowAn
     // Do not load/cache randomly assigned UIDs or inherit the token owner's groups.
     // 保留请求中的用户号、组号和附加组，仅回填令牌的只读限制。
     userInfo.readonly = readonly;
-    // 直接结束认证，不要求代理目标已登记，也不复制持有者的能力位。
+    // 此处不加载目标能力，非特权属主转让需要时由 MetaOperator::prepareTransfer 按请求用户号补查。
     co_return Void{};
   }
 
   // 常规模式下仍允许具有代理资格的持有者切换到已登记用户。
   if (userFromToken->root) {
     XLOGF(DBG, "Root user {}, uid {}, euid {}", userFromToken->name, userFromToken->uid, userInfo.uid);
-    // 请求用户与持有者不同才需另查目标属性，此分支不比较主组号。
+    // 仅切换用户号时另查目标属性，无论是否切换都保留请求中的主组号。
     if (userInfo.uid != userFromToken->uid) {
       // root users can act as anyone
       // 用请求用户的属性替换持有者属性，后续按目标用户填充权限。
@@ -97,13 +97,13 @@ CoTryTask<void> UserStoreEx::authenticate(flat::UserInfo &userInfo, bool allowAn
   // 代理时使用目标用户的能力位，供后续变更属主等操作检查。
   userInfo.capabilities = userFromToken->capabilities;
   // keep the flag even when a root user acts as another user: it reflects the presented token.
-  // 只读限制始终来自最初提交的令牌，元数据写路径据此拒绝写入。
+  // MetaOperator::runOp 合并服务和令牌的只读限制，可能绕过 runOp 的 create 在入口就检查此位。
   userInfo.readonly = readonly;
   // 身份填充完成后，调用方才能继续执行元数据操作。
   co_return Void{};
 }
 
-// 在外层提供的事务读版本上直接验证令牌，供管理授权读取最新用户状态。
+// 按调用方事务的读版本验证令牌，本函数不创建事务，也不推进读版本。
 CoTryTask<flat::UserAttr> UserStoreEx::getUserUncached(kv::IReadOnlyTransaction &txn,
                                                        std::string_view token,
                                                        bool *readonly) {
@@ -123,7 +123,7 @@ CoTryTask<flat::UserAttr> UserStoreEx::getUserUncached(kv::IReadOnlyTransaction 
   if (!validated) co_return makeError(StatusCode::kAuthenticationFail, "Token validate failed");
   // 调用方可据此拒绝用只读令牌执行管理写操作。
   if (readonly) *readonly = *validated;
-  // 将已验证的持有者属性移交外层继续检查管理标志。
+  // validateAdminToken 再检查管理标志和只读限制，通过后返回持有者的用户号。
   co_return std::move(**user);
 }
 
@@ -138,14 +138,14 @@ CoTryTask<flat::UserAttr> UserStoreEx::getUser(flat::Uid uid) {
   }
   // 无属性但带标记说明近期已确认该用户不存在。
   if (getResult.marked) {
-    // 与数据库查无此人时返回相同错误，避免重复回源。
+    // 与查库缺失返回同一码，MetaOperator::findUser 将其转为空值，GcManager::getGcUser 则用同号主组。
     co_return makeError(StatusCode::kAuthenticationFail, fmt::format("Uid {} not found", uid.toUnderType()));
   }
   // 每次回源独立计算重试次数和退避时间。
   auto strategy = kv::FDBRetryStrategy(
       // 使用配置的退避上限和重试次数，只读操作允许重试可能已提交类错误。
       {transactionRetry_.max_backoff(), transactionRetry_.max_retry_count(), /*retryMaybeCommitted=*/true});
-  // 等待读取成功或策略终止重试，回调失败时由事务包装器调用错误处理策略。
+  // 初始化失败直接返回，回调出错后只有未耗尽次数且策略判定可重试的事务错误才可能重读。
   auto result = co_await kv::WithTransaction(strategy).run(
       // 将新建只读事务的所有权交给包装器，只读路径无需提交。
       kvEngine_.createReadonlyTransaction(),
@@ -159,7 +159,7 @@ CoTryTask<flat::UserAttr> UserStoreEx::getUser(flat::Uid uid) {
     // 原样返回错误，不写入缺失标记，后续请求仍可重新查询。
     CO_RETURN_ERROR(result);
   } else {
-    // 重新取得桶锁写回查询结论，期间发生的清缓存操作不会阻止本次回填。
+    // 查库成功就回填属性或缺失标记，外层令牌校验失败也不会撤销这次写入。
     userCache_.set(uid, *result);
     // 有属性时返回本次事务读到的用户。
     if (result->has_value()) {

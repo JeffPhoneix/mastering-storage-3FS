@@ -14,17 +14,17 @@ class UserStoreEx {
   UserStoreEx(kv::IKVEngine &kvEngine, const kv::TransactionRetry &transactionRetry, const UserCache::Config &cacheCfg);
 
   // When enabled, a validated root token may supply an unregistered UID/GID and supplementary groups.
-  // 验证后就地更新请求身份，默认要求被代理的用户已登记。
+  // 普通令牌须匹配登记的用户号和主组号，root 令牌默认可代理已登记用户且不核对主组号。
   CoTryTask<void> authenticate(flat::UserInfo &userInfo, bool allowAnyUidGid = false);
   // If `readonly` is non-null, it is set to whether `token` is a read-only derived token.
   // 返回令牌所属用户，只有验证成功才向可选输出参数写入只读属性。
   CoTryTask<flat::UserAttr> getUser(std::string_view token, bool *readonly = nullptr);
-  // 仅按用户号查询属性，不校验令牌，用户不存在时返回认证失败。
+  // 按用户号查属性，不校验令牌，缺失返回 kAuthenticationFail，供属主转让和回收路径分别处理。
   CoTryTask<flat::UserAttr> getUser(flat::Uid uid);
 
   // Always reads the supplied transaction; never consults or updates UserCache.
   // Authorization callers must supply a transaction with a fresh read version.
-  // 管理授权可指定新鲜读版本，事务创建、重试和超时由调用方掌握。
+  // 管理授权方须提供具有新读版本的事务，并在外层控制重试和超时。
   CoTryTask<flat::UserAttr> getUserUncached(kv::IReadOnlyTransaction &txn,
                                             std::string_view token,
                                             bool *readonly = nullptr);

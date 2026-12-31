@@ -18,7 +18,7 @@ using hf3fs::kv::IReadOnlyTransaction;
 // 修改用户需要可写事务，提交和重试由外层负责。
 using hf3fs::kv::IReadWriteTransaction;
 
-// 在传入的事务中读写用户记录，权限检查和缓存失效由外层处理。
+// 在调用方的事务中读写用户记录，写接口成功后仍需外层提交，本类不更新 UserCache。
 class UserStore {
  public:
   // 存储对象不持有连接或事务，管理命令可按次创建。
@@ -27,7 +27,7 @@ class UserStore {
   // 按用户号读取，成功的空结果表示键不存在，读取或解码失败另行返回错误。
   CoTryTask<std::optional<UserAttr>> getUser(IReadOnlyTransaction &txn, Uid uid);
 
-  // 创建新用户，默认不授予管理权限，未指定令牌时生成读写令牌。
+  // 按用户号判重，已有记录返回 kExists，创建时未指定令牌则生成读写令牌。
   CoTryTask<UserAttr> addUser(IReadWriteTransaction &txn,
                               Uid uid,
                               String name,
@@ -53,7 +53,7 @@ class UserStore {
                                   std::optional<flat::UserCapabilities> capabilities = std::nullopt,
                                   CapsOperation capsOperation = CapsOperation::Replace);
 
-  // 轮换主令牌，可为上一个主令牌指定宽限期并在保留时检查数量限制。
+  // 更换主令牌时，invalidateExistedToken 为真则保留原历史列表，为假则延期旧主令牌并检查总数。
   CoTryTask<UserAttr> setUserToken(IReadWriteTransaction &txn,
                                    Uid uid,
                                    std::string_view newToken,
