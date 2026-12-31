@@ -132,7 +132,7 @@ struct ConnectAttemptStats {
     }
   }
 
-  // 多地址协商还以这个起点计算共享截止时间。
+  // 多地址单路径建连从这里起算剩余预算，并行候选沿用连接管理器给出的截止点。
   SteadyTime begin = SteadyClock::now();
   // 初始化检查失败保留初始标签，后续通过引用更新。
   const char *stage = "init";
@@ -206,7 +206,7 @@ CoTryTask<IBConnectRsp> IBConnectService::connect(serde::CallContext &ctx, const
 
   // 读取本次请求允许消耗的排队时间，后续等待并发令牌也计入。
   auto maxQueueTime = config_.ibconnect_max_queue_time();
-  // 优先用包中微秒级服务端接收时间，缺失时只能从当前时刻起算。
+  // 有时间戳时从 Processor 解包后写入的 UTC 微秒值起算，否则无法计入进入本函数前的排队时间。
   auto received =
       ctx.packet().timestamp ? UtcTime::fromMicroseconds(ctx.packet().timestamp->serverReceived) : UtcClock::now();
   // 非正时长关闭排队超时检查。
@@ -218,7 +218,7 @@ CoTryTask<IBConnectRsp> IBConnectService::connect(serde::CallContext &ctx, const
       // 保留实际等待时间和限制值以说明拒绝原因。
       auto msg = fmt::format("IBConnect request rejected, queued {} > {}", queued, maxQueueTime);
       XLOGF(WARN, "{}", msg);
-      // 将到达过晚的请求明确报告为服务端拒绝。
+      // 入口超时报请求被拒，后面等待并发名额耗尽预算则报建连失败。
       co_return makeError(RPCCode::kRequestRefused, std::move(msg));
     }
   }
@@ -238,7 +238,7 @@ CoTryTask<IBConnectRsp> IBConnectService::connect(serde::CallContext &ctx, const
     co_return makeError(StatusCode::kInvalidConfig);
   }
 
-  // 固定本次并发限制快照，释放时不受中途热更新影响。
+  // 此快照决定本次是否申请和归还令牌，等待期间信号量容量仍可热调。
   auto maxConcurrent = config_.max_concurrent_accepts();
   // 仅正值启用并发限制，关闭时不取得也不归还令牌。
   if (maxConcurrent > 0) {
@@ -255,7 +255,7 @@ CoTryTask<IBConnectRsp> IBConnectService::connect(serde::CallContext &ctx, const
         // 此处尚未取得令牌，直接退出不会漏还。
         co_return makeError(RPCCode::kConnectFailed, "too many concurrent accepts");
       }
-      // 挂起协程等待剩余额度，到期而未获得令牌时返回假。
+      // 有空闲令牌就立即取得，否则限时等待，超时与授予并发时以实际等待结果为准。
       acquired = co_await acceptSem_.co_try_wait_for(remaining);
     } else {
       // 未设置时间上限时一直等到取得令牌。
@@ -283,7 +283,7 @@ CoTryTask<IBConnectRsp> IBConnectService::connect(serde::CallContext &ctx, const
 
   // Atomically reserve a connection slot before the accept work. A load/check
   // followed by a later increment allows concurrent requests to exceed maxConn.
-  // 存量连接限制独立于握手并发限制，零表示不设上限。
+  // 上限同时覆盖接入中的预留和仍存活的套接字，零只关闭拒绝判断。
   auto maxConn = config_.max_accepted_connections();
   // 用原子加一返回的旧值判断名额归属，避免并发请求同时看到余量。
   auto previousCount = connectionCount_->fetch_add(1, std::memory_order_acq_rel);
@@ -294,7 +294,7 @@ CoTryTask<IBConnectRsp> IBConnectService::connect(serde::CallContext &ctx, const
     XLOGF(WARN, "IBConnectService::connect rejected: connection count {} >= max {}", previousCount, maxConn);
     // 将存量超限单独计数。
     acceptRejectedByConnLimit.addSample(1);
-    // 此时只有并发令牌需要由作用域守卫释放。
+    // 若此前取得了并发令牌，退出时仍由守卫归还。
     co_return makeError(RPCCode::kConnectFailed, "too many connections");
   }
   // 在套接字接管前，设备或端口查找失败都由守卫撤销预占。
@@ -317,7 +317,7 @@ CoTryTask<IBConnectRsp> IBConnectService::connect(serde::CallContext &ctx, const
   }
   // Prefer the zone the client negotiated & reported; openPort falls back to
   // inferring the zone from the peer GID when this one is unusable/empty.
-  // 重查目标端口，依次尝试指定区域、对端地址推断和默认 GID。
+  // 重查目标端口，只有 RoCE 才依次尝试指定区域、对端 GID 推断和默认 GID。
   auto port = dev->openPort(req.target_port, req.zone, peerGid);
   // 打开失败时尚无套接字接管名额。
   if (port.hasError()) {
@@ -326,7 +326,7 @@ CoTryTask<IBConnectRsp> IBConnectService::connect(serde::CallContext &ctx, const
           dev->name(),
           req.target_port,
           port.error());
-    // 将端口查询或 GID 选择失败统一回报为开端口失败。
+    // 即使 openPort 报设备失效或端口不存在，对外也统一返回 kIBOpenPortFailed。
     co_return makeError(RPCCode::kIBOpenPortFailed);
   }
 
@@ -349,7 +349,7 @@ CoTryTask<IBConnectRsp> IBConnectService::connect(serde::CallContext &ctx, const
   // 提取失败则不向监听器交付半成品。
   CO_RETURN_ON_ERROR(info);
 
-  // 监听器接管并注册事件处理，回调没有返回值可传回注册失败。
+  // Listener::acceptRDMA 登记失败也会正常返回，下面仍用已复制的 QP 参数构造成功应答。
   accept_(std::move(ibsocket));
 
   // 返回独立的参数副本，客户端仍需通过 RDMA 发送首包。
@@ -461,7 +461,7 @@ void IBQueryRsp::findMatchDevices(const std::string &describe,
           match.localDev = local;
           // 记录本地出口，避免重新遍历设备。
           match.localPort = localPortNum;
-          // 多个交集取有序首项，放宽检查后无交集则留空。
+          // 取共有区域中字典序最小的一项，放宽检查后无交集则留空。
           match.zone = zones.empty() ? "" : *zones.begin();
           // 再次在读锁下取得链路类型，决定放入哪个候选列表。
           if (localPort.attr.rlock()->link_layer == IBV_LINK_LAYER_INFINIBAND) {
@@ -550,7 +550,7 @@ Result<std::vector<IBQueryRsp::Match>> IBQueryRsp::selectDevices(const std::stri
     // Group by remote NIC and rotate to the slot's target before ordering by health.
     // 用顺序表保存远端首次出现顺序，不依赖哈希表遍历次序。
     std::vector<uint64_t> nics;
-    // 同一远端下保留所有可达的本地组合，指针仅在本轮使用。
+    // 同一远端下保留所有匹配的本地出口，实际连通性要等首包完成才能判断。
     std::unordered_map<uint64_t, std::vector<const Match *>> byRemoteNic;
     // 每个候选按远端名称和端口归组。
     for (const auto &match : matches) {
@@ -700,7 +700,7 @@ Result<std::vector<IBQueryRsp::Match>> IBQueryRsp::selectDevices(const std::stri
       // 复制选中组合，下一轮据此排除已用本地端口。
       selected.push_back(*match);
     }
-    // 已有兼容组合时直接返回本轮结果，空列表交由调用者重置历史。
+    // 已有兼容组合就结束区域搜索，即使全部被排除也返回空列表，不再放宽区域。
     return selected;
   }
 
@@ -788,7 +788,7 @@ CoTryTask<bool> IBSocket::probeRemoteNic(serde::ClientContext &ctx,
   auto queryRsp = co_await IBConnect<>::query(ctx, query, &opts);
   // 查询失败无法判断网卡是否已恢复。
   if (queryRsp.hasError()) {
-    // 传播 RPC 错误，保留原缓存。
+    // 本次不改缓存，预填协程可换下一个 TCP 地址继续探测。
     co_return makeError(std::move(queryRsp.error()));
   }
 
@@ -823,7 +823,7 @@ CoTryTask<bool> IBSocket::probeRemoteNic(serde::ClientContext &ctx,
         cache.insert_or_assign(endpoint, IBSocketRuntime::CachedQueryRsp{std::move(rsp), SteadyClock::now()});
       },
       endpoint);
-  // 向连接池区分目标存在和成功查询但未找到。
+  // 预填协程见真才解除降权并重试握手，见假则结束本轮查询，留待下轮再探。
   co_return found;
 }
 
@@ -922,7 +922,7 @@ static CoTryTask<IBQueryRsp> queryDevicesImpl(serde::ClientContext &ctx,
   // 请求成功后重新取得缓存分片锁，不持锁跨越协程挂起点。
   runtime.queryCache.withLock(
       [&](auto &cache) {
-        // 用回填时刻更新缓存年龄，同时保留原结果供本次调用返回。
+        // 并发查询按回填顺序覆盖，较早发出的请求也可能最后写入并重置有效期。
         cache.insert_or_assign(endpoint, IBSocketRuntime::CachedQueryRsp{*result, SteadyClock::now()});
       },
       endpoint);
@@ -1003,7 +1003,7 @@ CoTryTask<void> IBSocket::connect(serde::ClientContext &ctx,
   auto base = runtime.deviceSelectorBase(endpoint);
   // 读取共享远端故障记录的冷却时长。
   auto pathCooldown = config_.path_failover_cooldown();
-  // 按端点和远端标识查询共享抑制状态，超过冷却时间可重新使用。
+  // 冷却期内只降低远端优先级，其他路径都不可选时仍可使用。
   auto permanentlySuppressed = [&](uint64_t nicId) { return runtime.isPathSuppressed(endpoint, nicId, pathCooldown); };
   // 只有提供历史、存在共享截止时间且允许跟踪时才记录临时超时。
   auto *timedOutNics = history && deadline && trackConnectRPCTimeouts ? &history->timedOutNics : nullptr;
@@ -1044,14 +1044,14 @@ CoTryTask<void> IBSocket::connect(serde::ClientContext &ctx,
   }
   // 真正的选路错误不会通过清空历史解决。
   if (matches.hasError()) {
-    // 在分片锁下删除端点快照，下次查询重新获取设备列表。
+    // 按端点删掉当前缓存项，即使其他协程已在选路期间回填了新快照。
     runtime.queryCache.withLock([&](auto &cache) { cache.erase(endpoint); }, endpoint);
     // 返回原选路错误，尚未为该尝试创建 QP。
     co_return makeError(std::move(matches.error()));
   }
   // 单候选请求已解除耗尽的排除条件，取首项供后续协程使用。
   const auto &match = matches->front();
-  // 在握手前记下槽位目标，连接池后续可按该远端探测或补建。
+  // 槽位先记下选中的远端，即使握手失败，预填也能据此确定探测目标。
   runtime.setSlotNic(endpoint, slot, match.remoteNicId());
   // 把单路径需要的共享健康表、超时阈值和可选历史传给握手实现。
   LegacyConnectHealth legacy{runtime, endpoint, minTimeoutForPathFailure, timedOutNics};
@@ -1216,7 +1216,7 @@ CoTryTask<void> IBSocket::connectSelectedImpl(serde::ClientContext &ctx,
   // Parallel candidates leave attribution to the connection manager.
   // 从发起连接请求开始，未主动撤销的退出路径执行归因。
   auto pathGuard = folly::makeGuard([&] {
-    // 仅单路径模式、未关闭且实时本地端口仍活动时才归因远端。
+    // 单路径未关闭且未发现本地端口异常时才归因远端，查不到本地端口也按可用处理。
     if (legacy && !closed_ && localPortActive()) {
       // 更新共享故障时间，使后续选路在冷却期内降低其优先级。
       legacy->runtime.markPathFailure(legacy->endpoint, selectedNic);
@@ -1234,7 +1234,7 @@ CoTryTask<void> IBSocket::connectSelectedImpl(serde::ClientContext &ctx,
     if (remoteConnectFailed) {
       // The caller supplies a bound TCP transport. Local send and waiter failures
       // use kSendFailed or kTimeout. These statuses come from the connect service.
-      // 仅列出的服务错误归为远端拒绝，发送失败和等待超时另行处理。
+      // 这四种错误交给并行建连方汇总，同一远端已有路径就绪时不因本次失败降权。
       *remoteConnectFailed = code == RPCCode::kIBDeviceNotFound || code == RPCCode::kIBOpenPortFailed ||
                              code == RPCCode::kRequestRefused || code == RPCCode::kConnectFailed;
     }
@@ -1302,10 +1302,10 @@ CoTryTask<void> IBSocket::connectSelectedImpl(serde::ClientContext &ctx,
   auto bufIdx = sendBufs_.front().first;
   // 空消息也占一个发送槽，后续按发送完成和对端确认回收。
   sendBufs_.pop();
-  // 强制请求发送完成事件，使首包不必等到普通批量阈值。
+  // 强制生成首包发送完成项以驱动 READY，未凑满发送批次时该完成项归还的槽数仍为零。
   if (auto ret = postSend(bufIdx, 0, IBV_SEND_SIGNALED); ret != 0) {
     XLOGF(CRITICAL, "IBSocket {} failed to send empty msg, errno {}", describe(), ret);
-    // 本地提交失败没有验证远端，撤销该层路径归因。
+    // 撤销单路径的远端降权，但连接管理器仍可凭已发布的远端标识记录失败端口对。
     pathGuard.dismiss();  // a local post failure, do not blame the remote NIC
     // 上层收到失败后不会把此连接当作已就绪连接。
     co_return makeError(RPCCode::kConnectFailed, "IBSocket failed to post first msg");
@@ -1319,7 +1319,7 @@ CoTryTask<void> IBSocket::connectSelectedImpl(serde::ClientContext &ctx,
   // 成功提交后不再由当前协程标记共享故障。
   pathGuard.dismiss();
 
-  // 连接池还要注册事件并等待发送完成将 CONNECTING 推进到 READY。
+  // 连接池还需注册事件并等待 onSended 将 CONNECTING 改为 READY，由 Transport 转发可写通知。
   co_return Void{};
 }
 
@@ -1403,7 +1403,7 @@ Result<Void> IBSocket::accept(folly::IPAddressV4 ip, const IBConnectReq &req, Du
 
   // 本地接入已成功，后续等待首包超时由其他路径处理。
   failedGuard.dismiss();
-  // 保存单调时钟截止点，供套接字检查仍处于 ACCEPTED 的连接。
+  // IBSocket::check 按此截止点检查 ACCEPTED，监听器另起延时任务复查状态。
   acceptTimeout_ = SteadyClock::now() + acceptTimeout;
 
   // 服务层可返回 QP 参数，首次接收完成时由 onRecved 转入 RTS 和 READY。
@@ -1489,7 +1489,7 @@ int IBSocket::checkConfig() const {
   CHECK_CONFIG_POSITIVE(connectConfig_.buf_signal_batch);
   // 事件确认批量控制完成通道的待确认事件数。
   CHECK_CONFIG_POSITIVE(connectConfig_.event_ack_batch);
-  // 原实现再次检查确认批量，仍不会在此提前返回。
+  // 重复检查仍只记日志，若继续执行到 qpAckBufs，零批量会成为除数。
   CHECK_CONFIG_POSITIVE(connectConfig_.buf_ack_batch);
 
   // 以下任一上限检查失败都立即返回负值，首先核对单请求分段能力。

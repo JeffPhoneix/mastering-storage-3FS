@@ -54,7 +54,7 @@ struct RDMAPath {
 // Temporary selection history for client connection retries.
 // 连接管理器在重试之间保留两种粒度的失败记录。
 struct RDMAConnectHistory {
-  // 协商 RPC 超时暂时降低相应远端端口的优先级。
+  // 单路径可记录连接 RPC 超时，按端口并行尝试时仅在整组无可用连接后合并超时记录。
   std::vector<uint64_t> timedOutNics;
   // 数据通路握手失败时排除具体端口对，候选耗尽可重置。
   std::vector<RDMAPath> failedHandshakes;
@@ -62,9 +62,9 @@ struct RDMAConnectHistory {
 
 // 连接池补建连接时传入当前布局，尽量分散两端端口。
 struct RDMAPathPreference {
-  // 尽量避开已有连接的本地端口，首条路径无其他选择时可复用。
+  // 首条路径在当前健康和占用分组内找不到其他出口时可复用此端口，后续候选仍须避开。
   std::optional<uint64_t> avoidLocalNic;
-  // 槽位先前使用的远端可在同一健康等级内优先。
+  // 槽位上次选中的远端在健康和占用情况相同时优先，先前握手未必成功。
   std::optional<uint64_t> preferredRemoteNic;
   // 借用调用方保存的已占用远端列表，选路期间须保持有效。
   std::span<const uint64_t> occupiedRemoteNics;
@@ -91,7 +91,7 @@ struct IBDeviceInfo {
   SERDE_STRUCT_FIELD(ports, std::vector<PortInfo>());
 };
 
-// 客户端通过 TCP 请求完整设备列表，筛选留在本地执行。
+// 客户端通过 TCP 查询活动端口，再在本地按链路和区域配对。
 struct IBQueryReq {
   // 空占位字段无需携带区域或设备条件。
   SERDE_STRUCT_FIELD(dummy, Void{});
@@ -122,7 +122,7 @@ struct IBQueryRsp {
     uint64_t localNicId() const { return rdmaNicId(localDev->name(), localPort); }
     // 无需访问远端设备对象即可对候选分组。
     uint64_t remoteNicId() const { return rdmaNicId(remoteDevName, remotePort); }
-    // 连接池用这对标识记录协商后失败的具体路径。
+    // 并行建连用端口对记录失败路径，第二批还要避开第一批试过的所有组合。
     RDMAPath path() const { return {localNicId(), remoteNicId()}; }
 
     // 描述选路结果时同时显示两端名称和端口。
@@ -160,7 +160,7 @@ struct IBQueryRsp {
   // different remote ports among equally healthy choices. A standby prefers an
   // unrepresented remote NIC and a different local port, with reuse as a fallback.
   // Returns an empty selection if every compatible pair is excluded.
-  // 最多返回指定数量的不同本地端口，排除全部路径时成功返回空列表。
+  // 零配额或兼容路径全被排除时成功返回空列表，正配额下无兼容端口则报 kIBDeviceNotFound。
   Result<std::vector<Match>> selectDevices(const std::string &describe,
                                            uint64_t base,
                                            uint32_t slot,
@@ -218,14 +218,14 @@ struct IBConnectConfig {
   SERDE_STRUCT_FIELD(buf_size, uint32_t(0));
   // 本地发送缓冲区个数，也是对端接收数据所需的基础槽数。
   SERDE_STRUCT_FIELD(send_buf_cnt, uint32_t(0));
-  // 接收方每累计这一批缓冲区就向对端反馈可用额度。
+  // 接收方每消费并补投这么多个普通接收槽就向对端确认一次，零字节首包也计入。
   SERDE_STRUCT_FIELD(buf_ack_batch, uint32_t(0));
-  // 普通发送累计到此数量时请求完成通知，供批量回收。
+  // 包括首包在内的 SEND 累计到此数量时，才把整批槽数写入工作请求标识供完成时回收。
   SERDE_STRUCT_FIELD(buf_signal_batch, uint32_t(0));
   // 完成通道累计到此事件数时批量确认 CQ 事件。
   SERDE_STRUCT_FIELD(event_ack_batch, uint32_t(0));
 
-  // 任一端要求按对端记录时，RDMA 延迟采样使用对端标签。
+  // 传递发起方的采样偏好，各端将它与本机当前配置取或，决定是否附加对端标签。
   SERDE_STRUCT_FIELD(record_latency_per_peer, false);
 
  public:
@@ -307,7 +307,7 @@ struct IBConnectReq : IBConnectInfo {
   // NOTE: this field must stay at the very end of the wire record. The binary format only
   // tolerates missing/extra *trailing* fields, so any future field must likewise be
   // appended after this one — never inserted before it.
-  // 尾字段记录实际选中 GID 的区域，旧请求缺失时按空串处理。
+  // 仅客户端按区域选中 RoCE GID 时填写，使用默认 GID、原生 IB 或旧请求缺字段时均为空。
   SERDE_STRUCT_FIELD(zone, std::string());
 
  public:
