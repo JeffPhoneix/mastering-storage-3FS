@@ -31,7 +31,7 @@ KeyStore::KeyStore(const ClientId &clientId,
   txnClient_ = std::make_unique<txn::StorageClientTxn>(clientId, storageConfig, mgmtdClient);
 }
 
-// 上层先校验配置和两个客户端的身份，再调用这里固定键到链的映射。
+// Client::start 校验配置和两端身份后，先在这里固定 SSD 链序列，再启动 HDD 端。
 Result<Void> KeyStore::start(folly::Executor::KeepAlive<> executor) {
   // Fast check: version 0 means "latest" in RoutingInfo::getChainTable — a moving
   // pointer, not a snapshot. Persisted records (KeyRecord/PendingRecord) store this
@@ -60,7 +60,7 @@ Result<Void> KeyStore::start(folly::Executor::KeepAlive<> executor) {
   auto routing = txnClient_->getCurrentRoutingInfo();
   // 底层已启动仍可能没有可供查询的路由。
   if (!routing) {
-    // 将缺少快照报告给上层，停止客户端由上层停止路径负责。
+    // 此处不回滚已启动的事务客户端，Client::stop 或析构时再停止它。
     return makeError(StorageClientCode::kRoutingError, "SSD routing info not available at start");
   }
   // 同时指定键链表编号和版本，从快照中取对应的链表。
@@ -68,7 +68,7 @@ Result<Void> KeyStore::start(folly::Executor::KeepAlive<> executor) {
       routing->raw()->getChainTable(tableConfig_.key_chain_table_id(), tableConfig_.key_chain_table_version());
   // 映射要对链数取余，找不到表和空表都无法选链。
   if (!chainTable || chainTable->chains.empty()) {
-    // 报出缺失的编号和版本，调用方不能据此启动结果派发键操作。
+    // 将链表编号和版本带回给启动方，避免按其他版本重新映射已有记录。
     return makeError(StorageClientCode::kRoutingError,
                      fmt::format("SSD chain table not found at start: id={} ver={}",
                                  tableConfig_.key_chain_table_id(),
@@ -158,7 +158,7 @@ CoTryTask<void> KeyStore::batchWrite(Uuid table,
       ops[i].result =
           Status(StorageClientCode::kInvalidArg,
                  fmt::format("KeyStore value ({} bytes) exceeds key_max_meta_chunk_size ({})", size, maxChunkSize));
-      // 此项不会占用底层下标，回填时也不会被覆盖。
+      // 此项不进入回填循环，复用 WriteOp 时不能把原有的 resultEtag 当成本次回执。
       continue;
     }
 
@@ -173,11 +173,10 @@ CoTryTask<void> KeyStore::batchWrite(Uuid table,
     // accept updates carrying this flag; blob_kv is a blob-semantics client.
     // 声明请求来自 Blob 客户端，使启用来源检查的存储节点能接受更新。
     auto flags = storage::UpdateFlags::FromBlobClient;
-    // 记录不超过 4096 字节时可直接存入块元数据。
+    // 4096 字节按整条 SSD 记录计算，用户值是否随键保存已由打包阶段按表预算决定。
     if (size <= kInlineValueMaxSize) {
       // InlineChunk → ChunkEngine stores data in RocksDB value (inline_data),
       // sized by the actual data length (chunkSize is ignored on this path).
-      // 让引擎将实际内容放在块元数据中。
       flags = flags | storage::UpdateFlags::InlineChunk;
     } else {
       // PutChunk replaces the whole record, including an inline or longer version.
@@ -226,7 +225,7 @@ CoTryTask<void> KeyStore::batchWrite(Uuid table,
     // 单元素视图指向原更新，底层回填结果后无需复制整组。
     multiUpdates.push_back(txnClient_->createMultiUpdateIO(std::span<UpdateOp>(&op, 1)));
   }
-  // 以请求用户身份等待写限流和底层重试结束，具体成败从各更新读取。
+  // 等待写限流和底层重试结束，这里不转发批接口的返回值，逐项读取 UpdateOp 的状态。
   co_await txnClient_->batchMultiUpdate(multiUpdates, userInfo, *options);
   if (testAfterStorageWrite_) [[unlikely]]
     testAfterStorageWrite_(writeOps);
@@ -249,7 +248,7 @@ CoTryTask<void> KeyStore::batchWrite(Uuid table,
     // A storage retry can re-execute a write whose response was lost; it then conflicts with the
     // write's own revision. Only the reported current revision counts: once another writer has
     // replaced it, the conflict stands.
-    // 若重发撞上本次生成的版本，可认定先前已提交且尚未被替换。
+    // 冲突回执仍指向本次 UUID 才能确认先前已提交，若已被覆盖则保留冲突交给上层。
     if (isWriteConflict(op.result) && op.resultEtag == write.desiredTag) {
       keystore_replayed_commit.addSample(1, recordTag(op.chunkId));
       // 将已确认的重放当作成功，避免上层误判为其他写者抢先。
@@ -261,7 +260,7 @@ CoTryTask<void> KeyStore::batchWrite(Uuid table,
   co_return Void{};
 }
 
-// 按输入顺序读取 SSD 记录，为仲裁同时返回内容和版本。
+// 按输入位置交回 SSD 记录和读取时的版本，各项不构成同一时刻的快照。
 CoTryTask<std::vector<KeyStore::ReadResult>> KeyStore::batchRead(Uuid table,
                                                                  std::span<const ChunkId> chunkIds,
                                                                  const flat::UserInfo &userInfo,
@@ -442,7 +441,7 @@ CoTryTask<void> KeyStore::listChunks(std::span<ListOp> ops, const flat::UserInfo
       // 转移元数据数组供扫描者消费，避免复制整页内容。
       ops[i].results = std::move(listOps[i].result.chunkMetaVec);
     } else {
-      // 失败时只更新错误状态，调用方不能沿用旧的结果数组。
+      // 存储失败时不清空旧数组，即使续页标记为真也不能用旧末项推进游标。
       ops[i].status = std::move(listOps[i].result.statusCode.error());
     }
   }

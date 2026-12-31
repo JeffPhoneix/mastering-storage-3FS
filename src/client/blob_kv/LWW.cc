@@ -14,7 +14,7 @@ namespace hf3fs::blob_kv {
 
 // Consume this key's decoded old UUIDs and route for inspection, not permission to delete
 // those chunks. This only builds an in-memory hint; it performs no IO.
-// 从即将被替换的旧记录提取待检查的块和区间，调用者负责确认替换是否成功。
+// 从旧版键记录提取待检查的块和字节区间，前台在条件写前暂存，压缩迁移在确认切换后按需补建。
 std::optional<PendingRecord> captureRemoveRef(const ChunkId &id, KeyRecord &&previous, const TableConfig &config) {
   // 墓碑、内联值和空值没有需要追踪的外置分段。
   if (previous.tombstone || previous.locations.empty()) return std::nullopt;
@@ -30,7 +30,7 @@ std::optional<PendingRecord> captureRemoveRef(const ChunkId &id, KeyRecord &&pre
   record.chunkChainTableId = previous.chunkChainTableId;
   // 同时固定旧链表版本，扩容后的当前版本可能把块映射到别处。
   record.chunkChainTableVersion = previous.chunkChainTableVersion;
-  // 最多每个分段占一个块标识，重复标识稍后合并。
+  // 按分段数预留块表，旧记录即使重复引用同一块也只保留一份块标识。
   record.chunkUuids.reserve(previous.locations.size());
   // 先按表限制核对分段数量、块标识、字节范围和总长度，失败时不采信精确区间。
   const auto valid =
@@ -50,7 +50,7 @@ std::optional<PendingRecord> captureRemoveRef(const ChunkId &id, KeyRecord &&pre
       // 转移标识字符串，仍保留当前分段的偏移和长度供下方使用。
       record.chunkUuids.push_back(std::move(loc.chunkUuid));
     }
-    // 位置校验失败时仅保留块和键，交给维护方进一步检查。
+    // 任一段校验失败就舍弃整条记录的精确区间，仍保留去重后的块列表供维护端复查。
     if (valid)
       // 当前块一定是去重数组的末项，引用存它的零基下标。
       record.refs.push_back({.chunkIndex = Varint32(record.chunkUuids.size() - 1),
@@ -96,9 +96,9 @@ ChunkChainTable chunkChainTableOf(const PendingRecord &hint) {
 // Upper bounds of a RemoveRef's serde encoding, part by part: a record filled by them encodes within their sum.
 // 为每条记录的公共字段及数组计数预留一次编码开销。
 constexpr size_t kRecordEncodingBound = 64;  // Kind, check mode, time, chain table and the array counts.
-// 每个不同块按一个完整标识和长度前缀计费。
+// 每个不同块预留一个 UUID 和最多五字节的长度前缀。
 constexpr size_t kChunkEncodingBound = sizeof(Uuid) + 5;
-// 每段引用按两个下标、偏移、长度和元素封装的编码上界计费。
+// 每段引用为两个下标、字节偏移、长度和封装共预留 32 字节。
 constexpr size_t kRefEncodingBound = 32;  // Two Varint32, two Varint64 and the element's own framing.
 // 用户键长度可变，按实际字节数加长度前缀上界估算。
 constexpr size_t keyEncodingBound(std::string_view key) { return key.size() + 5; }
@@ -116,11 +116,11 @@ class RemoveRefBuilder {
   // table, a key already here, or past kInlineValueMaxSize. A builder without members takes any hint.
   // 试算加入后的编码上界，不改变已接纳的成员和编号。
   std::optional<size_t> encodingBoundWith(const PendingRecord &hint) const {
-    // 空组必须能容纳首项，单条超出内联预算也能独立写出。
+    // 首项即使超出内联预算也单独成组，序列化后仍受 KeyStore 单条记录上限约束。
     const bool empty = members_.empty();
     // 非空组不能混用历史链表，否则维护方无法用一组路由找到所有块。
     if (!empty && chunkChainTableOf(hint) != chunkChainTable_) return std::nullopt;
-    // 在当前估算上先加所有引用的费用，共享块也要分别记录区间。
+    // 共享块可复用块标识，但每段区间都要计入编码字节数。
     size_t bound = encodingBound_ + hint.refs.size() * kRefEncodingBound;
     // 逐键核对组内唯一性，并按实际键长累计预算。
     for (const std::string &key : hint.keys) {
@@ -382,9 +382,8 @@ CoTask<std::vector<Result<LWWOutcome>>> executeLWWProtocol(KeyStore &keyStore,
   if (!incomingTombstone) {
     // 在协程内保存首次创建的输入和底层回填状态。
     std::vector<KeyStore::WriteOp> ops;
-    // 首轮每个写值条目恰好对应一个创建操作。
+    // 首轮不筛选条目，写回执可直接按原下标读取。
     ops.reserve(entries.size());
-    // 保持输入顺序，便于直接按下标解释首轮回执。
     for (const auto &entry : entries) {
       // 只允许创建，已有值或墓碑都要先读出来再决定能否替换。
       ops.push_back(KeyStore::WriteOp{.chunkId = entry.chunkId, .data = entry.data, .failIfExists = true});
@@ -406,7 +405,7 @@ CoTask<std::vector<Result<LWWOutcome>>> executeLWWProtocol(KeyStore &keyStore,
         results[i] = LWWOutcome::kFreshWrite;
       // 只有已存在错误需要读取内容，才能区分墓碑和有效值。
       } else if (ops[i].result.code() == StorageClientCode::kChunkAlreadyExists) {
-        // 保存原下标，后面只重读这些发生竞争的键。
+        // 既有记录可能早已存在，也可能刚被并发创建，首轮只读这些键。
         pending.push_back(i);
       } else {
         // 其他错误不能作为已存在的证据，直接交给该项调用方。
@@ -420,7 +419,7 @@ CoTask<std::vector<Result<LWWOutcome>>> executeLWWProtocol(KeyStore &keyStore,
     std::iota(pending.begin(), pending.end(), 0);
   }
 
-  // 轮数仅控制冲突退避，每次派发仍使用原请求期限。
+  // 仲裁没有固定轮数上限，冲突退避与存储层在单次派发内的重试分开计算。
   uint32_t iteration = 0;
   // 直到没有待决键，或整批读写无法继续时停止。
   while (!pending.empty()) {
@@ -428,7 +427,7 @@ CoTask<std::vector<Result<LWWOutcome>>> executeLWWProtocol(KeyStore &keyStore,
     if (iteration > 0) {
       // 从第二轮的两百微秒开始倍增，限制移位次数且最多等待十毫秒。
       auto backoffUs = std::min<uint64_t>(100ULL << std::min<uint32_t>(iteration, 7), 10'000ULL);
-      // 挂起当前协程，醒来后由批读重新检查剩余预算。
+      // 休眠时长不按剩余期限截短，醒来后批读才检查是否还剩至少一整毫秒。
       co_await folly::coro::sleep(std::chrono::microseconds(backoffUs));
     }
     // 本轮已开始，若仍冲突则下轮按递增后的轮数退避。
@@ -493,7 +492,7 @@ CoTask<std::vector<Result<LWWOutcome>>> executeLWWProtocol(KeyStore &keyStore,
         continue;
       }
 
-      // 从响应字节解码旧键记录，检查墓碑和内联数据约束。
+      // 先校验旧记录结构、墓碑和内联载荷，外置分段的范围留到提取旧引用时检查。
       auto existing = decodeMetaChunkRecord(
           std::string_view(reinterpret_cast<const char *>(previous.data.data()), previous.data.size()));
       // 解码失败时无法信任旧时间或记录类型。
@@ -521,14 +520,15 @@ CoTask<std::vector<Result<LWWOutcome>>> executeLWWProtocol(KeyStore &keyStore,
           // 上层会把此结论转换成版本过旧错误。
           results[index] = LWWOutcome::kRejectedByValue;
         } else {
-          // 两边都是值时保留现有值，本次按成功跳过且未发布。
+          // 两边都是值时保留现有值，settlePutResults 仍向用户返回成功。
+          // executeWriteGroups 将本次数据标为未发布，结算共享块时仍需看其他键的发布位。
           results[index] = LWWOutcome::kSkippedValue;
         }
         // 时间仲裁已有结论，不能继续进入条件写。
         continue;
       }
 
-      // 客户端跨读写不持锁，存储端锁住目标块后用读到的版本检查期间是否有人改写。
+      // 读写之间不持锁，这里直接沿用读回的 ETag，只有非空标签才会触发存储端的版本比较。
       ops.push_back(KeyStore::WriteOp{.chunkId = entry.chunkId, .data = entry.data, .expectedTag = previous.etag});
       // Keep only this attempt's hint; the decoded old record is no longer needed.
       // 写项与尝试信息按相同次序配对，暂不修改最终结论。
@@ -571,13 +571,13 @@ CoTask<std::vector<Result<LWWOutcome>>> executeLWWProtocol(KeyStore &keyStore,
           // 将提示所有权交给请求级集合，由请求尾部集中写出。
           hints.records.push_back(std::move(*attempt.removeRefHint));
         }
-      // 旧版本失配或空位已被创建时重新读键，这里没有采用更宽的冲突分类。
+      // 只重读标签失配或创建冲突的键，遇到 kUpdateChunkNotFound 也会走下方的错误分支。
       } else if (ops[j].result.code() == StorageClientCode::kChunkETagMismatch ||
                  ops[j].result.code() == StorageClientCode::kChunkAlreadyExists) {
         // 只传递原下标，下一轮须依据重新读到的版本生成提示。
         nextPending.push_back(index);
       } else {
-        // 其余错误直接返回，不能依据未确认的提交回收旧引用。
+        // 其余错误不再重试，也不交出旧引用，外置写入组会保留未知状态并跳过关闭。
         results[index] = makeError(std::move(ops[j].result));
       }
     }

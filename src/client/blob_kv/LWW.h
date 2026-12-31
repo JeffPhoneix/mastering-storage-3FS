@@ -21,15 +21,15 @@ class TableConfig;
 // How arbitration settled one write. Every outcome is certain; an uncertain write is an error, which may have
 // committed. Skips and rejections write nothing: earlier attempts only failed their conditions, so no KeyRecord
 // references the value now or later (nothing committed, or a commit replaced before its retry could recognize it).
-// 每项确定结论保留原记录类型，调用方据此区分发布、跳过和拒绝。
+// 此枚举只表示确定的仲裁结论，外层 Result 报错时写入组将该键的发布状态保留为未知。
 enum class LWWOutcome : uint8_t {
-  // 在空位上成功创建记录，也包括为从未写过的键创建墓碑。
+  // 创建时该块不存在，删除缺失键也会在空位写入墓碑。
   kFreshWrite,
   // 替换了有效值，删除接口仅在此结论下报告找到原键。
   kOverwrittenValue,
   // 替换的是墓碑，可能恢复为值，也可能只推进删除时间。
   kOverwrittenTombstone,
-  // 已有值至少同样新，本次覆盖按成功返回但未发布新值。
+  // 允许覆盖时遇到同一时刻或更晚的值，PUT 返回成功，分配结算按未发布处理。
   kSkippedValue,
   // 已有墓碑至少同样新，本次删除无需重复发布。
   kSkippedTombstone,
@@ -61,7 +61,7 @@ inline constexpr LWWWritePolicy putLWWPolicy(bool overwrite) {
   return overwrite ? LWWWritePolicy::kUpsert : LWWWritePolicy::kPutIfAbsent;
 }
 
-// 写入组用此判断新数据是否已被键记录引用，跳过虽返回成功也算未发布。
+// 批量写和流式提交用此结论填写分配记录的发布位，不能用 lwwStatus 成功代替。
 inline constexpr bool lwwWroteRecord(LWWOutcome outcome) {
   // 新建和两种替换都确认写入了本次记录。
   return outcome == LWWOutcome::kFreshWrite || outcome == LWWOutcome::kOverwrittenValue ||
@@ -91,7 +91,7 @@ struct RemoveRefHints {
 };
 
 // Build a hint from the old revision; callers emit it only after confirmed CAS success.
-// 消费旧版本的位置列表，无外置引用时返回空，生成提示本身不发起删除。
+// 旧值无外置分段时返回空，分段校验失败时仍可返回带键和块标识但不含精确区间的提示。
 std::optional<PendingRecord> captureRemoveRef(const ChunkId &id, KeyRecord &&previous, const TableConfig &config);
 
 // Packs one request's valid hints (validatePendingRecord) into few Pending records, so consuming them costs per record
@@ -105,7 +105,7 @@ std::vector<PendingRecord> mergeRemoveRefHints(std::vector<PendingRecord> hints)
 
 // One best-effort batch at the API tail, sharing the request deadline. Hints are merged (mergeRemoveRefHints); the
 // remove_ref metrics count hints, not records.
-// 借用键存储和用户身份，在原请求期限内尝试写入提示，失败不改变前台结果。
+// 在调用方给定的期限内尝试一批提示写入，失败只计数，不撤销已确认的键更新。
 CoTask<void> writeRemoveRefHints(KeyStore &keyStore,
                                  Uuid table,
                                  std::vector<PendingRecord> hints,
@@ -116,7 +116,7 @@ CoTask<void> writeRemoveRefHints(KeyStore &keyStore,
 // PUT starts with FailIfExists; DELETE starts with a read. Conflicts are resolved
 // by reading the existing timestamp and conditionally replacing that exact etag.
 // All retries retain the original timestamp and share the operation deadline.
-// 按输入顺序返回每键结论或错误，只有确认替换后才向调用方的提示集合追加旧引用。
+// 批量 PUT、流式提交和批量删除按输入位置取回结论或错误，只有确认替换后才追加旧引用提示。
 CoTask<std::vector<Result<LWWOutcome>>> executeLWWProtocol(KeyStore &keyStore,
                                                            Uuid table,
                                                            const TableConfig &tableConfig,

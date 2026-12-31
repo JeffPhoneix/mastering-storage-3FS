@@ -42,7 +42,7 @@ using hf3fs::storage::client::StorageClient;
 // StorageClientTxn manages its own I/O queue and retries.
 // ============================================================================
 
-// 键索引、待检查记录和候选记录共用这套 SSD 寻址与逐项回执接口。
+// 用户表的键索引、Pending 和候选记录与表目录共用这套 SSD 接口，目录选链使用固定的表 UUID。
 class KeyStore {
  public:
   // 调用方提供键存储专用身份，并让两份配置和管理客户端在使用期间保持有效。
@@ -81,9 +81,9 @@ class KeyStore {
     // like std::atomic::compare_exchange writing back the current value. This does not prove the write never
     // committed: a re-executed commit that another writer already replaced fails its condition too.
     // Other errors: the write may or may not have committed.
-    // 初始成功值不能证明写入，须先排除整批派发前的错误。
+    // 先检查 batchWrite 的返回值，派发前整批失败时此字段仍可能是初始的 OK。
     Status result = Status::OK;
-    // 写成时可供下次条件更新使用，冲突时可与本次拟写版本核对。
+    // 创建分配记录成功后，closeAllocations 用此标签限定只能补写同一版 Pending。
     ETag resultEtag{};  // on success the etag this write installed; on a condition failure the current etag
   };
 
@@ -94,7 +94,7 @@ class KeyStore {
     return status.code() == StorageClientCode::kChunkAlreadyExists ||
            // 版本不同表示不能再依据先前读到的内容替换。
            status.code() == StorageClientCode::kChunkETagMismatch ||
-           // 目标消失也会使针对旧版本的更新失去依据。
+           // 这里只接纳更新专用的缺块码，普通 kChunkNotFound 不在此列。
            status.code() == StorageClientCode::kUpdateChunkNotFound;
   }
 
@@ -122,7 +122,7 @@ class KeyStore {
   };
   /// The deadline gates SSD dispatch and caps this call's retry policy.
   /// A top-level error means the batch was not dispatched; dispatched results are per-item.
-  // 读取整条记录，调用方需让标识数组和用户信息在协程使用期间有效。
+  // 从块首最多读 key_max_meta_chunk_size 字节，读端上限须能容纳已写入的最大记录。
   CoTryTask<std::vector<ReadResult>> batchRead(Uuid table,
                                                std::span<const ChunkId> chunkIds,
                                                const flat::UserInfo &userInfo,
@@ -136,7 +136,7 @@ class KeyStore {
     ETag expectedTag{};       // empty = unconditional; non-empty = remove only this exact version
     // 先检查删除状态，再解释实际删除数。
     Status result;            // set after batchRemove completes
-    // 失败也会清零，成功时零表示该块已不存在。
+    // 仅在成功时区分删掉一块和目标已缺失，失败时的零不能证明块已消失。
     uint32_t numRemoved = 0;  // number of chunks actually removed (0 = not found, 1 = deleted)
   };
   /// Returns per-op results. Check each op.result for success/failure.
@@ -159,7 +159,7 @@ class KeyStore {
     uint32_t maxResults = 1000;
 
     // ─── Output ───
-    // 成功页按块标识严格降序，外置内容需另按标识读取。
+    // 成功页按块标识严格降序，scanPendingPage 可直接解码随页返回的完整内联记录。
     std::vector<hf3fs::storage::ChunkMeta> results{};
     // 为真时范围尚未扫完，成功页必须提供能推进游标的末项。
     bool moreChunksInRange = false;
@@ -168,7 +168,7 @@ class KeyStore {
   };
   /// Scan SSD chunks in [begin, end) on a single chain.
   /// A top-level error means the batch was not dispatched; dispatched results are per-op.
-  // 在同一截止时间内派发各链范围，返回后逐页检查状态。
+  // 各范围共用派发时的剩余预算，返回后须先检查每页状态再取末项续扫。
   CoTryTask<void> listChunks(std::span<ListOp> ops, const flat::UserInfo &userInfo, Deadline deadline);
 
   /// TEST ONLY: make subsequent listChunks calls fail before issuing IO.
