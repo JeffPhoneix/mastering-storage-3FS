@@ -49,85 +49,129 @@ namespace hf3fs::meta::server {
  * InodeIdAllocator first use IdAllocator to generate a 44bits value, then left shift 12 bits and generate lower 12 bits
  * locally. So it only need to access the FoundationDB after generate 4096 InodeIds.
  */
+// 元数据操作共享号池，后台按批申请高位，前台从队列独占取走一个完整编号。
 class InodeIdAllocator : public std::enable_shared_from_this<InodeIdAllocator> {
   // These values are used in FoundationDB
+  // 各元数据实例用相同前缀定位持久计数器，分片号由底层追加。
   static std::string kAllocatorKeyPrefix;
+  // 计数分散到 32 个事务键，跨分片取号不保证按时间递增。
   static constexpr size_t kAllocatorShard = 32;                    // avoid txn conflictation
+  // 每个批号为本地偏移留出最低 12 位。
   static constexpr uint64_t kAllocatorShift = 12;                  // shift 12 bit
+  // 普通编号只用低 56 位，扣掉偏移后批号最多占 44 位。
   static constexpr uint64_t kAllocatorBit = 56 - kAllocatorShift;  // Do not consume reserved inode bits.
+  // 批号超出掩码的任何一位都会在左移后侵入保留区或溢出。
   static constexpr uint64_t kAllocatorMask = (1ULL << kAllocatorBit) - 1;
+  // 一次事务取得的批号可展开为 4096 个编号。
   static constexpr uint64_t kAllocateBatch = 1 << kAllocatorShift;
+  // 编译期核实最大批号拼上最大偏移恰好止于新块引擎标志位之前。
   static_assert(((kAllocatorMask << kAllocatorShift) | (kAllocateBatch - 1)) == InodeId::kNewChunkEngineMask - 1);
 
+  // 私有标签让工厂能通过公开构造函数建立共享所有权。
   struct Tag {};
 
  public:
+  // 先持有引擎再把引用交给分片分配器，初始空队列能容纳两批编号。
   InodeIdAllocator(Tag, std::shared_ptr<kv::IKVEngine> kvEngine)
       : engine_(std::move(kvEngine)),
         allocator_(*engine_, createRetryStrategy(), kAllocatorKeyPrefix, kAllocatorShard),
         allocating_(false),
         queue_(2 * kAllocateBatch) {}
 
+  // 通过共享指针创建实例，后台任务才能从弱引用安全取得使用权。
   static std::shared_ptr<InodeIdAllocator> create(std::shared_ptr<kv::IKVEngine> kvEngine) {
     return std::make_shared<InodeIdAllocator>(Tag{}, std::move(kvEngine));
   }
 
+  // 尝试立即领号，队列为空时才按传入时限等待，默认等两秒。
   CoTryTask<InodeId> allocate(std::chrono::microseconds timeout = std::chrono::seconds(2)) {
+    // 统计慢路径最终交给调用方的失败，后台重试另行记录。
     static monitor::CountRecorder failed("meta_inodeid_alloc_failed");
 
+    // 非阻塞出队成功即消费该号，外层创建事务失败也不会把它放回。
     auto id = queue_.try_dequeue();
+    // 命中缓存就不必等待批号事务或进入超时控制。
     if (LIKELY(id.has_value())) {
+      // 剩余不足半批时提前补货，让后续请求仍有机会直接取号。
       if (queue_.size() < kAllocateBatch / 2) {
+        // 借当前执行器调度补号，已有任务时继续返回手中的编号。
         tryStartAllocateTask(co_await folly::coro::co_current_executor);
       }
+      // 快路径依赖入队前的批号范围检查。
       co_return id.value();
     }
+    // 本次未取到编号，转为等待任一生产任务向队列供号。
     auto result = co_await allocateSlow(timeout);
+    // 等待出错时保留慢路径转换后的元数据错误码。
     if (result.hasError()) {
+      // 每个失败请求只在这里给等待错误计一次数。
       failed.addSample(1);
       co_return result;
     }
+    // 慢路径再次检查编号上界，标志位本身也不能分配。
     if (result->u64() >= InodeId::kNewChunkEngineMask) {
+      // 将越界单独计入同一个前台失败指标。
       failed.addSample(1);
       XLOGF(DFATAL, "InodeId {} is larger than", *result, InodeId(InodeId::kNewChunkEngineMask));
+      // 禁止把带保留位的编号交给创建操作。
       co_return makeError(MetaCode::kInodeIdAllocFailed, "InodeId too large, shouldn't happen");
     }
+    // 上层还可在自己的事务中按配置检查该编号是否已存在。
     co_return result;
   }
 
  private:
+  // 允许提交结果不明时重试，已提交但未取回的批号可能留下空洞。
   static kv::FDBRetryStrategy createRetryStrategy() { return kv::FDBRetryStrategy({.retryMaybeCommitted = true}); }
 
+  // 调度期间仅携带弱引用，真正补号时才延长分配器寿命。
   static CoTask<void> allocateTask(std::weak_ptr<InodeIdAllocator> weak,
                                    std::optional<folly::Duration> delay = std::nullopt) {
+    // 只有显式给出延时才等待，当前启动入口使用默认空值。
     if (delay.has_value()) {
+      // 等待期间不持有分配器，服务退出无需等它醒来才能释放实例。
       co_await folly::coro::sleep(delay.value());
     }
 
+    // 执行前重新取得共享所有权，避免访问已销毁的队列和引擎。
     auto ptr = weak.lock();
+    // 若最后一个持有者已经退出，本任务直接结束。
     if (ptr) {
+      // 跨越数据库访问和整批入队保留强引用。
       co_await ptr->allocateFromDB();
     }
     co_return;
   }
 
+  // 多个消费者同时发现缺号时，仅让一个调用者启动补号。
   void tryStartAllocateTask(folly::Executor *exec) {
+    // 原子交换返回旧状态，只有从空闲切到忙的调用者获得启动权。
     if (!allocating_.exchange(true)) {
+      // 后续请求看到忙标志后直接复用这一轮生产结果。
       startAllocateTask(exec);
     }
   }
 
+  // 在独立请求上下文中派发后台协程，调用者无需等待补号完成。
   void startAllocateTask(folly::Executor *exec) {
+    // 隔离发起领号的请求上下文，离开作用域时恢复原上下文。
     folly::RequestContextScopeGuard guard;
+    // 只把弱引用带到执行器，任务实际运行时再判断实例是否存活。
     allocateTask(weak_from_this()).scheduleOn(exec).start();
   }
 
+  // 空队列等待受请求时限约束，等待结束不负责停止共享生产任务。
   CoTryTask<InodeId> allocateSlow(std::chrono::microseconds timeout);
+  // 取得一个持久批号并展开入队，失败时由后继任务接手。
   CoTask<void> allocateFromDB();
 
+  // 持有底层分配器所借用的引擎，成员逆序析构时最后释放。
   std::shared_ptr<kv::IKVEngine> engine_;
+  // 用独立读写事务推进分片计数器，批号分配与文件创建分开提交。
   IdAllocator<kv::FDBRetryStrategy> allocator_;
+  // 从抢到启动权到整批入队期间保持为真，失败重派也沿用该标志。
   std::atomic<bool> allocating_;
+  // 有界队列连接后台生产者和并发领号协程，队满时生产者可挂起。
   folly::coro::BoundedQueue<InodeId, false, false> queue_;
 };
 
