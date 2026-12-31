@@ -159,7 +159,7 @@ TargetSelectionSnapshot targetSelectionOptions(options.targetSelection(), Target
 auto routingStart = hf3fs::SteadyClock::now();
 // 取得本轮完整路由与精简表的共同快照。
 auto completeRoutingInfo = currentRoutingInfo_.load(std::memory_order_acquire);
-// 对待重试写重新选路，剔除本轮找不到目标的项。
+// 首轮为全部写项选路，后续只为待重试项选路，找不到目标的项就地记错。
 auto targetedIOs = selectRoutingTargetForOps(requestCtx, completeRoutingInfo.get(), targetSelectionOptions, writeIOs);
 // 批协程通过共享所有权继续使用这份节点表。
 auto routingInfo = convertRoutingInfo(std::move(completeRoutingInfo));

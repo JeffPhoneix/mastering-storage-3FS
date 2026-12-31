@@ -157,7 +157,7 @@ static inline Result<hf3fs::flat::TargetInfo> getTargetInfo(
   return *targetInfo;
 }
 
-// 按链顺序提取连续服务段内符合节点筛选条件的副本。
+// 按节点条件筛选服务前缀中的副本，updateCurrentRoutingInfo 建表时另行扫描，不调用此模板。
 template <UnaryPredicate<flat::NodeInfo> NodeSelector>
 static Result<std::vector<SlimTargetInfo>> selectServingTargets(
     const std::shared_ptr<hf3fs::client::RoutingInfo const> &routingInfo,
@@ -366,14 +366,14 @@ std::vector<Op *> StorageClientImpl::selectRoutingTargetForOps(ClientRequestCont
         auto targetOnChain = std::make_tuple(targetId, slimChain.chainId, slimChain.version);
 
         // Skip the target if it is within the cooldown period after crossing the failure threshold
-        // 这里仅查并发表，重试收尾在失败计数锁内累计失败并更新冷却起点。
+        // 重试器按此键汇总暂不可用的目标，同一次调用的一轮内只为每个目标累计一次失败。
         auto stateIter = targetFailureState_.find(targetOnChain);
         // 未触发冷却的目标按已到期处理。
         uint64_t expiryTimeMs = 0;
         uint64_t lastFailTimeMs = 0;
         // 只有达到失败阈值并记录了起点才进入冷却计算。
         if (stateIter != targetFailureState_.end() && stateIter->second.cooldownStartTimeMs != 0) {
-          // 固定窗口从触发冷却时开始，最近一次失败另用于探测排序。
+          // 失败次数再次达到阈值可重设冷却起点，最近失败时间另用于探测排序。
           expiryTimeMs = stateIter->second.cooldownStartTimeMs + cooldownMs;
           lastFailTimeMs = stateIter->second.lastFailTimeMs;
         }
@@ -401,7 +401,7 @@ std::vector<Op *> StorageClientImpl::selectRoutingTargetForOps(ClientRequestCont
       // A fail-fast op should still make one real attempt per user request. On the initial
       // round, probe a cooldown target when every serving target is cooling down; after that
       // attempt fails, exclude cooldown targets so the retry round returns kChainUnavailable.
-      // 有可达副本就只用它们，快速失败项重试时也接受空列表。
+      // 快速失败项从第二轮起不再探测冷却中的副本，若无其他候选就报链不可用。
       if (!reachableTargets.empty() || (op->failFastIfChainUnavailable && requestCtx.retryCount > 0)) {
         WARNLOGF_IF(DBG5,
                     opIndex < 100 && reachableTargets.size() < servingTargets->size(),
@@ -448,12 +448,11 @@ std::vector<Op *> StorageClientImpl::selectRoutingTargetForOps(ClientRequestCont
     // If the op has a preferred target, find it directly instead of using the strategy.
     // 显式指定目标时仍须满足前面的可用性约束。
     if (op->preferredTargetId) {
-      // 在最终候选中按目标号精确匹配。
+      // 即使全部副本都在冷却，也只能在刚才放行的候选中查找指定目标。
       auto found = std::find_if(servingTargets->begin(), servingTargets->end(), [&](const SlimTargetInfo &t) {
-        // 指定目标按目标号匹配，同节点上的其他目标不能替代。
         return t.targetId == *op->preferredTargetId;
       });
-      // 指定目标被排除时不擅自改发其他副本。
+      // 候选非空却缺少指定目标时报路由错误，与上面的空候选分支区分。
       if (found == servingTargets->end()) {
         XLOGF(WARN,
               "Preferred target {} not found in {}/{} serving targets on {}@{}: {}",
@@ -886,7 +885,7 @@ CoTryTask<void> finishBatchReadRDMAPull(std::optional<net::RDMAPullReceiver::Tic
 
 /* Helper functions for rpc communication */
 
-// 统一消息方法的地址、请求选项和时间戳参数类型。
+// 此别名描述单地址签名，下面的调用实际将地址列表传给模板参数 Method。
 template <typename Req, typename Rsp>
 using MessengerMethod = CoTryTask<Rsp> (StorageMessenger::*)(const hf3fs::net::Address &,
                                                              const Req &,
@@ -930,7 +929,7 @@ CoTryTask<Rsp> StorageClientImpl::callMessengerMethod(StorageMessenger &messenge
       xmitTypeTagSet);
 
   net::UserRequestOptions options;
-  // 使用外层退避循环为这一轮给出的超时。
+  // 批量路径把本轮退避额度用作每次 RPC 的超时，批内顺序调用各自使用完整额度。
   options.timeout = requestCtx.requestTimeout;
   // 网络层的发送重试参数与操作级重试轮数分别控制。
   options.sendRetryTimes = 1;
@@ -944,7 +943,7 @@ CoTryTask<Rsp> StorageClientImpl::callMessengerMethod(StorageMessenger &messenge
   }
 
   // All addresses of this node: the net layer picks a healthy one and fails over.
-  // 取出目标节点的可用地址集合，具体端点切换留给网络层。
+  // 收集节点公布的全部 RDMA 地址，健康检查与端点切换留给网络层。
   auto address = messenger.selectAddresses(nodeInfo);
   // 没有匹配接口时直接返回专用错误，尚未提交消息。
   if (UNLIKELY(address.empty())) {
@@ -1016,7 +1015,7 @@ bool validateDataRange(const std::vector<IO *> &ios, size_t maxDataLen, bool che
   // 逐项校验，任一非法区间都会阻止整组发送。
   for (size_t ioIndex = 0; ioIndex < sortedIOs.size(); ioIndex++) {
     auto io = sortedIOs[ioIndex];
-    // 用操作定义的数据字节数检查上限，兼容组合操作。
+    // 组合读写在调用前已展开，字节上限逐个约束子项。
     auto dataLen = io->dataLen();
 
     // 先确认数据指针与缓冲区边界符合该操作类型的约束。
@@ -1040,7 +1039,7 @@ bool validateDataRange(const std::vector<IO *> &ios, size_t maxDataLen, bool che
       return false;
     }
 
-    // 仅在要求互斥且当前数据非空时比较，首尾正好相接允许通过。
+    // 开启重叠检查且当前指针非空时，起点可以紧接前项末尾，但不能落在它之前。
     if (checkOverlappingBuffers && lastIO != nullptr && io->data != nullptr && io->data < lastIO->dataEnd()) {
       XLOGF(ERR,
             "#{}/{} User data overlaps: current data starts at {}, ends at {}, length {}; "
@@ -1140,17 +1139,17 @@ std::vector<std::vector<Op *>> buildBatchesFromOps(ClientRequestContext &request
       // 空组无需生成请求或占用并发配额。
       if (xmitOps.empty()) continue;
 
-      // 当前批分别累计块数和数据字节，组合项可能贡献多个块。
+      // 点操作计一个块号，范围操作计起止两个块号，组合操作累加各子项的块号数。
       size_t batchChunks = 0;
       size_t batchBytes = 0;
-      // 分组内每封闭一批就增加一次请求计数。
+      // 这里统计调度批数，普通写的一批可逐项发出多次 RPC。
       size_t numBatches = 0;
       // 暂存尚未封批的原操作指针。
       std::vector<Op *> batchOps;
       // 仅在要求批内块号唯一时维护已占用块号。
       std::unordered_set<ChunkId> batchChunkIds;
 
-      // 汇总剩余块数时按子块数量计，不能直接取外层指针数。
+      // 均衡切批按待装入的块号数计算，与范围查询实际命中多少块无关。
       size_t remainingChunks = std::accumulate(xmitOps.begin(), xmitOps.end(), 0ULL, [](size_t s, auto op) {
         return s + op->numChunkIds();
       });
@@ -1250,12 +1249,12 @@ std::vector<std::vector<Op *>> buildBatchesFromOps(ClientRequestContext &request
     }
   }
 
-  // 每个实际访问的节点贡献一个请求数样本。
+  // 按计划访问的节点记录批数，此时尚未申请发送配额。
   for (const auto &[nodeId, numBatches] : numBatchesPerNode) {
     requests_per_server.addSample(numBatches, requestCtx.requestTagSet);
   }
 
-  // 分别记录节点数、发包批数和原始操作数。
+  // 这三个样本只覆盖本轮成功选路的操作，重试重新分批时会再次采样。
   accessed_servers_per_user_call.addSample(numBatchesPerNode.size(), requestCtx.requestTagSet);
   requests_per_user_call.addSample(batches.size(), requestCtx.requestTagSet);
   ops_per_user_call.addSample(ops.size(), requestCtx.requestTagSet);
@@ -1274,7 +1273,7 @@ std::vector<std::vector<Op *>> buildBatchesFromOps(ClientRequestContext &request
 // Queues every slice after the first on the executor, then starts the first slice on the caller.
 // Batches within a slice still start inline, so each extra slice costs two executor handoffs:
 // one to start it and one to rejoin the caller's executor when it completes.
-// 将启动大量批协程的工作分片，等所有分片结束后才释放调用方数据。
+// 分摊启动批协程的开销，所有分片汇合前调用方须保持借出的批数组有效。
 static CoTask<void> dispatchBatchSlices(std::vector<CoTask<bool>> tasks, size_t sliceSize) {
   // 持有当前执行器，供其他分片调度与汇合。
   const folly::Executor::KeepAlive<> executor = co_await folly::coro::co_current_executor;
@@ -1301,7 +1300,7 @@ static CoTask<void> dispatchBatchSlices(std::vector<CoTask<bool>> tasks, size_t 
                                    folly::coro::collectAllRange(std::move(tasks)));
 }
 
-// 调度本轮所有非空批，逐项状态通过操作对象回传。
+// 等待本轮非空批全部结束，忽略各批返回的布尔值，重试器直接检查原操作。
 template <OpType Op>
 CoTask<void> StorageClientImpl::processBatches(ClientRequestContext &requestCtx,
                                                const std::vector<std::vector<Op *>> &batches,
@@ -1332,7 +1331,6 @@ CoTask<void> StorageClientImpl::processBatches(ClientRequestContext &requestCtx,
   if (tasks.size() == 1) {
     // No sibling tasks to cancel or coordinate: retain the caller's executor
     // and cancellation token without allocating a merged cancellation state.
-    // 直接等待唯一任务即可保证它借用的批数组在执行中一直有效。
     co_await std::move(tasks.front());
   // 零任务直接结束，多任务才需要选择并发策略。
   } else if (!tasks.empty()) {
@@ -1357,7 +1355,7 @@ CoTask<void> StorageClientImpl::processBatches(ClientRequestContext &requestCtx,
     } else {
       // The call fits in one slice: collectAllRange avoids collectAllWindowed's mutex, whose
       // contended acquisitions when batches complete each cost an extra executor handoff.
-      // 同一片内一次收集所有任务，完成状态已写回各自操作。
+      // 等待片内任务各自回填结果，单批返回 false 不会截断其他批。
       co_await folly::coro::collectAllRange(std::move(tasks));
     }
   }
@@ -1546,7 +1544,7 @@ CoTryTask<BatchRsp> StorageClientImpl::sendBatchRequest(StorageMessenger &messen
   // 将结果移到操作对象中，成功项在此释放通道。
   completeBatchRequest(requestCtx, ops, results, chanAllocator_, startTime);
 
-  // 响应其余字段仍可供调用方提取内联数据。
+  // 内联读数据已随结果移入各个 ReadIO，调用方从那里复制到用户缓冲区。
   co_return response;
 }
 
@@ -2111,7 +2109,7 @@ template CoTask<void> StorageClientImpl::processReadBatches<MultiReadIO>(
     const flat::UserInfo &,
     const ReadOptions &);
 
-// 将原批作为不可拆的贡献加入节点队列，发送者和跟随者等待同一结果。
+// 每个原批整体提交，允许合并时由创建共享批的协程代发，其他调用方等它通知。
 template <OpType Op>
 CoTask<bool> StorageClientImpl::submitReadBatch(ClientRequestContext &requestCtx,
                                                 std::shared_ptr<const hf3fs::client::RoutingInfo> routingInfo,
@@ -2151,6 +2149,7 @@ CoTask<bool> StorageClientImpl::submitReadBatch(ClientRequestContext &requestCtx
   // 固定路由、用户、重试轮次、超时及传输参数，队列只合并参数相等的批。
   ReadBatchParams params{routingInfo,
                          userInfo,
+                         // 共享请求只编码一次重试次数，同一节点上的首轮读与重试读不能合并。
                          requestCtx.retryCount,
                          requestCtx.requestTimeout,
                          options.verifyChecksum() ? config_.chunk_checksum_type() : ChecksumType::NONE,
@@ -2174,7 +2173,7 @@ CoTask<bool> StorageClientImpl::submitReadBatch(ClientRequestContext &requestCtx
       !requestCtx.debugFlags.faultInjectionEnabled()) {
     // 普通读与组合读使用不同队列，避免跨类型合并。
     queue = std::is_same_v<Op, ReadIO> ? &perServer.reads : &perServer.multiReads;
-    // 队列在协程锁内检查两种剩余额度，整批加入或新建并指定发送者。
+    // 锁内选首个参数和上限相同、还能容纳全部子读及字节的批，找不到就新建。
     enqueueResult = co_await queue->enqueue(params, reads, reads.size(), bytes, maxOps, maxBytes);
   // 独立发送也复用共享批的完成通知机制。
   } else {
@@ -2192,7 +2191,7 @@ CoTask<bool> StorageClientImpl::submitReadBatch(ClientRequestContext &requestCtx
     // 发送者负责发布结果，跟随者不能重复发包。
     co_await sendPendingReadBatch(requestCtx, perServer.semaphore, queue, enqueueResult.batch);
   }
-  // 所有贡献者在此保持各自的指针数组和缓冲区存活。
+  // 跟随者等到发送者用完所有视图才可返回，组合读展开的局部数组也因此仍有效。
   co_await enqueueResult.batch->done;
   // 通知后读取同一份完成状态，异常也从共享结果传播。
   co_return enqueueResult.batch->result.value();
@@ -2247,7 +2246,7 @@ CoTask<void> StorageClientImpl::sendPendingReadBatch(ClientRequestContext &reque
     // 没有实际读项时不构造空消息。
     if (reads.empty()) co_return false;
 
-    // 以共享批保存的节点和参数发包，配额覆盖到数据处理结束。
+    // 合并后的通信与完成字节记在发送者的上下文中，逐项结果仍写回各自的读对象。
     co_return co_await sendReadBatch(requestCtx, NodeId(batch->node), reads, batch->params);
   };
   // 保存正常返回或异常，确保异常路径也能继续清理并通知等待方。
@@ -2260,7 +2259,7 @@ CoTask<void> StorageClientImpl::sendPendingReadBatch(ClientRequestContext &reque
     // 用不受原取消信号影响的令牌完成移除，防止继续借用即将失效的视图。
     co_await folly::coro::co_withCancellation(folly::CancellationToken{}, queue->seal(batch));
   }
-  // 结果已就绪且队列不再引用此批，统一唤醒所有贡献者。
+  // 先保存返回值或异常并移出待发队列，再唤醒借出读数组的所有调用方。
   batch->done.post();
 }
 
@@ -2269,7 +2268,7 @@ CoTask<bool> StorageClientImpl::sendReadBatch(ClientRequestContext &requestCtx,
                                               NodeId nodeId,
                                               const std::vector<ReadIO *> &batchIOs,
                                               const ReadBatchParams &params) {
-  // 按合并后的总长度重新决定各项传输方式并分配批号。
+  // 用合并后的总请求字节数重新判断是否内联，并给所有子读分配同一个批号。
   auto batchReq = buildReadRequest(requestCtx,
                                    clientId_,
                                    nextRequestId_,
@@ -2330,6 +2329,7 @@ CoTask<bool> StorageClientImpl::sendReadBatch(ClientRequestContext &requestCtx,
       sendBatchRequest<ReadIO, BatchReadReq, BatchReadRsp, &StorageMessenger::batchRead>(
           messenger_,
           requestCtx,
+          // 读批排队后沿用选路快照，客户端不再像普通写那样复核链版本。
           params.routingInfo,
           nodeId,
           batchReq,
@@ -2345,13 +2345,13 @@ CoTask<bool> StorageClientImpl::sendReadBatch(ClientRequestContext &requestCtx,
   // A completed pull clears its ticket; reclaim any unfinished pull before returning or throwing.
   // 尚有有效请求说明正常收尾没有消耗票据。
   if (pullTicket && pullTicket->request().valid()) {
-    // 按配置的回收超时取消接收，再允许调用者结束等待。
+    // 回收宽限期届满时若仍有已投递的读，取消路径会尝试中断连接并继续等待在途读退出。
     co_await pullTicket->cancelAndTakeOwned(config_.net_client().rdma_pull().reclaim_timeout());
   }
   // 清理完成后才取出消息结果或重新传播协程异常。
   auto response = std::move(sent).value();
 
-  // 遍历原读对象，消息层已将逐项结果移入其中。
+  // 通用回填已按响应统计成功量，后续内联复制或校验仍可能把读项改为失败。
   for (auto readIO : batchIOs) {
     // 错误和零字节读没有需要复制的数据。
     if (readIO->result.lengthInfo && *readIO->result.lengthInfo > 0) {
@@ -2369,7 +2369,7 @@ CoTask<bool> StorageClientImpl::sendReadBatch(ClientRequestContext &requestCtx,
     co_await maybeOffloadToBgPool(requestCtx.clientConfig.offload_checksum_computation(), [&]() {
       // 对合并批中各个原始读对象分别核对。
       for (auto readIO : batchIOs) {
-        // 有正长度成功结果时才尝试检查数据。
+        // 正长度读还需有用户目的地址才会复算，仅保留响应内联数据的读会跳过。
         if (readIO->result.lengthInfo && *readIO->result.lengthInfo > 0)
           // 校验不符会改写该项错误，外层重试看到的是校验后的状态。
           readIO->verifyChecksum(requestCtx.debugFlags.injectClientError());
@@ -2407,7 +2407,7 @@ CoTryTask<void> StorageClientImpl::batchRead(std::span<ReadIO> readIOs,
   co_return co_await batchReadWithRetry(requestCtx, readIOPtrs, effectiveUserInfo(userInfo), options, *failedIOs);
 }
 
-// 先验证整组读缓冲区，再由通用重试循环筛选下一轮待发项。
+// 普通批读与事务的 batchReadDirect 共用此入口，后者直接传入读指针列表。
 CoTryTask<void> StorageClientImpl::batchReadWithRetry(ClientRequestContext &requestCtx,
                                                       const std::vector<ReadIO *> &readIOs,
                                                       const flat::UserInfo &userInfo,
@@ -2430,15 +2430,15 @@ CoTryTask<void> StorageClientImpl::batchReadWithRetry(ClientRequestContext &requ
     goto exit;
   }
 
-  // 合并退避配置，重试器先统计本轮读仲裁成功数，达标后不再重发同组失败项。
+  // 读仲裁按成功项累计，指定 ETag 时只计匹配项，达标后同组失败项保留错误但不再重发。
   co_await sendOpsWithRetry<ReadIO>(requestCtx, readIOs, sendOps, config_.retry().mergeWith(options.retry()));
 
 exit:
-  // 对原始全集收集最终失败，包含发包前就被拒绝的读。
+  // 将所有失败读的原地址追加到输出，包括未通过校验和因仲裁达标而停止重试的项。
   collectFailedOps(readIOs, failedIOs, requestCtx);
   // 以最终失败数统计本次调用，避免重试次数放大计数。
   reportNumFailedOps(failedIOs, requestCtx);
-  // 批流程结束不代表每项成功，上层仍需消费读结果。
+  // File::read 还会检查各项 lengthInfo，按实际返回字节数处理短读和空洞。
   co_return Void{};
 }
 
@@ -2496,7 +2496,7 @@ CoTryTask<void> StorageClientImpl::batchWrite(std::span<WriteIO> writeIOs,
   std::vector<WriteIO *> failedIOVec;
   // 调用者省略输出时把失败指针收集到本地。
   if (failedIOs == nullptr) failedIOs = &failedIOVec;
-  // 使用生效用户信息执行重试，数据区在整个等待期间仍由调用者提供。
+  // 写项借用调用方的数据区，重试时仍可能从同一地址取数。
   co_return co_await batchWriteWithRetry(requestCtx, writeIOPtrs, effectiveUserInfo(userInfo), options, *failedIOs);
 }
 
@@ -2506,9 +2506,9 @@ CoTryTask<void> StorageClientImpl::batchWriteWithRetry(ClientRequestContext &req
                                                        const flat::UserInfo &userInfo,
                                                        const WriteOptions &options,
                                                        std::vector<WriteIO *> &failedIOs) {
-  // 捕获同一次调用的写选项，重试只替换待发列表。
+  // 重试器只在首轮前重置结果，后续每轮只传入仍可重试的写项。
   auto sendOps = [this, &requestCtx, &userInfo, &options](const std::vector<WriteIO *> &ops) -> auto {
-    // 每次尝试都重新选链上目标。
+    // 本轮发送抛出 OperationCancelled 时，重试器保留成功项并把其余待发项标为取消。
     return batchWriteWithoutRetry(requestCtx, ops, userInfo, options);
   };
 
@@ -2523,15 +2523,15 @@ CoTryTask<void> StorageClientImpl::batchWriteWithRetry(ClientRequestContext &req
     goto exit;
   }
 
-  // 重试耗尽时归还剩余通道，保留已知错误，仅把尚未初始化的结果改为超时。
+  // 已取消的写不重试，永久错误只在客户端配置或本次调用开启 retry_permanent_error 时重试。
   co_await sendOpsWithRetry<WriteIO>(requestCtx, writeIOs, sendOps, config_.retry().mergeWith(options.retry()));
 
 exit:
-  // 从原数组收集最终失败，供上层定位未完成的写。
+  // 把失败写项的地址追加到输出，调用者已有的条目不会被清空。
   collectFailedOps(writeIOs, failedIOs, requestCtx);
-  // 上报最终失败量，重试成功的写不再计入。
+  // 统计会复查整个输出列表，旧条目若仍指向失败项也会计入。
   reportNumFailedOps(failedIOs, requestCtx);
-  // 调用流程正常结束时逐块错误仍保留在写对象中。
+  // File::write 还要逐项确认 lengthInfo 等于请求字节数，整批通过才推进本地文件长度。
   co_return Void{};
 }
 
@@ -2542,13 +2542,13 @@ CoTryTask<void> StorageClientImpl::batchWriteWithoutRetry(ClientRequestContext &
                                                           const WriteOptions &options) {
   // collect target/chain infos
 
-  // 写默认从链头进入，调用选项可以指定选择方式。
+  // 默认策略 HeadTarget 取区域筛选后的首个服务目标，不按冷却记录跳过它。
   TargetSelectionSnapshot targetSelectionOptions(options.targetSelection(), TargetSelectionMode::HeadTarget);
 
   auto routingStart = hf3fs::SteadyClock::now();
   // 取得本轮完整路由与精简表的共同快照。
   auto completeRoutingInfo = currentRoutingInfo_.load(std::memory_order_acquire);
-  // 对待重试写重新选路，剔除本轮找不到目标的项。
+  // 首轮为全部写项选路，后续只为待重试项选路，找不到目标的项就地记错。
   auto targetedIOs = selectRoutingTargetForOps(requestCtx, completeRoutingInfo.get(), targetSelectionOptions, writeIOs);
   // 批协程通过共享所有权继续使用这份节点表。
   auto routingInfo = convertRoutingInfo(std::move(completeRoutingInfo));
@@ -2557,7 +2557,7 @@ CoTryTask<void> StorageClientImpl::batchWriteWithoutRetry(ClientRequestContext &
   // select storage target for each IO and group by node id
 
   auto batchingStart = hf3fs::SteadyClock::now();
-  // 按写流控上限分组，只有同一节点的写才能进入同批。
+  // 同节点的写可跨链共用调度批，批内每项仍单独构造 WriteReq。
   auto batches = buildBatchesFromOps(requestCtx,
                                      targetedIOs,
                                      config_.traffic_control().write().max_batch_size(),
@@ -2592,9 +2592,9 @@ CoTryTask<void> StorageClientImpl::batchWriteWithoutRetry(ClientRequestContext &
     semaphore_latency_per_server.addSample(perServerSemWaitEnd - semWaitStart, requestCtx.requestTagSet);
     semaphore_latency.addSample(semWaitEnd - semWaitStart, requestCtx.requestTagSet);
 
-    // 排队期间路由可能变化，发包前逐条核对链版本。
+    // 两级配额到手后按批复核一次链版本，后续逐项发送时不再重查。
     if (!isLatestRoutingInfo(getCurrentRoutingInfo(), batchIOs)) {
-      // 整批标为版本不符，外层可请求刷新路由并重新分组。
+      // 任一链缺失或变版都使整批停发，仍有待重试项时外层异步请求刷新，不等新版本到达。
       setErrorCodeOfOps(batchIOs, Status(StorageClientCode::kRoutingVersionMismatch));
       // 本批提前结束，两级守卫在退出时释放已取得的写名额。
       co_return false;
@@ -2615,7 +2615,7 @@ CoTryTask<void> StorageClientImpl::batchWriteWithoutRetry(ClientRequestContext &
     auto statusCode =
         co_await sendWriteRequestsSequentially(requestCtx, batchIOs, routingInfo, nodeId, userInfo, options);
 
-    // 重新分配模式下本轮结束即释放剩余通道，下一轮再领。
+    // 开启重分配时连失败项和未发尾项的通道也在此归还，否则可跨轮沿用。
     if (reallocateChannel) releaseChannelsForOps(chanAllocator_, batchIOs);
     // 返回批级执行状态，具体哪些写失败仍看原操作。
     co_return bool(statusCode);
@@ -3162,11 +3162,11 @@ CoTryTask<void> StorageClientImpl::sendWriteRequestsSequentially(
         rdmaTxBytes += opResultLen;
         rdmabuf_bytes_per_operation->addSample(opResultLen);
       }
-    // 一项失败就停止本批，后面的对象保留此前状态。
+    // 一项失败就停止本批，已成功的前缀不会随它重发。
     } else {
       // 保存触发中止的错误，稍后作为批级返回值。
       firstError = writeIO->statusCode();
-      // 本轮不再提交尾项，外层会检查整个待办集合的状态。
+      // 未发尾项保留初始状态或上轮错误，预算耗尽时只给仍未初始化的项补超时。
       break;
     }
   }
@@ -3461,7 +3461,7 @@ CoTryTask<void> StorageClientImpl::removeChunks(std::span<RemoveChunksOp> ops,
     co_await removePointChunks(pointOps, effectiveUserInfo(userInfo), options);
   }
 
-  // 只有剩余范围才调用删除专用的重试循环。
+  // 即使点删除有逐项错误，剩余范围仍使用独立的重试预算。
   if (!rangeOps.empty()) {
     // 范围删除按独立操作状态重试，已处理的点删除不再参与。
     co_await sendOpsWithRetry<RemoveChunksOp>(requestCtx,
@@ -3584,7 +3584,7 @@ CoTryTask<void> StorageClientImpl::removeChunksWithoutRetry(ClientRequestContext
       co_return false;
     }
 
-    // 范围删除每轮都要求重新分配更新通道。
+    // 范围删除每次发送都重新申请通道，按该范围最多处理的块数预留连续序号。
     if (!allocateChannelsForOps(chanAllocator_, batchOps, true /*reallocate*/)) {
       XLOGF(WARN, "Cannot allocate channel ids for {} ops, first op {}", batchOps.size(), fmt::ptr(batchOps.front()));
       // 申请失败时标记资源忙，本轮不会发送部分删除。
@@ -3615,7 +3615,7 @@ CoTryTask<void> StorageClientImpl::removeChunksWithoutRetry(ClientRequestContext
     // since we would reallocate channels in next retry
     // 不论响应成败都归还仍持有的通道，下一轮重新分配。
     releaseChannelsForOps(chanAllocator_, batchOps);
-    // 返回消息层状态，删除数量保存在原操作中。
+    // 范围删除失败也可能带回已删块数，后续重试回填会替换该结果，不在这里累加。
     co_return bool(response);
   };
 
@@ -3982,7 +3982,7 @@ CoTryTask<MergeQueryChunksRsp> StorageClientImpl::mergeQueryChunks(std::span<con
     auto targeted = selectRoutingTargetForOps(requestCtx, completeRoutingInfo.get(), selection, pending);
     // 保留本次选择对应的节点描述。
     auto routingInfo = convertRoutingInfo(std::move(completeRoutingInfo));
-    // 按节点和查询项数切批，此处不限制请求数据字节数。
+    // 每条来源链的查询占两个块号名额，返回条数另由公共范围限制。
     auto batches = buildBatchesFromOps(requestCtx,
                                        targeted,
                                        config_.traffic_control().query().max_batch_size(),
@@ -4209,7 +4209,7 @@ CoTryTask<void> StorageClientImpl::batchCopyWithRetry(ClientRequestContext &requ
   std::vector<CopyIO *> validIOs;
   validIOs.reserve(copyIOs.size());
 
-  // 检查每个目标容量、计划复制长度及来源是否有效。
+  // 按源片段声明长度的总和校验目标容量，此处不逐个检查源块。
   for (size_t ioIndex = 0; ioIndex < copyIOs.size(); ioIndex++) {
     auto io = copyIOs[ioIndex];
     // 容量和长度都必须非零，长度不得超过容量且至少有一个源块。
@@ -4241,7 +4241,7 @@ CoTryTask<void> StorageClientImpl::batchCopyWithRetry(ClientRequestContext &requ
 exit:
   // 将源参数错误和最终复制失败一起返回给调用者。
   collectFailedOps(copyIOs, failedIOs, requestCtx);
-  // 记录仍未完成的复制项数。
+  // 迁移调用方未传失败列表，批调用返回后还会重新列举目标块并核对数量及校验和。
   reportNumFailedOps(failedIOs, requestCtx);
   co_return Void{};
 }
@@ -4733,7 +4733,7 @@ CoTryTask<void> StorageClientImpl::batchMultiReadWithRetry(ClientRequestContext 
                               config_.traffic_control().read().max_batch_bytes(),
                               config_.check_overlapping_read_buffers());
 
-  // 校验失败直接跳到外层收集，此分支没有调用组合状态折叠函数。
+  // 校验失败只给子读写入参数错误，跳过 updateStatus 后失败列表仍按外层原有状态收集。
   if (!ok) {
     XLOGF(ERR, "Found invalid IOs in {} read IOs of {} multi reads", readIOs.size(), multiReads.size());
     goto exit;
@@ -4772,7 +4772,7 @@ CoTryTask<void> StorageClientImpl::batchMultiReadWithoutRetry(ClientRequestConte
 
   // 先按组合分批，提交到节点时才展开为普通读指针。
   co_await processReadBatches(requestCtx, routingInfo, targetedOps, userInfo, options);
-  // 汇总已选路组合，只有缺块错误时保留成功子项，组合本身仍报错。
+  // 若失败全是缺块，组合报错但保留成功子读，出现其他错误则把成功子读也标为失败。
   for (auto multiRead : targetedOps) multiRead->updateStatus(true /*allowPartialSuccess*/);
 
   co_return Void{};
@@ -4962,7 +4962,7 @@ CoTryTask<void> StorageClientImpl::batchMultiListChunksWithoutRetry(
             batchReq,
             listOps);
 
-    // 每个组合只汇总自己的子范围，不把其他组的失败混入。
+    // Blob 列表查询先检查组合状态，整组成功才会合并数据块页与元数据页。
     for (auto &multiOp : multiOps) {
       // 折叠状态时优先保留永久错误，不覆盖已经返回的各范围结果。
       multiOp->updateStatus();
@@ -5196,7 +5196,7 @@ CoTryTask<void> StorageClientImpl::batchMultiUpdateWithoutRetry(ClientRequestCon
     }
 
     // Reserve new channels after RDMA admission. Existing retry channels retain their tags.
-    // 以首个组合的子项申请通道，外层消息标签也来自展开后的首项。
+    // 只为首组的各个子更新申请通道，合批时其余组也随首项的外层消息标签发送。
     const auto firstMultiUpdate = multiUpdates.front();
     // 在分配批对象离开作用域后仍需检查提交结果。
     bool channelAllocated;
@@ -5240,7 +5240,7 @@ CoTryTask<void> StorageClientImpl::batchMultiUpdateWithoutRetry(ClientRequestCon
         writeReq,
         updateOps);
 
-    // 即使消息调用失败也要逐组读取已回填的子项错误。
+    // 即使整批返回首个错误，也按各组自己的子项汇总，下一轮可只重发其中一部分组合。
     for (auto &multiUpdate : multiUpdates) {
       // 用组合更新规则折叠状态，作为下一轮重试分类依据。
       multiUpdate->updateStatus(false /*allowPartialSuccess*/);
