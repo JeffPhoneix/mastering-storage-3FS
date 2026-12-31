@@ -10,47 +10,74 @@
 #include "common/utils/RobinHoodUtils.h"
 
 namespace hf3fs::flat {
+// 管理服务通过 GetRoutingInfo 分发整份快照，查询不加锁，返回的指针借用快照内的记录。
 struct RoutingInfo : public serde::SerdeHelper<RoutingInfo> {
   // return nullptr if not found
+  // 按表号和版本取链表，省略版本或传零取该表的最高版本，指定版本缺失则返回空指针。
   const ChainTable *getChainTable(ChainTableId tableId, ChainTableVersion tableVersion = ChainTableVersion(0)) const;
+  // 可写重载只开放命中版本的原记录，不创建新版本。
   ChainTable *getChainTable(ChainTableId tableId, ChainTableVersion tableVersion = ChainTableVersion(0));
 
   // return std::nullopt if not found
+  // 将布局引用解析成链号，空结果可由文件层转为路由未就绪错误，成功也未核实链是否存在。
   std::optional<ChainId> getChainId(ChainRef ref) const;
 
   // return nullptr if not found
+  // 按实际链号读取当前成员和版本，缺失时存储客户端报告路由错误。
   const ChainInfo *getChain(ChainId id) const;
+  // 返回快照内可修改的链记录，调用方需自行协调并发访问。
   ChainInfo *getChain(ChainId id);
 
   // return nullptr if not found
+  // 先解析引用再查成员，表位置无法解析或链记录不存在都会返回空指针。
   const ChainInfo *getChain(ChainRef ref) const;
+  // 可写查询定位的是引用所指的链，多个表位置可能共用这份记录。
   ChainInfo *getChain(ChainRef ref);
 
   // return nullptr if not found
+  // 按节点编号查应用和服务信息，存储客户端还需核对节点类型。
   const NodeInfo *getNode(NodeId id) const;
+  // 允许访问现有节点记录，未登记的编号不会生成默认节点。
   NodeInfo *getNode(NodeId id);
 
   // return nullptr if not found
+  // 按链成员编号取目标详情，命中时宿主节点仍可能未知。
   const TargetInfo *getTarget(TargetId id) const;
+  // 可写重载只返回目标表里的记录，不联动修改链内的成员状态。
   TargetInfo *getTarget(TargetId id);
 
+  // 按映射编号取两侧表版本和分组参数，未配置该映射时返回空指针。
   const CrEcMappingInfo *getCrEcMapping(CrEcMappingId id) const;
+  // 提供映射记录的可写地址，修改本地副本不会提交管理服务的扩容事务。
   CrEcMappingInfo *getCrEcMapping(CrEcMappingId id);
 
+  // 节点编号映射到节点详情，供目标的宿主编号继续解析到服务信息。
   using NodeMap = robin_hood::unordered_map<NodeId, NodeInfo>;
   // ordered
+  // 同一表的版本按编号升序排列，末项对应快照中可查的最新版。
   using ChainTableVersionMap = std::map<ChainTableVersion, ChainTable>;
+  // 外层按表号定位，内层保留该表各版本对应的完整链号序列。
   using ChainTableMap = robin_hood::unordered_map<ChainTableId, ChainTableVersionMap>;
+  // 实际链号映射到当前链配置，链版本保存在值内。
   using ChainMap = robin_hood::unordered_map<ChainId, ChainInfo>;
+  // 目标编号映射到位置和状态，避免每条链重复携带节点详情。
   using TargetMap = robin_hood::unordered_map<TargetId, TargetInfo>;
+  // 映射编号关联一对复制链表与纠删码链表及其分组规则。
   using CrEcMappingMap = robin_hood::unordered_map<CrEcMappingId, CrEcMappingInfo>;
 
+  // 客户端刷新时携带已持有的快照版本，同版响应可省略快照，首次获取或强制刷新传零。
   SERDE_STRUCT_FIELD(routingInfoVersion, RoutingInfoVersion(0));
+  // 主节点租约开始后的引导期内，若仍有节点连接中，客户端可按配置保留已有快照。
   SERDE_STRUCT_FIELD(bootstrapping, bool(false));
+  // 管理服务复制节点记录时可从热数据补入最近一次心跳时间。
   SERDE_STRUCT_FIELD(nodes, NodeMap{});
+  // 设置链表时管理服务持写锁串行更新，表和路由版本在同一事务提交后才发布到内存。
   SERDE_STRUCT_FIELD(chainTables, ChainTableMap{});
+  // 从管理服务的链集合复制当前成员顺序，客户端按链号取出后选择服务目标。
   SERDE_STRUCT_FIELD(chains, ChainMap{});
+  // 仅复制已登记的目标并补入可用的用量信息，孤立目标另由管理服务维护。
   SERDE_STRUCT_FIELD(targets, TargetMap{});
+  // 随链表一同分发映射，重同步任务据此从分片链找回同组复制链。
   SERDE_STRUCT_FIELD(crEcMappings, CrEcMappingMap{});
 
  public:
@@ -58,6 +85,7 @@ struct RoutingInfo : public serde::SerdeHelper<RoutingInfo> {
   // side. Intentionally NOT a SERDE_STRUCT_FIELD: it is process-local cache metadata and must not be
   // serialized/sent over the wire. Used to bound the staleness of a cached snapshot served to
   // force-refresh (routingInfoVersion == 0) requests.
+  // 主节点在缓存读锁内核对版本和年龄，强制刷新仅可复用未超过正数时限的同版快照。
   RelativeTime cacheBuiltAt = RelativeTime::now();
 };
 }  // namespace hf3fs::flat
