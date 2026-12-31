@@ -46,7 +46,7 @@ struct TableCleanup {
   // HDD 按表扫描 Blob，SSD 则按任务、键记录和候选三类前缀分开扫描。
   enum class Kind { kHdd, kPending, kMeta, kCandidate };
 
-  // 每条链的每种记录单独推进，失败只推迟对应范围的下一次调度。
+  // 各范围独占游标并发推进，收齐任务后先累计成功页再返回错误，失败范围退避十秒。
   struct Range {
     // 记录扫描目标的物理链编号，所属集群由记录种类确定。
     flat::ChainId chain{};
@@ -93,7 +93,7 @@ class PreparedBatchGet {
  public:
   // 返回原始请求数，未命中和失败项同样占据一个位置。
   [[nodiscard]] size_t size() const noexcept { return results_.size(); }
-  // 根据准备阶段生成的计划判断能否直接在调用线程收尾。
+  // 判断准备阶段是否生成了 HDD 读计划，后续绑定失败不会删掉计划中的分片。
   [[nodiscard]] bool hasHddReads() const noexcept {
     // 只有整值模式会执行物理分片读取，内联值可直接从已读的 SSD 字节恢复。
     return mode_ == ReadPayloadMode::kFullValues && !readBatch_.parts.empty();
@@ -116,7 +116,7 @@ class PreparedBatchGet {
   /// Read the value for `index` into `output`, which must hold exactly `valueSize(index)` bytes and stay valid until
   /// `finishBatchGet` returns; a size mismatch fails the item with `kInvalidArg`. The value then reports
   /// `GetRsp::readIntoOutputBuffer`, unless a missing-Blob re-read replaces it. No-op when `valueSize(index) == 0`.
-  // 借用恰好等长的可写区直到完成，缺块后改读新版本时以最终响应标志为准。
+  // 借用等长可写区直到完成，只有命中且 readIntoOutputBuffer 为真时才能使用其中的字节。
   void setOutputBuffer(size_t index, std::span<uint8_t> output);
 
   /// Fail the item for `index` with `kMemoryError` because the caller could not allocate its buffer.
@@ -129,7 +129,7 @@ class PreparedBatchGet {
 
   // 完成阶段使用原表身份解析物理位置并归集统计。
   Uuid tableId_{};
-  // 仅在可能重查键时借用表配置，调用方须保持其有效。
+  // 重查时借用表配置，库层的 PreparedBatchGet::Impl 持有来源表，Table::finishBatchGet 核对表实例。
   const TableConfig *tableConfig_ = nullptr;  // Set with `reqs_` only when HDD reads may need a re-read.
   // 复制原键字符串，避免重读依赖准备调用传入的临时数组。
   std::vector<GetReq> reqs_;
@@ -156,7 +156,7 @@ class PreparedBatchGet {
 // StorageClientTxn (SSD) and StorageClientBlobImpl (HDD) thread pools.
 // ============================================================================
 
-// Runtime 允许两端连接同一集群，仍分别建立管理会话，跨键写入没有统一提交点。
+// 库层由 Runtime::run 在请求线程池调度批次，start 的执行器交给两端存储客户端。
 class Client {
  public:
   /// Each store has its own storage-request identity. The owner must keep the
@@ -177,7 +177,7 @@ class Client {
 
   // 用同一执行器依次启动两端，只有两端路由都可用才返回成功。
   Result<Void> start(folly::Executor::KeepAlive<> executor);
-  // 停止两个存储客户端，管理会话由持有它们的运行时另行关闭。
+  // 调用方须先排空借用客户端的操作，Runtime 在两端存储停止后再关闭管理会话。
   void stop();
 
   /// Identity attached to every storage request: the process uid/gid. Storage
@@ -217,7 +217,7 @@ class Client {
   // version. Validate once before use; keep config immutable and alive through calls.
   // 打开命名表时验证固定路由和块长，允许历史 HDD 版本与当前写版本不同。
   Result<Void> validateTableConfig(const TableConfig &config) const;
-  // 按命名表限制规划数据，overwrite 为假时已有活值会使对应键失败。
+  // 禁止覆盖时遇到活值就失败，允许覆盖时遇到时间戳不小于本批的活值则成功跳过。
   CoTask<std::vector<Result<PutRsp>>> batchPut(Uuid table,
                                                std::span<const PutReq> reqs,
                                                bool overwrite,
@@ -239,7 +239,7 @@ class Client {
                                            const TableConfig &tableConfig);
   /// Read the values from HDD into the attached buffers (`GetRsp::readIntoOutputBuffer`), or into `GetRsp::data` for
   /// unattached and re-read values.
-  // 消费准备结果，在原截止时间内执行物理读并对缺块项至多重查一次。
+  // 物理读和至多一次缺块重查共用原截止点，替代值放入响应的 data，不复用首次绑定的缓冲。
   CoTask<std::vector<Result<std::optional<GetRsp>>>> finishBatchGet(PreparedBatchGet prepared);
   /// Complete a prepared batch locally on the caller's thread when no HDD I/O is required (materializes any
   /// SSD-inline values and records completion metrics). Returns `std::nullopt` without modifying `*prepared` when
@@ -257,7 +257,7 @@ class Client {
 
   /// [Experimental] Open a key of known `totalSize` for forward-only sequential writing without buffering the full
   /// value in memory. Streams HDD chunks during `BlobWriter::write` and publishes SSD metadata on `BlobWriter::commit`.
-  // 按声明的总字节数和标签预先规划，禁止覆盖时先查现有键，提交时仍需仲裁。
+  // 禁止覆盖时先查活键，只有多片值保留上传计划，单块、内联和空值在提交时走 batchPut。
   CoTryTask<BlobWriter> openWrite(Uuid table,
                                   std::string_view key,
                                   uint64_t totalSize,
@@ -293,7 +293,7 @@ class Client {
     uint32_t chainConcurrency = 1;
     // 单独执行 SSD 删除时须明确确认 HDD 已清理，防止先丢失索引。
     bool confirmHddComplete = false;
-    // 整次清理共用微秒时限，未提供时直接使用无限截止时间。
+    // 整次清理共用微秒预算，省略表示不限总时长，显式传零则截止点立即到达。
     std::optional<uint64_t> timeoutUs{};
     // 非空时进度报告覆盖写入该文件，不用于恢复扫描游标。
     std::string progressFile{};
@@ -329,7 +329,7 @@ class Client {
   // `config.chunk_chain_table_id()` and all SSD key chains: removes HDD blobs first, then SSD Pending/Meta/Candidate
   // records, then verifies zero records remain (`progress.remainingHddBlobs` / `progress.remainingSsdChunks`). Returns
   // true once verification completes.
-  // 每次只处理有限页，返回真表示验证已结束，调用者仍要根据残留数决定能否删除目录项。
+  // 返回真只表示验空结束，若任一残留数非零，TablePurger 会重置进度并从 HDD 重新清理。
   CoTryTask<bool> cleanupTable(Uuid table,
                                const TableConfig &config,
                                TableScanOptions options,
@@ -345,7 +345,7 @@ class Client {
                                        const std::atomic<bool> &stopRequested);
 
   // A slice returns no snapshot until every range has completed successfully.
-  // 复用进度续扫，成功但尚未扫完时返回空快照。
+  // 成功但未扫完时返回空快照，续扫沿用首轮确定的 HDD 链集合和按步长抽取的 SSD 链。
   CoTryTask<std::optional<TableStats>> scanTableStats(Uuid table,
                                                       const TableConfig &config,
                                                       TableScanOptions options,
@@ -364,7 +364,7 @@ class Client {
                                                                  TableStatsDelta &statsDelta);
 
   // Reclaims a batch of specific Candidate IDs directly (without scanning KeyStore chains).
-  // 回收队列直接提交候选标识，跳过链枚举，仍由维护逻辑检查引用。
+  // 按标识点读候选，退役位图已满时可跳过查键，仍须等足读者宽限期并核对历史链。
   CoTryTask<maintenance::CandidatePassResult> reclaimCandidates(Uuid table,
                                                                 const TableConfig &config,
                                                                 std::span<const ChunkId> candidateIds,
@@ -374,7 +374,7 @@ class Client {
 
   // Relocate single-part values with their original ETags and LWW timestamps.
   // Physical deletion is opt-in and requires a fresh reference check after the reader grace period.
-  // 按游标推进单片值迁移，允许物理删除时还须等待宽限期并复核引用。
+  // 压实可迁移单片值，旧块删除仅在扫描候选且开启回收时尝试，仍须满足读者宽限期。
   CoTryTask<maintenance::CompactionResult> compactTable(Uuid table,
                                                         const TableConfig &config,
                                                         const maintenance::CompactionOptions &options,
@@ -458,7 +458,7 @@ class Client {
 
   /// GET step 2: read physical parts from HDD, then verify whole-value CRC32C and assemble `GetRsp` into `results`.
   /// Requests that already hold an error are skipped; failed values free their buffers.
-  // 统一完成内联和外置值，校验通过的请求才交付整值响应。
+  // 按配置决定是否比对整值 CRC，任一片段失败都会使该键的整个输出失效。
   CoTask<void> fetchValues(Uuid table,
                            ReadBatchRuntime &batch,
                            std::vector<Result<std::optional<GetRsp>>> &results,

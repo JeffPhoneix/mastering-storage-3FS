@@ -80,11 +80,11 @@ class TableConfig : public ConfigBase<TableConfig> {
   // 单个逻辑值跨所有分片合计受此限制，读回时也要校验。
   CONFIG_ITEM(max_value_size, 256_MB);
   // Maximum total MetaChunk size (KeyRecord + inline payload) stored inline in KeyStore; 0 disables inlining.
-  // 非零时按记录头、标签和载荷的总长度决定能否省去 HDD 写入。
+  // 非空值须把含标签的记录大小上界与载荷字节数相加后再比较，关闭内联时空值仍只写 SSD。
   CONFIG_ITEM(max_inline_meta_chunk_size, uint32_t{0});
   // Maximum user key length in bytes for this table (default kMaxKeyLen = 128, up to kMaxConfigurableKeyLen = 1024).
   // Per-table setting from TableRecord; cluster.toml [blob_kv] must keep the default 128.
-  // 按字节检查用户键，旧表沿用默认上限，命名表可单独放宽。
+  // 旧表记录中的零按 128 字节恢复，命名表最多放宽到 1024 字节，空键合法。
   CONFIG_ITEM(max_key_len, uint32_t(kMaxKeyLen));
   // Tags size is NOT a separate config knob: per-key tags are bounded by two
   // physical limits checked in planPack — the KeyRecord serde estimate against
@@ -96,7 +96,7 @@ class TableConfig : public ConfigBase<TableConfig> {
 
   // 在打包前排除会使容量计算或元数据读写失效的表布局。
   Result<Void> overallValidate() const override {
-    // 预留区至少容纳尾部定位信息且必须小于块长，否则按配置错误返回。
+    // 这里只要求预留区容得下定长尾段且小于块长，能否再放下键和标签由打包时逐项检查。
     RETURN_ON_ERROR_WRAP(ChunkFooter::validateBudget(chunk_size(), footer_reserved()),
                          StatusCode::kConfigValidateFailed,
                          "Invalid chunk layout");
@@ -160,7 +160,7 @@ class TableConfig : public ConfigBase<TableConfig> {
 // 限制关闭记录附带的条目长度个数，避免可选信息无限增长。
 inline constexpr uint32_t kMaxAllocationEntryLengths = 64;
 
-// 默认每个新块比较四个随机标识所命中的链。
+// 按余量选址且快照可用时，每块默认抽取四个随机 UUID，多个候选可能映射到同一条链。
 inline constexpr uint32_t kDefaultPlacementCandidateCount = 4;
 /// Upper bound of candidate_count so per-chunk candidate buffers stay fixed-size on the stack.
 // 放置器用该上限确定栈上候选标识和使用率数组的长度。
@@ -213,7 +213,7 @@ class PlacementConfig : public ConfigBase<PlacementConfig> {
 // 同一客户端的各张表共用运行参数，批次限制与表的持久化布局分开校验。
 class ClientConfig : public ConfigBase<ClientConfig> {
  public:
-  // 控制内联载荷和重组后整值的 CRC32C 校验，短读仍由 ChunkStore 报错。
+  // 控制内联值、整值 GET 和顺序读到末尾时的 CRC32C 比对，关闭后 ChunkStore 仍拒绝短读。
   CONFIG_ITEM(verify_read_crc, true);
   // 将采样和选址参数交给 HDD 侧的放置器。
   CONFIG_OBJ(placement, PlacementConfig);
@@ -222,7 +222,7 @@ class ClientConfig : public ConfigBase<ClientConfig> {
   // 前台调用省略超时或传零时使用的微秒预算。
   CONFIG_HOT_UPDATED_ITEM(default_timeout_us, uint64_t((30_s).asUs().count()));
   // Reclaim waits ten minutes after a zero-reference check. Readers must finish within five.
-  // 前台请求的超时预算上限为五分钟，为回收前的读者宽限期留出余量。
+  // 单次前台调用最多分配五分钟预算，用于缓冲等待和派发时裁剪重试时长，不会强制中断在途请求。
   CONFIG_HOT_UPDATED_ITEM(max_timeout_us, uint64_t((5_min).asUs().count()), [](uint64_t us) {
     // 拒绝零上限和超过宽限设计的配置，即使调用方请求更长时间也受此限制。
     return us > 0 && us <= uint64_t((5_min).asUs().count());
@@ -231,11 +231,11 @@ class ClientConfig : public ConfigBase<ClientConfig> {
   // ─── Packing Parameters ───
   // Upgrade maintenance readers before deploying writers with this default.
   // Packing still targets chunk_size; sealed foreground chunks use 64KiB power-of-two classes.
-  // 允许打包时按数据和实际尾部所需空间缩小封块长度。
+  // 启用后将数据与实际尾长之和按至少 64 KiB 向上取二次幂，再以 chunk_size 封顶。
   CONFIG_HOT_UPDATED_ITEM(adaptive_chunk_size, true);
-  // 在同键去重前检查原始 PUT 请求条数。
+  // 批量 PUT 在同键去重前检查条数，压实也用该值决定何时提交打包窗口。
   CONFIG_HOT_UPDATED_ITEM(max_batch_put_count, uint32_t(10000));
-  // 整值 GET 按输入条数限流，范围读取也据此限制每步规模。
+  // 整值 GET 超过此条数就整批失败，HDD 范围读则按此限制每步的逻辑切片数。
   CONFIG_HOT_UPDATED_ITEM(max_batch_get_count, uint32_t(10000));
   // Meta-only gets read KeyRecords from SSD only and hold no value buffers, so they take far more keys per call.
   // 仅查元数据和打开读取器时使用这一较大的条数上限。
@@ -245,11 +245,11 @@ class ClientConfig : public ConfigBase<ClientConfig> {
   // cannot cap them. Put uses the same bound to cap CPU work per API call.
   // PUT 在规划前汇总原始值字节数，重复键也占用预算。
   CONFIG_HOT_UPDATED_ITEM(max_batch_put_bytes, uint64_t(2_GB));
-  // 整值 GET 在 SSD 解码后累计逻辑长度，缺块重读只能使用剩余额度。
+  // 整值 GET 按命中值的逻辑字节总数检查，缺块重查扣除已成功的字节，HDD 范围读按步使用此预算。
   CONFIG_HOT_UPDATED_ITEM(max_batch_get_bytes, uint64_t(2_GB));
   // Closed Allocations carry each entry's length when the group has at most this many entries, so maintenance can
   // register the chunk without reading its Footer; 0 disables.
-  // 组内条目总数不超过该值时随关闭记录保存长度，零使非空组省略长度表。
+  // 按全组物理条目数决定是否保存长度表，多片键每片算一项，超过上限就整组省略。
   CONFIG_HOT_UPDATED_ITEM(allocation_entry_lengths_max_entries, uint32_t(16));
 
   // ─── Buffer Pool (shared read/write) ───
@@ -260,10 +260,10 @@ class ClientConfig : public ConfigBase<ClientConfig> {
 
   // Maintenance age limits; these do not start or schedule any background work.
   // Pending age threshold (not writer fencing).
-  // 未关闭分配记录的年龄门槛以秒计，达到门槛也不能据此断定写者已停止。
+  // 已关闭和未关闭的分配都受此最小秒数限制，启用未关闭分配结算时还要核对存储时间和结算等待期。
   CONFIG_HOT_UPDATED_ITEM(pending_timeout_s, uint32_t((10_min).asSec().count()));
   // Per-Candidate recheck delay in check-only mode; reclaim always checks current references.
-  // 只检查模式下延迟再次检查同一候选，实际回收仍要核实当前引用。
+  // 常规复查从上次检查起等待指定秒数，未完成的观测可立即续查，零引用回收另按读者宽限期判定。
   CONFIG_HOT_UPDATED_ITEM(gc_scan_interval_s, uint32_t((30_min).asSec().count()));
 
   // Legacy no-ops: accepted for existing service files. Scheduling lives in [maintenance];
@@ -332,7 +332,7 @@ inline Result<Void> validateConfig(const TableConfig &table, const ClientConfig 
                                  client.chunk_buf_total(),
                                  table.chunk_size()));
   }
-  // 读写两侧的批次字节预算都必须放得下默认表允许的最大单值。
+  // 两侧批次预算都须覆盖默认布局的最大单值，打开命名表时不会按该表的单值上限重做这项比较。
   if (client.max_batch_put_bytes() < table.max_value_size() || client.max_batch_get_bytes() < table.max_value_size()) {
     // 任一方向无法处理单个最大值就拒绝启动。
     return makeError(StatusCode::kConfigValidateFailed, "batch byte limits must cover max_value_size");

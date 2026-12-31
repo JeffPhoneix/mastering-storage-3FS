@@ -63,7 +63,7 @@ Result<Void> Client::start(folly::Executor::KeepAlive<> executor) {
 
   // Both stores start on the same caller executor; their underlying
   // storage clients manage dedicated I/O threads internally.
-  // 先启动事务客户端并缓存 SSD 链列表，失败时跳过 HDD。
+  // SSD 事务客户端启动后仍可能查不到固定版本的链表，失败时由 Runtime::close 收尾。
   RETURN_ON_ERROR(keyStore_->start(executor));
   // 再固定 HDD 写链并创建放置器，失败时已启动的 SSD 端留给停止流程清理。
   RETURN_ON_ERROR(chunkStore_->start(executor));
@@ -74,7 +74,7 @@ Result<Void> Client::start(folly::Executor::KeepAlive<> executor) {
 
 // 分别停止已构造的组件，覆盖只启动了一端的情形。
 void Client::stop() {
-  // SSD 对象存在时才调用其停止接口。
+  // Runtime::close 会先显式停止再析构，成员指针非空不表示客户端仍在运行。
   if (keyStore_) {
     // 停止处理键记录和维护记录的事务客户端。
     keyStore_->stop();
@@ -112,7 +112,7 @@ Result<Void> Client::validateTableConfig(const TableConfig &config) const {
     // 拒绝用当前客户端解释物理布局不兼容的表。
     return makeError(StatusCode::kInvalidConfig, "Table placement or chunk size differs from the runtime");
   }
-  // 其余表级限制由后续打包和解码按该表配置执行。
+  // 此处不再对照批次字节上限，命名表允许的单值仍可能在批量读写时超限。
   return Void{};
 }
 
@@ -195,7 +195,7 @@ std::optional<uint64_t> batchBytesWithinLimit(std::vector<Result<ResultT>> &resu
     // 只在加法可表示时推进累计值。
     total = next;
   }
-  // 预算允许刚好占满，零字节批次也能通过。
+  // 比较允许等于上限，若上限本身是 uint64_t 最大值，溢出后的饱和值也会通过。
   if (total <= maxBytes) {
     // 返回有值的可选量，调用方能区分总长为零与失败。
     return total;
@@ -445,7 +445,7 @@ CoTask<std::vector<Result<LWWOutcome>>> publishKeyRecords(KeyStore &keyStore,
                        .timestampUs = batchUs});
   }
   monitor::ScopedLatencyWriter lat(step_latency, tagCache().stepTag(BlobKvStepType::kPublish));
-  // 先尝试仅创建，冲突后读取旧记录并按策略仲裁，条件写再冲突时退避重查。
+  // 首次创建遇到键已存在才转入读旧值仲裁，之后仅对 ETag 不符或键已存在的项退避重查。
   co_return co_await executeLWWProtocol(keyStore,
                                         table,
                                         tableConfig,
@@ -471,7 +471,7 @@ void settlePutResults(std::span<const KeyRecordToPublish> toPublish,
     auto status = published[i] ? lwwStatus(*published[i]) : std::move(published[i].error());
     // 按保存的输入下标回填，不能用发布数组下标代替。
     auto &result = results[toPublish[i].reqIndex];
-    // 真正写入和按时间跳过都满足 PUT 的成功语义。
+    // 允许覆盖且现有记录时间戳不小于本批时，遇到活值返回成功，遇到墓碑返回 kStaleVersion。
     if (status.isOK()) {
       // 成功响应不携带新旧值是否发生替换的信息。
       result = PutRsp{};
@@ -513,9 +513,9 @@ CoTask<void> closeAllocations(KeyStore &keyStore,
     auto &state = states[g];
     // 没有确认创建时的 ETag 就无法安全更新该条记录。
     if (!state.allocation) continue;
-    // 根据发布位图和条目数限制生成结果，小组可附带每条长度。
+    // 按计划把逐键结论展开为组内条目位图，多片键的每一片都沿用同一结论。
     auto outcome = state.plan->buildOutcome(publication, maxEntryLengths);
-    // 只要组内有一个键结果未知，就不能推断哪些数据已失去引用。
+    // 任一条目仍不确定就跳过整组关闭，其他键已经收到的确定结果仍然有效。
     if (!outcome) {
       // 按分配组计数，同组多个未知键只记一次。
       ++uncertain;
@@ -627,7 +627,7 @@ CoTask<void> allocatePendingGroups(KeyStore &keyStore,
   StatusCodeCounts failures;
   // 即使整个派发失败也遍历所有组，逐项填完调用方结果。
   for (size_t g = 0; g < states->size(); ++g) {
-    // 派发失败共用批次错误，否则读取各组独立的写状态。
+    // 批次错误适用于所有组，否则逐项检查，KeyStore 已将冲突但返回目标 ETag 的重放识别为成功。
     Status status = created ? std::move(ops[g].result) : created.error();
     // 即使状态成功，缺少版本也无法对本次创建执行关闭条件写。
     if (status.isOK() && ops[g].resultEtag.empty()) {
@@ -895,7 +895,7 @@ CoTask<std::vector<Result<PutRsp>>> Client::batchPut(Uuid table,
     co_return results;
   }
 
-  // 为本批固定 UTC 时间，分轮等待和冲突重试不改变竞争顺序。
+  // 在规划前固定本批 UTC 时间，后续即使比并发写更晚发出也沿用原时间戳仲裁。
   const auto batchTimestamp = UtcTime(UtcClock::now());
 
   // Record per-blob data sizes
@@ -939,7 +939,7 @@ CoTask<std::vector<Result<PutRsp>>> Client::batchPut(Uuid table,
                               hints,
                               tableConfig);
 
-  // 在剩余预算内尽力写入旧引用提示，提示失败不会撤销已发布的键。
+  // 等待旧引用提示写入尝试结束，已过期时直接丢弃提示，写提示失败也不改变逐键结果。
   co_await writeRemoveRefHints(*keyStore_, table, std::move(hints.records), makeUserInfo(), deadline);
 
   // Earlier occurrences share the last occurrence's success or failure; only the latter was written.
@@ -1079,11 +1079,11 @@ CoTask<void> Client::executeWriteGroups(Uuid table,
     // 逐项读取仲裁结论，先保存维护所需的发布状态再移动错误。
     for (size_t i = 0; i < toPublish.size(); ++i) {
       // Every outcome is certain: a skip or rejection leaves the value unpublished. An error leaves it uncertain.
-      // 执行错误可能发生在提交之后，维持未知以阻止误关分配。
+      // 协议报错时统一保留未知状态，即使错误发生在派发前也不据此关闭整组。
       if (!published[i]) continue;
       // 将发布队列位置还原为逻辑请求下标。
       const auto reqIndex = toPublish[i].reqIndex;
-      // 区分真正新建或覆盖与成功跳过，后者并未引用新数据。
+      // 只有新建或覆盖才记为已发布，成功跳过和明确拒绝都在关闭记录中标为未发布。
       const bool wrote = lwwWroteRecord(*published[i]);
       // 将确定结论写入按原请求索引的数组，供各组构造关闭记录。
       publication[reqIndex] = wrote ? Publication::kPublished : Publication::kUnpublished;
@@ -1187,7 +1187,7 @@ std::vector<Result<flat::ChainId>> Client::batchResolveChainIds(Uuid table, std:
   // append-only and immutable, so it covers every version a writer could have
   // persisted, including ones added after this Client started. Held for the
   // whole call because groups borrow its chain vectors.
-  // 持有本次获取的路由快照，保证分组借用的链数组在映射结束前有效。
+  // 持有当前快照供各组借用链数组，缺少历史版本时本次调用不会主动刷新路由重试。
   const auto routing = chunkStore_->mgmtdClient().getRoutingInfo();
   // 管理客户端尚无路由或缺少原始快照时无法解释任何版本。
   if (!routing || !routing->raw()) {
@@ -1489,7 +1489,7 @@ std::optional<std::vector<Result<std::optional<GetRsp>>>> Client::tryCompleteBat
     PreparedBatchGet *prepared) {
   // 接口要求传入仍可消费的准备对象。
   assert(prepared != nullptr);
-  // 存在整值物理读计划时必须留给异步路径。
+  // 此处只看原计划，即使所有外置值后来都分配失败，也要进入异步路径过滤失败项。
   if (prepared->hasHddReads()) {
     // 不移动任何字段，调用者可以继续把同一对象交给 finishBatchGet。
     return std::nullopt;
@@ -1517,10 +1517,10 @@ CoTask<std::vector<Result<std::optional<GetRsp>>>> Client::finishBatchGet(Prepar
   if (testBeforeGetHddRead_) [[unlikely]] {
     testBeforeGetHddRead_();
   }
-  // 在原截止点内完成内联复制和各轮物理读取，失败项释放目标。
+  // 内联复制不检查时限，HDD 缓冲等待和读派发仍沿用准备时的截止点。
   co_await fetchValues(prepared.tableId_, prepared.readBatch_, prepared.results_, prepared.deadline_);
   // A Blob reclaimed after its KeyRecord was read.
-  // 仅挑出有物理位置且报块不存在的请求，普通超时和校验失败不在这里重试。
+  // 仅重查有物理位置且结果为 kChunkNotFound 的键，多片读先记下的其他错误会阻止重查。
   if (auto missing = requestsToReread(prepared.readBatch_, prepared.results_); !missing.empty()) {
     // 准备阶段已为含物理分片的批次保存表配置。
     assert(prepared.tableConfig_ != nullptr);
@@ -1623,7 +1623,7 @@ CoTask<void> Client::readPhysicalParts(Uuid table,
   }
   // 再次按请求过滤，丢弃路由失败键中其余已经定位成功的片段。
   eraseFailedParts(readParts, results);
-  // 所有请求都已失败时没有需要占用的读缓冲。
+  // 外置片段全部被过滤后无需申请读缓冲，内联值和空值仍可成功。
   if (readParts.empty()) {
     // 保留逐项错误直接返回给上层收尾。
     co_return;
@@ -1692,7 +1692,7 @@ CoTask<void> Client::readPhysicalParts(Uuid table,
   }
 }
 
-// 统一组装本次读取的内联和外置值，确保失败请求不交付部分数据。
+// 逐键组装内联和外置值，只有成功响应才能确认目标缓冲中的整值可用。
 CoTask<void> Client::fetchValues(Uuid table,
                                  ReadBatchRuntime &batch,
                                  std::vector<Result<std::optional<GetRsp>>> &results,
@@ -1731,7 +1731,7 @@ CoTask<void> Client::fetchValues(Uuid table,
     }
     // 物理错误和整值校验错误都使整份输出失效。
     if (results[i].hasError()) {
-      // 释放自有内存或解除外部目标绑定，保留元数据和版本供缺块复查。
+      // 释放自有内存并保留 ETag 供复查，外部缓冲只解除绑定，已复制的片段不会回滚。
       request.releaseOutput();  // A failed value holds no memory, e.g. while a re-read reads its replacement.
       // 失败项不能再构造成功响应。
       continue;
@@ -1762,7 +1762,7 @@ CoTask<void> Client::rereadRequests(Uuid table,
 
   // New values share the GET's byte limit with the values already read. A re-read that fails or does not fit as a
   // whole decides nothing: each request keeps its missing-Blob error.
-  // 从当前批次上限扣除已交付的逻辑大小，外部目标里的字节也占预算。
+  // 重新读取当前字节上限，扣除首轮成功项的逻辑长度，包括写入外部缓冲的值。
   const uint64_t maxBytes = config_.max_batch_get_bytes(), returnedBytes = returnedValueBytes(results);
   // 在独立数组中暂存重查结果，整批规划失败时不污染首次错误。
   std::vector<Result<std::optional<GetRsp>>> reread(indices.size(), std::optional<GetRsp>(std::nullopt));
@@ -1775,9 +1775,9 @@ CoTask<void> Client::rereadRequests(Uuid table,
                                         maxBytes > returnedBytes ? maxBytes - returnedBytes : 0,
                                         reread,
                                         deadline);
-  // 整批重查失败或新值合计超出剩余预算时没有可靠的新计划。
+  // 先检查重查子批次的总长度再比较 ETag，仍指向缺块的旧值也会占用这次预算。
   if (!plan) {
-    // 直接保留所有原始缺块错误。
+    // 查询整批失败或总量超限时，连已查到墓碑的项也保留首次缺块错误。
     co_return;
   }
   const auto getTag = tableMetricTag(table, "get");
@@ -1825,7 +1825,7 @@ CoTask<void> Client::rereadRequests(Uuid table,
     }
   }
   // Read the new values once (fetchValues skips requests holding an error). A Blob missing again keeps its error.
-  // 只取一次替代值，再次缺块时不递归重查。
+  // 替代值只取一次，取值超时、校验失败或再次缺块都直接返回这次错误。
   co_await fetchValues(table, *plan, reread, deadline);
   // 逐项恢复原下标，未参与复查的请求保持原结果。
   for (size_t k = 0; k < indices.size(); ++k) {
@@ -1915,7 +1915,7 @@ CoTask<std::vector<Result<DeleteRsp>>> Client::batchDelete(Uuid table,
       // 不向仲裁数组和索引数组追加非法键。
       continue;
     }
-    // 每个合法键独立竞争其当前版本。
+    // DELETE 不合并重复键，每个合法输入都参与仲裁并单独报告是否替换了活值。
     entries.push_back(LWWWriteEntry{
         // 定位与 PUT 和 GET 共用的 SSD 键记录。
         .chunkId = makeMetaChunkId(table, reqs[i].key),
