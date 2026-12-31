@@ -6,7 +6,7 @@
 
 namespace hf3fs::fuse {
 
-// 在 AsyncFuse 初始化连接时调整并行目录操作请求位，返回值供启动日志使用。
+// AsyncFuse::handleInit 用返回值记录目录并行请求，连接上的 want 才是交给 libfuse 的设置。
 inline bool configureParallelDirops(fuse_conn_info &conn, bool enabled) {
   // 只有挂载配置允许且内核声明支持时才请求并行目录操作。
   if (enabled && (conn.capable & FUSE_CAP_PARALLEL_DIROPS)) {
@@ -21,13 +21,12 @@ inline bool configureParallelDirops(fuse_conn_info &conn, bool enabled) {
 }
 
 // Splice read, splice move and splice write all follow enable_splice. Returns the splice capabilities requested.
-// 一次调整三个管道传输能力，调用方可分别记录各位状态。
+// handleInit 在日志调用前修改连接，关闭日志也会执行，返回的掩码仅供分项记录。
 inline unsigned configureSplice(fuse_conn_info &conn, bool enabled) {
   // 限定本次修改涉及的读、移动和写三个位。
   constexpr unsigned kSplice = FUSE_CAP_SPLICE_READ | FUSE_CAP_SPLICE_MOVE | FUSE_CAP_SPLICE_WRITE;
-  // 启用时按内核逐项公布的能力追加请求。
+  // 开启时追加可用位，不像目录并行开关那样主动清除未获支持的预设位。
   if (enabled) {
-    // 只新增双方支持的位，按位或不会清除原有请求。
     conn.want |= conn.capable & kSplice;
   } else {
     // 关闭时清空三个位，包括库默认请求的部分。

@@ -14,9 +14,9 @@ class UserConfig {
   UserConfig() = default;
   // 借用全局配置并按最大 UID 建表，订阅后续全局更新。
   void init(FuseConfig &config);
-  // 释放守卫以注销捕获当前对象的回调，已发布的用户槽位仍由表持有。
+  // FuseClients 在等待环工作协程退出前注销回调，已发布的槽位仍可供在途请求读取。
   void stop() { onConfigUpdated_.reset(); }
-  // 接受 set-conf 的链接名和目标文本，成功时返回对应 get-conf 条目的属性。
+  // set-conf 成功时用原输入值和 get-conf 编号构造命令回执，按编号再查时才序列化当前值。
   Result<VirtAttrs> setConfig(const char *key, const char *val, const meta::UserInfo &ui);
   // 按带前缀的名称查询，用户键按调用者身份取值。
   Result<VirtAttrs> lookupConfig(const char *key, const meta::UserInfo &ui);
@@ -30,10 +30,9 @@ class UserConfig {
   const FuseConfig &getConfig(const meta::UserInfo &ui);
   // 供写请求和元数据客户端检查编译、挂载及用户三层只读限制。
   bool readonly(const meta::UserInfo &ui) {
-// 只读构建不查询用户表，任何运行时设置都不能放行写入。
 #ifdef FUSE_READ_ONLY
     (void)ui;
-    // 直接拒绝写入，用户身份不会改变结果。
+    // 只读构建直接返回只读，无需访问全局或用户配置。
     return true;
 #else
     // 先检查全局开关，即使本地副本还没刷新也不能绕过挂载只读。
@@ -78,14 +77,14 @@ class UserConfig {
   }
 
  private:
-  // 借用 FuseClients 初始化时传入的全局对象，回调注销前该对象必须存活。
+  // 借用挂载的运行配置，注销回调后仍须保留到最后一个使用全局值的请求结束。
   FuseConfig *config_;
   // 一个已登记 UID 对应一个长期保留的配置对象和一份可重放的修改记录。
   struct LocalConfig {
     // 首次设置时复制当前全局值，使未覆盖的键有初始值。
     LocalConfig(const FuseConfig &globalConfig)
         : config(globalConfig) {}
-    // 全局回调持有用户表锁后再取此锁，用户设置路径只取外层用户表锁。
+    // 仅全局重放在 userMtx_ 内再取此锁，与用户设置和属性查询互斥靠的是 userMtx_。
     std::mutex mtx;
     // 请求直接引用这份配置，刷新时给原对象赋值，槽位保持不变。
     FuseConfig config;
@@ -100,7 +99,7 @@ class UserConfig {
   std::set<meta::Uid> users_;
 
  private:
-  // 缓存最近一次全局更新后的传输并发数，系统键写入在用户表锁外读取它。
+  // 保存初始化或最近一次全局回调读到的并发数，范围预检与随后写入不在同一临界区。
   std::atomic<int> storageMaxConcXmit_;
   // 独占全局回调的注册守卫，stop 时通过析构从配置对象注销。
   std::unique_ptr<ConfigCallbackGuard> onConfigUpdated_;

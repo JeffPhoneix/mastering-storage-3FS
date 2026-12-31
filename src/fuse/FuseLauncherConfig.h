@@ -16,13 +16,13 @@ struct FuseLauncherConfig : public ConfigBase<FuseLauncherConfig> {
   CONFIG_OBJ(client, net::Client::Config);
   // 配置启动期管理客户端，运行期客户端另取 FuseConfig 的 mgmtd 段。
   CONFIG_OBJ(mgmtd_client, client::MgmtdClientForClient::Config);
-  // 初始化客户端时规范化此路径，主循环还会把它作为挂载参数。
+  // FuseClients 规范化自己的路径副本，应用另存原值供启动器释放后传给 libfuse。
   CONFIG_ITEM(mountpoint, "");
   // 开启时同时加入 allow_other 和 default_permissions，由内核检查访问权限。
   CONFIG_ITEM(allow_other, true);
-  // 未设置 HF3FS_FUSE_TOKEN 时从此文件读令牌并去除首尾空白。
+  // HF3FS_FUSE_TOKEN 即使为空串也优先采用，未设置才读取文件并裁掉首尾空白，读取结果可能为空。
   CONFIG_ITEM(token_file, "");
-  // 主循环给每个附加挂载选项单独加上 -o，按原顺序传给 libfuse。
+  // 每项按顺序追加为一个 -o 参数，即使关闭 allow_other 也可在这里单独指定 default_permissions。
   CONFIG_ITEM(extra_args, std::vector<String>());
 
  public:

@@ -15,7 +15,7 @@ void UserConfig::init(FuseConfig &config) {
 
   // 全局配置在自身更新锁内调用此回调，守卫由 stop 释放。
   onConfigUpdated_ = config.addCallbackGuard([&config = config, this] {
-    // 先刷新并发上限基准，下一次系统设置按最新值计算两倍限制。
+    // 系统键写入也触发此回调，下一次预检的两倍上限随之变化。
     storageMaxConcXmit_ = config.storage().net_client().rdma_control().max_concurrent_transmission();
 
     // 持锁遍历已建槽用户，阻止 setConfig 同时插入用户或追加待重放的记录。
@@ -34,14 +34,14 @@ void UserConfig::init(FuseConfig &config) {
 
       // 在用户表锁内再锁定当前副本，直到覆盖重放和赋值完成才释放内锁。
       std::lock_guard lock2(lconf->mtx);
-      // 按原顺序重放用户覆盖，此处未检查返回值，预校验失败仍会继续发布全局副本。
+      // 覆盖按记录顺序整批试写，失败时忽略错误并沿用全局副本，记录保留到下次回调再试。
       conf2.atomicallyUpdate(lconf->updatedItems, true);
       // 全局只读优先于历史记录中允许写入的用户设置。
       if (config.readonly()) {
         // 强制本次副本只读，保留原覆盖记录供以后再次重放。
         conf2.set_readonly(true);
       }
-      // 更新槽内原对象，已返回的配置引用仍指向该对象。
+      // 原地赋值保留已借出的引用，未取 userMtx_ 的请求逐字段读取时可能跨越这次刷新。
       lconf->config = std::move(conf2);
     }
   });
@@ -58,7 +58,7 @@ Result<std::pair<bool, int>> UserConfig::parseKey(const char *key) {
       // 返回参数错误，防止未知系统键进入全局更新路径。
       return makeError(StatusCode::kInvalidArg, fmt::format("no such system key or key not customizable {}", key));
     } else {
-      // 用真值标记系统项，同时保留其在系统列表中的位置。
+      // 系统键从零开始编号，生成 inode 时无需跨过其他键。
       return std::make_pair(true, it - systemKeys.begin());
     }
   // 系统前缀不匹配时再识别按用户生效的 usr. 前缀。
@@ -111,7 +111,7 @@ Result<VirtAttrs> UserConfig::setConfig(const char *key, const char *val, const 
       }
     }
 
-    // 副本校验失败就返回错误，通过后更新全局配置并同步触发回调，实际更新异常失败会触发致命日志。
+    // 试写失败直接返回错误，正式写入会同步重放各用户覆盖，若正式写入失败则触发致命日志。
     RETURN_ON_ERROR(config_->atomicallyUpdate({std::make_pair(key, val)}, true));
     // 以原始值和调用者身份构造命令回执，SetConfNode 会将目录项缓存时间置零。
     return makeVirtSymlink(configIid(true, kidx), val, 0400, ui.uid.toUnderType(), ui.gid.toUnderType());
@@ -119,7 +119,7 @@ Result<VirtAttrs> UserConfig::setConfig(const char *key, const char *val, const 
     // 用户覆盖绑定发起命令的 UID，同一用户的后续请求共享此设置。
     auto uid = ui.uid;
 
-    // 从只读复查到记录覆盖都持有用户表锁，使全局重放不会漏掉刚写入的值。
+    // 锁住从只读复查到追加记录的全过程，并发全局更新可以先改字段，但重放回调必须等本次解锁。
     std::lock_guard lock(userMtx_);
     // 全局只读期间仅接受把 readonly 设为字面值 true，其他键照常处理。
     if (!strcmp(key, "readonly") && strcmp(val, "true") && config_->readonly()) {
@@ -177,7 +177,6 @@ Result<VirtAttrs> UserConfig::lookupConfig(const char *key, const meta::UserInfo
   auto kres = parseKey(key);
   // 名称不合法时直接返回解析错误，不能据此构造条目编号。
   RETURN_ON_ERROR(kres);
-  // 跳过已经识别的前缀，后面只使用解析出的类别和下标。
   key += 4;
 
   // 取出类别和局部下标，用户身份仍由查询请求单独提供。

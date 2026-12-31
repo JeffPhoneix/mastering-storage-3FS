@@ -54,8 +54,8 @@ std::optional<uint64_t> readU64(const std::string &path) {
   try {
     // 去掉 sysfs 数值末尾的换行再转为无符号字节数。
     return folly::to<uint64_t>(folly::trimWhitespace(content));
-  // 将转换异常收敛为空结果，避免可选的内核参数影响挂载。
   } catch (...) {
+    // 数值无效与读取失败一样，读上限时跳过限幅，回读时记录为未知。
     return std::nullopt;
   }
 }
@@ -90,7 +90,7 @@ std::optional<std::string> findMountDevice(std::string_view mountinfo, std::stri
   return device;
 }
 
-// 为刚挂载的 FUSE 设备设置脏页下限，缓解近期回写少时写入频繁受限的问题。
+// 设置该挂载的最低脏页份额，缓解近期回写量少时写入频繁受限的问题。
 void setBdiMinDirtyBytes(const std::string &mountpoint,
                          uint64_t bytes,
                          const std::string &mountinfoPath,
@@ -144,7 +144,7 @@ void setBdiMinDirtyBytes(const std::string &mountpoint,
   auto writeErrno = errno;
   // 无论写入成功与否都在检查结果前释放描述符。
   ::close(fd);
-  // 短写和写失败均停止处理，不把部分写入当成配置生效。
+  // writeFull 最终未写满时只记录错误，主循环不重试这次调整，仍会进入会话循环。
   if (written != static_cast<ssize_t>(value.size())) {
     XLOGF(ERR, "BDI min dirty: write {} to {} failed: {}", value, path, folly::errnoStr(writeErrno));
     return;

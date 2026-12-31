@@ -20,7 +20,7 @@ std::optional<std::string> findMountDevice(std::string_view mountinfo, std::stri
 // a share of 0 (on many-core hosts also from per-cpu counter error), every dirtied page then triggers
 // writeback of a page or two, and mmap/writeback-cache writers wait for that page's writeback. A
 // non-zero minimum keeps a usable threshold; newer kernels add a similar floor in __wb_calc_thresh.
-// 挂载成功后在会话循环前尝试调整脏页份额，传零不访问系统文件，失败不阻止服务启动。
+// fuseMainLoop 在挂载成功后、收包前调用一次，传零直接跳过，读不到 max_bytes 时仍尝试写入请求值。
 void setBdiMinDirtyBytes(const std::string &mountpoint,
                          uint64_t bytes,
                          const std::string &mountinfoPath = "/proc/self/mountinfo",

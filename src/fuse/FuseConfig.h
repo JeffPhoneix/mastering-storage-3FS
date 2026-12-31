@@ -18,7 +18,7 @@ struct FuseConfig : public ConfigBase<FuseConfig> {
 #else
   // 独立入口将集群号写入 AppInfo，也用它构造挂载的文件系统名称。
   CONFIG_ITEM(cluster_id, "");
-  // 环境变量未提供令牌时，FuseClients 读取此文件，读取失败则初始化失败。
+  // 未设置环境令牌时，FuseClients 传递 loadFile 返回的错误，但文件流打开失败也可能只读到空串。
   CONFIG_ITEM(token_file, "");
   // 既用于初始化共享内存注册表的挂载路径，也作为 libfuse 的挂载目标。
   CONFIG_ITEM(mountpoint, "");
@@ -60,7 +60,7 @@ struct FuseConfig : public ConfigBase<FuseConfig> {
   CONFIG_HOT_UPDATED_ITEM(attr_timeout, (double)30);
   // 普通正向查找中名称到 inode 映射的缓存秒数，与属性有效期分开设置。
   CONFIG_HOT_UPDATED_ITEM(entry_timeout, (double)30);
-  // 查找未命中时缓存名称不存在的秒数，零使该路径跳过负目录项应答。
+  // 允许负缓存的查找返回 kNotFound 时，用此秒数应答零 inode 目录项，设零则直接回复错误号。
   CONFIG_HOT_UPDATED_ITEM(negative_timeout, (double)5);
   // 符号链接查找同时用这个秒数设置属性和目录项有效期。
   CONFIG_HOT_UPDATED_ITEM(symlink_timeout, (double)5);
@@ -68,12 +68,12 @@ struct FuseConfig : public ConfigBase<FuseConfig> {
   CONFIG_HOT_UPDATED_ITEM(readonly, false);
   // 启用后读请求拿到共享池缓冲区时先清零请求范围，热更新通过原子标志传给读路径。
   CONFIG_HOT_UPDATED_ITEM(memset_before_read, false);
-  // 普通打开关闭读缓存时通常设置 direct_io，打开标志中的 O_DIRECT 仍会独立强制直读。
+  // 普通打开带 O_DIRECT 时总设 direct_io，否则仅在关闭读缓存且未带 O_NONBLOCK 时设置。
   CONFIG_HOT_UPDATED_ITEM(enable_read_cache, true);
   // Read holes as zeros instead of a short read the kernel takes as EOF: page cache fills are
   // replied in full, direct reads up to the length this mount can prove. The state they consult is maintained
   // regardless of this switch, so it is safe to toggle at runtime in both directions.
-  // 短读时页缓存路径补零到请求末尾，直接读仅补到本挂载能确认的文件长度。
+  // 页缓存短读补零到请求末尾，直接读只补到可确认的文件长度，用户态环还可单独禁止读空洞。
   CONFIG_HOT_UPDATED_ITEM(read_hole_zerofill, false);
   // Reuse local committed-write length hints for fsync, flush and release.
   // HF3FS_IOC_FSYNC never uses these hints, regardless of this switch.
@@ -86,14 +86,14 @@ struct FuseConfig : public ConfigBase<FuseConfig> {
   CONFIG_HOT_UPDATED_ITEM(force_fsync_client_length_hint, true);
   // false preserves legacy flush-only fdatasync; true confirms length with Meta DataSync,
   // allowing times to remain pending when no metadata write is otherwise needed.
-  // 开启后 fdatasync 刷出数据还会请求元数据服务确认长度，关闭时沿用仅刷写的路径。
+  // 关闭时 fdatasync 只刷数据，开启后进入 DataSync，已确认当前写入代次时可省去元数据请求。
   CONFIG_HOT_UPDATED_ITEM(fdatasync_update_length, false);
   // Let a file's DataSyncs allow lazy EOF, as HF3FS_IOC_ENABLE_LAZY_EOF does, after this many
   // fdatasyncs in a row confirmed appends that stay in the EOF's chunk. Only DataSyncs carry
   // the permission, so fdatasync_update_length must be on, and Meta's `lazy_eof` decides.
-  // 允许满足连续追加条件的 DataSync 请求携带延迟更新文件末尾的许可，最终由元数据服务决定。
+  // 启用长度同步后，DataSync 可按已有追加计数请求延迟更新文件末尾，手动授权不受此开关限制。
   CONFIG_HOT_UPDATED_ITEM(auto_lazy_eof, true);
-  // 连续在文件末尾所在块内追加并确认的次数门槛，正数校验避免未追加便自动触发。
+  // 同一截断版本下按 DataSync 回包累计尾块内增长次数，等长或跨块增长不足一块时保留原计数。
   CONFIG_HOT_UPDATED_ITEM(auto_lazy_eof_min_appends, 3u, ConfigCheckers::checkPositive);
   // 打开时把该值交给内核的 keep_cache 标志，决定是否保留已有文件页缓存。
   CONFIG_HOT_UPDATED_ITEM(file_keep_cache, false);
@@ -118,7 +118,7 @@ struct FuseConfig : public ConfigBase<FuseConfig> {
   // every reply contend on that fd's request queue lock. Startup-only.
   // 让接收线程各自克隆设备描述符，减少读请求和写应答竞争同一队列锁。
   CONFIG_ITEM(clone_fd, true);
-  // 内核支持时请求页缓存回写能力，初始化后还会记录本次连接的实际能力位。
+  // 开启且内核支持时追加回写请求，关闭时保留库原有设置，Blob 目录按 capable 与 want 的交集判断。
   CONFIG_ITEM(enable_writeback_cache, false);
   // 在连接初始化时与内核能力共同决定是否请求并行目录操作。
   CONFIG_ITEM(enable_parallel_dirops, false);
@@ -126,7 +126,7 @@ struct FuseConfig : public ConfigBase<FuseConfig> {
   // write_buf, so libfuse copies every spliced request back out of the pipe, while the kernel allocates an array sized
   // by the pipe (grown to max_write) for each request: splicing only adds cost. Splice write only serves
   // fuse_reply_data, which the daemon does not use. Startup-only.
-  // 统一控制三种 splice 请求位，当前写回调仍须把管道中的载荷复制出来。
+  // 统一控制三种 splice 请求位，当前只注册 write，libfuse 仍须先从管道复制写载荷再调用它。
   CONFIG_ITEM(enable_splice, false);
   // Whether to enable FUSE_CAP_ATOMIC_O_TRUNC (kernel passes O_TRUNC to userspace in
   // FUSE_OPEN/FUSE_CREATE, daemon truncates inside the request). Tri-state:
@@ -201,31 +201,31 @@ struct FuseConfig : public ConfigBase<FuseConfig> {
 
   // 观察线程等待提交信号量时用此时长计算超时点，超时后可再次扫描环。
   CONFIG_HOT_UPDATED_ITEM(submit_wait_jitter, 1_ms);
-  // 限制观察线程一次从单个环领取的任务数，每个任务仍可包含多条提交记录。
+  // 限制监听线程每轮从单环领取的任务数，领到任务后还会再扫，工作协程完成后另可接领一个。
   CONFIG_HOT_UPDATED_ITEM(max_jobs_per_ioring, 32);
   // when a worker picks up a job from a ring with io_depth 0, also fold in sqes that
   // arrived in the same ring since the job was claimed, up to this many ios per job;
   // amortizes per-job overhead under load without delaying ios. 0 disables.
-  // 零深度环的任务出队时可并入新提交，按总操作数截断，零关闭扩充。
+  // 非严格批次的零深度环仅允许最后领取的任务出队时追加到此条数，零关闭追加，原批次不拆分。
   CONFIG_HOT_UPDATED_ITEM(io_job_extend_cap, 0);
   // if > 0, also stop extending a job once it covers this many bytes
-  // 扩充任务时额外限制合并后的字节数，零表示不按字节设限。
+  // 从原批次累计字节数，遇到首个会超限的提交就停止追加，零表示不按字节设限。
   CONFIG_HOT_UPDATED_ITEM(io_job_extend_max_bytes, 0_B);
   // if > 0, watchers claim at most this many outstanding (claimed but unfinished) jobs
   // per io_depth-0 ring; further sqes accumulate in the ring and are drained in bulk by
   // the worker completion path, or folded into a job at dequeue by io_job_extend_cap
-  // 限制零深度环已领取但未完成的任务数量，达到上限时新提交留在环中，零不限。
+  // 监听线程按非严格零深度环的未完成任务数限制领取，零不限，工作协程完成后接领时跳过此限制。
   CONFIG_HOT_UPDATED_ITEM(io_ring_max_outstanding_jobs, 0);
   // if > 0, while a ring already has outstanding jobs, watchers only claim once at least
   // this many sqes accumulated; idle rings are always claimed immediately, so lightly
   // loaded rings keep baseline latency while loaded rings form decent batches
-  // 零深度环已有在途任务时才等提交条数达到门槛，空闲环的首次领取无需等待。
+  // 仅监听线程扫描已有在途任务的非严格零深度环时，才要求待领条数达到此门槛。
   CONFIG_HOT_UPDATED_ITEM(io_ring_min_claim_ios, 0);
   // if > 0, while at least this many jobs are waiting for io workers, sqes of an io_depth-0 ring
   // that already has a waiting job are not claimed separately but folded into that job when a
   // worker starts it (up to io_job_extend_cap). Idle workers never build such a backlog, so this
   // only merges jobs when they are saturated and never limits the concurrency of a ring.
-  // 队列积压达到门槛且该环已有排队任务时暂缓另领，让工作协程出队时合并，零关闭。
+  // 队列积压达到正门槛且非严格零深度环已有排队任务时暂缓领取，能否并入原任务还取决于扩批限制。
   CONFIG_HOT_UPDATED_ITEM(io_job_merge_min_backlog, 0);
   // if > 0, io watchers busy-poll the rings for this many microseconds after the
   // last time they found jobs, instead of blocking on the submit semaphore
@@ -266,7 +266,7 @@ struct FuseConfig : public ConfigBase<FuseConfig> {
     // limit, it copies the payload to the heap instead, as it also does if a new buffer cannot be registered; the
     // direct and virtual write paths then copy it again into a shared pool buffer. Multi-MiB heap copies each touch
     // fresh pages, which with many concurrent writers costs far more than waiting for a buffer.
-    // 专用池耗尽时允许有限数量的接收线程等待，关闭或等待名额耗尽就改用堆拷贝。
+    // 等待名额取收包线程上限的一半（向下取整），关闭等待或未获名额时改用堆，阻塞分配失败则回复 ENOMEM。
     CONFIG_HOT_UPDATED_ITEM(write_pool_wait_when_full, true);
   });
 
@@ -296,7 +296,7 @@ struct FuseConfig : public ConfigBase<FuseConfig> {
 
   // 集中配置脏 inode 扫描及后台同步协程，待提交的关闭请求另有重试入口。
   struct PeriodSync : public ConfigBase<PeriodSync> {
-    // 关闭或挂载只读时跳过常规脏集合扫描，仍将待提交项送入工作队列。
+    // 关闭或挂载只读时仍投递关闭失败的待提交项，工作协程复查写入者为只读时放弃补交。
     CONFIG_HOT_UPDATED_ITEM(enable, true);
     // 每轮扫描前按此间隔的七成到一点三倍随机等待，分散不同挂载的同步时刻。
     CONFIG_HOT_UPDATED_ITEM(interval, 30_s);
@@ -326,7 +326,7 @@ struct FuseConfig : public ConfigBase<FuseConfig> {
     // checks a deleted file after normal_gc_min_delay, which exceeds the read-session
     // TTL, so a reader is still reported well before that: within this age plus one
     // jittered interval and its retries.
-    // 只上报打开时长达到门槛的文件，允许立即纳入，最多延迟一分钟才具备资格。
+    // 按 inode 从首次登记到最后一个引用释放计算连续打开时长，重叠打开不重置计时，零表示立即具备上报资格。
     CONFIG_HOT_UPDATED_ITEM(min_open_age, 30_s, [](Duration age) { return age >= 0_s && age <= 1_min; });
   });
 
@@ -404,7 +404,7 @@ struct FuseConfig : public ConfigBase<FuseConfig> {
     // entry_timeout): the cross-mount delete/replace visibility bound; create
     // replies and provisional getattrs pin 0 regardless. There is no
     // negative_timeout - blob content lookups never seed negative dentries.
-    // 已提交名称的缓存秒数，缺省沿用普通目录项超时，创建应答仍要求立即重新查找。
+    // 已提交名称的缓存秒数，缺省沿用普通目录项超时，创建应答固定为零以便下次访问重新查找。
     CONFIG_HOT_UPDATED_ITEM(entry_timeout, std::optional<double>(std::nullopt));
     // 已提交属性的缓存秒数，缺省沿用普通属性超时，临时或待刷新状态可强制为零。
     CONFIG_HOT_UPDATED_ITEM(attr_timeout, std::optional<double>(std::nullopt));
