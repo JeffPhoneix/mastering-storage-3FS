@@ -36,7 +36,7 @@ CoTryTask<Rsp> callSerdeRpcMethod(hf3fs::net::Client &client,
   // a new remote buffer in a currently message-only request needs a fence too.
   // Decide from the wire payload, not transmission hints or global client options.
   // Unknown request types retain the conservative RDMA lifetime fence.
-  // 仅当协议自行保护缓冲区生命周期时，回退开关才不会强制要求超时关闭连接。
+  // 标记拉取或写前核验协议，关闭普通消息的连接复用优化时仍沿用这些协议的超时策略。
   bool protectedProtocol = false;
   // 未识别的请求默认要求超时关闭连接，防止返回后对端仍单边访问调用方内存。
   bool needsFence = true;
@@ -55,7 +55,7 @@ CoTryTask<Rsp> callSerdeRpcMethod(hf3fs::net::Client &client,
     protectedProtocol = request.rdmaPull.valid() && !needsFence;
   // 客户端写和副本转发共用链式载荷，服务端可能从发送方读取数据。
   } else if constexpr (std::same_as<Req, WriteReq> || std::same_as<Req, UpdateReq>) {
-    // 先假定没有远端读取需求，随后逐项排查。
+    // 先按载荷判断是否可能发生远端读，随后再检查整条请求是否启用了写前核验。
     needsFence = false;
     // 从首项沿 next 走到链尾，前面的内联写不能替后面的写排除风险。
     for (const auto *io = &request.payload; io; io = io->next.get()) {
@@ -73,9 +73,9 @@ CoTryTask<Rsp> callSerdeRpcMethod(hf3fs::net::Client &client,
     }
     // Preserve the existing protocol-specific exemption; this flag is not a
     // classification of whether the request transfers data.
-    // 启用发送方核验时，服务端在应用更新前检查原请求是否仍有人等待。
+    // handleUpdate 持有整批块锁并完成所需的 RDMA 读后，才按原报文编号反查发送方是否仍在等待。
     if (BITFLAGS_CONTAIN(request.featureFlags, FeatureFlags::CHECK_RDMA_BUFFER)) {
-      // 该协议自行处理超时后的更新风险，无需依靠关闭连接来隔离本次请求。
+      // 反查失败或原请求已不在等待时，服务端在修改任何块之前拒绝整批。
       needsFence = false;
       // 标明这是独立受保护的协议，关闭普通消息优化时仍保留原行为。
       protectedProtocol = true;
@@ -98,7 +98,7 @@ CoTryTask<Rsp> callSerdeRpcMethod(hf3fs::net::Client &client,
                   "Message-only RPC may contain RDMA buffers: remove its exemption or add a reviewed timeout policy");
     // These requests expose no caller buffers. syncStart's optional pull has
     // its own lifetime protection; batchCopy moves data between storage nodes.
-    // 这些请求不暴露调用方的远端缓冲区，允许在超时后继续复用连接。
+    // 这些请求未携带调用方的远端缓冲区描述符，是否保留连接还要看下面的复用开关。
     needsFence = false;
   }
   // 同步启动既可直接返回元数据，也可以另走受保护的拉取流程。
@@ -114,7 +114,8 @@ CoTryTask<Rsp> callSerdeRpcMethod(hf3fs::net::Client &client,
   // options. In particular, a caller cannot disable a required legacy fence.
   // 在协程帧中复制调用选项，未提供时构造默认覆盖项，避免改动调用方对象。
   auto requestOptions = options ? *options : net::UserRequestOptions{};
-  // 覆盖调用者的关闭选项，网络层超时时据此决定是否等待 closeIB 并降低该地址优先级。
+  // 覆盖调用方选项，等待响应超时且已绑定传输时，置位会等待 closeIB 并降低该地址优先级。
+  // 清除此位仍会触发连接检查，超时错误照常返回。
   requestOptions.closeTransportOnTimeout = needsFence;
   // 后续序列化和错误日志统一读取本次调用持有的副本。
   options = &requestOptions;
@@ -124,13 +125,13 @@ CoTryTask<Rsp> callSerdeRpcMethod(hf3fs::net::Client &client,
   // These control RPCs check expiry on the server even when the caller does not collect timing metrics.
   // 为没有传入计时对象的控制请求预留跨挂起点有效的时间戳。
   serde::Timestamp controlTimestamp;
-  // 这些操作在服务端检查请求是否过期，即使调用方不统计耗时也要传递时间信息。
+  // ClientContext 将超时换算为微秒写入报文，服务端从本地收包时刻起算，只有正值才启用过期判断。
   if constexpr (std::same_as<Req, SyncStartReq> || std::same_as<Req, SyncScanReq> || std::same_as<Req, SyncDoneReq> ||
                 std::same_as<Req, OfflineTargetReq> || std::same_as<Req, GetAllChunkMetadataReq>) {
     // 仅在缺省时借用局部对象，保留调用方读取时间戳的机会。
     if (!timestamp) timestamp = &controlTimestamp;
   }
-  // 等待底层按请求标识唤醒协程并解包响应，发送入队本身不能说明远端已经完成。
+  // 获取连接和等待响应各用一次完整超时，报文交给网络层后才为响应等待项设置定时器。
   auto packedRsp = co_await rpcMethod(clientCtx, request, options, timestamp);
 
   // 外层调用失败时没有可分发的业务响应，保留原始错误供上层决定是否重试。
@@ -139,10 +140,10 @@ CoTryTask<Rsp> callSerdeRpcMethod(hf3fs::net::Client &client,
     if constexpr (std::same_as<Req, UpdateReq>) {
       // 读取返回码区分请求被拒和普通通信故障。
       const auto code = packedRsp.error().code();
-      // 拒绝访问、拒收和过期直接透传，带宽限流仅对重同步来源做同样处理。
+      // 拒绝访问、拒收和过期都跳过通用错误日志，带宽限流仅在来源为重同步时跳过。
       if (code == StatusCode::kAccessDenied || code == RPCCode::kRequestRefused || code == RPCCode::kRequestExpired ||
           (request.options.fromResyncWorker && code == StorageClientCode::kBandwidthThrottled)) {
-        // 跳过通用通信错误日志，转发层仍会收到失败并生成对应的逐项错误。
+        // 转发层会把同一错误写入每个结果，是否重试仍由转发层决定。
         co_return packedRsp;
       }
     }
@@ -179,12 +180,12 @@ CoTryTask<BatchReadRsp> StorageMessenger::batchRead(const hf3fs::net::AddressLis
                                                                                              timestamp);
 }
 
-// 客户端单写和链式批写都从这里投递到存储服务。
+// 普通批写在 sendWriteRequestsSequentially 中等本项成功才发下一项，失败后本轮不再投递尾项。
 CoTryTask<WriteRsp> StorageMessenger::write(const hf3fs::net::AddressList &addresses,
                                             const WriteReq &request,
                                             const net::UserRequestOptions *options,
                                             serde::Timestamp *timestamp) {
-  // 选择客户端写入口，交由公共逻辑判断整条写链是否需要超时保护。
+  // 组合更新也走此入口，调用方要求结果链与载荷等长，且不接受部分成功。
   return callSerdeRpcMethod<WriteReq, WriteRsp, hf3fs::storage::StorageSerde<>::write<serde::ClientContext>>(
       client_,
       keepTransport_(),
@@ -420,7 +421,7 @@ CoTryTask<GetAllChunkMetadataRsp> StorageMessenger::getAllChunkMetadata(const hf
                                                                         const GetAllChunkMetadataReq &request,
                                                                         const net::UserRequestOptions *options,
                                                                         serde::Timestamp *timestamp) {
-  // 调用元数据扫描接口，页大小和下一页游标由客户端收到响应后核验。
+  // StorageClientImpl 允许首请求收到旧端的全量响应，续页遇到全量响应则返回不支持。
   return callSerdeRpcMethod<GetAllChunkMetadataReq,
                             GetAllChunkMetadataRsp,
                             hf3fs::storage::StorageSerde<>::getAllChunkMetadata<serde::ClientContext>>(client_,

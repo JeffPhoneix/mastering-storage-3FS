@@ -35,13 +35,13 @@ class StorageMessenger {
   // 借出拉取接收器，批读发送前由调用方登记目的缓冲区并持有票据。
   net::RDMAPullReceiver &rdmaPullReceiver() const { return client_.rdmaPullReceiver(); }
 
-  // 按请求顺序返回各读项结果，使用拉取协议时调用方还需完成票据处理。
+  // 返回批读响应，调用方须先核对项数并完成可选的 RDMA 拉取，再按请求顺序回填结果。
   CoTryTask<BatchReadRsp> batchRead(const hf3fs::net::AddressList &addresses,
                                     const BatchReadReq &request,
                                     const net::UserRequestOptions *options = nullptr,
                                     serde::Timestamp *timestamp = nullptr);
 
-  // 投递客户端写入，链式写的结果需由调用方逐项解释。
+  // 普通批写逐项调用此接口，组合更新则用一条载荷链发起一次调用。
   CoTryTask<WriteRsp> write(const hf3fs::net::AddressList &addresses,
                             const WriteReq &request,
                             const net::UserRequestOptions *options = nullptr,
@@ -59,7 +59,7 @@ class StorageMessenger {
                                               const net::UserRequestOptions *options = nullptr,
                                               serde::Timestamp *timestamp = nullptr);
 
-  // 按范围批量删除，调用方可从各项结果判断是否还有剩余块。
+  // 按范围返回删除状态和已删块数，某范围中途失败时仍可能报告已删进度。
   CoTryTask<RemoveChunksRsp> removeChunks(const hf3fs::net::AddressList &addresses,
                                           const RemoveChunksReq &request,
                                           const net::UserRequestOptions *options = nullptr,
@@ -89,7 +89,7 @@ class StorageMessenger {
                                     const net::UserRequestOptions *options = nullptr,
                                     serde::Timestamp *timestamp = nullptr);
 
-  // 通知对端该版本链的同步结束，调用方仍需检查响应内的操作结果。
+  // 通知对端该版本链已同步完成，调用方还须检查 result.lengthInfo，成功值为零字节。
   CoTryTask<SyncDoneRsp> syncDone(const hf3fs::net::AddressList &addresses,
                                   const SyncDoneReq &request,
                                   const net::UserRequestOptions *options = nullptr,
@@ -101,7 +101,7 @@ class StorageMessenger {
                                           const net::UserRequestOptions *options = nullptr,
                                           serde::Timestamp *timestamp = nullptr);
 
-  // 请求目标下线，可携带链版本约束以核实目标归属。
+  // 下线时优先按指定的版本化链定位目标，未指定链才按目标号查找。
   CoTryTask<OfflineTargetRsp> offlineTarget(const hf3fs::net::AddressList &addresses,
                                             const OfflineTargetReq &request,
                                             const net::UserRequestOptions *options = nullptr,
@@ -125,19 +125,19 @@ class StorageMessenger {
                                           const net::UserRequestOptions *options = nullptr,
                                           serde::Timestamp *timestamp = nullptr);
 
-  // 按链号和块号查询，目标信息与块元数据的查询状态分别返回。
+  // 按链查询本地目标，块号为空时只查目标，非空时还需单独检查响应中的 meta 结果。
   CoTryTask<QueryChunkRsp> queryChunk(const hf3fs::net::AddressList &addresses,
                                       const QueryChunkReq &request,
                                       const net::UserRequestOptions *options = nullptr,
                                       serde::Timestamp *timestamp = nullptr);
 
-  // 扫描指定副本的块元数据，页大小为零时请求全量结果。
+  // 页大小按块数计，零表示忽略起点并请求全量，分页时从上一页的 nextBegin 所指块开始。
   CoTryTask<GetAllChunkMetadataRsp> getAllChunkMetadata(const hf3fs::net::AddressList &addresses,
                                                         const GetAllChunkMetadataReq &request,
                                                         const net::UserRequestOptions *options = nullptr,
                                                         serde::Timestamp *timestamp = nullptr);
 
-  // 批量列出各链范围内的块，每个结果独立指示是否还有后续项。
+  // 各范围分别返回块列表，按时间扫描时取满一页就会提示可能还有后续项。
   CoTryTask<ListChunksRsp> listChunks(const hf3fs::net::AddressList &addresses,
                                       const ListChunksReq &request,
                                       const net::UserRequestOptions *options = nullptr,

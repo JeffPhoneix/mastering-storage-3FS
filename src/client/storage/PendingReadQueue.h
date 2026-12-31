@@ -31,7 +31,7 @@ class PendingReadQueue {
           maxOps(maxOps),
           maxBytes(maxBytes) {}
 
-    // 合批要求路由、用户及只读标记、重试轮次、超时、校验和传输选项都相符。
+    // 合批须指向同一路由快照，用户及只读位、轮次、超时、校验算法、请求标志和传输设置也须相同。
     Params params;
     // 发送时将这个整数还原为目的 NodeId。
     uint32_t node;
@@ -55,11 +55,11 @@ class PendingReadQueue {
     size_t ops = 0;
     // 合入前从零开始累计字节，避免只按条数限制大块读取。
     size_t bytes = 0;
-    // 发送方在结果写入且批次离队后统一唤醒等待者。
+    // 发送方写好 result 并确保批次离队后才 post，各提交协程等到此时才能释放指针数组。
     folly::coro::Baton done{};
-    // 保存发送协程的布尔结果或异常，各项读是否成功仍要检查各自的 lengthInfo。
+    // 各提交者用 value() 取回同一布尔值或传播异常，批级 true 仍可能包含校验失败的读项。
     folly::Try<bool> result{};
-    // 默认等待两级许可，符合内联条件的独立批次可由提交方置位跳过。
+    // 全部读项只能内联或总字节数不超过非零内联阈值时，提交者独立发批并跳过两级许可。
     bool bypassSemaphores = false;
   };
 
@@ -67,7 +67,7 @@ class PendingReadQueue {
   struct EnqueueResult {
     // 即使封批从链表移除，提交者也能凭共享引用等到完成。
     std::shared_ptr<Batch> batch;
-    // 只有新建批次的协程负责申请许可并发送。
+    // 新建批次的协程负责发送，合入者等待期间仍占用各自调用的批次并发名额。
     bool sender;
   };
 
@@ -113,11 +113,11 @@ class PendingReadQueue {
     co_return EnqueueResult{std::move(selected), sender};
   }
 
-  // 正常取得两级许可后封批，提前失败时也要先封批再允许等待者释放视图。
+  // 发送方先取节点和全局许可再封批，若此前就异常退出，则屏蔽取消补做封批后再通知。
   CoTask<void> seal(std::shared_ptr<Batch> batch) {
     // 等待正在追加的协程离开临界区，使最后一份提交也能被发送方看到。
     auto lock = co_await mutex_.co_scoped_lock();
-    // 仅撤销队列持有的引用，后续入队再也选不到这个批次。
+    // 移除才是停止合入的分界点，取得两级许可后、拿到此锁前仍可能有新提交加入。
     pending_.remove(batch);
   }
 

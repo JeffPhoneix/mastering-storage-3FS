@@ -13,7 +13,7 @@ namespace hf3fs::storage::client::detail {
 // Audited opaque wire values, not request exemptions. Do not add a request or a
 // wrapper containing an RDMA descriptor here to silence a failed safety check.
 // Changes to these types' custom serialization still require manual RDMA review.
-// 仅列入已人工核实编码内容的基础值，供递归检查识别无法继续展开的类型。
+// 这些基础值的编码已经人工审查，修改其自定义编码时仍须复核是否引入远端描述符。
 template <typename T>
 inline constexpr bool kRemoteBufferFreeWireValue =
     std::is_same_v<T, Void> || std::is_same_v<T, std::string> || std::is_same_v<T, std::string_view> ||
@@ -26,12 +26,12 @@ inline constexpr bool kRemoteBufferFreeWireValue =
 // of values (an empty vector/optional is not proof). Unknown types, custom
 // serializers and recursive type cycles fail closed. This is only a guard for
 // the explicit message-only RPC list, never a way to automatically exempt RPCs.
-// 编译期沿序列化字段逐层证明没有远端缓冲区，Seen 只记录当前递归路径。
+// 仅为 callSerdeRpcMethod 显式列出的纯消息请求排查 RDMARemoteBuf，通过检查不会自动豁免其他请求。
 template <typename Type, typename... Seen>
 consteval bool definitelyNoRdmaRemoteBuffer() {
   // 去掉引用和常量限定，避免同一种描述符被不同字段声明掩盖。
   using T = std::remove_cvref_t<Type>;
-  // 直接遇到远端描述符，或沿当前路径再次遇到同一类型，都无法证明安全。
+  // Seen 只记当前路径的祖先，同级字段可以同型，遇到递归环或远端描述符则拒绝放行。
   if constexpr (std::is_same_v<T, net::RDMARemoteBuf> || (std::is_same_v<T, Seen> || ...)) {
     // 拒绝让调用方把这类请求无条件归入纯消息路径。
     return false;
@@ -68,7 +68,7 @@ consteval bool definitelyNoRdmaRemoteBuffer() {
     return definitelyNoRdmaRemoteBuffer<typename T::element_type, Seen..., T>();
   // 成对存储的两个成员都可能嵌入远端缓冲区。
   } else if constexpr (is_pair_v<T>) {
-    // 先检查第一项，再要求第二项同样通过。
+    // 对映射元素而言，键和值任一侧检查失败都会否决整个请求。
     return definitelyNoRdmaRemoteBuffer<typename T::first_type, Seen..., T>() &&
            definitelyNoRdmaRemoteBuffer<typename T::second_type, Seen..., T>();
   // 变体运行时只选一项，编译期要覆盖所有候选类型。

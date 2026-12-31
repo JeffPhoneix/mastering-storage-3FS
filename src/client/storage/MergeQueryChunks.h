@@ -23,9 +23,9 @@ inline MergeQueryChunksRsp mergeQueryResults(std::span<ListChunksOp> ops, uint32
   };
   // 每条未耗尽的链只放一个候选，堆顶就是全局下一项。
   std::priority_queue<Cursor, std::vector<Cursor>, decltype(greater)> heap(greater);
-  // 按输入位置初始化各链游标，保留与请求分批和完成顺序无关的次序。
+  // 网络客户端按原链拆回各批的有序前缀，按相同次序排在批内上限之外的块也进不了全局前 maxCount 项。
   for (size_t i = 0; i < ops.size(); ++i) {
-    // 空链没有首项，跳过它以免比较器越界。
+    // 只为有候选的链建游标，某链未进入批内前缀也会留下空向量。
     if (!ops[i].result.chunkMetaVec.empty()) heap.emplace(i, 0);
   }
 

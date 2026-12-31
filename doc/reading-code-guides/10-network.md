@@ -27,13 +27,14 @@ protectedProtocol = request.rdmaPull.valid() && !needsFence;
 
 批读只要有一个直接远端缓冲就会影响整次请求的处理。拉取协议还要求没有这类地址才采用相应保护判断。[写和副本更新分支](../../src/client/storage/StorageMessenger.cc#L57) 则遍历链式载荷，区分内联数据、元数据操作及缓冲检查协议。
 
-**[把决策写进本次请求选项 · StorageMessenger.cc L116–122](../../src/client/storage/StorageMessenger.cc#L116)**
+**[把决策写进本次请求选项 · StorageMessenger.cc L116–123](../../src/client/storage/StorageMessenger.cc#L116)**
 
 <a href="../../src/client/storage/StorageMessenger.cc#L116">
 
 ```cpp
 auto requestOptions = options ? *options : net::UserRequestOptions{};
-// 覆盖调用者的关闭选项，网络层超时时据此决定是否等待 closeIB 并降低该地址优先级。
+// 覆盖调用方选项，等待响应超时且已绑定传输时，置位会等待 closeIB 并降低该地址优先级。
+// 清除此位仍会触发连接检查，超时错误照常返回。
 requestOptions.closeTransportOnTimeout = needsFence;
 // 后续序列化和错误日志统一读取本次调用持有的副本。
 options = &requestOptions;

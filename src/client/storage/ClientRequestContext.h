@@ -34,7 +34,7 @@ class ClientRequestContext {
     monitor::TagSet request;
     // 在方法基础上区分用户，供并发和耗时采样。
     monitor::TagSet user;
-    // 记录标为 RDMA 传输的请求或操作。
+    // 请求按 RDMAXMIT_ONLY 归类，通用批完成统计还会把非 IOBase 操作计入此组。
     monitor::TagSet rdmaTx;
     // 记录随消息内联传输的统计量。
     monitor::TagSet inlineTx;
@@ -104,7 +104,7 @@ class ClientRequestContext {
         enableWriteRDMABufferCheck(clientConfig.enable_write_rdma_buffer_check()),
         // 为整个调用分配编号，后续批次无需逐次取号。
         userCallId(nextUserCallId()),
-        // 接续调用者给出的重试轮次，默认从零开始。
+        // 这里只设初值，进入 sendOpsWithRetry 后轮次从零重新计数。
         retryCount(retryCount),
         // 未提供调试选项时使用默认标志，避免解引用空指针。
         debugFlags(debugOptions ? debugOptions->toDebugFlags() : DebugFlags{}),
@@ -126,9 +126,9 @@ class ClientRequestContext {
   ~ClientRequestContext() {
     // 读取并发批次累加的字节数，作为本次统计的统一取值。
     auto totalBytes = userCallBytes.load();
-    // 跳过无数据调用，避免给每次调用字节数分布加入零样本。
+    // 没有归到本上下文的字节就跳过采样，合入其他读批的调用也可能走到这里。
     if (totalBytes > 0) bytes_per_user_call.addSample(totalBytes, requestTagSet);
-    // 用整个上下文的耗时计算平均带宽，包含等待和重试开销。
+    // 分母包含上下文创建后的排队和重试时间，不含此前等待用户调用配额的时间。
     auto bytesPerSec = computeBandwidth(totalBytes, getElapsedTime());
     // 仅记录有数据且耗时可按微秒计量的带宽。
     if (bytesPerSec > 0.0) user_call_bw.addSample(bytesPerSec, requestTagSet);
@@ -137,13 +137,13 @@ class ClientRequestContext {
   // 从上下文计时器起点取累计时长，重试不会重新起算。
   Duration getElapsedTime() { return Duration(overallLatency.getElapsedTime()); }
 
-  // 在投递前按传输类别记录从调用开始到此刻的累计等待时间。
+  // 每次进入消息调用都采样上下文累计耗时，后续批次的样本也包含此前的通信时间。
   void logWaitingTime(const monitor::TagSet &tagSet) { waiting_time.addSample(getElapsedTime(), tagSet); }
 
-  // 严格超过当前预算才算超时，零预算也直接参与比较。
+  // 比较上下文累计耗时与当前超时值，重试循环另以退避器返回零为停止条件。
   bool isTimeout() { return getElapsedTime() > requestTimeout; }
 
-  // 每轮重试前从原选项恢复调试标志。
+  // 首轮和后续各轮发送前都从原选项恢复调试标志。
   void reinitDebugFlags() {
     // 没有原始选项时保留当前标志。
     if (debugOptions_) {
@@ -220,7 +220,7 @@ class ClientRequestContext {
   mutable DebugFlags debugFlags;
   // 当前投递使用的超时时长，由发送路径复制进网络选项。
   Duration requestTimeout;
-  // 各批次通过原子加法汇总完成字节，初始没有数据。
+  // 并发批次原子累加字节数，合并读在校验数据前把整批成功项的长度记到发送者名下。
   std::atomic_size_t userCallBytes = 0;
 
   // 作用域结束时归还本次调用占用的一个并发计数。

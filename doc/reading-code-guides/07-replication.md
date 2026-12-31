@@ -10,9 +10,9 @@
 
 ## 01　谁认领重发的写请求？
 
-**[选择存储写方法 · StorageMessenger.cc L188–194](../../src/client/storage/StorageMessenger.cc#L188)**
+**[选择存储写方法 · StorageMessenger.cc L189–195](../../src/client/storage/StorageMessenger.cc#L189)**
 
-<a href="../../src/client/storage/StorageMessenger.cc#L188">
+<a href="../../src/client/storage/StorageMessenger.cc#L189">
 
 ```cpp
 return callSerdeRpcMethod<WriteReq, WriteRsp, hf3fs::storage::StorageSerde<>::write<serde::ClientContext>>(
