@@ -42,7 +42,7 @@ Result<UserCapabilities> UserCapabilities::parse(std::string_view names) {
       // 大小写和长度都要一致，名称前缀不能单独授予能力。
       return entry.first == name;
     });
-    // 找到已登记的名称才读取对应位，否则继续检查十六进制写法。
+    // 名称和数值可以混用，例如 chown-transfer,0x2 合并后得到 0x3。
     if (it != std::end(kCapabilityNames)) {
       // 合并命中的能力位，重复列出同一名称不会抵消授权。
       bits |= it->second;
@@ -80,7 +80,7 @@ std::string UserCapabilities::toString() const {
   return names.empty() ? "none" : fmt::format("{}", fmt::join(names, ","));
 }
 
-// 没有附加组参数时委托给完整构造函数，并把令牌移交给请求对象。
+// FuseClients::requestUserInfo 传入映射后的用户号、主组和挂载令牌，附加组初始为空。
 UserInfo::UserInfo(Uid uid, Gid gid, std::string token)
     : UserInfo(uid, gid, {}, std::move(token)) {}
 
@@ -98,13 +98,13 @@ UserInfo::UserInfo(Uid uid, Gid gid, std::vector<Gid> groups, std::string token)
 // 只看操作身份是否为零，特权令牌代行普通用户时仍按普通用户判断。
 bool UserInfo::isRoot() const { return uid == 0; }
 
-// 为文件组权限检查和改组操作判断用户是否属于目标组。
+// Acl 据此选择属组权限，SetAttr 在转让时还允许改到接收者所属的组。
 bool UserInfo::inGroup(Gid group) const {
   // 主组命中即可返回，否则在附加组中查找到首个匹配项或遍历结束。
   return gid == group || std::find(groups.begin(), groups.end(), group) != groups.end();
 }
 
-// 判断两份请求携带的身份和凭据是否一致，忽略认证后填入的临时状态。
+// 只比较身份和令牌，存储客户端的 ReadBatchParams 在合并读请求前还会单独比较 readonly。
 bool UserInfo::operator==(const UserInfo &o) const {
   // 附加组按向量逐项比较，即使成员相同但顺序不同也不相等。
   return uid == o.uid && gid == o.gid && groups == o.groups && token == o.token;
@@ -116,18 +116,18 @@ bool UserInfo::compareUserAndToken(const UserInfo &a, const UserInfo &b) {
   return a.uid == b.uid && a.gid == b.gid && a.token == b.token;
 }
 
-// 无限期条目始终有效，有限期条目在 now 等于截止时间时已经失效。
+// 读写令牌及其只读派生值命中这条历史记录时，都要求截止时间为零或严格晚于 now。
 bool TokenAttr::active(UtcTime now) const { return isEndless() || endTime > now; }
 // 零时间是无限期标记，不能把它当成早已过去的截止时间。
 bool TokenAttr::isEndless() const { return endTime.isZero(); }
 // 按序列化字段比较令牌及期限，同一令牌改了期限也算变化。
 bool TokenAttr::operator==(const TokenAttr &other) const { return serde::equals(*this, other); }
 
-// 在当前账户快照中核对读写令牌，调用方负责先解出用户编号并取得记录。
+// 在调用方取得的账户快照上核对读写令牌，即使 UserStoreEx 命中缓存也要按本次时间检查期限。
 Result<Void> UserAttr::validateToken(std::string_view token, UtcTime now) const {
   // 优先比较当前长期令牌，命中时无需检查历史记录的期限。
   if (this->token == token) {
-    // 长期令牌没有截止时间，直接向认证方报告成功。
+    // 即使历史列表中也有同值的过期条目，仍以当前令牌为准。
     return Void{};
   }
   // 从最近追加的旧令牌开始回查，多个同值条目以逆序首次命中为准。
@@ -145,7 +145,7 @@ Result<Void> UserAttr::validateToken(std::string_view token, UtcTime now) const 
       return makeError(StatusCode::kTokenStale);
     }
   }
-  // 长期令牌和全部历史条目都不匹配，区别于已知令牌过期。
+  // 当前记录中已找不到该令牌，UserStoreEx 将未匹配和已过期统一映射为认证失败。
   return makeError(StatusCode::kTokenMismatch);
 }
 
@@ -173,10 +173,10 @@ Result<Void> UserAttr::addNewToken(std::string_view token,
         newTokens.push_back(std::move(sa));
       }
     }
-    // 将旧长期令牌放在末尾，把宽限时长换成微秒后加到本次轮换时刻。
+    // 宽限时长按微秒加到轮换时刻，即使时长为零，旧主令牌也会入列并占用本次名额。
     newTokens.push_back(TokenAttr{this->token, now + tokenLifetimeExtendLength.asUs()});
 
-    // 另加一枚新长期令牌后总数必须低于上限，恰好等于上限也会失败。
+    // 连同新主令牌必须严格少于上限，例如上限为 5 时最多保留 3 枚历史令牌。
     if (newTokens.size() + 1 >= maxTokens) {
       // 超限时 UserStore 传播错误并丢弃已部分移动的副本，不把它写入事务。
       return makeError(StatusCode::kTooManyTokens,
@@ -189,7 +189,7 @@ Result<Void> UserAttr::addNewToken(std::string_view token,
 
   // 复制新令牌作为长期凭据，跳过延期分支时旧长期令牌不会被追加。
   this->token = token;
-  // 这里只完成内存更新，外层还需比较记录、按需写入并等待事务提交。
+  // UserStore::setUserToken 按需写回副本，事务提交由外层负责，此处不会刷新认证缓存。
   return Void{};
 }
 

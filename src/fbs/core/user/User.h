@@ -39,7 +39,7 @@ class UserCapabilities {
   // 每项能力占独立位，管理命令可用同一掩码批量授予或撤销。
   enum Capability : uint64_t {
     // "chown-transfer": transfer an inode the user owns to another ordinary user, see SetAttr::chownTransfer.
-    // 允许属主向符合条件的普通账户转移 inode，目标资格另由 prepareTransfer 核实。
+    // 非零 UID 的属主可申请转让，接收者须已登记、UID 非零且没有 root、admin 或此能力。
     kChownTransfer = 1ull << 0,
   };
 
@@ -78,9 +78,9 @@ class UserCapabilities {
 struct UserInfo {
   // 实际要以此用户身份访问文件，特权令牌的持有人可以与该用户不同。
   SERDE_STRUCT_FIELD(uid, Uid());
-  // 请求声明的主组，普通账户认证时必须与用户记录一致。
+  // 普通令牌须匹配登记主组，持有者有 root 标志时沿用请求的主组。
   SERDE_STRUCT_FIELD(gid, Gid());
-  // 附加组用于匹配 inode 所属组，常规认证会用操作账户的组列表覆盖此值。
+  // 认证通过后通常改用操作账户的附加组，只有允许任意身份且令牌持有者有 root 标志时才沿用请求列表。
   SERDE_STRUCT_FIELD(groups, std::vector<Gid>());
   // 提交给服务端验证的凭据，二进制请求中保留原文。
   SERDE_STRUCT_FIELD(token, Token{});
@@ -107,7 +107,7 @@ struct UserInfo {
   bool readonly = false;
   // Per-request, NOT serialized: set by the server after authentication from UserAttr::capabilities of the acting
   // user. Excluded from the SERDE fields and comparisons like `readonly`.
-  // 能力取自实际操作账户，服务端处理改属主请求时会先清空再按需加载。
+  // MetaOperator::setAttr 在认证前清空能力，启用认证且允许任意身份时，prepareTransfer 会按转让者的 UID 补查。
   UserCapabilities capabilities;
 };
 
@@ -139,7 +139,7 @@ struct UserAttr {
   SERDE_STRUCT_FIELD(groups, std::vector<Gid>());
   // 标记令牌持有人能否代行其他身份，与请求本身的用户编号是否为零分开判断。
   SERDE_STRUCT_FIELD(root, false);
-  // 保留旧凭据时把上一枚长期令牌追加到末尾，验证从末尾向前查找。
+  // 历史条目可能已过期，验证时从末尾回查，只有保留旧主令牌的轮换才会清理过期项。
   SERDE_STRUCT_FIELD(tokens, std::vector<TokenAttr>());  // tokens with ttl
   // 旧记录可能缺少此字段，UserStore 读取后用查询键中的编号补齐。
   SERDE_STRUCT_FIELD(uid, Uid());
@@ -149,13 +149,13 @@ struct UserAttr {
   SERDE_STRUCT_FIELD(capabilities, UserCapabilities());
 
  public:
-  // 核验读写令牌，区分已过期与未匹配，派生的只读令牌由 validateUserToken 另行验证。
+  // 仅比对本记录中的读写令牌及期限，格式解码和只读令牌校验由 validateUserToken 负责。
   Result<Void> validateToken(std::string_view token, UtcTime now) const;
 
-  // 在账户副本上轮换长期令牌，失败时调用方应丢弃副本，有变化时再由事务写回。
+  // 调用方须先确认新令牌属于该账户且可读写，超限返回时副本中的部分历史令牌可能已被移走。
   Result<Void> addNewToken(std::string_view token,
                            UtcTime now,
-                           // 为真时跳过旧长期令牌的延期，已有历史列表保持原样，命令行默认显式传入假。
+                           // 为真时仅替换主令牌，保留历史列表并跳过数量检查，user-set-token 默认传假。
                            bool invalidateExisted = true,
                            // 保留旧令牌时，新长期令牌与历史条目合计必须严格小于此值。
                            size_t maxTokens = 5,
