@@ -88,7 +88,7 @@ CoTask<IOResult> StorageClientBlobImpl::reconstructImpl(ExecutionContextWrapper 
   auto &blobMeta = reconstruct.blobMeta;
   // 原文长度除以数据片数后向上取整，校验片也使用这一长度。
   auto fragmentLength = blobMeta.fragmentLength();
-  // 工作区须容纳全部数据片和校验片，保证按片号回读时也有空间。
+  // 一次只恢复一片，但目标已存在时要按片号回读，因此要求工作区容纳全部数据片和校验片。
   if (fragmentLength * blobMeta.totalFragments() > reconstruct.length) {
     // 容量不足时在发起任何分片读取前返回所需布局信息。
     co_return MAKE_ERROR_F(StorageClientCode::kInvalidArg,
@@ -104,7 +104,7 @@ CoTask<IOResult> StorageClientBlobImpl::reconstructImpl(ExecutionContextWrapper 
   auto rdmabuf = reconstruct.rdmabuf();
   // rdmabuf is provided (from user ReconstructIO), so readEC copies data
   // directly into the user buffer and ECReadResult::alloc is always null.
-  // 请求一个完整片且不留覆盖区，原链可读时直接取片，不可用时由 readEC 选择其他片解码。
+  // 请求完整一片且不留覆盖区，readEC 按路由预判原链不可用时才改选其他片解码。
   auto ecReadResult = co_await readEC(context,
                                       reconstruct.chainId(),
                                       reconstruct.chunkId,
@@ -120,7 +120,7 @@ CoTask<IOResult> StorageClientBlobImpl::reconstructImpl(ExecutionContextWrapper 
   if (!ecReadResult) {
     // 按缺块、代次变化和其他读失败分别决定是否需要复查元数据。
     switch (ecReadResult.error().code()) {
-      // 缺片可能源于并发删除或转回副本存储，先确认 Blob 所在链是否仍发布 EC 布局。
+      // 直读片或解码来源片返回缺块时先复查元数据，本轮不会另选一组来源补读。
       case StorageClientCode::kChunkNotFound: {
         // chunk is removed or restore to CR state
         XLOGF(INFO, "Blob {} is removed or restore to CR state.", reconstruct.chunkId);
@@ -129,7 +129,7 @@ CoTask<IOResult> StorageClientBlobImpl::reconstructImpl(ExecutionContextWrapper 
             co_await readCR(context, reconstruct.chainId(), reconstruct.chunkId, 0, 0, net::RDMABuf{}, READ_META);
         // 复查本身失败时不能认定重建任务已经失效。
         CO_RETURN_ON_ERROR(crResult);
-        // 分片缺失但 EC 元数据仍在会触发致命一致性检查。
+        // 复查只判断元数据是否存在，即使读到另一代布局也会触发致命检查。
         if (crResult->blobMeta) {
           XLOGF(FATAL,
                 "Reconstruct {}@{}, read from EC fragments get ChunkNotFound, but blob meta exists {}, origin meta {}",
@@ -145,7 +145,7 @@ CoTask<IOResult> StorageClientBlobImpl::reconstructImpl(ExecutionContextWrapper 
       case StorageClientCode::kChunkETagMismatch:
         // shouldn't happen
         LOG_RECONSTRUCT_ERROR(DFATAL, "EC etag changed during reconstruct, this shouldn't happen");
-        // 保留标签冲突码，事务包装层据此转为等待重试。
+        // 事务层把标签冲突转为等待重试，再次执行仍使用请求中的元数据快照。
         co_return makeError(StorageClientCode::kChunkETagMismatch);
       // 其他失败包括可用片不足或重建校验失败。
       default:
@@ -157,7 +157,7 @@ CoTask<IOResult> StorageClientBlobImpl::reconstructImpl(ExecutionContextWrapper 
 
   // 已提供输出区，读操作的临时分配应在返回前释放。
   XLOGF_IF(FATAL, ecReadResult->alloc, "unexpected alloc: rdmabuf was provided");
-  // 本次没有覆盖区，第一段校验和覆盖整个目标片。
+  // checksum1 覆盖整个目标片，直读时若手头不足 k 个完整片，即使开启重建校验也会跳过额外的整对象复算。
   auto checksum = ecReadResult->checksum1;
   // 缺少校验信息就无法验证写回内容，视为内部错误。
   XLOGF_IF(FATAL, checksum.type == ChecksumType::NONE, "BUG");
@@ -208,7 +208,7 @@ CoTask<IOResult> StorageClientBlobImpl::reconstructImpl(ExecutionContextWrapper 
     // 先前写入可能已成功，只有现存片与本次预期一致才能按成功收尾。
     case StorageClientCode::kChunkAlreadyExists: {
       // verify checksum
-      // 从目标分片块起点回读完整片，取得实际标签、校验和与总长。
+      // 从块内偏移零请求一个片长，回读会覆盖工作区中的对应槽位，比较时使用已保存的校验和。
       auto read = context.createReadIO(reconstruct.targetChainId,
                                        reconstruct.chunkId,
                                        ChunkType::ECFragmentChunk,
@@ -252,7 +252,7 @@ CoTask<IOResult> StorageClientBlobImpl::reconstructImpl(ExecutionContextWrapper 
         // 将已有片不一致上报为内部错误，避免误判为幂等成功。
         co_return makeError(StorageClientCode::kFoundBug);
       }
-      // 三项相符时以现有分片的读取结果确认成功。
+      // 三项相符就返回回读结果，协调器按成功计数，无需覆盖先前写入的片。
       co_return result;
     }
     // 没有专门恢复策略的写错误保留原状态。
@@ -272,7 +272,7 @@ CoTryTask<void> StorageClientBlobImpl::batchReconstruct(std::span<ReconstructIO>
                                                         const flat::UserInfo &userInfo,
                                                         const txn::TransactionOptions &options,
                                                         std::vector<ReconstructIO *> *failedIOs) {
-  // 先检查工作区边界与重叠，再为每个有效请求运行独立事务并收集失败项指针。
+  // 任一工作区缺失、越界或重叠都会阻止整批启动，校验通过后各项独立执行和重试。
   co_await startTransactions(MethodType::batchReconstruct,
                              reconstructIOs,
                              &StorageClientBlobImpl::reconstructImpl,
@@ -280,7 +280,7 @@ CoTryTask<void> StorageClientBlobImpl::batchReconstruct(std::span<ReconstructIO>
                              options,
                              validateDataRange,
                              failedIOs);
-  // 批次返回只表示处理结束，具体失败仍记录在原请求及可选失败列表中。
+  // 协调器逐项检查 failure()，遇到首个失败就返回，已写入备用链的分片留待重试时核验。
   co_return Void{};
 }
 

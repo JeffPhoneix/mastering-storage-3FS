@@ -11,7 +11,7 @@ using EncodingType = erasure_coding::EncodingType;
 using EncodingArgs = erasure_coding::EncodingArgs;
 // Blob 通过此接口查询对齐要求、选择可用片并执行编解码。
 using IErasureCode = erasure_coding::IErasureCode;
-// 全局表与线程缓存共享实例所有权，读写请求可短暂借用裸指针。
+// 全局表持有实例，BlobMeta 取出的裸指针在协程换线程后仍可使用。
 using IErasureCodePtr = std::shared_ptr<IErasureCode>;
 
 // 为 Blob 读写按编码参数复用实例，并缓存分片布局所需的对齐信息。
@@ -46,7 +46,7 @@ class ErasureCodeFactory {
       // 返回时释放写锁，让等待中的其他参数查询继续。
       return iter->second;
     }
-    // 仍未命中才在写锁内调用底层工厂注册实例。
+    // 写锁覆盖底层注册，避免同一组参数重复注册后又并发销毁多余实例。
     auto ec = erasure_coding::ErasureCodeFactory::createErasureCode(args);
     // 失败不占缓存项，后续请求仍可重新尝试创建。
     if (ec) {
@@ -68,7 +68,7 @@ class ErasureCodeFactory {
   // Thread-local front cache: avoids the shared-lock rlock on every call and the
   // liberasurecode registry lookup in getAlignSize, both of which contend badly
   // when many threads read concurrently. Instances are immutable once created.
-  // 返回当前线程缓存项的借用地址，实例或对齐查询失败均以空指针表示。
+  // BlobMeta 在当前线程取出实例指针和对齐值，随对象长度变化的片长由它另算。
   static const CachedInstance *getCachedInstance(const EncodingArgs &args) {
     // 各线程独立保存参数到缓存项的映射，命中时不争用全局读锁。
     thread_local std::unordered_map<EncodingArgs, CachedInstance> tlCache;
@@ -85,7 +85,7 @@ class ErasureCodeFactory {
     }
     // 只在填充线程缓存时查询底层库的对齐粒度。
     auto alignSize = ec->getAlignSize();
-    // 查询失败不发布残缺项，全局实例仍可供之后重试。
+    // 对齐查询失败只留下全局实例，下次在本线程查找时会重试查询。
     if (!alignSize) {
       return nullptr;
     }

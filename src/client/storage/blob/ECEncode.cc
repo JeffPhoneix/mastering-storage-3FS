@@ -24,9 +24,8 @@ Result<std::vector<std::pair<net::RDMABuf, ChecksumInfo>>> encodeFragments(const
   if (!args.dataFragments || !args.parityFragments) [[unlikely]] {
     return makeError(StorageClientCode::kInvalidArg, fmt::format("invalid encoding args {}", args));
   }
-  // 前 k 个位置存放原始数据的连续切片。
+  // 地址表以前 k 项为输入、后 m 项为输出。
   uint32_t k = args.dataFragments;
-  // 随后的 m 个位置分别对应一个校验输出。
   uint32_t m = args.parityFragments;
   // 只取前 m 个缓冲区，数量不足时在改动数据前返回。
   if (parityBufs.size() < m) {
@@ -52,9 +51,8 @@ Result<std::vector<std::pair<net::RDMABuf, ChecksumInfo>>> encodeFragments(const
   std::vector<std::pair<net::RDMABuf, ChecksumInfo>> fragments;
   // 原始地址仅供本次同步编码借用，内存由视图保持有效。
   std::vector<uint8_t *> fragmentPtrs;
-  // 一次预留数据片与校验片的结果槽位。
+  // 两张表共用片号，先确定各片的有效范围，再从最终视图取地址。
   fragments.reserve(k + m);
-  // 地址表与结果表按相同片号排列。
   fragmentPtrs.reserve(k + m);
   // 按原文顺序取出每一片，保持片号与逻辑偏移的对应关系。
   for (uint32_t i = 0; i < k; i++) {
@@ -69,7 +67,7 @@ Result<std::vector<std::pair<net::RDMABuf, ChecksumInfo>>> encodeFragments(const
   for (uint32_t i = 0; i < m; i++) {
     // 直接调整传入容器中的视图，避免复制片内容。
     auto &parityBuf = parityBufs[i];
-    // 单片无效或过小违反调用契约，不能交给 ISA-L 写入。
+    // 执行到这里数据区已补零，单个校验区无效或过小会触发致命检查。
     XLOGF_IF(FATAL, !parityBuf || parityBuf.size() < fragmentLength, "BUG");
     // 池分配的实际容量可能大于片长，不能把多出的字节交给后续写请求。
     if (parityBuf.size() != fragmentLength) [[unlikely]] {
@@ -77,7 +75,7 @@ Result<std::vector<std::pair<net::RDMABuf, ChecksumInfo>>> encodeFragments(const
       // 缩短视图仍保留原分配的引用。
       parityBuf = parityBuf.subrange(0, fragmentLength);
     }
-    // 结果容器接管校验片视图，池空间的归还时机仍由调用方控制。
+    // 这里只移交视图，Blob 从 DMA 池取得的校验区还要由 encodeWrite 持有分配凭据。
     fragments.emplace_back(std::move(parityBuf), ChecksumInfo{});
   }
   // 按最终片序提取地址，确保输入和输出的分界恰在下标 k。
@@ -86,12 +84,12 @@ Result<std::vector<std::pair<net::RDMABuf, ChecksumInfo>>> encodeFragments(const
     fragmentPtrs.push_back(fragment.first.ptr());
   }
 
-  // 按算法及片数复用编码表，缓存未命中时由助手创建。
+  // ISA-L 按算法、k 和 m 复用编码表，wordSize 不参与查找。
   auto helper = erasure_coding::IsalErasureCodeHelper::getOrCreate(args);
   // 建表失败时原文尾部已经补零，尚未产生可写出的校验片。
   if (!helper) {
     XLOGF(ERR, "Failed to create ISA-L helper, args {}, error {}", args, helper.error());
-    // 保留助手返回的具体错误供上层决定是否回退。
+    // 原样返回建表错误，已选定 ISA-L 的 Blob 不会再换用另一后端编码。
     RETURN_ERROR(helper);
   }
   // ISA-L reads the data fragments and writes the parity fragments in place.
@@ -121,13 +119,12 @@ Result<std::vector<net::RDMABuf>> tailParityBufs(const EncodingArgs &args,
   if (!args.dataFragments || !args.parityFragments) [[unlikely]] {
     return makeError(StorageClientCode::kInvalidArg, fmt::format("invalid encoding args {}", args));
   }
-  // 数据片数决定每片长度及校验区起点。
+  // k 决定片长，m 决定尾部要预留多少片。
   uint32_t k = args.dataFragments;
-  // 校验片数决定尾部要容纳多少个完整输出。
   uint32_t m = args.parityFragments;
   // 使用与编码入口一致的向上取整规则，避免校验片覆盖填充区。
   uint32_t fragmentLength = erasure_coding::IsalErasureCodeHelper::calcBlockSize(length, k);
-  // 校验区从前 k 个数据片之后开始，不能直接从原文末尾开始。
+  // 例如 10 字节分成 4 个数据片时每片 3 字节，校验区从偏移 12 开始。
   uint64_t dataSize = static_cast<uint64_t>(fragmentLength) * k;
   // 一次核对全部片所需空间，容量不足时不返回部分视图。
   if (!buffer || buffer.size() < dataSize + static_cast<uint64_t>(fragmentLength) * m) {

@@ -182,7 +182,7 @@ static Result<std::vector<std::pair<net::RDMABuf, ChecksumInfo>>> encodeBlobFrag
     net::RDMABuf &buffer,
     std::vector<net::RDMABuf> parityBufs,
     ChecksumType checksumType) {
-  // 共享助手只接受两种 ISA-L RS 算法，其余类型交给已验证的库实例。
+  // 仅非 ISA-L 类型走库实例，直接编码失败后不会再进此分支。
   if (!erasure_coding::IsalErasureCodeHelper::supports(blobMeta.encoding)) {
     // 移交校验区供库路径复制结果，保留参数校验与编码失败信息。
     return encodeWithLiberasurecode(blobMeta, ec, buffer, std::move(parityBufs), checksumType);
@@ -269,7 +269,7 @@ CoTryTask<void> StorageClientBlobImpl::encodeStart(ExecutionContextWrapper &cont
     XLOGF(INFO, "start GC {} before encode, gcInfo {}", blobId, *oldGcInfo);
     // 尚未标记回收的记录要先通过条件更新切换状态。
     if (!oldGcInfo->started) {
-      // 用旧标签启动回收，成功后旧记录带有新标签，失败则停止编码。
+      // startGC 成功后只换回收块的 gcEtag，删除旧片仍用原来的 ecEtag。
       CO_RETURN_ON_ERROR(co_await startGC(context, chainId, blobId, *oldGcInfo));
     }
     // 按旧布局和分片标签清理残片，已启动的回收也要继续完成这一步。
@@ -326,7 +326,7 @@ CoTryTask<std::vector<std::pair<net::RDMABuf, ChecksumInfo>>> StorageClientBlobI
   // to a CR write.
   // 即使写时直调 ISA-L，也要先确认读路径能取得实例和对齐粒度。
   auto ec = blobMeta.getErasureCode();
-  // 参数无效时在申请校验区前退出，由调用方清理已登记的 GC 记录。
+  // 实例创建或对齐查询失败时返回参数错误，encodeWrite 会尝试撤销本轮登记。
   CO_RETURN_ON_ERROR(ec);
 
   // Place parity at the tail of `buffer` when it has room (batchEncode passes an oversized
@@ -347,7 +347,7 @@ CoTryTask<std::vector<std::pair<net::RDMABuf, ChecksumInfo>>> StorageClientBlobI
     parityBufs = std::move(*tailParity);
   // 尾部放不下全部校验片时，改为从池中申请整组校验区。
   } else {
-    // 每个校验片独立请求一个片长的字节空间。
+    // 一次向池申请 m 个区间，每个区间至少容纳 fl 字节，原缓冲区仍须容纳补齐的数据。
     std::vector<uint32_t> paritySizes(blobMeta.parityFragments, fl);
     // 等待分配完成，期间调用方仍持有原文缓冲区。
     auto allocResult = co_await allocateDma(context, paritySizes);
@@ -362,7 +362,7 @@ CoTryTask<std::vector<std::pair<net::RDMABuf, ChecksumInfo>>> StorageClientBlobI
   auto fragments = encodeBlobFragments(blobMeta, *ec, buffer, std::move(parityBufs), checksumType);
   // 编码失败时不能向任何目标链提交本轮分片。
   CO_RETURN_ON_ERROR(fragments);
-  // 发送前对照先前的整段校验和，拦截编码期间发生的数据变化。
+  // 发送前只合并数据片校验和与补齐后的期望值比较，校验片不参与原文核对。
   CO_RETURN_ON_ERROR(verifyFragmentChecksums(blobMeta, checksum, *fragments, dataLength, buffer, checksumType));
   // 移交校验通过的分片视图，池内存仍须保留到写请求结束。
   co_return std::move(*fragments);
@@ -478,7 +478,7 @@ CoTask<IOResult> StorageClientBlobImpl::encodeWrite(ExecutionContextWrapper &con
   // kWriteCRMetaExists at the encode-start exit that observes an existing blob meta. The
   // guard is dismissed right before the EC fragment writes, and on data-integrity
   // failures that must surface instead of being masked by a CR write.
-  // 默认允许直接写调用方改写副本，尚无证据表明已有 EC 元数据。
+  // 守卫生效时，直接写默认转入 writeCRImpl，允许它先试写副本。
   auto fallbackReason = EncodeFallback::kWriteCR;
   // 退出作用域时才写回回退建议，后续遇到不可回退的状态可撤销守卫。
   auto reportFallback = folly::makeGuard([fallback, &fallbackReason] {
@@ -544,7 +544,7 @@ CoTask<IOResult> StorageClientBlobImpl::encodeWrite(ExecutionContextWrapper &con
                            .etag = Uuid::random().asString(),
                            // 尚无元数据写入应答，提交成功后才能填入版本信息。
                            .ioresult = std::nullopt};
-  // 在事务上下文中跨重试保留标签，以便直接写识别已提交的结果或自己的残留记录。
+  // 直接写重试时用这组标签比对 MetaChunk 的 etag 和 GcChunk 的 ecEtag，辨认已提交或未完成的尝试。
   context.encodeEtags.insert(blobMeta.etag);
 
   // 获取本轮布局解析与可用性预检共用的路由快照。
@@ -597,7 +597,7 @@ CoTask<IOResult> StorageClientBlobImpl::encodeWrite(ExecutionContextWrapper &con
       fallbackReason = EncodeFallback::kWriteCRMetaExists;
     // 遇到记录已存在的冲突时保留默认回退，其他错误不能据此认定登记未生效。
     } else if (code != StorageClientCode::kChunkAlreadyExists) {
-      // 撤销回退建议，让事务重试先重新读取原链状态。
+      // 登记可能已生效，保留调用方的 kRetry，若事务重试则先探测原链。
       reportFallback.dismiss();
     }
     // 保留启动错误，后台转换和直接写分别按各自策略处理。
@@ -625,7 +625,7 @@ CoTask<IOResult> StorageClientBlobImpl::encodeWrite(ExecutionContextWrapper &con
     auto remove = context.createRemoveUpdate(chainId, blobId, ChunkType::GcChunk, gcInfo.gcEtag);
     // 等待条件删除完成再返回原始失败，清理本身不会替换编码错误。
     co_await context.multiUpdate({&remove, 1});
-    // 回滚失败只告警，记录可能保留到后续回收或编码再次处理。
+    // 回滚失败只告警，残留记录可由后续回收处理，直接写能否回退仍取决于准备阶段的错误。
     XLOGF_IF(WARN, !remove.status(), "Failed to rollback GC chunk of {}@{}, err {}", blobId, chainId, remove.status());
     // 校验和变化说明原文不再可信，不能继续用这块内存写副本。
     if (fragments.error().code() == StorageClientCode::kChecksumMismatch) {
@@ -649,7 +649,7 @@ CoTask<IOResult> StorageClientBlobImpl::encodeWrite(ExecutionContextWrapper &con
 
   // write EC
   XLOGF(DBG, "encodeImpl writeEC...");
-  // 逐链以存在即失败的方式写入各片，等待批量应答并核对每片校验和。
+  // 各链独立创建分片，批量返回后按片号检查状态和校验和，遇错不撤销其他链已写的片。
   auto writeFragments = co_await writeECFragments(context, chainId, blobId, blobMeta, *fragments);
   // 任一分片写入或校验失败都阻止发布元数据，已登记的 GC 信息留下供后续清理。
   if (!writeFragments) {
@@ -670,7 +670,7 @@ CoTask<IOResult> StorageClientBlobImpl::encodeWrite(ExecutionContextWrapper &con
   {
     // 将原链上的副本删除、布局发布和回收记录删除组成同一个更新批次。
     std::vector<UpdateOp> updates;
-    // 有副本读取结果时按原标签删除，没有结果时传入空标签跳过代次匹配。
+    // 后台转换按读到的标签删除副本，整块直接写未预读或未发现副本时传空标签，不限制副本代次。
     updates.push_back(context.createRemoveUpdate(chainId,
                                                  blobId,
                                                  ChunkType::DataChunk,
@@ -738,7 +738,7 @@ CoTask<IOResult> StorageClientBlobImpl::encodeImpl(ExecutionContextWrapper &cont
   // 原链没有数据块就没有待转换的副本，可能已删除或已完成转换。
   if (!crReadResult->dataResult) {
     // mark as success
-    // 返回零字节成功，后台任务无需再写分片。
+    // 即使读到了 GcChunk 也在此返回零字节成功，EcTask 不会区分跳过和新完成的转换。
     co_return IOResult(0, ChunkVer{}, ChunkVer{});
   }
   // 本次读取掩码没有包含元数据，结果中不应出现该字段。
@@ -762,7 +762,7 @@ CoTask<IOResult> StorageClientBlobImpl::encodeImpl(ExecutionContextWrapper &cont
   encodeTest = encode.testAction;
 #endif
 
-  // 以实际读回长度编码，保留整个工作区供尾部切片，后台中断不自动重试也不接收副本回退提示。
+  // 后台转换不接收副本回退提示，false 只把最终提交的三类冲突标为永久错误，写片遇到已有块仍可重试。
   co_return co_await encodeWrite(context,
                                  encode.chainId(),
                                  encode.chunkId,
@@ -783,7 +783,7 @@ CoTryTask<void> StorageClientBlobImpl::batchEncode(std::span<EncodeIO> encodeIOs
                                                    const flat::UserInfo &userInfo,
                                                    const txn::TransactionOptions &options,
                                                    std::vector<EncodeIO *> *failedIOs) {
-  // 先核对工作区归属和重叠，再对有效项分别执行转换并汇集失败请求指针。
+  // 任一工作区缺失、越界或重叠都会使整批报参数错误，全部通过后才逐项建立事务。
   co_await startTransactions(MethodType::batchEncode,
                              encodeIOs,
                              &StorageClientBlobImpl::encodeImpl,
