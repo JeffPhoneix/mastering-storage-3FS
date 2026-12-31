@@ -22,7 +22,7 @@ monitor::LatencyRecorder batchReadLatency{"storage.aio.batch_latency"};
 // 每次发现校验不符都计数，同一笔读可以涉及多个坏片。
 monitor::CountRecorder aioChecksumMismatch{"storage.aio.checksum_mismatch"};
 
-// 按缓存实际提供的请求字节数计量，排除对齐区。
+// 校验前按缓存命中的有效字节数计量，后续校验失败也已计入。
 monitor::CountRecorder hotChunkCacheServedBytes{"storage.hot_chunk_cache.served_bytes"};
 
 // 为带算法类型的校验差异上报一次包含请求定位信息的事件。
@@ -112,7 +112,7 @@ void AioReadJob::updateReadLength() {
     // 补到下一处分片边界，已对齐时第二次取模使后缀为零。
     state_.tailLength = (kFragmentSize - (readIO_.offset + state_.dataLength) % kFragmentSize) % kFragmentSize;
   } else {
-    // 无需分片核验时只回退到四千零九十六字节的读边界。
+    // 未启用分片校验或没有分片基准时按 4 KiB 对齐，缓冲读也沿用此范围。
     state_.headLength = readIO_.offset % kAIOAlignSize;
     // 按同一直接读粒度补齐右端，超出块尾的部分不要求实际读足。
     state_.tailLength = (kAIOAlignSize - (readIO_.offset + state_.dataLength) % kAIOAlignSize) % kAIOAlignSize;
@@ -142,7 +142,7 @@ Result<Void> AioReadJob::prepareReadSegments() {
     // 按元数据获取错误返回，区别于执行读后产生的介质错误。
     return makeError(StorageCode::kChunkMetadataGetError, "missing chunk for extent read");
   }
-  // 引擎按块顺序给出区间长度，逐项累加还原其逻辑起点。
+  // 引擎按逻辑顺序返回各分配槽的完整长度，累加槽宽才能定位下一槽的块内起点。
   uint64_t logicalOffset = 0;
   // 逐个检查引擎由分配位置映射出的文件区间，直到覆盖对齐终点。
   for (const auto &extent : chunk->read_extents()) {
@@ -176,7 +176,7 @@ Result<Void> AioReadJob::prepareReadSegments() {
       break;
     }
   }
-  // 逻辑覆盖不足或没有可提交的段都不能把任务交给完成队列。
+  // 物理布局只需覆盖到 requiredEnd，缺少块外的对齐尾部不算映射失败。
   if (logicalOffset < requiredEnd || state_.readSegments.empty()) {
     // 丢弃部分映射，避免后续误将非空数组视为准备成功。
     state_.readSegments.clear();
@@ -226,7 +226,7 @@ std::string_view AioReadJob::alignedBuffer() const {
 
 // 从本地注册缓冲中取出实际需要传输的连续字节区间。
 net::RDMABuf AioReadJob::rdmaBuffer(uint32_t length) const {
-  // 缓存命中已把有效数据紧贴缓冲起点复制，其他路径要跳过额外前缀。
+  // 命中项只复制了有效数据，若先清掉缓存引用，这里会误跳过 headLength 个字节。
   return state_.localbuf.subrange(state_.cacheEntry ? 0 : state_.headLength, length);
 }
 
@@ -287,7 +287,7 @@ void AioReadJob::setResult(Result<uint32_t> lengthInfo) {
   if (lengthInfo) {
     // 响应算法由请求指定，未必能直接复用块元数据中的值。
     auto checksumType = batch_.checksumType();
-    // 全片核验策略或强制重算任一开启，就要核对完整片的实际内容。
+    // 任一标志开启都要求复核多片读中的完整片，走非分片路径时只有整块请求能据此复核。
     auto needVerify = batch_.verifyAllFragments() || batch_.recalculateChecksum();
     // 按客户端看到的起点和长度识别整块读，物理扩读不改变这个判定。
     auto fullChunkRead = (readIO_.offset == 0 && *lengthInfo == state_.chunkLen);
@@ -323,7 +323,7 @@ void AioReadJob::setResult(Result<uint32_t> lengthInfo) {
         // 将算法和值一起写入结果，是否成功仍以长度结果为准。
         result_.checksum = state_.chunkChecksum;
       } else {
-        // 局部请求或算法不同都必须根据客户端可见字节计算响应值。
+        // 局部读或算法不同就按请求范围生成响应校验，NONE 直接得到零值。
         result_.checksum = ChecksumInfo::create(checksumType, buffer());
       }
     }
@@ -452,7 +452,7 @@ void AioReadJob::checkFragmentChecksums(Result<uint32_t> &lengthInfo, bool verif
     }
 
     // 2. handle data.
-    // 有真实后缀时留出末片单独验证，到达块尾则可直接使用末片基准。
+    // 只有块内后缀才需单验末片，读到块尾时即使末片不足 64 KiB 也可复用基准。
     const auto bound = tailLength == 0 ? fragmentCount : fragmentCount - 1;
     // 按片号顺序累积完全落在请求内的片，已单独处理的首尾不参与。
     for (; idx < bound; ++idx) {
@@ -611,7 +611,7 @@ void BatchReadJob::copyToAllocatedBuffers() {
 
 // 为同批中的普通响应和远端写准备数据，实际提交由服务层负责。
 size_t BatchReadJob::addBufferToBatch(serde::CallContext::RDMATransmission &batch) {
-  // 先复制非远端写项，确保组批后可以统一释放缓存引用。
+  // 普通响应先从缓存或本地缓冲复制，远端写项还要用缓存命中标记选择传输起点。
   copyToAllocatedBuffers();
 
   // 单独统计成功加入写列表的任务数量。
@@ -627,13 +627,13 @@ size_t BatchReadJob::addBufferToBatch(serde::CallContext::RDMATransmission &batc
       // 取出正确起点的注册子区间，缓存和普通读的前缀不同。
       auto localbuf = job.rdmaBuffer(length);
 
-      // 底层验证远端键和容量后保留本地缓冲引用，此时尚未向网卡提交。
+      // 底层检查本地缓冲、远端键、远端容量和端口消息长度上限，通过后才保留缓冲引用。
       auto result = batch.add(job.readIO().rdmabuf, localbuf);
       // 组批参数无效时单独标记当前请求，不将其计入待写字节。
       if (UNLIKELY(!result)) {
         // 组批失败与稍后整批发送失败分别计量。
         rdmaWriteFails.addSample(1);
-        // 用组批错误覆盖磁盘成功长度，让客户端看到传输准备失败。
+        // 此处只改当前项，若后续整批 post 失败，服务层会再覆盖所有项的长度结果。
         job.result().lengthInfo = makeError(std::move(result.error()));
       } else {
         // 仅成功登记的写操作进入计数。
@@ -645,7 +645,7 @@ size_t BatchReadJob::addBufferToBatch(serde::CallContext::RDMATransmission &batc
   }
   // 按本批成功组装的远端写条数采样。
   rdmaWriteCount.addSample(writeCount);
-  // 返回计划写出的总字节数，传输完成仍需等待上层调用 post。
+  // 返回计划写出的总字节数，普通批读在总数为零时跳过 post。
   return writeBytes;
 }
 

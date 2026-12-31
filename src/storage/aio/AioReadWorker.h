@@ -28,7 +28,7 @@ class AioReadWorker {
     CONFIG_ITEM(num_threads, 32ul);
     // 队列按迭代器计容量，一个槽位可以代表多笔读。
     CONFIG_ITEM(queue_size, 4096u);
-    // 每个环一次收集的物理读段上限，单笔大读可以分轮提交。
+    // 每轮按物理段数限流，一笔读跨越的文件区间过多时可分轮提交。
     CONFIG_ITEM(max_events, 512u);
     // 每轮回收都重读此阈值，实际等待数还受已提交段数限制。
     CONFIG_HOT_UPDATED_ITEM(min_complete, 128u);
@@ -54,7 +54,7 @@ class AioReadWorker {
   // 析构时也执行停机流程，回收仍在执行的任务。
   ~AioReadWorker();
 
-  // 协程等到切片入队即返回，调用方还须保持批次存活并等待 complete。
+  // 调用方须传入可解引用的切片，入队返回后仍须保留批次并等待 complete。
   CoTask<void> enqueue(AioReadJobIterator job) { co_await queue_.co_enqueue(job); }
 
   // 等所有任务报告建环结果，有失败就向组件启动方返回错误。
@@ -75,7 +75,7 @@ class AioReadWorker {
   ConstructLog<"storage::AioReadWorker"> constructLog_;
   // 热更新项由任务运行时读取，配置对象须覆盖工作器生命周期。
   const Config &config_;
-  // 队列只复制遍历位置，不接管请求、结果或批次的所有权。
+  // 队列按值保存游标、过滤策略和计时起点，请求与结果仍由调用方持有。
   BoundedQueue<AioReadJobIterator> queue_;
 
   // 每个常驻任务在此池内同步等待队列和内核完成事件。

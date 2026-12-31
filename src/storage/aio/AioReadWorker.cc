@@ -15,12 +15,12 @@ monitor::LatencyRecorder batchReadInQueueRecorder{"storage.batch_read_in_queue.l
 // 用增减量统计未阻塞在取队列阶段的任务，等待磁盘时仍计入。
 monitor::CountRecorder aioRunningThreadsCount{"storage.aio_running_threads.count", std::nullopt, false};
 
-// 对象销毁前再次走退出标记和等待流程，析构不向外传递结果。
+// 即使组件已显式停机，析构仍会再次投递退出标记并等待线程池。
 AioReadWorker::~AioReadWorker() { stopAndJoin(); }
 
 // 为各常驻任务初始化独立的环，并在调用线程汇总启动结果。
 Result<Void> AioReadWorker::start() {
-  // 启动方按配置的任务总数等待初始化完成。
+  // 初始化计数不会在停机时清零，同一工作器按一次启动使用。
   uint32_t numThreads = config_.num_threads();
   // 每轮向池中放入一个长期运行的消费者。
   for (auto i = 0u; i < numThreads; ++i) {
@@ -46,9 +46,9 @@ Result<Void> AioReadWorker::start() {
       run(ioUringStatus);
     });
   }
-  // 轮询所有任务的完成数，任一失败也要等其余初始化结束。
+  // 这里只等建环结果，先成功的任务此时可能已在消费队列。
+  // 任一任务失败也要等其余任务结束初始化，循环本身没有超时。
   for (int i = 0; initialized_ != numThreads; ++i) {
-    // 每五轮输出一次仍在等待的工作器地址。
     XLOGF_IF(INFO, i % 5 == 0, "Waiting for AioReadWorker@{}::run start...", fmt::ptr(this));
     // 两次检查间让出线程一百毫秒。
     std::this_thread::sleep_for(100_ms);
@@ -61,9 +61,9 @@ Result<Void> AioReadWorker::start() {
 
 // 将停止信号排在队列中，当前切片的在途读仍由原任务收尾。
 Result<Void> AioReadWorker::stopAndJoin() {
-  // 按配置线程数发送标记，每个消费者取到一个便退出。
+  // 按配置数投递，每个消费者只取一个，建环失败的任务不会消费标记。
   for (auto i = 0u; i < config_.num_threads(); ++i) {
-    // 默认迭代器不指向批次，队列已满时这里会同步等待空位。
+    // 入队会同步等空位，若消费者已全部退出，队列满后就没有线程再腾出空位。
     queue_.enqueue(AioReadJobIterator{});
   }
   // 等待各消费者离开读循环并析构其线程内的环。
@@ -88,7 +88,7 @@ Result<Void> AioReadWorker::run(IoUringStatus &status) {
     auto it = queue_.dequeue();  // waiting.
     // 收到标记也先恢复计数，退出守卫会做最后一次扣减。
     aioRunningThreadsCount.addSample(1);
-    // 先辨别停机标记，避免解引用空批次。
+    // 这里只检查批次指针，生产者须在入队前剔除过滤后已耗尽的切片。
     if (it.isNull()) {
       XLOGF(DBG, "Stop AioReadWorker {}...", fmt::ptr(this));
       // 标记只终止当前消费者，不再取下一项。
@@ -96,7 +96,7 @@ Result<Void> AioReadWorker::run(IoUringStatus &status) {
     }
     // 出队后按切片记录排队延迟，尚未开始准备物理读。
     batchReadInQueueRecorder.addSample(RelativeTime::now() - it.startTime());
-    // 同批多个切片会分别重置批次时间，最终计时取最后写入的起点。
+    // 同批切片共享起点，最后一次重置之前的排队和读盘时间不计入批次延迟。
     it->batch().resetStartTime();
 
     // 保存切片游标，后续收集会推进它并记住跨轮的未排完读段。

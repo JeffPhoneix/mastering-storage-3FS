@@ -33,7 +33,7 @@ class IoStatus {
   // 在容量内推进游标，可直接完成无需磁盘的任务。
   virtual void collect() = 0;
 
-  // 尝试把排好的段交给后端，具体结果由后续回收处理。
+  // 尝试提交已排好的段，若提交失败且没有已接收段，可在此直接结算。
   virtual void submit() = 0;
 
   // 按给定等待目标处理一轮完成事件，调用者负责循环排空。
@@ -87,9 +87,9 @@ class IoUringStatus : public IoStatus {
   struct io_uring ring_ {};
   // 标识能否使用及关闭当前环，关闭后由下一轮收集尝试重建。
   bool ringInitialized_ = false;
-  // 零表示可提交，非零保留终止错误直到未提交段全部结算。
+  // 非零时停止提交并保留错误供结算，清零后仍须检查环是否已重建。
   int submissionError_ = 0;
-  // 连续未推进的提交次数，接收新段或回收到完成项即清零。
+  // 连续无进展的提交次数，接收新段或取到完成项即清零，读段重排不受此上限约束。
   unsigned noProgressSubmits_ = 0;
   // 按提交顺序借用尚未被接收的段，实际存储位于各任务的段数组中。
   std::vector<AioReadJob::ReadSegment *> submittingSegments_;

@@ -12,7 +12,7 @@ namespace {
 
 // 声明在途数量分布，本文件的回收循环未向它采样。
 monitor::DistributionRecorder inflightNum("storage.aio.inflight");
-// 每个失败段记一次，有目标时附带其所在磁盘的标签。
+// 只统计未读足必需字节的完成项，提交失败和待重排的暂忙项另计。
 monitor::CountRecorder aioReadFailCount{"storage.aio.fail_count"};
 // 以读返回值的相反数分组，短读也会进入这一统计。
 monitor::CountRecorder aioReadEIOCount{"storage.aio.eio_count"};
@@ -45,7 +45,7 @@ void finishReadSegment(AioReadJob &job) {
   if (++state.finishedReadSegments == state.readSegments.size()) {
     // 全部段都未留下错误时才交付有效数据长度。
     if (state.readResult) {
-      // 客户端只看到请求范围内的字节数，排除首尾对齐数据。
+      // 交给校验阶段的是裁到块尾的请求长度，不能累加各段实际读回的字节数。
       job.setResult(state.dataLength);
     } else {
       // 转交累计错误，调用后任务及所属段都可能随批次销毁。
@@ -63,9 +63,9 @@ void setReadSegmentResult(AioReadJob::ReadSegment &segment, int64_t res) {
   auto &state = job.state();
   // 在任务完成前借用目标，用于记录实际磁盘读量或失败标签。
   auto storageTarget = state.storageTarget;
-  // 读足逻辑块内的必需字节即可，末尾对齐区允许短读。
+  // 块内补读字节也要读足，只有越过块尾的对齐部分允许短读。
   if (res >= segment.requiredLength) {
-    // 只有绑定存储目标的任务才能更新目标级读统计。
+    // 绑定目标后按磁盘统计成功段，即使同一任务的其他段失败也不撤销。
     if (storageTarget != nullptr) {
       // 按实际返回字节数计量，延迟从该任务开始排段时算起。
       storageTarget->recordRealRead(res, RelativeTime::now() - job.startTime());
@@ -90,7 +90,7 @@ void setReadSegmentResult(AioReadJob::ReadSegment &segment, int64_t res) {
     aioReadEIOCount.addSample(1, monitor::instanceTagSet(std::to_string(-res)));
     // 保留首次磁盘读失败详情，若之前只有资源忙则以磁盘失败为准。
     if (state.readResult || state.readResult.error().code() != StorageCode::kChunkReadFailed) {
-      // 必需范围短读和负错误统一映射为上层会检查的块读取失败。
+      // 必需范围短读和未重排的负值都报块读失败，普通批读会据此将对应磁盘路径列入下线集合。
       state.readResult = makeError(StorageCode::kChunkReadFailed,
                                    fmt::format("read result: {}, required: {}", res, segment.requiredLength));
     }
@@ -114,7 +114,7 @@ IoUringStatus::~IoUringStatus() {
 int IoUringStatus::openRing() {
   // 重建时先清空旧结构，避免沿用已关闭环的队列指针。
   ring_ = {};
-  // 不启用额外建环标志，深度与收集容量一致。
+  // 用收集上限申请队列深度，建环标志传零。
   auto ret = ::io_uring_queue_init(maxEvents_, &ring_, 0);
   // 只有返回零才允许后续准备请求或析构关闭。
   ringInitialized_ = ret == 0;
@@ -173,7 +173,7 @@ void IoUringStatus::collect() {
     // Retry initialization before assigning any new segments to a previously failed ring.
     // 保存重建结果，失败时仍能通过统一结算路径完成磁盘任务。
     submissionError_ = openRing();
-    // 重建失败只记录原因，无需访问磁盘的任务仍可成功。
+    // 重建失败后仍遍历切片，无需磁盘的任务照常完成，物理段只登记待结算指针。
     if (submissionError_ != 0) {
       XLOGF(ERR, "io_uring reinitialization failed: {}", submissionError_);
     }
@@ -256,13 +256,13 @@ void IoUringStatus::finishFailedSubmission() {
   ioSubmitError.addSample(1);
   // 此时剩余段都不会再产生完成项，统一清掉在途计数。
   inflight_ = 0;
-  // 按未提交列表模拟每个段的终态，保证跨轮任务最终也能收齐。
+  // 只结算本轮未提交段，跨轮任务还要等 pendingJob_ 中尚未排入的段。
   for (auto segment : submittingSegments_) {
     // 在可能触发最后一次完成前取出所属任务。
     auto &job = *segment->job;
     // 只给尚无错误的任务写资源忙，保留先前磁盘读失败。
     if (job.state().readResult) {
-      // 将提交层错误包装成资源忙，区别于已执行读操作的介质错误。
+      // 提交层错误报资源忙，普通批读不会仅凭此错误将磁盘列入下线集合。
       job.state().readResult =
           makeError(StorageClientCode::kResourceBusy, fmt::format("io_uring unavailable: {}", submissionError_));
     }
@@ -301,7 +301,7 @@ void IoUringStatus::handleSubmitResult(int ret) {
   if (ret == 0 || ret == -EINTR || ret == -EAGAIN || ret == -EBUSY) {
     // If the kernel accepted earlier SQEs, reap them first. With none in flight
     // there is nothing to wait on, so back off before retrying the queued SQEs.
-    // 连续八次提交都没有推进时转入失败清理。
+    // 连续第八次无进展才终止提交，期间接收新段或取到完成项都会重新计数。
     constexpr unsigned kMaxNoProgressSubmits = 8;
     // 前七次保留原提交项，下一次由回收循环再尝试。
     if (++noProgressSubmits_ < kMaxNoProgressSubmits) {
@@ -348,7 +348,7 @@ void IoUringStatus::submit() {
 void IoUringStatus::reap(uint32_t minCompleteIn) {
   // A partial submit leaves SQEs queued. They are not completion candidates
   // until a subsequent submit succeeds, so exclude them from the wait count.
-  // 若只剩未接收的段，必须先推进提交才能等待事件。
+  // 只剩待提交段时先重试提交，否则先回收完成项，遇到暂忙段重排时可一并重提积压段。
   if (!submittingSegments_.empty() && inflight_ == submittingSegments_.size()) {
     // 重试上次未接收的队列，也可能在此完成错误清理。
     submit();
@@ -420,7 +420,7 @@ void IoUringStatus::reap(uint32_t minCompleteIn) {
     XLOGF(INFO, "io_uring is interrupted by a signal handler");
     return;
   } else {
-    // 其他等待错误也只记录并返回，不在这里取消请求或扣减在途数。
+    // 其他等待错误也保留在途数，若持续报错，工作线程会反复等待而无法取下一条队列消息。
     XLOGF(ERR, "io_uring wait_cqes error: {}", ret);
     return;
   }

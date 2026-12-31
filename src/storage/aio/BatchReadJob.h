@@ -49,7 +49,7 @@ class AioReadJob {
     uint32_t bufferOffset = 0;
     // 提交给内核的读取长度，可能包含块尾之外的对齐部分。
     uint32_t length = 0;
-    // 判定短读的下限，只要求读到块有效末尾为止。
+    // 本段必须读足的字节数，取段尾与块有效末尾中较早者作为终点。
     uint32_t requiredLength = 0;
     // 向量描述符随段保存，供异步读及暂忙重提使用。
     struct iovec iovec {};
@@ -63,7 +63,7 @@ class AioReadJob {
   // The requested bytes, valid after the read completes and before cache entries are released.
   // 借用客户端可见的数据区，自动排除对齐和整块扩读的额外字节。
   std::string_view buffer() const;
-  // 从注册缓冲中切出指定有效长度，缓存命中时数据从零开始。
+  // 命中时有效数据从注册缓冲起点开始，须在释放 cacheEntry 前切出传输区间。
   net::RDMABuf rdmaBuffer(uint32_t length) const;
 
   // 接收有效字节数或错误，校验通过与否最终都要通知批次。
@@ -90,7 +90,7 @@ class AioReadJob {
 
   // 各段统计延迟时共用同一笔逻辑读的起点。
   auto startTime() const { return startTime_; }
-  // 在首次准备物理段前计时，后续跨轮续排沿用这一时间。
+  // 分段成功后、首段入环前开始计时，跨轮续排沿用这一时间。
   void resetStartTime() { startTime_ = RelativeTime::now(); }
 
   // The returned view borrows the inline data held by this job.
@@ -195,7 +195,7 @@ class BatchReadJob {
     // 单笔构造时直接绑定转发目标，无需再从批量路由中查找。
     jobs_.back().state().storageTarget = target;
   }
-  // 等最后一笔逻辑读写完结果，网络传输仍由调用方继续完成。
+  // 仅等待非空批次的全部逻辑读结束，调用方仍须逐项检查 lengthInfo 并处理传输。
   CoTask<void> complete() { co_await baton_; }
   // 返回逻辑请求数，拆分切片和统计完成均以此为准。
   size_t size() const { return jobs_.size(); }
@@ -210,13 +210,13 @@ class BatchReadJob {
   void finish(AioReadJob *job);
   // 返回请求指定的响应校验算法，可能与块上记录的算法不同。
   auto checksumType() const { return checksumType_; }
-  // 判断是否要求重新核对实际读出的内容。
+  // 查询强制重算标志，是否能核对内容还取决于分片基准和请求覆盖范围。
   bool recalculateChecksum() const { return recalculateChecksum_; }
   // 强制校验请求和转发回读可在派发前打开重算。
   void setRecalculateChecksum(bool value = true) { recalculateChecksum_ = value; }
-  // 查询是否连完整覆盖的分片也要逐片读取内容核对。
+  // 查询全片核验标志，即使此处为假，强制重算也能让 setResult 逐片复核。
   bool verifyAllFragments() const { return verifyAllFragments_; }
-  // 重试请求或服务端配置可启用全片核验。
+  // 普通批读重试或配置要求时开启，非分片路径也会据此复核整块请求。
   void setVerifyAllFragments(bool value = true) { verifyAllFragments_ = value; }
   // 查询分片校验开关，读范围对齐与完成阶段都依赖它。
   bool checkFragmentChecksums() const { return checkFragmentChecksums_; }
@@ -244,9 +244,9 @@ class BatchReadJob {
   std::atomic<RelativeTime> startTime_ = RelativeTime::now();
   // 各结果槽共用的响应算法在构造后不再变化。
   const ChecksumType checksumType_;
-  // 默认不强制重算，开启后也要求检查中间完整分片。
+  // 强制校验请求和转发回读会置位，普通请求默认关闭。
   bool recalculateChecksum_ = false;
-  // 默认为假，常规读可直接复用完整分片的已存校验值。
+  // 两个复核标志都关闭时，多片读可直接拼入完整覆盖片的已存校验值。
   bool verifyAllFragments_ = false;
   // 默认允许使用已有分片校验元数据，服务端可在准备前覆盖。
   bool checkFragmentChecksums_ = true;
@@ -255,7 +255,7 @@ class BatchReadJob {
 // 可按值排队的非拥有游标，用半开区间把一个批次分配给多个消费者。
 class AioReadJobIterator {
  public:
-  // 全量遍历包含命中项，过滤模式把命中项留给读线程池单独完成。
+  // 批读有缓存命中且命中项的对齐长度合计不超过 1 MiB 时用 Uncached，把命中项留给读线程池。
   enum class Filter { All, Uncached };
 
   // 默认空批次指针用作工作线程的退出标记。
