@@ -14,7 +14,7 @@ CoTryTask<Void> CopyTask::copy(FileInSync fileInSync) {
   const auto dstLayout = meta::Layout::newEmpty(job_.req.dstTableId, job_.req.chunkSize, job_.req.stripeSize);
   // 请求创建迁移中的副布局，服务端会检查写权限、已有布局和写会话。
   auto startRes = co_await metaClient_.startMigration(userInfo_, fileInSync.inodeId, dstLayout);
-  // 启动失败只告警，已有副布局时仍可通过重新查询判断进度。
+  // 即使启动报错也继续查 inode，后续按现有布局处理，不核对它是否符合本次目标参数。
   XLOGF_IF(WARN, !startRes, "Cannot start migration of file {}, error: {}", fileInSync, startRes.error());
 
   // get latest inode with file secondary layout
@@ -46,7 +46,7 @@ CoTryTask<Void> CopyTask::copy(FileInSync fileInSync) {
     co_return makeError(MetaCode::kInvalidFileLayout);
   }
 
-  // 两套布局使用同一链表仅告警，后续仍按各自版本生成块键。
+  // 主副布局使用同一张链表也可继续，块键仍由各自的布局版本区分。
   if (file.layout.tableId == file.secondaryLayout->tableId) {
     XLOGF(WARN,
           "Primary and secondary layouts of file {} on the same chain table: {}",
@@ -134,7 +134,7 @@ CoTryTask<Void> CopyTask::copy(FileInSync fileInSync) {
 
     // 两侧剩余容量中较小者决定游标步长，末轮可能跨过文件尾。
     auto stepSize = std::min(srcChunkSize - srcChunkOff, dstChunkSize - dstChunkOff);
-    // 片段长度再受源数据剩余量限制，此无符号减法没有单独检查偏移超出长度的情况。
+    // 复制长度取步长与块内剩余字节数的较小值，偏移超过实际长度时无符号减法会回绕。
     auto copySize = std::min(stepSize, srcChunkMeta.length - srcChunkOff);
     // 即使当前目标块未填满，到达文件尾也要发出最后一次复制。
     bool lastChunk = fileOffset + stepSize >= file.length;
@@ -163,7 +163,7 @@ CoTryTask<Void> CopyTask::copy(FileInSync fileInSync) {
       CO_RETURN_AND_LOG_ON_ERROR(dstChainId);
       // 目标键无效时整份文件停止组装。
       CO_RETURN_AND_LOG_ON_ERROR(dstChunkId);
-      // 为目标块保存一份按序排列的源片段，存储端据此拉取并拼接数据。
+      // CopyIO 以各片段的 copySize 之和作为写入长度，dstChunkSize 只表示目标块容量。
       copyIOs.push_back(
           storageClient_.createCopyIO(*dstChainId, storage::ChunkId(dstChunkId->pack()), dstChunkSize, sourceChunks));
       // 创建操作时片段按值传入，清空临时数组不会影响已入队的操作。
@@ -195,7 +195,7 @@ CoTryTask<Void> CopyTask::copy(FileInSync fileInSync) {
         copyIOs.size(),
         dstChunkSize);
 
-  // 提交目标块列表，存储客户端按目标链头分批并对可重试操作重发。
+  // 存储客户端默认向目标链头分批发送，可重试项由客户端重新选路，单项最终失败也可随整批成功返回。
   auto copyRes = co_await storageClient_.batchCopy(copyIOs, userInfo_);
   // 只检查批调用结果，客户端另行收集的逐项失败未在此读取。
   CO_RETURN_AND_LOG_ON_ERROR(copyRes);
@@ -213,7 +213,7 @@ CoTryTask<Void> CopyTask::copy(FileInSync fileInSync) {
 
   XLOGF(INFO, "Found {} dst chunks of file {} with checksum: {}", dstChunks.size(), fileInSync, dstChunkChecksum);
 
-  // 每个计划操作应生成一个目标块，比较对象是操作数和目标块数。
+  // 比较计划操作数与列出的目标块数，未逐一核对目标块键或区分本次写入和已有块。
   if (copyIOs.size() != dstChunks.size()) {
     XLOGF(ERR,
           "Numbers of copy IOs and dst chunks of file {} not equal: {} != {}",
@@ -239,7 +239,7 @@ CoTryTask<Void> CopyTask::copy(FileInSync fileInSync) {
 
   // 请求服务端交换主副布局并把原主布局标成过期。
   auto completeRes = co_await metaClient_.completeMigration(userInfo_, fileInSync.inodeId);
-  // 完成请求报错时不在本地判定已切换，重入时再查询 inode。
+  // 客户端返回错误就按复制失败上报，若服务端已完成交换，再次处理时可走 STALE 分支。
   CO_RETURN_AND_LOG_ON_ERROR(completeRes);
 
   XLOGF(INFO, "Completed migration of file: {}", fileInSync);
@@ -306,7 +306,7 @@ CoTryTask<Void> CopyTask::copy(std::vector<FileInSync> &filesInSync) {
 
     // 禁止容错时首个已登记的失败会终止本批记账。
     if (fileInSync.state.status == FileStatus::CopyFailed && !job_.req.continueOnErr) {
-      // 将单文件失败折合为批次 I/O 错误返回给扫描循环。
+      // 整批协程已结束，但此处返回 I/O 错误会让后续文件仍登记为 Copying。
       co_return makeError(StatusCode::kIOError);
     }
   }
@@ -354,7 +354,7 @@ CoTryTask<Void> CopyTask::run() {
 
   // 每轮从作业保存的位置构造一批文件并等待该批结束。
   for (int loop = 1;; loop++) {
-    // 以上次入选文件的相对路径重新建立深度优先遍历。
+    // 每批重建遍历器的生成器，首次列根目录时用整条相对路径作排他游标。
     auto seekRes = co_await dirIter.seek(job_.state.lastFilePath);
     // 定位报错时不继续读取目录项。
     CO_RETURN_AND_LOG_ON_ERROR(seekRes);
@@ -368,7 +368,7 @@ CoTryTask<Void> CopyTask::run() {
       if (dentry->entry.isFile()) {
         // 从同一目录项附带的 inode 读取文件长度。
         const auto &file = dentry->inode.asFile();
-        // 修改时间必须严格早于截止时间，文件大小等于下限也可入选。
+        // 修改时间须早于截止时刻，逻辑长度恰好等于 cutoffSize 字节也可入选。
         if (dentry->inode.mtime < job_.req.cutoffTime && file.length >= job_.req.cutoffSize) {
           // 只有命中筛选条件才推进待保存的相对路径。
           job_.state.lastFilePath = dentry->path;
@@ -412,14 +412,14 @@ CoTryTask<Void> CopyTask::run() {
       } else {
         // 零命中或计数未闭合会走致命日志路径。
         XLOGF(FATAL, "No more files can be found in '{}': {}", job_.req.path, job_.state);
-        // 此分支在致命日志之后还写有内部错误返回。
+        // FATAL 通常会终止进程，调用方不能依赖收到下面的错误码。
         co_return makeError(StatusCode::kFoundBug);
       }
     }
 
     {
       // first save the filesInSync in database
-      // 逐条插入整个批次并回填主键，恢复项也在其中，没有在此去重。
+      // 恢复项也会插入新行并换用新主键，后续更新不改旧行，下次启动仍可能查到旧记录。
       auto insertRes = fileStore_.batchInsert(filesInSync);
       // 部分插入后失败会阻止本轮继续保存作业游标。
       CO_RETURN_AND_LOG_ON_ERROR(insertRes);

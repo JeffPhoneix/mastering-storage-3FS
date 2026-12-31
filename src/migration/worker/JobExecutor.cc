@@ -95,7 +95,7 @@ Result<Void> JobExecutor::join() {
     RETURN_AND_LOG_ON_ERROR(waitRes);
   }
 
-  // 返回成功仅表示上述等待调用成功。
+  // migrateFiles 随后返回提交时组装的表格，表中没有两个协程的执行结果。
   return Void{};
 }
 
@@ -152,7 +152,7 @@ Result<Void> JobExecutor::startTask(JobInfo &job, std::map<JobId, T> &taskMap) {
 
   XLOGF(INFO, "Latest routing info obtained: {}", routingInfo->raw()->routingInfoVersion);
 
-  // 用请求的目标链表编号校验当前路由能否找到目标表。
+  // 路由中须有请求指定的目标链表，这一步尚未解析文件实际使用的链。
   const auto chainTableInfo = routingInfo->raw()->getChainTable(job.req.dstTableId);
   // 找不到目标表时连清理任务也不会启动。
   if (chainTableInfo == nullptr) {
@@ -332,7 +332,7 @@ Result<JobRsp> JobExecutor::stopJob(const JobInfo &job) {
 
   // 已停止标记仅写入运行表对象，表项仍保留。
   jobIter->second.state.status = JobStatus::Stopped;
-  // 这里提交的是传入的查询快照，未使用上一行修改的运行表对象。
+  // 写回的是停止前查到的整份状态，既不含刚设置的 Stopped，也可能覆盖等待期间写入的进度。
   auto updateRes = jobStore_->updateState(job);
   // 更新报错时两个任务可能已从本地表中删除。
   RETURN_AND_LOG_ON_ERROR(updateRes);
@@ -394,7 +394,7 @@ Result<Void> JobExecutor::run(bool loopForever) {
   // 注册中断信号，让命令可以请求协作式退出。
   signalHandler.registerSignalHandler(SIGINT);
 
-  // 立即安排首次轮询，回调没有把轮询返回的错误传给运行函数。
+  // 回调丢弃轮询结果，execLoop 若提前返回，run 收不到错误，也没有下一轮定时回调。
   eventBase_.scheduleAt([this]() { this->execLoop(); }, eventBase_.now());
   XLOGF(INFO, "Event loop started");
   // 根据命令传入的持续运行选项决定是否等待后续定时回调。
@@ -418,7 +418,7 @@ Result<Void> JobExecutor::removeReadyTasks(std::map<JobId, T> &taskMap) {
   for (auto taskIter = taskMap.begin(); taskIter != taskMap.end();) {
     // 引用当前表项以检查对应协程的完成信号。
     auto &[_, task] = *taskIter;
-    // 未就绪时会反复检查同一项，阻塞本轮其他调度工作。
+    // 未就绪时在事件循环线程反复检查同一项，后面的停止查询和同一循环的信号回调都要等。
     if (task.isReady()) {
       XLOGF(INFO, "Removed stopped {} of {} from running task map", nameof::nameof_type<T>(), task.job());
       // 就绪后释放任务并取得下一位置，未读取业务结果或删除运行作业。
@@ -467,7 +467,7 @@ Result<Void> JobExecutor::execLoop() {
     // 此次查询失败时前面收集的停止请求也尚未执行。
     RETURN_AND_LOG_ON_ERROR(findRes);
     XLOGF(INFO, "Found {} start requests", findRes->size());
-    // 保留查询返回的次序，将启动请求接在停止请求后。
+    // 两次查询都省略排序参数，各组按行号升序处理，启动组不按作业优先级重排。
     jobs.insert(jobs.end(), findRes->begin(), findRes->end());
   }
 

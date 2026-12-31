@@ -40,7 +40,7 @@ CoTryTask<Void> CleanupTask::clean(FileInSync &fileInSync) {
 
   // 显式选择过期副布局，按旧版本块键查询原始数据。
   listChunksRes = co_await listChunks(inode, meta::LayoutType::SECONDARY);
-  // 旧块无法列全时不发送移除请求。
+  // 旧布局列块报错时不发送移除请求。
   CO_RETURN_AND_LOG_ON_ERROR(listChunksRes);
   // 取得旧布局的实际块集合，块数可以与新布局不同。
   auto &dstChunks = *listChunksRes;
@@ -66,7 +66,7 @@ CoTryTask<Void> CleanupTask::clean(FileInSync &fileInSync) {
   CO_RETURN_AND_LOG_ON_ERROR(removeLayoutRes);
 
   XLOGF(INFO, "Remove second layout of file: {}", fileInSync);
-  // 成功信号表示移除布局请求已成功返回。
+  // 批次稍后才写入 Cleaned，若写库失败，再次清理时副布局可能已经不存在。
   co_return Void{};
 }
 
@@ -96,7 +96,7 @@ CoTryTask<Void> CleanupTask::clean(std::vector<FileInSync> &filesInSync) {
     // 协程异常时不能解引用内层 Result。
     if (res.hasException()) {
       XLOGF(ERR, "Failed to clean source chunks of file {}, error: {}", fileInSync, res.exception().what());
-      // 异常也占用清理完成条件中的一个失败名额。
+      // doneClean 将抛出异常的文件也计入已处理数。
       job_.state.numFailedCleanups++;
       // 记录失败状态，后续选批只接纳已复制状态。
       fileInSync.state.status = FileStatus::CleanFailed;
@@ -140,10 +140,10 @@ CoTryTask<Void> CleanupTask::run() {
   for (int loop = 1;; loop++) {
     // 查询同时覆盖复制成功和清理失败记录，下面还会收窄范围。
     std::array status{FileStatus::Copied, FileStatus::CleanFailed};
-    // 当前 UTC 时间减去过渡秒数得到允许的更新时间上界。
+    // 过渡期从文件库写入 Copied 的时间算起，单位为秒，起点可能晚于布局交换。
     const auto maxUpdateTime = UtcClock::now() - std::chrono::seconds(job_.req.transitionSecs);
 
-    // 按作业、候选状态和时间上界从文件库查询。
+    // 文件库按作业和状态筛选，并用格式化的时间文本作排他上界。
     auto filesInSync = fileStore_.find(job_.id, status, maxUpdateTime);
     // 查询出错时退出清理协程，不把失败当作空批次。
     CO_RETURN_AND_LOG_ON_ERROR(filesInSync);
@@ -157,7 +157,7 @@ CoTryTask<Void> CleanupTask::run() {
       const auto &fileInSync = filesInSync->at(fileIdx);
       // 只接纳严格早于上界的已复制项，查出的清理失败项不会在此重试。
       if (fileInSync.state.status == FileStatus::Copied && fileInSync.state.updateTime < maxUpdateTime) {
-        // 复制入批后由批处理协程修改这份记录。
+        // 批次只修改这份副本，入选时还未向文件库登记清理中的状态。
         filesToClean.push_back(fileInSync);
       }
     }
@@ -166,12 +166,12 @@ CoTryTask<Void> CleanupTask::run() {
 
     // 本轮没有合格文件时，可能尚在复制或仍需等待过渡期。
     if (filesToClean.empty()) {
-      // 发现数和复制成功数都须为正，两组等式都计入失败项，未检查目录是否遍历完。
+      // 发现数和复制成功数都须为正，分别等于复制和清理各自的成功数与失败数之和。
       if (job_.state.doneCopy() && job_.state.doneClean()) {
         XLOGF(CRITICAL, "Cleaned source chunks of files in '{}': {}", job_.req.path, job_.state);
         // 用当前时间记录清理方判定作业结束的时刻。
         job_.state.finishTime = UtcClock::now();
-        // 计数满足即可标为成功，开启容错时仍可能有失败文件。
+        // 此处不检查目录是否遍历完，批次间计数暂时相等或含失败项时也可能标为成功。
         job_.state.status = JobStatus::Succeeded;
         // 将结束时间、状态及累计进度一起写回作业表。
         auto updateRes = jobStore_.updateState(job_);
@@ -180,7 +180,7 @@ CoTryTask<Void> CleanupTask::run() {
         // 正常结束清理循环，执行器可观察到任务就绪。
         co_return Void{};
       } else {
-        // 尚未满足计数时挂起十秒，与执行器的新作业轮询间隔无关。
+        // 全部复制失败时成功数为零，doneClean 始终不成立，若计数不变就会每十秒再查一次。
         co_await folly::futures::sleep(std::chrono::seconds{10});
         // 醒来后重新读取文件状态并计算过渡期上界。
         continue;

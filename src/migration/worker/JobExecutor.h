@@ -29,7 +29,7 @@ class JobExecutor : public folly::MoveOnly {
     CONFIG_ITEM(num_exec_threads, uint32_t{32});
     // 启动作业时按复制任务表大小判断容量，默认上限六十四。
     CONFIG_ITEM(max_running_jobs, uint32_t{64});
-    // 每轮正常结束后距离下一次查询的时间，默认十秒。
+    // 每轮正常结束后延迟多久调度下一轮，默认十秒，实际查询还要等任务回收结束。
     CONFIG_ITEM(check_new_reqs_interval, 10_s);
   };
 
@@ -53,7 +53,7 @@ class JobExecutor : public folly::MoveOnly {
   // 插入作业并返回数据库分配的编号及当前状态，实际调度由轮询触发。
   Result<JobRsp> submit(const JobInfo &job);
 
-  // 默认运行一轮事件循环，持续模式等待退出请求，任务收尾另由调用者等待。
+  // 默认只调用一次 loopOnce，返回后由命令调用 join，排队中的作业不在等待范围内。
   Result<Void> run(bool loopForever = false);
 
  private:
@@ -105,7 +105,7 @@ class JobExecutor : public folly::MoveOnly {
   folly::EventBase eventBase_;
   // 复制和清理协程共用此线程池，任务数可多于线程数。
   folly::CPUThreadPoolExecutor cpuExecutor_;
-  // 按编号持有两个任务引用的作业，任务回收并不会同步删除此表项。
+  // 两个任务共用表内作业，停止或回收任务都保留表项，同一执行器再次登记该编号会失败。
   std::map<JobId, JobInfo> runningJobs_;
   // 按作业号保存复制任务，其大小还用于判断是否允许启动。
   std::map<JobId, CopyTask> copyTasks_;

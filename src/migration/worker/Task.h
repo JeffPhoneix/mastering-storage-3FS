@@ -60,9 +60,9 @@ class Task : public folly::MoveOnly {
   storage::client::StorageClient &storageClient_;
   // 共享启动时取得的路由，解析两套布局中的链引用。
   std::shared_ptr<flat::RoutingInfo> routingInfo_;
-  // 保存提交环境的身份副本，元数据和存储请求都使用该身份。
+  // 请求使用当前执行器的身份，即使作业是从先前运行留下的记录中恢复的。
   const flat::UserInfo userInfo_;
-  // 两类任务通过同一作业库写回整份进度状态。
+  // 两个任务都替换整份作业状态，作业库不校验旧版本，较晚写入的快照可能覆盖另一方的进度。
   JobStore &jobStore_;
   // 文件库保存逐文件状态及更新时间，连接复制和清理两个阶段。
   FileStore &fileStore_;

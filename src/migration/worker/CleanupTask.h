@@ -15,11 +15,11 @@ class CleanupTask : public Task {
   // 复用基类注入的客户端、路由和作业记录。
   using Task::Task;
 
-  // 轮询文件库，在复制和清理计数均满足条件时写入作业终态。
+  // 无合格文件时按计数决定是否写入 Succeeded，不等待复制任务的 Future 就绪。
   CoTryTask<Void> run() override;
 
  private:
-  // 借用批次中的文件记录按 inode 清理，返回值交给批次汇总。
+  // 仅在副布局存在且为 STALE、两端累计校验值相等时请求移除副布局。
   CoTryTask<Void> clean(FileInSync &fileInSync);
 
   // 等待本批单文件操作结束后逐项更新清理统计和文件状态。

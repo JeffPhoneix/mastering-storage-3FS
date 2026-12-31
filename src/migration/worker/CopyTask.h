@@ -16,11 +16,11 @@ class CopyTask : public Task {
   // 沿用基类构造参数，和清理任务共享作业进度。
   using Task::Task;
 
-  // 启动时先找未完成记录，再从作业保存的相对路径继续选取文件。
+  // 启动时一次取回 Pending、Copying 和 CopyFailed，首批有空位才从目录补入新文件。
   CoTryTask<Void> run() override;
 
  private:
-  // 单文件协程持有记录副本，批次中的最终状态由收集方填写。
+  // 单文件协程按 inode 现状决定是否复制，已切换到 STALE 也向批次返回成功。
   CoTryTask<Void> copy(FileInSync fileInSync);
 
   // 批量接口借用文件数组，按输入顺序汇总结果并写回文件库。

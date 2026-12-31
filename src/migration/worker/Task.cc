@@ -67,7 +67,7 @@ CoTryTask<ChunkMetaMap> Task::listChunks(const meta::Inode &inode, meta::LayoutT
   const auto &layout = layoutType == meta::LayoutType::PRIMARY ? file.layout : *file.secondaryLayout;
   // 多个逻辑块可能落在同一条链上，每条链只需查询一次。
   std::set<flat::ChainId> chainIds;
-  // 保留所有逻辑块标识，后面用其总数限制每条链的返回量。
+  // 后面只用数组长度限制单链返回条数，不按这些块键过滤查询结果。
   std::vector<storage::ChunkId> chunkIds;
 
   // 以字节偏移逐块扫描，末尾不足一块也参与链定位。
@@ -86,7 +86,7 @@ CoTryTask<ChunkMetaMap> Task::listChunks(const meta::Inode &inode, meta::LayoutT
     chunkIds.push_back(storage::ChunkId(chunkId->pack()));
   }
 
-  // 从第零块到下一版本边界限定范围，避免混入另一布局的块。
+  // 查询覆盖该 inode 的整个布局版本，文件长度只影响选链和条数上限，不截断键范围。
   const auto chunkRange = meta::ChunkId::range(inode.id, layout.version, 0);
   // 无法构造边界时不向存储端发起范围查询。
   CO_RETURN_AND_LOG_ON_ERROR(chunkRange);
@@ -101,7 +101,7 @@ CoTryTask<ChunkMetaMap> Task::listChunks(const meta::Inode &inode, meta::LayoutT
 
   // 各链共用相同的 inode 和布局版本范围。
   for (auto chainId : chainIds) {
-    // 单链上限取全文件逻辑块数，未按条带平均分配额度。
+    // 每条链都传入全文件逻辑块数，接口用 32 位无符号整数接收这一上限。
     listChunksOps.push_back(storageClient_.createListChunksOp(chainId, chunkIdBegin, chunkIdEnd, chunkIds.size()));
   }
 
@@ -118,7 +118,7 @@ CoTryTask<ChunkMetaMap> Task::listChunks(const meta::Inode &inode, meta::LayoutT
   for (const auto &op : listChunksOps) {
     // 任一链失败都不能用不完整的集合继续校验。
     CO_RETURN_AND_LOG_ON_ERROR(op.result.statusCode);
-    // 把各链的返回序列归并到同一个有序表。
+    // 只归并本次返回的元数据，即使 moreChunksInRange 为真也不续查。
     for (const auto &chunkMeta : op.result.chunkMetaVec) {
       // 若同一标识重复出现，后遍历到的元数据覆盖前值。
       chunkMetaMap[chunkMeta.chunkId] = chunkMeta;
@@ -133,7 +133,7 @@ CoTryTask<ChunkMetaMap> Task::listChunks(const meta::Inode &inode, meta::LayoutT
 storage::ChecksumInfo Task::computeChecksum(const ChunkMetaMap &chunks) {
   // 空集合保留默认校验类型和值。
   storage::ChecksumInfo checksum;
-  // 日志从一开始编号，不参与块寻址。
+  // 日志序号只统计列出的块，遇到空洞时不等于逻辑块号加一。
   size_t chunkIdx = 1;
   // 顺序取决于块键，不能按各条链应答到达的次序拼接。
   for (const auto &[id, meta] : chunks) {
@@ -147,7 +147,7 @@ storage::ChecksumInfo Task::computeChecksum(const ChunkMetaMap &chunks) {
           meta.chunkState,
           meta.length,
           meta.checksum);
-    // 按当前块实际字节数合并，类型不兼容时返回的错误在此未检查。
+    // 按实际字节数合并，算法冲突会保留原累计值，这里忽略错误并继续处理下一块。
     checksum.combine(meta.checksum, meta.length);
   }
   // 两端比较的是累计结果，未单独传回合并状态。
