@@ -251,7 +251,7 @@
 |---|---|---:|---|
 | 012 | storage/sync · 增量同步 | 2 | [ResyncWorker.cc](../../src/storage/sync/ResyncWorker.cc#L755) |
 | 014 | storage/worker | 6 | [CheckWorker.cc](../../src/storage/worker/CheckWorker.cc#L170) |
-| 016 | storage/sync · 副本校验 | 2 | [VerifyWorker.cc](../../src/storage/sync/VerifyWorker.cc#L285) |
+| 016 | storage/sync · 副本校验 | 2 | [VerifyWorker.cc](../../src/storage/sync/VerifyWorker.cc#L282) |
 
 ### [13 删除与迁移](13-reclaim.md)
 

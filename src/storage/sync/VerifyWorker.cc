@@ -39,25 +39,22 @@ monitor::ValueRecorder verifyRemainingChunksCount{"storage.verify.remaining_chun
 inline bool chunkMetaLag(const VerifyWorker::Meta &remote, const VerifyWorker::Meta &local) {
   // 只有一侧存在该块时，后续按本地是否存在决定补写还是删除。
   if (remote.hasChunk ^ local.hasChunk) {
-    // 两种缺块方向都允许进入修复分类。
     return true;
   }
 
   // chain version lag.
   // 后继提交时的链版本较旧，允许用本地内容覆盖。
   if (remote.chainVer < local.chainVer) {
-    // 即使两边都有块，也接受这种跨链版本的差异。
     return true;
   }
 
   // remote uncommitted.
-  // 后继的更新版本尚未提交，需要重新同步。
+  // 即使后继的提交链版本不低于本地，更新版本与提交版本不同也允许补写。
   if (remote.updateVer != remote.commitVer) {
-    // 未提交也足以解释差异，无需再比较版本大小。
     return true;
   }
 
-  // 两边都有相同的存在状态且上述条件均不成立，不能据此认定后继落后。
+  // 例如双方均已提交且链版本相同，单凭后继的块版本较小不能判为可修复。
   return false;
 }
 
@@ -126,7 +123,7 @@ Result<Void> VerifyWorker::stopAndJoin() {
     // 间隔一百毫秒再检查退出标志，避免忙等。
     std::this_thread::sleep_for(100_ms);
   }
-  // 轮询不再投递后等待校验池停机，在途调用可能仍需返回。
+  // 轮询不再投递后等待校验池收尾，设置停止标志不会取消在途批读。
   verifyPool_.stopAndJoin();
   // 接着等待重同步池停机，此处也不转交池的返回值。
   resyncPool_.stopAndJoin();
@@ -140,7 +137,7 @@ void VerifyWorker::loop() {
   while (!stopping_) {
     // 此锁配合条件变量等待，任务占位另由链号对应的分片锁保护。
     auto lock = std::unique_lock(mutex_);
-    // 等待期间释放互斥锁，重新持锁后若已停机就跳过本轮扫描。
+    // 每轮先等待五百毫秒，停机通知可提前唤醒，超时后才取目标表快照。
     if (cond_.wait_for(lock, 500_ms, [&] { return stopping_.load(); })) {
       // 直接进入循环后的退出确认。
       break;
@@ -177,7 +174,7 @@ void VerifyWorker::loop() {
       ResyncWorker::setSyncingRemainingTargetsCount(syncingChains.size());
       // 逐条加入需要向后继补数据的链。
       for (auto &vChainId : syncingChains) {
-        // 同链已有校验候选时覆盖它，本轮优先重同步。
+        // 先覆盖同链校验候选，即使重同步随后因冷却或在途被跳过，本轮也不补投校验。
         jobs[vChainId.chainId] = Job{.type = JobType::Resync, .vChainId = vChainId};
       }
     }
@@ -256,7 +253,7 @@ void VerifyWorker::loop() {
       }
     }
   }
-  // 通知停机路径轮询不再投递，批读重试也据此停止。
+  // 这里只确认轮询不再投递，批读会在重试或比较前检查此标志，两个池尚待停机。
   stopped_ = true;
   XLOGF(INFO, "VerifyWorker@{}::loop stopped", fmt::ptr(this));
 }
@@ -323,7 +320,7 @@ CoTryTask<Void> VerifyWorker::handleJob(Job &job) {
   SCOPE_EXIT { verifyRemainingChunksCount.set(0, job.tag); };
 
   // 2. get all chunk ids.
-  // 先列举每个入选副本的块号，才能发现只在后继存在的块。
+  // 逐副本列举可发现只在后继存在的块，列举时尚未加块锁，各列表可能来自不同时刻。
   auto chunkIdsResult = co_await getAllChunkIds(job);
   // 任一列表不完整都停止扫描，避免用残缺的并集判断一致性。
   CO_RETURN_AND_LOG_ON_ERROR(chunkIdsResult);
@@ -402,7 +399,7 @@ CoTryTask<Void> VerifyWorker::handleJob(Job &job) {
       // 下标与任务地址列表一一对应，不能按单个网络端点计数。
       corruptedTargetIndexes.insert(idx);
     }
-    // 每个入选副本都至少报过一次错时只发出告警，不批量下线。
+    // 各副本即使在不同块上报错，也算全部受影响，此时告警并跳过下线。
     if (corruptedTargetIndexes.size() == job.addresses.size()) {
       XLOGF(DFATAL, "{} all available replicas are corrupted!", job);
     // 只有部分副本报错且配置允许时才逐个请求下线。
@@ -411,7 +408,7 @@ CoTryTask<Void> VerifyWorker::handleJob(Job &job) {
       for (auto corruptedIdx : corruptedTargetIndexes) {
         // 从取样时的副本列表找回出错节点的全部端点。
         const auto &address = job.addresses[corruptedIdx];
-        // 让接收端按带版本的链号定位其本地目标。
+        // 按链版本请求下线，默认不强制，接收端会拒绝撤下同时为链头和链尾的目标。
         OfflineTargetReq req{.vChainId = job.vChainId};
         XLOGF(CRITICAL, "{} offline corrupted target {}!", job, address);
         // 等待对端更新本地目标状态，不在发起端直接改动远端路由。
@@ -421,7 +418,7 @@ CoTryTask<Void> VerifyWorker::handleJob(Job &job) {
           XLOGF(ERR, "{} offline corrupted target {} failed: {}", job, address, result.error());
         }
       }
-      // 走过下线分支就终止后处理，其他汇总路径没有这个显式错误返回。
+      // 无论下线请求成败都返回校验和错误，未进入此分支时日志之后仍可继续后处理。
       co_return makeError(StorageCode::kChecksumMismatch);
     }
   }
@@ -440,10 +437,10 @@ CoTryTask<Void> VerifyWorker::handleJob(Job &job) {
       // 统计的是所有不匹配记录，未按块号去重。
       auto msg = fmt::format("{} found {} meta mismatched!", job, job.metaMismatchd.size());
       XLOGF(DFATAL, msg);
-      // 将差异作为同步启动失败交给上层任务记录器。
+      // 校验沿用同步启动失败码上报元数据差异，此处没有发送同步请求。
       co_return makeError(StorageCode::kSyncSendStartFailed, std::move(msg));
     }
-    // 按本地目标编号更新目标表中的最近校验时间，查找失败向上传递。
+    // 若只有校验和告警且执行到这里，仍会按目标编号写入当前 UTC 时间，不再核对链版本。
     CO_RETURN_ON_ERROR(components_.targetMap.completeVerification(job.targetId));
   } else {
     // 重同步必须等转发和后继确认都成功才返回。
@@ -554,7 +551,7 @@ CoTryTask<Void> VerifyWorker::handleForward(Job &job) {
   }
 
   // sync done!
-  // 即使本次没有需要修复的块，也要通知后继结束同步。
+  // 空修复列表也发通知，尾批后不再本地查表，接收端会复查通知携带的链版本。
   auto result = co_await sendSyncDone(job);
   // 后继未确认时将错误交给整链任务，之后可由轮询重新选链。
   CO_RETURN_AND_LOG_ON_ERROR(result);
@@ -579,7 +576,7 @@ CoTryTask<Void> VerifyWorker::handleBatch(Job &job, const std::set<ChunkId> &chu
     auto targetResult = checkChainVer(job);
     // 配置关闭或目标失效直接返回，不进入批读的超时重试。
     CO_RETURN_ON_ERROR(targetResult);
-    // 读前预取失败后的等待时间，零只禁止下一次重试。
+    // 读前预取退避时长，取到零仍执行本次批读，若超时则直接返回。
     auto waitTime = retry.getWaitTime();
 
     // 本次尝试重新锁住整批块并收齐副本结果，返回后不再持有块锁。
@@ -597,7 +594,7 @@ CoTryTask<Void> VerifyWorker::handleBatch(Job &job, const std::set<ChunkId> &chu
       co_return makeError(std::move(result.error()));
     }
 
-    // 将长退避切成一百毫秒的等待片段以检查退出标志。
+    // 不扣除刚才的读耗时，每次最多睡一百毫秒就复查轮询退出标志。
     constexpr auto checkInterval = 100_ms;
     // 累计本次已等待的时长，达到退避值或轮询停止即结束等待。
     for (auto elapsed = 0_ms; elapsed < waitTime && !stopped_; elapsed += checkInterval) {
@@ -640,7 +637,7 @@ CoTryTask<Void> VerifyWorker::handleBatch(Job &job, const std::set<ChunkId> &chu
     }
     // 当前块存在不可信的读结果，不能据此安排补写或删除。
     if (checksumMismatch) {
-      // 整行跳过，继续检查下一块。
+      // 其他副本之间即使另有差异也不计入 metaMismatchd，重同步也不为此块生成修复任务。
       continue;
     }
 
@@ -651,7 +648,6 @@ CoTryTask<Void> VerifyWorker::handleBatch(Job &job, const std::set<ChunkId> &chu
     for (auto &chunkMeta : chunkMetas) {
       // 完全一致时无需分类，基准列自身也在这里通过。
       if (chunkMeta == localMeta) {
-        // 继续检查这一块的下一列。
         continue;
       }
       // 仅在开关开启且除标签外全部字段相等时放宽比较。
@@ -804,7 +800,7 @@ CoTryTask<robin_hood::unordered_set<ChunkId>> VerifyWorker::getAllChunkIds(const
     for (auto i = 1; i <= MAX_RETRIES; ++i) {
       // 每次请求单独设置调用选项，生命周期覆盖下方异步调用。
       net::UserRequestOptions options;
-      // 第二次调用使用首次超时的两倍，给大规模枚举更多时间。
+      // 重试时重新读取热配置并乘二，两次调用之间配置可能已变。
       options.timeout = config_.get_chunk_ids_timeout() * i;
       // 服务端按目标前缀向块引擎查询元数据，此处未请求分页。
       auto result = co_await components_.messenger.getAllChunkMetadata(address, req, &options);
@@ -900,7 +896,7 @@ CoTryTask<std::vector<VerifyWorker::Meta>> VerifyWorker::getChunkMetas(const Job
   payloads.reserve(chunkIds.size());
   // 沿用有序集合顺序，响应不再通过块号查找位置。
   for (auto &chunkId : chunkIds) {
-    // 从块首请求最多六十四兆字节，每个键都带本轮链版本。
+    // 每个读项从块首请求 64 MiB，键中携带选链时的版本。
     payloads.emplace_back(ReadIO{0, 64_MB, GlobalKey{job.vChainId, chunkId}});
   }
 
@@ -912,7 +908,7 @@ CoTryTask<std::vector<VerifyWorker::Meta>> VerifyWorker::getChunkMetas(const Job
   BITFLAGS_SET(req.featureFlags, FeatureFlags::BYPASS_RDMAXMIT);
   // 校验需要检查数据本身，重同步扫描只需要版本等元数据。
   if (job.isVerify()) {
-    // 要求服务端批读重算校验和，便于发现存储内容与记录不符。
+    // 要求读端复核分片或整块校验和，非分片路径的整块复核要求读满有效数据。
     BITFLAGS_SET(req.featureFlags, FeatureFlags::FORCE_VERIFY_CHECKSUM);
   } else {
     // 同时跳过磁盘读取和数据传输，服务端可返回未提交版本的信息。
@@ -920,7 +916,7 @@ CoTryTask<std::vector<VerifyWorker::Meta>> VerifyWorker::getChunkMetas(const Job
     // 放宽读端对本地最新状态的要求，允许读取同步中的后继。
     BITFLAGS_SET(req.featureFlags, FeatureFlags::IGNORE_TARGET_STATE);
   }
-  // 统一请求使用规定的循环冗余校验算法 CRC32C。
+  // 指定响应校验算法为 CRC32C，重同步旁路数据读取时不会据此重算块内容。
   req.checksumType = ChecksumType::CRC32C;
 
   // 直接等待存储消息接口的批读响应，调用返回后再检查逐项状态。
@@ -940,7 +936,7 @@ CoTryTask<std::vector<VerifyWorker::Meta>> VerifyWorker::getChunkMetas(const Job
   metas.reserve(chunkIds.size());
   // 依响应原序转换，逐块错误和整次请求失败分开处理。
   for (auto &result : batchReadResult->results) {
-    // 长度结果有值即视为成功，即使实际读到的字节数为零。
+    // 只用长度结果判断成败，旁路磁盘时服务端在成功项中填的是请求长度。
     auto code = result.lengthInfo ? 0 : result.lengthInfo.error().code();
     // 成功项使用块总长和提交链版本，避免混入本次读长和路由版本。
     if (code == 0) {
@@ -982,7 +978,7 @@ CoTryTask<Void> VerifyWorker::forward(const TargetPtr &target,
                                       const ClientId &clientId,
                                       ChunkId chunkId,
                                       UpdateType updateType) {
-  // 可靠转发层遇到拒收、过期或带宽限流时退避，重试前复查源和后继并检查停机标志。
+  // 外层只对请求拒收、请求过期和带宽限流退避，重试前复查源实例及后继编号和状态。
   co_return co_await components_.reliableForwarding.retryResyncChunk(*target, stopping_, [&] {
     // 回调每次重新创建尝试协程，借用的目标和客户端标识由外层批次持有。
     return forwardOnce(target, clientId, chunkId, updateType);
@@ -1007,7 +1003,7 @@ CoTryTask<void> VerifyWorker::forwardOnce(const TargetPtr &target,
 
   // 通过存储目标按前缀和块号重新查询块引擎，确认扫描解锁后的现状。
   auto chunkResult = target->storageTarget->queryChunk(chunkId);
-  // 先给缺少本地元数据的删除请求准备默认块大小。
+  // 源端查无元数据时，删除请求沿用 512 KiB 的默认块容量。
   auto chunkSize = 512_KB;
   // 本地仍有元数据时检查回收状态并采用最新的块大小。
   if (chunkResult) {
@@ -1100,7 +1096,7 @@ CoTryTask<Void> VerifyWorker::sendSyncDone(const Job &job) {
   // 使用扫描时的链号和版本，后继据此复查目标并更新本地状态。
   syncDoneReq.vChainId = job.vChainId;
 
-  // 等待后继执行同步完成处理，成功时其本地目标状态变为最新。
+  // 后继发布本地 UPTODATE 后才应答成功，公开状态转为 SERVING 还要等管理端更新链。
   auto syncDoneResult = co_await components_.syncMessenger.syncDone(job.successorAddr, syncDoneReq);
   // 调用本身失败时没有可检查的响应内容。
   if (UNLIKELY(!syncDoneResult)) {

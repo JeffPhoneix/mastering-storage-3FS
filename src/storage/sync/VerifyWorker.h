@@ -59,20 +59,20 @@ class VerifyWorker {
     std::vector<net::AddressList> addresses{};
     // 每次校验和错误记录块号及副本下标，同一块可在多个副本上报错。
     std::vector<std::pair<ChunkId, size_t>> checksumMismatched{};
-    // 开启忽略选项后单列仅有标签差异的块，仍用于扫描后的告警。
+    // 忽略纯标签差异时仍按不匹配的副本追加块号，供扫描后告警。
     std::vector<ChunkId> etagMismatched{};
     // for verify.
     // 校验时按不一致的副本追加块号，非空会阻止更新目标校验时间。
     std::vector<ChunkId> metaMismatchd{};
     // for resync.
-    // 后继缺块或元数据落后时保留待整块写入的块号。
+    // 后继缺块、提交链版本较旧或有未提交更新时，记录待补写的块号。
     std::vector<ChunkId> legalDataLag{};
     // 无法用缺块、旧链版本或未提交解释的差异会阻止整次转发。
     std::vector<ChunkId> illegalDataLag{};
     // 本地没有而后继仍有的块要在重新加锁核实后删除。
     std::vector<ChunkId> remoteExcess{};
 
-    // 全部批次比较完就置位，后处理报错也会影响下次校验的调度间隔。
+    // 扫完块号并集就置位，校验任务退出时据此重算周期间隔，无需等校验通过。
     bool scanCompleted{};
 
     // 校验任务使用强制重算校验和的读路径。
@@ -113,11 +113,11 @@ class VerifyWorker {
     // Whether to enable verify tasks in the VerifyWorker.
     // 关闭后停止选择新校验任务，已入队任务在下次检查链版本时感知。
     CONFIG_HOT_UPDATED_ITEM(enable_verify, false);
-    // 从上次完整扫描结束起计时，默认一天后才可再次校验。
+    // 从上次扫完整条链的校验任务退出时算起，默认间隔一天，另有三十秒冷却。
     CONFIG_HOT_UPDATED_ITEM(verify_task_interval, 1_d);
     // The batch size when performing the verify task. All chunks within the batch will be locked, and read operations
     // will be performed after locking. As a result, using smaller batch sizes is recommended.
-    // 校验每批默认锁八个本地块，锁一直持有到取回各副本读结果。
+    // 校验每批默认最多锁八个本地块，收齐副本结果后先解锁再比较。
     CONFIG_HOT_UPDATED_ITEM(verify_batch_size, 8u);
     // Whether to verify a chain in syncing state.
     // 允许选择含同步中成员的链，校验读仍只发给服务中的副本。
@@ -137,7 +137,7 @@ class VerifyWorker {
     CONFIG_HOT_UPDATED_ITEM(enable_fatal_log, true);
     // Timeout for obtaining the list of all chunk ids of the target. A duration of 30s is expected when the number of
     // chunks is extremely large.​​
-    // 单个副本首次列举块的超时，第二次尝试会翻倍。
+    // 每次列举都读取当前超时配置，首次用原值，第二次用两倍。
     CONFIG_HOT_UPDATED_ITEM(get_chunk_ids_timeout, 30_s);
     // Whether to ignore etag mismatches. In earlier versions, etag mismatches would occur, which need to be located and
     // fixed manually.
@@ -146,9 +146,9 @@ class VerifyWorker {
 
     // 批读超时后首次退避的时长，列举块使用独立的固定等待。
     CONFIG_HOT_UPDATED_ITEM(retry_first_wait, 100_ms);
-    // 限制指数退避单次等待的增长幅度。
+    // 批读退避间隔逐次翻倍，上限至少为首次等待时长。
     CONFIG_HOT_UPDATED_ITEM(retry_max_wait, 30_s);
-    // 每批从创建退避器起计算重试预算，不能中断已经发出的请求。
+    // 每批从创建退避器起计时，预算只约束后续退避，不给批读设置截止时间。
     CONFIG_HOT_UPDATED_ITEM(retry_total_time, 1_min);
 
     // 本工作器可分配的更新通道数，单次转发结束后归还。
@@ -172,7 +172,7 @@ class VerifyWorker {
   Result<Void> start();
 
   // stop verify worker. End all tasks immediately.
-  // 请求停止并等待轮询退出，再依次等待两个协程池停机。
+  // 停机请求不取消在途批读，轮询停止投递后还需依次等待两个池收尾。
   Result<Void> stopAndJoin();
 
  protected:
@@ -236,7 +236,7 @@ class VerifyWorker {
   CoTryTask<Void> waitBatchForward(const Job &job, std::vector<CoTryTask<Void>> &batch);
 
  private:
-  // 每次尝试重新锁块并核实现状，通道和块锁只覆盖这一次尝试。
+  // 每次外层重试都重新锁块核实，已分配的通道与块锁跨越内层转发重试。
   CoTryTask<void> forwardOnce(const TargetPtr &target,
                               const ClientId &clientId,
                               ChunkId chunkId,
@@ -274,7 +274,7 @@ class VerifyWorker {
   // 轮询退出时置位，批读重试也据此返回中断。
   std::atomic<bool> stopped_ = false;
 
-  // 按链号保存两类任务各自的占用标记和调度时间。
+  // 两类任务按链号分别计时，首次调度也用单调时钟当前值减去默认零值检查间隔。
   struct TaskStatus {
     // 从重同步获准入队到拒绝入队或执行退出期间为真。
     SERDE_STRUCT_FIELD(inResyncProgress, false);
@@ -284,7 +284,7 @@ class VerifyWorker {
     SERDE_STRUCT_FIELD(lastResyncTime, RelativeTime{});
     // 上次校验退出或入队失败的相对时间，失败后也要等待。
     SERDE_STRUCT_FIELD(lastVerifyTime, RelativeTime{});
-    // 只在扫描完整时刷新，即使后续差异检查未通过也会刷新。
+    // 记录最近一次扫完全部块的校验任务退出时间，后处理失败也计入。
     SERDE_STRUCT_FIELD(lastVerifySuccTime, RelativeTime{});
   };
   // 以链号为键，路由换版后仍沿用同一条链的调度记录。
