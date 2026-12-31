@@ -103,7 +103,7 @@ FileHelper::FileHelper(const Config &config,
     : config_(config),
       // 跨链查询按配置开放初始名额，最大值受元数据并发上限约束。
       queryLengthSemaphore_(config.query_length_concurrency(), kMaxMetaConcurrency),
-      // 点查使用独立的信号量，避免被耗时的跨链查询阻塞。
+      // 跨链查询即使耗尽自身名额，尾块点查仍可从这里申请。
       queryTailSemaphore_(config.query_tail_concurrency(), kMaxMetaConcurrency),
       // 接管管理客户端的共享引用，后续查询从中取得路由。
       mgmtdClient_(std::move(mgmtdClient)),
@@ -167,7 +167,8 @@ CoTryTask<bool> FileHelper::containsAnyBlob(const UserInfo &userInfo, const Inod
   // (sync). Do not use GC's longer retry_remove_chunks override for this probe.
   // 保留请求其他身份字段，以元数据服务编号访问存储。
   auto storageUserInfo = metaStorageUserInfo(userInfo);
-  // 按目录布局对各链索引范围各查至多一项，命中时上游返回目录非空。
+  // 每条链最多查一个名称，命中即让 RemoveOp 返回 kNotEmpty，全部查空后仍须检查元数据目录项。
+  // RemoveOp 只在同一目录编号的事务重试中复用判空结论，同名目录重建后要重新探测。
   co_return co_await blobDir_->containsAnyBlob(storageUserInfo, inode.id, inode.asDirectory().layout);
 }
 
@@ -197,12 +198,10 @@ auto findMinMax(auto &&map) {
   for (auto iter = std::next(map.begin()); iter != map.end(); iter++) {
     // 仅在空闲量严格更小时替换，平局保留较早的键。
     if (min->second > iter->second) {
-      // 保存更紧张的节点或磁盘位置。
       min = iter;
     }
     // 独立比较最大值，避免把最小值的变化当成最大值变化。
     if (max->second < iter->second) {
-      // 保存目前空闲量最多的位置。
       max = iter;
     }
   }
@@ -266,9 +265,9 @@ CoTryTask<uint64_t> FileHelper::queryLength(const UserInfo &userInfo, const Inod
   auto storageUserInfo = metaStorageUserInfo(userInfo);
   // 文件操作借用路由、用户副本及文件信息，均需保持到查询结束。
   FileOperation fop(*storageClient_, *rawRoutingInfo, storageUserInfo, inode, recorder);
-  // 需要检查空洞时统计全部块，否则各链只取末块，动态条带可缩小查询范围。
+  // BatchedOp 未传空洞标志，每链只查末块，传入标志才要求汇总各链的块数和字节数。
   auto queryResult = co_await fop.queryChunks(hasHole != nullptr, config_.dynamic_stripe());
-  // 链查询报错时不回填空洞标志，也不返回部分链推算的长度。
+  // 动态条带缩小查询范围后若发现越过授权范围的块，下游返回 kBusy，不能采用局部长度。
   CO_RETURN_ON_ERROR(queryResult);
 
 // 将逻辑长度、预期块数和实测汇总放在同一条空洞诊断中。
@@ -322,7 +321,7 @@ CoTryTask<std::optional<uint64_t>> FileHelper::queryTailLength(const UserInfo &u
     // 未能入场属于错误，不能当作尾块不存在。
     co_return makeError(MetaCode::kOperationTimeout, "timed out waiting for meta query tail concurrency permit");
   }
-  // 显式探测时限优先，未提供时沿用服务操作超时。
+  // 取得名额后才设置取消期限，最后写者关闭时可传入一半操作时限，到期不会中断在途 RPC。
   auto requestGuard = RequestInfo::set(timeout.value_or(config_.operation_timeout()));
   // 持有本次路由快照以便等待存储返回时仍能访问布局映射。
   auto routing = mgmtdClient_->getRoutingInfo();
@@ -343,11 +342,11 @@ CoTryTask<std::optional<uint64_t>> FileHelper::queryTailLength(const UserInfo &u
   auto storageUserInfo = metaStorageUserInfo(userInfo);
   // 将临时文件副本和当前路由绑定到这次点查。
   FileOperation fop(*storageClient_, *rawRoutingInfo, storageUserInfo, probe, recorder);
-  // 下游从零字节读响应取得已提交块长，块缺失返回空值，迁移中返回错误。
+  // 副布局状态必须为 INVALID，非零锚点才触发零字节读，已提交块长取自响应的 chunkTotalLen。
   auto tail = co_await fop.queryTailChunkLength();
   // 空值仍是成功完成的探测，只有实际错误才报告失败码。
   record.reportWithCode(tail ? StatusCode::kOK : tail.error().code());
-  // 把读取或布局校验错误传给批处理，不降级为空尾块。
+  // 必需探测出错会中止本轮，若仅在最后写者关闭时尝试发布长度，syncAndClose 仍可清会话并保留延迟标志。
   CO_RETURN_ON_ERROR(tail);
   // 缺块或空块都无法证明锚点以上还有已写数据。
   if (!tail->has_value() || **tail == 0) co_return std::nullopt;
@@ -362,7 +361,7 @@ CoTryTask<std::optional<uint64_t>> FileHelper::queryTailLength(const UserInfo &u
   co_return std::optional<uint64_t>(length);
 }
 
-// 用回收任务保存的布局删除文件块，原文件元数据此时可能已不存在。
+// GcQueues::files 清块时 inode 已删除，按回收记录确定块键范围，再借助路由解析目标链。
 CoTryTask<size_t> FileHelper::remove(storage::client::StorageClient &storageClient,
                                      const GcFile &file,
                                      RetryOptions retry,
@@ -377,7 +376,7 @@ CoTryTask<size_t> FileHelper::remove(storage::client::StorageClient &storageClie
   for (const auto *layout : {&file.layout, file.secondaryLayout ? &*file.secondaryLayout : nullptr}) {
     // 副布局缺失即结束遍历，不能再解引用占位指针。
     if (!layout) break;
-    // 同一布局反复从范围起点清理，直到所有链都没有剩余块。
+    // 只要有链报告范围内仍有块，就按同一布局从头再发一批。
     while (true) {
       // 使用回收管理器选出的存储客户端，将当前布局拆成逐链删除操作。
       auto result =
@@ -399,15 +398,15 @@ CoTryTask<size_t> FileHelper::remove(storage::client::StorageClient &storageClie
       CO_RETURN_ON_ERROR(result);
       // 下游汇总成功删除数，并对各链是否仍有剩余取逻辑或。
       auto [removed, more] = *result;
-      // 跨批次累加实际删除量，已被其他请求删除的块不会重复计数。
+      // 只累计本次调用收到的成功回报，重新执行文件任务时从零开始。
       total += removed;
-      // 当前布局已清空才退出内层循环并检查副布局。
+      // 本批所查的链都未报告剩余块时才切换布局。
       if (!more) break;
       XLOGF(DBG, "File {} has more chunks to remove after removed {} chunks", file.id, removed);
     }
   }
 
-  // 所有布局都处理完才把累计块数交还回收队列。
+  // GcQueues::files 只按结果成败筛选重试文件，返回零块也算成功。
   co_return total;
 }
 
@@ -415,7 +414,7 @@ CoTryTask<size_t> FileHelper::remove(storage::client::StorageClient &storageClie
 CoTryTask<FsStatus> FileHelper::statFs(const UserInfo &userInfo, std::chrono::milliseconds cacheDuration) {
   // 读锁内复制完整快照，防止响应和时间来自不同轮次。
   auto cached = *cachedFsStatus_.rlock();
-  // 未发布或年龄严格超过配置时限时拒绝返回缓存。
+  // 恰好到期时后台已可刷新，前台仍可返回旧值，超过时限才拒绝。
   if (!cached.status_.has_value() || RelativeTime::now() - cached.update_ > config_.statfs_cache_time()) {
     // 缓存不可用且没有后台任务时，等待重试也没有刷新来源。
     if (UNLIKELY(!bgRunner_)) {
@@ -509,7 +508,7 @@ FileHelper::GcSpaceStatus FileHelper::gcSpaceStatus() {
   }
   // 即使没有发现缺样节点，也必须有至少一块参与计算的磁盘才算完整。
   space.complete = space.complete && space.minFreeRatio.has_value();
-  // 将极值和覆盖情况交给回收管理器选择延迟及缺样回退策略。
+  // GcManager 在样本不全时用默认延迟限制阶梯结果的上限，已有样本仍可触发更短延迟。
   return space;
 }
 
@@ -700,7 +699,7 @@ CoTryTask<void> FileHelper::updateStatFs() {
     }
   }
 
-  // 释放样本表锁后再独占汇总缓存，前台读取不会看到更新到一半的状态。
+  // 两份缓存分开发布，回收侧已能看到新样本时，statFs 仍可能读到上一轮汇总。
   auto guard = cachedFsStatus_.wlock();
   // 发布时间取本轮汇总完成时刻，区别于单节点回复时刻。
   guard->update_ = RelativeTime::now();

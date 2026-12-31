@@ -32,11 +32,11 @@ class MetadataWriter {
   // 析构不执行异步清理，调用方须先销毁事务并等待停止完成。
   ~MetadataWriter();
 
-  // 每次事务尝试包括重试都要刷新许可，失败时不能继续本次写入。
+  // 在可重试的事务回调内刷新许可，重跑回调时即使沿用事务对象也要重新刷新。
   CoTryTask<void> refresh();
-  // 调用方独占返回的事务，事务借用本对象持有的写入器和键策略。
+  // 仅支持 FDB 和 MemKV 事务，返回的事务借用本对象的写入器和键策略，底层返回空指针时原样返回。
   std::unique_ptr<kv::IReadWriteTransaction> createTransaction();
-  // 成功或失败后均须等待在途提交及前台收尾退出。
+  // 停止受理新的登记准备，等已受理的尝试和前台通知结束，不等待服务端恢复遗留登记。
   CoTask<void> stop();
 
  private:

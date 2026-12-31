@@ -18,16 +18,16 @@ class LazyDirectory final : public meta_cache_directory::client::Directory {
   // 批量登记即将写入的依赖，将各项登记结果交回写入器。
   CoTryTask<std::vector<meta_cache_directory::client::BeginResult>> beginBatch(
       std::vector<meta_cache_directory::client::Registration> requests) override {
-    // 无需登记时返回空结果，避免为旁路写入创建客户端。
+    // 空批直接返回，全部分片都走旁路时 Writer 在调用此接口前就已跳过登记。
     if (requests.empty()) co_return std::vector<meta_cache_directory::client::BeginResult>{};
     // 首次非空登记才需要实际目录。
     auto directory = get();
-    // 初始化失败时整批返回错误，不能把未登记视为成功。
+    // 整批报错时 Writer 仍会尝试收尾，因为单凭批次错误无法排除部分登记已送达。
     CO_RETURN_ON_ERROR(directory);
     // 转移请求数组并等待目录返回各项登记结果。
     co_return co_await (*directory)->beginBatch(std::move(requests));
   }
-  // 提交完成或放弃尝试时把待收尾的登记批量交给目录。
+  // 已提交的登记携带提交版本，确定未写入时上界为空，结果未知的登记留给服务端恢复。
   CoTryTask<std::vector<Result<Void>>> finishBatch(
       std::vector<meta_cache_directory::client::Completion> requests) override {
     // 没有待收尾项时直接完成，不触发网络初始化。
@@ -36,7 +36,7 @@ class LazyDirectory final : public meta_cache_directory::client::Directory {
     auto directory = get();
     // 获取失败作为整批错误返回，区别于单项收尾失败。
     CO_RETURN_ON_ERROR(directory);
-    // 写入器统计收尾失败项并交由服务端恢复，客户端不在此重试。
+    // Writer 统计失败项后交由服务端恢复，通知失败不会改写业务事务的提交结果。
     co_return co_await (*directory)->finishBatch(std::move(requests));
   }
   // 按调用方提供的位置写回目录字读取结果，两个视图都借用外部缓冲区。
@@ -106,7 +106,7 @@ class MetadataKeyPolicy final : public meta_cache_directory::client::KeyPolicy {
  public:
   // 将本次变更影响的点键及可能的目录前缀追加到输出。
   void dependencies(std::string_view key, std::vector<meta_cache_directory::Dependency> &out) const override {
-    // 索引节点和目录项登记点依赖，目录项还影响父目录列表。
+    // INOD 和 DENT 都登记完整键，DENT 还登记前十二字节的父目录前缀，使列目录也能察觉变化。
     MetaKeyPolicy::dependenciesOf(key, out);
   }
   // 此写入路径没有本地元数据缓存需要在提交成功后更新。
@@ -155,18 +155,18 @@ MetadataWriter::MetadataWriter(std::shared_ptr<kv::IKVEngine> engine,
 // 默认析构只释放成员，无法代替调用方等待异步停止。
 MetadataWriter::~MetadataWriter() = default;
 
-// 将许可刷新结果交回事务尝试，调用方据此决定能否继续。
+// 用独立事务读取各分片控制记录并生成许可，期限从刷新发起时算起，内部重试不会续期。
 CoTryTask<void> MetadataWriter::refresh() { co_return co_await impl_->view.refresh(); }
 
 // 为数据引擎的新事务加上按写集合登记缓存依赖的提交逻辑。
 std::unique_ptr<kv::IReadWriteTransaction> MetadataWriter::createTransaction() {
-  // 跟踪层接管底层事务，有依赖时先准备许可，提交结果未知时留给服务端恢复登记。
+  // 无缓存依赖时直接提交，有依赖时先准备登记并复查许可，许可过期则放弃登记并返回 kRetryable。
   return meta_cache_directory::client::trackTransaction(impl_->engine->createReadWriteTransaction(),
                                                         impl_->writer,
                                                         impl_->policy);
 }
 
-// 返回停止任务，调用方等待后写入器才完成停止接纳和排空在途提交。
+// Writer 从受理 prepare 起计数，调用方仍须自行结束并销毁未进入准备阶段的事务。
 CoTask<void> MetadataWriter::stop() { return impl_->writer.stop(); }
 
 }  // namespace hf3fs::meta::server

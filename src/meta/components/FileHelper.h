@@ -63,31 +63,31 @@ class FileHelper {
   // 停止并等待后台采样，重复调用时可跳过已释放的任务。
   void stopAndJoin();
 
-  // 取各链末块推算的最大逻辑字节长度，提供输出指针时额外检查空洞。
+  // 返回主布局所查各链中最大的逻辑末端（字节），仅在成功且提供输出指针时回填空洞标志。
   CoTryTask<uint64_t> queryLength(const UserInfo &userInfo, const Inode &inode, bool *hasHole = nullptr);
 
   // EOF of a file whose data ends in the chunk containing offset anchor-1, from a
   // single point read of that chunk. A missing, empty or short (< anchor) tail
   // returns nullopt: that chunk holds nothing at or above the anchor. `timeout`
   // bounds the read below the default operation timeout.
-  // 只探测锚点前一字节所在块，空结果表示未取得达到锚点的有效长度。
+  // 调用方须能把待确认的末端限定在锚点前一字节所在块，成功无值时仍沿用锚点字节数。
   CoTryTask<std::optional<uint64_t>> queryTailLength(const UserInfo &userInfo,
                                                      const Inode &inode,
                                                      uint64_t anchor,
                                                      std::optional<Duration> timeout = std::nullopt);
 
   // The caller validates unlink/immutable state before handing off the deleted inode's layout.
-  // 按已删除文件保留的布局分批清理主副布局，成功返回实际移除的块数。
+  // 按回收记录分批清理主副布局，成功返回本次累计删除块数，失败时可能已有部分块被删除。
   CoTryTask<size_t> remove(storage::client::StorageClient &storageClient,
                            const GcFile &file,
                            RetryOptions retry,
                            uint32_t removeChunksBatchSize);
 
   // Storage-side emptiness check for non-recursive blob-directory removal.
-  // 非递归删除前检查存储索引，无法判空时向上返回错误。
+  // 非递归删除前探测 Blob 名称索引，返回空目录结论后仍可能有并发写入。
   CoTryTask<bool> containsAnyBlob(const UserInfo &userInfo, const Inode &inode);
 
-  // 仅返回服务配置时限内的汇总缓存，过期时不在请求路径同步采样。
+  // 各用户共享容量汇总，过期只看服务配置，忽略 StatFsOp 传入的三十秒。
   CoTryTask<FsStatus> statFs(const UserInfo &userInfo, std::chrono::milliseconds cacheDuration);
 
   // 在读锁内复制可选响应，直接读取不检查缓存年龄。
@@ -95,13 +95,13 @@ class FileHelper {
 
   // 向回收延迟策略提供磁盘压力极值以及样本覆盖情况。
   struct GcSpaceStatus {
-    // 非专用备份盘中最低的空闲比例，无可用磁盘时为空。
+    // 排除专用备份盘后的最低空闲比例，无阶梯策略将其乘以一百再与百分比阈值比较。
     std::optional<double> minFreeRatio;
     // 单盘最高已用比例，供分档延迟按包含边界的阈值选择。
     std::optional<double> maxUsedRatio;
     // 所有活跃存储节点均有可用样本且存在参与计算的磁盘时才完整。
     bool complete = false;
-    // 统计沿用历史的节点数，同一节点的多块盘只计一次。
+    // 按节点统计非活跃或本轮未刷新的有效样本，只有备份盘的节点也计数。
     size_t historyNodes = 0;
   };
   // 按当前路由和样本有效期重新计算回收策略所需的空间状态。
@@ -115,7 +115,7 @@ class FileHelper {
 
   // 借用外部配置，异步任务和热更新回调均需在其有效期内运行。
   const Config &config_;
-  // 限制按链查询文件长度的并发量。
+  // 每次跨链长度查询占一个名额，与该文件涉及的链数无关。
   Semaphore queryLengthSemaphore_;
   // 尾块点查独享额度，避免跨链查询占满所有名额。
   Semaphore queryTailSemaphore_;

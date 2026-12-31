@@ -33,7 +33,7 @@ class Distributor {
   struct Config : ConfigBase<Config> {
     // 周期任务在此基准上加随机抖动。
     CONFIG_HOT_UPDATED_ITEM(update_interval, 1_s);
-    // 本机观察到对端心跳值不变超过此时长才判超时。
+    // 从本机最后观察到心跳变化算起，超过此时长的对端才列入剔除集合。
     CONFIG_HOT_UPDATED_ITEM(timeout, 30_s);
   };
 
@@ -57,21 +57,21 @@ class Distributor {
   // 等后台任务退出后按参数决定是否主动移除本机。
   void stopAndJoin(bool updateMap = true);
 
-  // 按缓存选出权重最大的节点，空名单返回零。
+  // 入口按缓存选权重最大的节点，空名单返回零，选路结果不锁定事务归属。
   flat::NodeId getServer(InodeId inodeId);
 
   // Whether `nodeId` (default: this node) owns `inodeId` at the transaction's read version,
   // and the membership version that says so. Snapshot reads: the check adds nothing to the
   // conflict set, so a commit may still land after a later membership change.
-  // 在调用方事务的读版本上核验本机归属，同时返回成员版本。
+  // 同步和关闭批次用布尔值确认本机归属，用成员版本判断重试能否沿用长度观测。
   CoTryTask<std::pair<bool, kv::Versionstamp>> checkOnServer(kv::IReadWriteTransaction &txn, InodeId inodeId);
-  // 显式核验指定节点，事务早于缓存时要求重试。
+  // 事务读到的成员版本落后于缓存时报 kTooOld，同版本但归属不符则成功返回 false。
   CoTryTask<std::pair<bool, kv::Versionstamp>> checkOnServer(kv::IReadWriteTransaction &txn,
                                                              InodeId inodeId,
                                                              flat::NodeId nodeId);
   // Makes the commit fail if the membership changes after the transaction's read version.
   // The version key is served by a single FDB resolver; declare this only where needed.
-  // 为依赖成员稳定性的提交增加版本键读冲突。
+  // 批次需要在成员变更前提交时另调此接口，单独核验归属不会引入读冲突。
   static CoTryTask<void> fence(kv::IReadWriteTransaction &txn);
 
  private:
@@ -127,7 +127,7 @@ class Distributor {
   const Config config_;
   // 本机编号用于心跳键、归属比较及退场过滤。
   flat::NodeId nodeId_;
-  // 统计运行中成功改表的轮数，非零后检查名单和本机心跳是否缺失。
+  // 统计运行中收到改表成功回执的轮数，非零后检查名单和本机心跳是否缺失。
   std::atomic<size_t> updated_{0};
   // 与服务共享数据库引擎，每轮创建独立事务。
   std::shared_ptr<kv::IKVEngine> kvEngine_;

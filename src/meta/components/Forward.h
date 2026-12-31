@@ -91,7 +91,7 @@ class Forward {
     auto result = co_await forwardImpl<Req, Rsp>(node, std::move(req), timeout);
     // 按转换后的最终状态结束统计，涵盖地址查询和排队失败。
     record.finish(result);
-    // 交还入口决定直接应答还是像访问时间上报那样本地补做。
+    // 入口直接返回同步、关闭、创建和改属性的结果，访问时间子批失败时则尝试在本机缓冲该组编号。
     co_return result;
   }
 
@@ -116,14 +116,14 @@ class Forward {
     static constexpr auto rpcMethod = MetaSerde<>::close<Context>;
   };
 
-  // 允许入口选中的属性修改请求转交对应节点。
+  // 仅无路径的改属性请求走转发，此时 path.parent 就是目标 inode。
   template <typename Context>
   struct ForwardMethod<SetAttrReq, SetAttrRsp, Context> {
     // 保持属性修改的请求和返回类型配对。
     static constexpr auto rpcMethod = MetaSerde<>::setAttr<Context>;
   };
 
-  // 创建请求按入口选定的父节点归属转发。
+  // 创建请求按最终父目录分发，多级路径须先在入口解析到只剩末级名称。
   template <typename Context>
   struct ForwardMethod<CreateReq, CreateRsp, Context> {
     // 调用目标元数据服务的创建方法。
@@ -137,7 +137,7 @@ class Forward {
     static constexpr auto rpcMethod = MetaSerde<>::batchUpdateAtime<Context>;
   };
 
-  // 在占用名额前校验目标和转发次数，并填入可信来源。
+  // 申请名额前检查目标，用请求中的来源编号限制转发跳数。
   template <typename Req>
   Result<Void> check(flat::NodeId node, Req &req) {
     // 空名单可能产生零号目标，此时没有可寻址的负责人。
@@ -146,22 +146,22 @@ class Forward {
       // 以转发失败交还调用方，不向无效节点发包。
       return makeError(MetaCode::kForwardFailed, "unknown corresponding server");
     }
-    // 已带来源编号说明请求经过一次转发，继续转发可能形成环路。
+    // 只要请求带有非零来源编号就拒绝再转发，无须据此判断连接对端的身份。
     if (req.forward) {
       XLOGF_IF(INFO, config_.debug(), "request is forward from {}, can't forward again, req {}.", req.forward, req);
-      // 拒绝第二跳，让上游重新选路或执行本地回退。
+      // 两端名单不一致时把错误退回首跳，接收方不沿自己的名单继续转发。
       return makeError(MetaCode::kForwardFailed, "double forward, retry");
     }
     // Carry the IP observed on this connection, not a client-supplied claim.
     // The receiver still logs its own socket peer independently.
-    // 用本连接观察到的对端地址覆盖请求自报的客户端地址。
+    // 用本跳对端地址覆盖自报地址，peerIp 本身不序列化，接收方会按自己的连接重新填写。
     req.clientIp = req.peerIp;
     // 写入发起转发的元数据节点，使接收方能识别已转发请求。
     req.forward = nodeId_;
 
     XLOGF_IF(INFO, config_.debug(), "forward req {} to {}", req, node);
     XLOGF_IF(DBG, !config_.debug(), "forward req {} to {}", req, node);
-    // 本机负责的请求应直接入批，转给自身属于入口分流错误。
+    // 入口必须已把本机目标分流到本地处理，自转发会触发致命检查。
     XLOGF_IF(FATAL, nodeId_ == node, "forward to self, {} == {}", nodeId_, node);
 
     // 校验通过后才能进入全局转发队列。
@@ -210,11 +210,11 @@ class Forward {
 
     // 守卫仅在成功获取名额后负责归还，后续早退同样释放。
     SemaphoreGuard permit(semaphore_);
-    // 先立即尝试，名额耗尽时最多等待配置的排队时长。
+    // 先尝试立即领取，限时等待与名额归还同时发生时以实际领取结果为准。
     if (!co_await permit.coTryWaitFor(config_.queue_timeout())) {
       // 单独统计未发出请求就超时的次数。
       queueTimeouts_.addSample(1);
-      // 此处超时只表示本地排队失败，目标尚未收到本次调用。
+      // 等待超时或抛出异常都映射成 kForwardTimeout，此分支尚未寻址或发包。
       co_return makeError(MetaCode::kForwardTimeout, "timed out waiting for meta forward concurrency permit");
     }
 
@@ -222,7 +222,7 @@ class Forward {
     auto opts = net::UserRequestOptions();
     // 显式超时优先，访问时间子批次可使用自己的预算。
     opts.timeout = timeout.value_or(config_.timeout());
-    // 将网络层发送重试参数设为三，不增加元数据转发跳数。
+    // 连接发送失败后网络层最多再发送三次，重发沿用同一份请求和转发标记。
     opts.sendRetryTimes = 3;
     // 不覆盖网络客户端原有压缩设置。
     opts.compression = std::nullopt;
@@ -255,10 +255,10 @@ class Forward {
       result = co_await ForwardMethod<Req, Rsp, serde::ClientMockContext>::rpcMethod(ctx, req, &opts, nullptr);
     }
 
-    // 仅把属于远程调用类别的错误映射为转发超时。
+    // RPC 类错误统一映射为 kForwardTimeout，包括拒收和发送失败。
     if (result.hasError() && StatusCode::typeOf(result.error().code()) == StatusCodeType::RPC) {
       XLOGF(ERR, "failed to forward req to {}, error {}", node, result.error());
-      // 保留原始错误详情，该状态不能证明远端未执行请求。
+      // 与排队失败共用可重试的错误码，但此时无法仅凭该码断定远端是否已执行。
       co_return makeError(MetaCode::kForwardTimeout,
                           fmt::format("failed to forward req to {}, error {}", node, result.error()));
     }

@@ -52,18 +52,14 @@ std::string Distributor::PerServerKey::pack(flat::NodeId nodeId) {
 
 // 从扫描出的心跳键恢复节点身份。
 flat::NodeId Distributor::PerServerKey::unpack(std::string_view key) {
-  // 按底层无符号整数类型接收节点编号。
   uint32_t nodeId;
-  // 保留扫描占位符，要求先匹配分发前缀和连字符。
+  // 先拼出固定前缀和连字符，保留占位符供扫描器读取十进制节点号。
   auto fmt = fmt::format("{}-{{}}", kPrefix);
-  // 从后缀解析数值并检查扫描结果。
   auto ret = scn::scan(key, fmt, nodeId);
-  // 解析失败时不能使用临时编号。
   if (!ret) {
     // 返回无效节点零，让扫描循环忽略该键。
     return flat::NodeId(0);
   } else {
-    // 成功后恢复带类型的节点编号。
     return flat::NodeId(nodeId);
   }
 }
@@ -158,13 +154,13 @@ CoTryTask<std::pair<bool, kv::Versionstamp>> Distributor::checkOnServer(kv::IRea
 
   // 版本一致才用与入口相同的权重算法选出负责人。
   auto server = Weight::select(rlock->active, inodeId);
-  // 归属不符仍是有效判断，由批处理决定是否返回忙错误。
+  // 归属不符时 cachedDataSync 放弃缓存命中，BatchedOp::run 则返回 kBusy。
   co_return std::pair(server == nodeId, *versionstamp);
 }
 
 // 给不能跨越成员变更提交的写事务补上冲突检查。
 CoTryTask<void> Distributor::fence(kv::IReadWriteTransaction &txn) {
-  // 只声明版本键读冲突，后续改表也会写此键。
+  // 例如发布尾块长度要清除延迟标志，若成员先变更，旧节点的提交就必须冲突。
   co_return co_await txn.addReadConflict(kv::kMetadataVersionKey);
 }
 
@@ -286,7 +282,7 @@ CoTryTask<void> Distributor::updateServerMap(kv::IReadWriteTransaction &txn, con
 CoTryTask<void> Distributor::update(bool exit) {
   // 最多进行十轮名单更新与回读，每轮内部的事务重试另计。
   for (size_t i = 0; i < 10; i++) {
-    // 每轮独立初始化数据库重试策略。
+    // 每轮重新取得默认的十次事务重试额度，提交结果未知时也要由策略判定能否重放。
     auto strategy = kv::FDBRetryStrategy();
     // 包装器在回调成功后提交，失败时按策略决定是否重跑回调。
     auto result = co_await kv::WithTransaction<kv::FDBRetryStrategy>(strategy).run(
@@ -307,7 +303,7 @@ CoTryTask<void> Distributor::update(bool exit) {
       co_return Void{};
     }
 
-    // 记下成功改表的事实，后续轮次开始检查持久化记录是否缺失。
+    // 计数只记录已确认的改表，缓存可能仍是旧名单，尚有轮次时再用新事务回读。
     updated_.fetch_add(1);
   }
 
@@ -373,7 +369,7 @@ CoTryTask<bool> Distributor::update(kv::IReadWriteTransaction &txn, bool exit) {
         XLOGF(DFATAL, "Failed to unpack key {}", key);
         // 跳过坏键，继续检查其他心跳。
         continue;
-      // 本机将在扫描结束后主动写心跳。
+      // 本机即使准备退场也会在扫描结束后写心跳。
       } else if (nodeId == nodeId_) {
         // 记下扫描时本机已有心跳键。
         self = true;
@@ -399,7 +395,7 @@ CoTryTask<bool> Distributor::update(kv::IReadWriteTransaction &txn, bool exit) {
     auto timeout = config_.timeout();
     // 只检查当前活动成员，历史心跳键本身不能让节点重新加入。
     for (auto nodeId : current->active) {
-      // 尚未见过心跳的成员通过下标访问取得默认状态。
+      // 从未见过心跳时下标访问会插入默认时间点，缺键本身不会从本轮开始计时。
       auto state = servers[nodeId];
       // 排除自身，最后变化时刻加时限严格早于扫描起点才算超时。
       if (nodeId != nodeId_ && state.lastUpdate + timeout < startCheck) {
@@ -442,7 +438,7 @@ CoTryTask<bool> Distributor::update(kv::IReadWriteTransaction &txn, bool exit) {
 
   // 没有成员变化就跳过序列化和版本更新。
   if (!update) {
-    // 假值仍代表事务成功，外层会正常提交心跳。
+    // false 只表示未改表，WithTransaction 仍须提交本机心跳才能交回这个值。
     co_return false;
   }
 

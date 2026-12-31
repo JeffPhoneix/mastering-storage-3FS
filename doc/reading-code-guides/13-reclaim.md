@@ -55,7 +55,7 @@ co_return co_await manager_.fileHelper_->remove(*manager_.pickStorageClient(),
 
 </a>
 
-执行者调用 FileHelper 并传递重试与批量上限。再追 [FileOperation 调用点](../../src/meta/components/FileHelper.cc#L384)。对于第 6 章的文件，两段分别属于链 11 与 17，单凭路径字符串无法找回这些块。
+执行者调用 FileHelper 并传递重试与批量上限。再追 [FileOperation 调用点](../../src/meta/components/FileHelper.cc#L383)。对于第 6 章的文件，两段分别属于链 11 与 17，单凭路径字符串无法找回这些块。
 
 **[把失败子集转入重试 · GcQueues.cc L1698–1710](../../src/meta/components/GcQueues.cc#L1698)**
 

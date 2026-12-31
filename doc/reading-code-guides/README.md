@@ -125,7 +125,7 @@
 | 编号 | 模块职责或目录 | 文件数 | 代表性源码 |
 |---|---|---:|---|
 | 054 | meta/store/ops · 批量请求 | 2 | [BatchOperation.cc](../../src/meta/store/ops/BatchOperation.cc#L530) |
-| 056 | meta/components · 文件操作与分发 | 7 | [Distributor.cc](../../src/meta/components/Distributor.cc#L320) |
+| 056 | meta/components · 文件操作与分发 | 7 | [Distributor.cc](../../src/meta/components/Distributor.cc#L316) |
 | 061 | meta/service · 操作分派 | 4 | [MetaOperator.cc](../../src/meta/service/MetaOperator.cc#L363) |
 | 063 | meta/store · 操作和事务 | 6 | [Operation.h](../../src/meta/store/Operation.h#L229) |
 | 069 | meta/event | 2 | [Event.cc](../../src/meta/event/Event.cc#L52) |
