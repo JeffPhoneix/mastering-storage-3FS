@@ -25,7 +25,7 @@ flat::NodeInfo onNodeDisabled(const flat::NodeInfo &oldNodeInfo, UtcTime) {
   flat::NodeInfo sn = oldNodeInfo;
   // 后续心跳校验会根据该状态拒绝节点恢复在线。
   sn.status = flat::NodeStatus::DISABLED;
-  // 检查原状态与标签一致，避免重复追加保留键。
+  // 断言未禁用成员没有禁用键，关闭断言时下方仍直接追加标签。
   assert(flat::findTag(sn.tags, flat::kDisabledTagKey) == -1);
   // 禁用由键的存在表示，重载时无需解析标签值。
   sn.tags.emplace_back(flat::kDisabledTagKey, "");
@@ -69,7 +69,7 @@ CoTryTask<void> changeNodeStatus(MgmtdState &state, core::ServiceOperation &ctx,
     // 为新状态补上持久化时所需的禁用键。
     newNode = onNodeDisabled(*oldNodeRes, start);
   } else {
-    // 重复请求按成功返回，不重置计时、不追加历史也不推进版本。
+    // 重复启停直接成功，启用心跳失败的节点也不会改变状态或重置超时起点。
     co_return Void{};
   }
 
@@ -91,7 +91,7 @@ CoTryTask<void> changeNodeStatus(MgmtdState &state, core::ServiceOperation &ctx,
     info.base() = newNode;
     // 用发布阶段的 UTC 时间追加状态，环形历史满时淘汰最旧一条。
     info.recordStatusChange(newNode.status, UtcClock::now());
-    // 重置单调时钟起点，重新启用时超时检查从此刻等待心跳。
+    // 两种切换都刷新单调时间，超时检查跳过禁用节点，重新启用后才按新起点计时。
     state.hotData_.getOrCreateNode(nodeId).setSteadyTs(SteadyClock::now());
   });
   // 发布完成后才向外层操作报告切换成功。
@@ -139,7 +139,7 @@ CoTryTask<DisableNodeRsp> DisableNodeOperation::handle(MgmtdState &state) {
   co_return co_await doAsPrimary(state, [&]() -> CoTryTask<DisableNodeRsp> {
     // 传入假值选择写入禁用标记，失败时不构造成功响应。
     CO_RETURN_ON_ERROR(co_await changeNodeStatus<"DisableNode">(state, *this, nodeId, false));
-    // 管理客户端只消费完成状态，无需接收完整节点信息。
+    // 此时只确认成员已禁用，目标的本地状态和链的服务状态由各自的后台任务更新。
     co_return DisableNodeRsp::create();
   });
 }

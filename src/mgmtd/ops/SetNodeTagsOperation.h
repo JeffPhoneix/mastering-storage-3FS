@@ -17,7 +17,7 @@ struct SetNodeTagsOperation : core::ServiceOperationWithMetric<"MgmtdService", "
   // 以目标节点号关联标签变更前后的日志。
   String toStringImpl() const final { return fmt::format("SetNodeTags {}", req.nodeId); }
 
-  // 返回合并后的节点信息，其中禁用状态也会随保留键变动。
+  // 返回合并后的节点资料，整组替换时漏掉原有禁用键也会解除禁用。
   CoTryTask<SetNodeTagsRsp> handle(MgmtdState &state);
 };
 }  // namespace hf3fs::mgmtd

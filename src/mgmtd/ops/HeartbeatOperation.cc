@@ -8,7 +8,7 @@ namespace hf3fs::mgmtd {
 namespace {
 // 从允许自动注册的首次心跳构造成员，尚未写入路由或存储。
 flat::NodeInfo onNewNode(const flat::HeartbeatInfo &hb) {
-  // 沿用空标签和默认配置状态，首报分支没有复制上报的配置状态。
+  // 自动注册时标签为空，configStatus 保留默认的 NORMAL，后续心跳才会覆盖它。
   flat::NodeInfo sn;
   // 将节点编号、主机名和服务组等应用信息作为新成员资料。
   sn.app = hb.app;
@@ -20,7 +20,6 @@ flat::NodeInfo onNewNode(const flat::HeartbeatInfo &hb) {
   // sn.tags is empty
   // 保存节点实际使用的配置版本，便于与后续上报比较。
   sn.configVersion = hb.configVersion;
-  // 将候选成员交给调用方，持久化仍待后续校验和版本推进。
   return sn;
 }
 
@@ -32,7 +31,7 @@ flat::NodeInfo onNodeChanged(const flat::NodeInfo &oldNodeInfo, const flat::Hear
   sn.app = hb.app;
   // 首次连通和超时恢复都通过有效心跳转为已连接。
   sn.status = flat::NodeStatus::HEARTBEAT_CONNECTED;
-  // 记录发送方当前版本，响应里的新配置需由对方自行应用。
+  // 保存发送方上报的版本，不能从本轮下发的配置推断对方已应用更新。
   sn.configVersion = hb.configVersion;
   // 已登记节点还同步上报的配置状态，状态变化会触发快照更新。
   sn.configStatus = hb.configStatus;
@@ -213,7 +212,7 @@ bool localUpdateTargetsIsNoop(const RoutingInfo &ri,
       // 仅当本地路由中的链版本更高时，才把上报视为过期。
       return chainPtr->chainVersion > lti.chainVersion;
     }();
-    // 过滤只影响路由比较，稍后仍会刷新该目标的热数据。
+    // 此处只跳过快照比较，心跳通过后仍按目标号刷新用量和存活时间。
     if (shouldIgnore) continue;
 
     // 本地状态变化会影响后台链计算，需要写入快照。
@@ -256,7 +255,7 @@ CoTryTask<HeartbeatRsp> HeartbeatOperation::handle(MgmtdState &state) {
       CO_RETURN_AND_LOG_OP_ERR(*this, MgmtdCode::kHeartbeatFail, "Node id is 0");
     }
 
-    // 采样服务端 UTC 时间，快慢路径都用这次采样记录心跳。
+    // 以服务端 UTC 时间校验报文并记录心跳，慢路径等到写锁后不再复查时间窗口。
     auto now = state.utcNow();
     // 将允许的双向时钟偏差换算为微秒。
     const auto validWindow = state.config_.heartbeat_timestamp_valid_window().asUs();
@@ -337,12 +336,12 @@ CoTryTask<HeartbeatRsp> HeartbeatOperation::handle(MgmtdState &state) {
                        nodeId,
                        nodeHot.getHbVersion(),
                        hb.hbVersion);
-          // 客户端解析当前序号后加一，允许重试时会立即再发一次心跳。
+          // MgmtdClient 校正序号后最多立即补发一轮，管理从节点的 MgmtdHeartbeater 则等下次调度。
           co_return makeError(MgmtdCode::kHeartbeatVersionStale,
                               fmt::format("{}", nodeHot.getHbVersion().toUnderType()));
         }
 
-        // 同一次心跳中的节点和所有目标共用单调时钟采样。
+        // CAS 只决定序号能否推进，后续各次热表写入仍可能与另一份已通过的心跳交错。
         auto steadyNow = SteadyClock::now();
         // 路由重新组装时可从热表取出服务端 UTC 心跳时间。
         nodeHot.setLastHeartbeatTs(now);
@@ -355,9 +354,10 @@ CoTryTask<HeartbeatRsp> HeartbeatOperation::handle(MgmtdState &state) {
           for (const auto &lti : hb.asStorage().targets) {
             // 按目标编号取独立热记录，缺失时并发创建。
             auto &targetHot = state.hotData_.getOrCreateTarget(lti.targetId);
-            // 记录最新上报的已用空间，供重建路由响应时填充。
+            // 存储端按目标前缀上报已占用的字节数，读取用量失败也可能报零。
+            // 重建路由响应时才从热表取用量，命中缓存时不会重新取值。
             targetHot.setUsedSize(lti.usedSize);
-            // 未列出的目标不会续时，后台可据此将其置为离线。
+            // 未列出的正式目标不随节点续时，超时检查可单独将其本地状态置为 OFFLINE。
             targetHot.setSteadyTs(steadyNow);
           }
         }
@@ -382,7 +382,7 @@ CoTryTask<HeartbeatRsp> HeartbeatOperation::handle(MgmtdState &state) {
     flat::NodeInfo newNode;
     // 获得写锁后取最新快照，并持有它以维持旧节点指针的有效期。
     auto dataPtr = state.loadData();
-    // 重新验证配置、成员和目标，节点若已被禁用就在此退出并释放写锁。
+    // 重新验证配置、成员和目标，等待期间若已注销则重新按自动注册策略判断。
     CO_RETURN_ON_ERROR(prepareHandleHeartbeat(state, *this, *dataPtr, now, hb, &oldNode, newNode));
 
     // Atomically advance hbVersion via CAS — must happen BEFORE FDB write
@@ -412,7 +412,7 @@ CoTryTask<HeartbeatRsp> HeartbeatOperation::handle(MgmtdState &state) {
     if (needPersist) {
       // 事务失败直接退出，已推进的心跳序号不会回滚，本轮也不会刷新时间或发布快照。
       CO_RETURN_ON_ERROR(
-          // 外层事务同时写下一路由版本，并按配置校验租约及重试可恢复错误。
+          // 事务同时写下一路由版本，提交结果不明时也可重试同一版本，无需重新竞争心跳序号。
           co_await logAndUpdateStoredRoutingInfo(state, *this, [&](kv::IReadWriteTransaction &txn) -> CoTryTask<void> {
             // 按节点号写入持久化资料，回调返回后仍需等待事务提交。
             co_return co_await state.store_.storeNodeInfo(txn, persistentNewNode);
@@ -456,7 +456,7 @@ CoTryTask<HeartbeatRsp> HeartbeatOperation::handle(MgmtdState &state) {
       state.rcuUpdateData([&](MgmtdData &data) {
         // 节点、目标和版本在同一份待发布路由中修改。
         auto &ri = data.routingInfo;
-        // 保留先前待推进的标记，纯状态变更交给后台版本更新器。
+        // 只有连接状态变化才在此置位，单独更新配置状态或目标本地状态不会在此请求升版。
         ri.routingInfoChanged |= statusChanged;
 
         // 按编号取得可写包装对象，自动注册时在这里插入成员。
@@ -485,11 +485,11 @@ CoTryTask<HeartbeatRsp> HeartbeatOperation::handle(MgmtdState &state) {
         // 从即将发布的数据中选取较新配置，同版时响应不携带配置内容。
         rsp.config = data.getConfig(hb.type(), hb.configVersion, /*latest=*/true);
       });
-      // 快照发布后返回应答，管理客户端处理完结果后若工作项带有 promise 就唤醒等待方。
+      // 应答确认本机已发布快照，未等后台重算链或客户端拉取新路由。
       co_return rsp;
     }
   };
-  // 本机无可信主租约时返回非主错误，发送方可重新探测主节点。
+  // 入口若读到租约仍在装载，currentLease 返回空，本次心跳直接得到 kNotPrimary。
   co_return co_await doAsPrimary(state, std::move(handler));
 }
 }  // namespace hf3fs::mgmtd

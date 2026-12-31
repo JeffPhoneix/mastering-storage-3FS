@@ -23,14 +23,14 @@ struct EnableNodeOperation : core::ServiceOperationWithMetric<"MgmtdService", "E
 
 // 禁用操作让后续心跳校验拒绝该节点，并保留成员记录。
 struct DisableNodeOperation : core::ServiceOperationWithMetric<"MgmtdService", "DisableNode", "op"> {
-  // 禁用目标取自请求，不能用发起管理调用的对端地址推断。
+  // 请求指定待禁用的节点号，接收请求的管理节点拒绝以自身为目标。
   DisableNodeReq req;
 
   // 从分派层移入请求，保留后续异步鉴权所需的令牌。
   explicit DisableNodeOperation(DisableNodeReq &&r)
       : req(std::move(r)) {}
 
-  // 日志中的节点号指向将被禁止发送有效心跳的成员。
+  // 日志按节点号关联禁用操作与后续被拒绝的心跳。
   String toStringImpl() const final { return fmt::format("disableNode {}", req.nodeId); }
 
   // 主节点完成禁用或确认已禁用后返回空应答。

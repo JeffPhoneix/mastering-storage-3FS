@@ -4,7 +4,7 @@
 #include "mgmtd/service/helpers.h"
 
 namespace hf3fs::mgmtd {
-// 将管理员指定的成员先登记到存储，再发布给读取路由的客户端。
+// 将节点编号和角色写入存储，再向本机路由读者发布等待心跳的成员。
 CoTryTask<RegisterNodeRsp> RegisterNodeOperation::handle(MgmtdState &state) {
   // 集群名不匹配时直接拒绝，避免把编号登记到错误集群。
   CO_RETURN_ON_ERROR(state.validateClusterId(*this, req.clusterId));
@@ -30,7 +30,7 @@ CoTryTask<RegisterNodeRsp> RegisterNodeOperation::handle(MgmtdState &state) {
       auto dataPtr = state.loadData();
       // 只按编号查重，即使类型相同也不覆盖原成员。
       if (dataPtr->routingInfo.nodeMap().contains(nodeId))
-        // 重复注册返回失败，原节点的标签和状态保持不变。
+        // 若首次注册成功但应答丢失，重发也会得到 kRegisterFail，不能据此断定首次写入失败。
         CO_RETURN_AND_LOG_OP_ERR(*this, MgmtdCode::kRegisterFail, "Node id {} duplicated", nodeId);
     }
 
@@ -43,7 +43,7 @@ CoTryTask<RegisterNodeRsp> RegisterNodeOperation::handle(MgmtdState &state) {
 
     // 等待包含新路由版本和节点记录的事务返回最终结果。
     auto persistRes =
-        // 帮助函数按配置核验租约并重试可恢复的事务错误。
+        // 开启写租约校验时，每次事务尝试都须匹配计算路由版本所用快照的租约起点。
         co_await logAndUpdateStoredRoutingInfo(state, *this, [&](kv::IReadWriteTransaction &txn) -> CoTryTask<void> {
           // 只写持久字段，重载时根据禁用标签恢复初始状态。
           co_return co_await state.store_.storeNodeInfo(txn, flat::toPersistentNode(newNode));
@@ -51,7 +51,7 @@ CoTryTask<RegisterNodeRsp> RegisterNodeOperation::handle(MgmtdState &state) {
     // 事务报错时退出并释放写锁，跳过本地计时和路由发布。
     CO_RETURN_ON_ERROR(persistRes);
 
-    // 从注册成功时开始计算首个心跳的等待时长，避免超时检查使用零时间。
+    // 只重设等待首个心跳的单调时间，同号节点注销前留下的心跳序号仍参与判旧。
     state.hotData_.getOrCreateNode(nodeId).setSteadyTs(SteadyClock::now());
 
     // 在同一份副本上推进内存路由版本并插入成员，回调结束后整体发布。

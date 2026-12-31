@@ -41,7 +41,7 @@ CoTryTask<SetNodeTagsRsp> SetNodeTagsOperation::handle(MgmtdState &state) {
       node = it->second.base();
     }
 
-    // 按模式替换、优先采用输入键值或删除指定键，结果按键排序并去重。
+    // REPLACE 和 UPSERT 对重复键都取请求中的最后一个值，后者还会补回未提及的旧键。
     auto updateRes = updateTags(*this, req.mode, node.tags, req.tags);
     // 删除时传入非空值会在合并阶段报错，尚未改动节点。
     CO_RETURN_ON_ERROR(updateRes);
@@ -53,7 +53,7 @@ CoTryTask<SetNodeTagsRsp> SetNodeTagsOperation::handle(MgmtdState &state) {
           serde::toJsonString(*updateRes),
           node.tags == *updateRes ? "true" : "false");
 
-    // 按向量比较结果，连顺序都相同才跳过事务和内存版本更新。
+    // updateTags 按键排序，旧标签即使键值相同也可能因顺序不同而触发写入。
     if (node.tags != *updateRes) {
       // 保存旧标签供事务成功后记录前后差异。
       auto oldTags = std::move(node.tags);
@@ -62,7 +62,7 @@ CoTryTask<SetNodeTagsRsp> SetNodeTagsOperation::handle(MgmtdState &state) {
 
       // 移除禁用键时仅恢复原先处于禁用状态的节点。
       if (findTag(node.tags, flat::kDisabledTagKey) == -1 && node.status == flat::NodeStatus::DISABLED) {
-        // 解除禁用后仍需等待新心跳，不能据此认定节点在线。
+        // 此处沿用旧的单调时间，若已超过超时阈值，下一轮检查就可能把节点判为心跳失败。
         node.status = flat::NodeStatus::HEARTBEAT_CONNECTING;
       }
       // 只看禁用键是否存在，空值也能使未禁用的成员停用。
@@ -87,7 +87,7 @@ CoTryTask<SetNodeTagsRsp> SetNodeTagsOperation::handle(MgmtdState &state) {
         auto &info = ri.mutableNodeMap()[nodeId];
         // 这里只替换基础数据，没有像专用启停操作那样追加历史或重置超时起点。
         info.base() = node;
-        // 修改本机时还要同步路由之外的两份成员资料。
+        // 标签接口允许修改本机，除路由副本外还要同步续租和重载使用的两份成员资料。
         if (nodeId == state.selfId()) {
           // 更新管理服务自身使用的运行时标签。
           state.selfNodeInfo_.tags = node.tags;
@@ -97,7 +97,7 @@ CoTryTask<SetNodeTagsRsp> SetNodeTagsOperation::handle(MgmtdState &state) {
       });
     }
 
-    // 无变化时返回原成员，有变化时返回已发布的节点副本。
+    // MgmtdClient 直接返回这份节点资料，此处未像路由查询那样从热表补入最近心跳时间。
     co_return SetNodeTagsRsp::create(std::move(node));
   };
   // 本机不持有可信主租约时直接返回非主错误。

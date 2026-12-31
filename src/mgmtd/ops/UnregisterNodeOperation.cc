@@ -71,10 +71,10 @@ CoTryTask<UnregisterNodeRsp> UnregisterNodeOperation::handle(MgmtdState &state) 
     // 事务最终报错则保留当前内存路由并随协程退出释放写锁。
     CO_RETURN_ON_ERROR(persistRes);
 
-    // 从新快照移除成员并推进内存版本，此处没有删除独立热表中的心跳序号。
+    // 仅从节点表移除成员并推进版本，同号热记录和孤立目标索引均不在此处清理。
     co_await updateMemoryRoutingInfo(state, *this, [&](RoutingInfo &ri) { ri.mutableNodeMap().erase(nodeId); });
 
-    // 成员已从新路由消失，管理客户端只需确认调用成功。
+    // 注销不封禁编号，允许自动注册时，后续通过校验的心跳可重新创建成员。
     co_return UnregisterNodeRsp::create();
   };
   // 由当前主节点执行删除，无可信主租约时向调用方返回错误。

@@ -85,7 +85,7 @@
 | 072 | mgmtd/background · 租约心跳与路由 | 12 | [MgmtdLeaseExtender.cc](../../src/mgmtd/background/MgmtdLeaseExtender.cc#L205) |
 | 073 | mgmtd/service · 路由与链变更 | 9 | [RoutingInfoRelay.cc](../../src/mgmtd/service/RoutingInfoRelay.cc#L107) |
 | 074 | mgmtd/service · 集群内存状态 | 12 | [MgmtdData.cc](../../src/mgmtd/service/MgmtdData.cc#L127) |
-| 075 | mgmtd/ops · 心跳和成员 | 16 | [HeartbeatOperation.cc](../../src/mgmtd/ops/HeartbeatOperation.cc#L235) |
+| 075 | mgmtd/ops · 心跳和成员 | 16 | [HeartbeatOperation.cc](../../src/mgmtd/ops/HeartbeatOperation.cc#L234) |
 | 076 | mgmtd/ops · 链配置和轮换 | 14 | [UpdateChainOperation.cc](../../src/mgmtd/ops/UpdateChainOperation.cc#L10) |
 | 077 | mgmtd/store | 2 | [MgmtdStore.cc](../../src/mgmtd/store/MgmtdStore.cc#L369) |
 | 078 | mgmtd/ops · 路由配置与权限 | 19 | [SetConfigOperation.cc](../../src/mgmtd/ops/SetConfigOperation.cc#L7) |

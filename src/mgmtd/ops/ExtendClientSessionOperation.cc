@@ -64,18 +64,19 @@ CoTryTask<ExtendClientSessionRsp> ExtendClientSessionOperation::handle(MgmtdStat
       auto clientSessionMap = co_await state.clientSessionMap_.coLock<"ExtendClientSession">(clientId);
       // 对受锁保护的映射就地操作，避免修改临时副本。
       auto &sessionMap = *clientSessionMap;
-      // 超时清理若已删除旧记录，本次会按新会话重新登记。
+      // 超时删除或新主任期装载清表后，下一次续期会重新建立会话。
       auto it = sessionMap.find(clientId);
       // 当前没有同名会话时直接登记，无需比较旧身份或旧版本。
       if (it == sessionMap.end()) {
-        // 构造基础资料时以当前 UTC 初始化开始和续期时间，外层序号保留默认值零。
+        // 首报用服务端 UTC 初始化 start 和 lastExtend，分片条目另以单调时钟开始计时。
+        // 这里只赋给 base，外层序号仍为零，因此默认序号 1 的首报重发一次也能通过判旧。
         sessionMap[clientId].base() = flat::ClientSession(req);
       } else {
         // 包装对象保存服务端续期序号和用于超时判定的单调时间。
         auto &cur = it->second;
         // 基础资料保存首报身份和查询端可见的配置、时间字段。
         auto &base = cur.base();
-        // 已有会话只接受严格递增的序号，重复包也不能延长存活时间。
+        // 与服务端已保存的序号比较，相等也拒绝，且优先于下方的身份检查。
         if (cur.clientSessionVersion >= req.clientSessionVersion) {
           XLOG_OP_ERR(*this,
                       "ClientSessoin version stale. clientId:{} client:{} server:{}",
@@ -83,7 +84,7 @@ CoTryTask<ExtendClientSessionRsp> ExtendClientSessionOperation::handle(MgmtdStat
                       req.clientSessionVersion,
                       cur.clientSessionVersion);
 
-          // 客户端解析十进制序号并为下次请求加一，本次仍报告失败。
+          // MgmtdClient 按 uint32_t 解析这个 64 位序号，解析失败则递增本地值，本轮不立即补发。
           co_return makeError(MgmtdCode::kClientSessionVersionStale, std::to_string(cur.clientSessionVersion));
         }
         // 按固定顺序找出首个与初始资料不符的字段，全部通过后才能改写会话。
@@ -151,7 +152,7 @@ CoTryTask<ExtendClientSessionRsp> ExtendClientSessionOperation::handle(MgmtdStat
         cur.updateTs();
       }
     }
-    // 解锁后移交配置和标签，客户端续期操作据可选配置决定是否调用监听器。
+    // 解锁后返回配置和标签，MgmtdClient 的续期操作只处理配置，未读取响应里的标签。
     co_return ExtendClientSessionRsp::create(std::move(config), std::move(tags));
   };
   // 仅可信主节点执行续期，主租约不满足时原样返回非主错误。

@@ -16,7 +16,7 @@ CoTryTask<ListClientSessionsRsp> ListClientSessionsOperation::handle(MgmtdState 
     // Lightweight mode: only return clientId + lastExtend.
     // Only locks client session shards (no data_ lock), avoiding contention with
     // high-frequency writers like ExtendClientSession.
-    // 轻量回调只访问会话分片，不获取标签快照或计算启动窗口。
+    // 元数据和存储端虽会检查 bootstrapping，但此分支的假值不能说明会话重建窗口已结束。
     auto handler = [&]() -> CoTryTask<void> {
       // 按各片初始容量之和预留空间，实际返回数量不受此值限制。
       rsp.sessions.reserve(ShardedClientSessionMap::kInitialTotalCapacity);
@@ -41,16 +41,15 @@ CoTryTask<ListClientSessionsRsp> ListClientSessionsOperation::handle(MgmtdState 
     };
     // 主租约检查失败时传递错误，避免上游把空列表当成没有活跃客户端。
     CO_RETURN_ON_ERROR(co_await doAsPrimary(state, std::move(handler)));
-  // 默认完整模式还要向管理命令提供启动标记和可解析的标签表。
   } else {
     // Full mode: return all session data + referencedTags (used by CLI).
-    // 以微秒表示主节点启动后等待会话重建的时间窗口。
+    // 完整模式以新任期重载数据时的单调时间为起点，窗口长度换算为微秒。
     const auto bootstrappingLength = state.config_.bootstrapping_length().asUs();
     // 完整查询在同一回调中采样启动状态、枚举会话并关联标签。
     auto handler = [&]() -> CoTryTask<void> {
       // 保留一份快照供所有会话解析标签，扫描过程中不会切换标签版本。
       auto dataPtr = state.loadData();
-      // 按租约起点和单调时钟判定，恰好到达窗口末端即结束启动期。
+      // 在扫描首个分片前判定一次，扫描途中跨过截止时间也不再改写该标记。
       rsp.bootstrapping = dataPtr->leaseStartTs + bootstrappingLength > SteadyClock::now();
       // 按初始总容量预留完整会话数组，减少持锁复制时的扩容。
       rsp.sessions.reserve(ShardedClientSessionMap::kInitialTotalCapacity);

@@ -14,15 +14,15 @@ CoTryTask<GetClientSessionRsp> GetClientSessionOperation::handle(MgmtdState &sta
     CO_RETURN_AND_LOG_OP_ERR(*this, StatusCode::kInvalidArg, "Empty clientId");
   }
 
-  // 将启动宽限期换成微秒，用于与本次主租约的单调时钟起点相加。
+  // 将启动窗口换算为微秒，起点是 MgmtdData::reset 记录的本机单调时间。
   const auto bootstrappingLength = state.config_.bootstrapping_length().asUs();
   // 外层持有应答，主节点回调按引用填入查询结果。
   GetClientSessionRsp rsp;
   // 只有通过主租约检查才读取当前实例的内存会话。
   auto handler = [&]() -> CoTryTask<void> {
-    // 保留配置数据快照直到标签提取结束，等待会话锁期间快照仍有效。
+    // 先取标签快照再等会话锁，排队期间发布的标签变更不会反映在本次查询中。
     auto dataPtr = state.loadData();
-    // 在等待分片前判断启动窗口，达到截止时间即为假。
+    // 租约已允许查询时仍可能处于会话重建窗口，恰好到达截止时间时标记为假。
     rsp.bootstrapping = dataPtr->leaseStartTs + bootstrappingLength > SteadyClock::now();
     {
       // 按客户端标识哈希选片，共享锁阻止该片续期或超时删除改动迭代器。

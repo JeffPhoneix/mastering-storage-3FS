@@ -10,7 +10,7 @@ struct HeartbeatOperation : core::ServiceOperationWithMetric<"MgmtdService", "He
   // 请求把发送时刻与节点信息分开，重发时可单独更新时间戳。
   HeartbeatReq req;
 
-  // 接管包含存储目标列表的请求，协程等待期间无需借用分派层的参数。
+  // 操作对象持有角色对应的载荷，存储节点的目标列表在等待写锁期间仍有效。
   explicit HeartbeatOperation(HeartbeatReq r)
       : req(std::move(r)) {}
 
@@ -22,7 +22,7 @@ struct HeartbeatOperation : core::ServiceOperationWithMetric<"MgmtdService", "He
                        magic_enum::enum_name(req.info.type()));
   }
 
-  // 主节点接受上报后可下发更新的配置，旧心跳通过错误消息获知服务端版本。
+  // 成功时可随应答下发较新配置，kHeartbeatVersionStale 的消息只含服务端心跳序号。
   CoTryTask<HeartbeatRsp> handle(MgmtdState &state);
 };
 }  // namespace hf3fs::mgmtd
