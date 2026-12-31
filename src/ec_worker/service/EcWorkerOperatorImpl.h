@@ -72,7 +72,7 @@ struct EcWorkerOperatorImpl {
    * @brief Stops the EC worker operator and cleans up resources
    * @return CoTask that completes when stop operation is finished
    */
-  // 先结束扫描再回收协调器和编码任务，返回后服务端才能销毁实现。
+  // 先通知编码任务取消，等扫描不再提交任务或修改协调器表后再逐项收尾。
   CoTask<void> stop();
 
   /**
@@ -96,7 +96,7 @@ struct EcWorkerOperatorImpl {
    * @param handler Handler function to execute within transaction
    * @return Result of the handler execution
    */
-  // 让处理器的协程结果类型贯穿事务执行和提交，重试时会再次调用处理器。
+  // 初始化和阶段切换都在写锁内调用，事务重试会重放状态及索引写入。
   template <typename Handler, typename Result = std::invoke_result_t<Handler, kv::IReadWriteTransaction &>>
   Result withReadWriteTxn(std::string_view desc, flat::ChainId chainId, Handler &&handler) {
     // 每次事务独立计算重试次数和退避时间。
@@ -122,7 +122,7 @@ struct EcWorkerOperatorImpl {
    * @param f Function to execute with const chain data
    * @return Result of the function execution
    */
-  // 无需持写锁即可同步读取某条链最近发布的不可变副本。
+  // handle 从不可变快照复制本步起始状态，未登记的链读到临时的 NORMAL 状态。
   template <typename F>
   auto withConstData(flat::ChainId cid, F &&f) {
     // 与写侧的释放存储配对，局部共享指针让旧快照在回调期间仍然有效。
@@ -142,7 +142,7 @@ struct EcWorkerOperatorImpl {
   // 持有写锁的调用方可直接查看已登记链的工作副本，此重载不会自行加锁。
   template <typename F>
   auto withConstData(flat::ChainId cid, std::unique_lock<folly::coro::Mutex> &writerGuard [[maybe_unused]], F &&f) {
-    // 直接借用链内成员，调用方须确保链在表中存续。
+    // 未登记时 getChain 返回的临时对象会在本句结束时销毁，写锁本身不能保活它。
     const auto &data = state_.getChain(cid)->mutableData;
     // 以常量引用调用读取逻辑，避免绕过发布步骤修改工作副本。
     return std::forward<F>(f)(data);
@@ -158,7 +158,7 @@ struct EcWorkerOperatorImpl {
    * @param f Coroutine handler to execute with mutable chain data
    * @return CoTask that completes when handler execution is done
    */
-  // 由调用者跨挂起点持有写锁，等待异步修改完成后再发布整条链的新快照。
+  // 异步回调要求调用者跨挂起点持有写锁，协调器当前用下方同步重载发布已提交的状态。
   template <typename F,
             typename R = std::invoke_result_t<F, EcWorkerChainData &>,
             typename RR = typename RemoveCoroutine<R>::type>
@@ -286,7 +286,7 @@ struct EcWorkerOperatorImpl {
    * @brief Gets the token bucket shared by all resync coordinators to cap reconstruct bandwidth
    * @return Reference to the reconstruct rate limiter
    */
-  // 所有链按批次字节数向同一令牌桶申请额度，共享节点带宽上限。
+  // 启用限速时，各链按批内 Blob 的原文总字节数申请额度，单片写入量不参与计费。
   TokenBucketRateLimiter &getReconstructLimiter() { return reconstructLimiter_; }
 
   /**
@@ -347,7 +347,7 @@ struct EcWorkerOperatorImpl {
   // 所有链共用这把进程内写锁，协调器持锁跨越事务提交和快照发布。
   folly::coro::Mutex writerMutex_;
   // serializes backup disk selection and recovery target creation across resync coordinators.
-  // 选盘时持有至新目标状态记入共享存储，期间持久化还会取得写锁。
+  // 本进程先锁住选盘和建目标流程，再取写锁提交预留，其他进程只能从共享存储读取已提交的预留。
   folly::coro::Mutex resyncDiskSelectMutex_;
 
   // 借用服务端以访问线程池和客户端，停机期间由服务端维持其生命期。
@@ -386,9 +386,9 @@ struct EcWorkerOperatorImpl {
 
   // 仅统计受扫描上限约束的样本，供本轮计算单链转换配额。
   struct ChainStats {
-    // 从成功时间起实际计入样本的 CR 块数。
+    // 从成功时间起抽到的 CR 块数，包含尚未到龄或小于转换门槛的块。
     uint64_t remainChunks;
-    // 样本中时间戳严格晚于该链比较基准的块数。
+    // 样本中时间戳严格晚于该链基准的块数，不能据此判断两轮之间新增了多少块。
     uint64_t newChunks;
   };
   // 分页估算指定源链的积压和新增量，失败时扫描沿用默认配额。
@@ -444,7 +444,7 @@ struct EcWorkerOperatorImpl {
                                                        uint32_t groupIdx,
                                                        int maxQueue);
 
-  // 每条源链仅在内存中保存连续成功进度，重启后重新扫描。
+  // 同一转换循环串行执行各轮，只有扫描协程在等待任务结束后才推进逐链时间下界。
   robin_hood::unordered_map<flat::ChainId, EcScanTracker> tracker_;
   // 按源链保存新增量比较基准，当前统计路径未把页尾时间写回此表。
   robin_hood::unordered_map<flat::ChainId, UtcTime> lastTimestamp_;

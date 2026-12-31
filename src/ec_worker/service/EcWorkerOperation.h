@@ -6,7 +6,7 @@
 namespace hf3fs::ec_worker::server {
 // 操作只借用实现对象，声明基类时无需展开后台执行器和链状态。
 struct EcWorkerOperatorImpl;
-// 为具体操作提供服务日志上下文和访问工作节点资源的入口。
+// 为操作模板提供日志上下文和实现引用，当前 echo 和四个周期回调都未经过这层封装。
 struct EcWorkerOperation : core::ServiceOperation {
   // LOG_OP 系列宏通过此引用选择该操作专属的日志类别。
   folly::Logger &getLogger() { return logger; }
@@ -39,7 +39,7 @@ struct EcWorkerOperationTemplate : EcWorkerOperation {
   static_assert(!serviceName.empty());
   // 操作名不能为空，否则实例标签无法区分操作。
   static_assert(!opName.empty());
-  // 指标名必须含有区分请求来源的后缀。
+  // 拼接服务名和指标类别前，要求类别本身非空。
   static_assert(!metricNamePrefix.empty());
 
   // 构造具体操作时自动选用该模板实例的日志器。
@@ -50,14 +50,11 @@ struct EcWorkerOperationTemplate : EcWorkerOperation {
   static const monitor::TagSet &getTagSet() {
     // 首次调用时构造标签集，后续调用直接借用静态对象。
     static auto tagSet = [] {
-      // 从空集合开始，仅在此处加入操作维度。
       monitor::TagSet ts;
       // 用固定操作名作为实例值，避免把逐次变化的请求号带入统计。
       ts.addTag(monitor::TagKey::kInstance, String(opName));
-      // 将构造完的标签交给静态变量保存。
       return ts;
     }();
-    // 返回引用供记录器初始化时取用。
     return tagSet;
   }
 
@@ -81,7 +78,6 @@ struct EcWorkerOperationTemplate : EcWorkerOperation {
   static folly::Logger &getStaticLogger() {
     // 将来源与操作名都放入日志类别，便于分别控制日志级别。
     static folly::Logger logger(fmt::format("ec_worker.{}.{}", IsUserRequest ? "op" : "bg", opName));
-    // 返回静态引用供基类在操作存续期间借用。
     return logger;
   }
 };
@@ -94,7 +90,7 @@ using EcWorkerOp = EcWorkerOperationTemplate<OpName, true>;
 template <NameWrapper OpName>
 using EcWorkerBg = EcWorkerOperationTemplate<OpName, false>;
 
-// 将操作与请求原有的引用类别传给具体处理器。
+// 保留操作和请求的值类别，调用方负责让处理器借用的对象存活到异步处理结束。
 inline auto runOpHandle(auto &&op, auto &&req) {
   // 直接交还 handle 的返回值，异步结果由外层调用者等待。
   return std::forward<decltype(op)>(op).handle(std::forward<decltype(req)>(req));

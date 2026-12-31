@@ -115,7 +115,7 @@ bool ecEncodeTargetChainAvailable(const flat::RoutingInfo &routingInfo, flat::Ch
 std::optional<flat::ChainId> getUnavailableEcChain(const flat::RoutingInfo &routingInfo,
                                                    const flat::CrEcMappingInfo &crEcMapping,
                                                    uint32_t groupIdx) {
-  // 按映射绑定的表号和版本定位分片链表，避免误用其他版本的排列。
+  // 路由查询把零版本解释为最新版，但编码时 getECChains 会拒绝零版本。
   auto ecChainTable = routingInfo.getChainTable(crEcMapping.ecChainTableId, crEcMapping.ecChainTableVersion);
   // 表不存在或没有链时无法计算任何分片位置。
   if (ecChainTable == nullptr || ecChainTable->chains.empty()) {
@@ -150,7 +150,7 @@ std::optional<flat::ChainId> getUnavailableEcChain(const flat::RoutingInfo &rout
   return std::nullopt;
 }
 
-// 为后台操作模板统一等待处理结果并归类记录错误。
+// 供后台操作模板等待并统计 handle 结果，当前四个扫描回调直接注册到 BackgroundRunner。
 template <typename BgOp, typename... Args>
 CoTask<void> runBg(EcWorkerOperatorImpl &impl, Args &&...args) {
   // 操作对象借用实现，存续到本次协程处理结束。
@@ -176,7 +176,7 @@ CoTask<void> runBg(EcWorkerOperatorImpl &impl, Args &&...args) {
 }
 }  // namespace
 
-// 为只需要布尔结论的调用方隐藏阻塞链号。
+// 此接口只给出布尔结论，转换扫描直接调用 getUnavailableEcChain 以记录阻塞链号。
 bool ecEncodeTargetChainsAvailable(const flat::RoutingInfo &routingInfo,
                                    const flat::CrEcMappingInfo &crEcMapping,
                                    uint32_t groupIdx) {
@@ -292,7 +292,7 @@ EcWorkerOperatorImpl::EcWorkerOperatorImpl(EcWorkerServer &server, const EcWorke
   storageUserInfo_.uid = storage::kEcWorkerUid;
   // 在注册扫描前备好编码线程池和转换缓冲池。
   ecExecutor_ = std::make_shared<EcExecutor>(config_.ec_convert(), storageUserInfo_);
-  // 注册转换扫描，每轮完成后运行器再读取下一轮的间隔。
+  // 运行器串行执行同一回调，从本轮开始计时，结束后读到零间隔就不再调度。
   backgroundRunner_.start("EcScan",
                           // 绑定当前实现以复用逐链进度，停机时须等待该回调退出。
                           folly::partial(&EcWorkerOperatorImpl::scanEcTaskSync, this),
@@ -327,7 +327,7 @@ EcWorkerOperatorImpl::~EcWorkerOperatorImpl() = default;
 auto EcWorkerOperatorImpl::stop() -> CoTask<void> {
   // reject new submissions and cancel in-flight encode tasks first (non-blocking), so the
   // scan coroutine's blocking join on the executor returns quickly.
-  // 先发取消信号并拒绝新编码，让可能阻塞在 join 的扫描有机会退出。
+  // 先通知已登记的编码任务取消，已通过停止检查的提交仍可能继续启动任务。
   ecExecutor_->requestStop();
   // stop the background scanners before touching resyncCoordMap_: startEcResync runs in
   // the background runner and mutates the map, stopAll() waits it out.
@@ -348,11 +348,11 @@ auto EcWorkerOperatorImpl::stop() -> CoTask<void> {
 
 // 为每次状态事务配置退避和重试边界。
 kv::FDBRetryStrategy EcWorkerOperatorImpl::createRetryStrategy() {
-  // 最大退避限制单次事务错误后的等待。
+  // 此值限制 FDB 的重试延迟和本地退避基数，本地等待还会在基数上加随机抖动。
   return kv::FDBRetryStrategy({config_.kv_transaction_retry().max_backoff(),
                                // 重试达到配置次数后策略将错误交回事务包装器。
                                config_.kv_transaction_retry().max_retry_count(),
-                               // 提交结果不确定时也允许重试，状态与索引都按目标值重写。
+                               // 提交结果不明仍可参与重试判定，重放时按同一份状态重写记录与索引。
                                /*retryMaybeCommitted=*/true});
 }
 
@@ -400,7 +400,7 @@ void EcWorkerOperatorImpl::checkAndStartResyncCoordinator(flat::ChainId cid,
 void EcWorkerOperatorImpl::removeTerminatedResyncCoordinator() {
   // 遍历本地登记表，按是否删除当前项选择下一位置。
   for (auto it = resyncCoordMap_.begin(); it != resyncCoordMap_.end();) {
-    // 映射消失、链消失或原始目标不再属于绑定节点时放弃协调。
+    // 已有协调器只核对映射、链和首个原始目标的归属，启动新实例才要求原始目标唯一。
     if (!it->second->ownsChain()) {
       // 这里只请求取消，已入池的步骤仍需发回完成信号。
       it->second->stop();
@@ -564,7 +564,7 @@ std::optional<flat::NodeId> getOwnerForCrChain(const flat::RoutingInfo &routingI
       hasEmptyNodeId = true;
     }
   }
-  // 任意节点号缺失都返回空值，否则返回选出的节点。
+  // 有成员缺少节点号才返回空值，空链则返回装有默认节点号的可选值。
   return hasEmptyNodeId ? std::nullopt : std::optional<flat::NodeId>(owner);
 }
 
@@ -596,7 +596,7 @@ std::vector<std::shared_ptr<JobInfo>> EcWorkerOperatorImpl::getEncodeTasks(const
       info->ecChainStart = groupIdx * crEcMapping.getEcGroupSize();
       // 传递编码算法与分片参数给 EcTask 构造编码请求。
       info->encodingArgs = crEcMapping.encodingArgs;
-      // 留下扫描时的修改时间，成功后据此推进源链进度。
+      // 列举所得的块时间戳只用于推进进度，客户端按块号重读数据，提交时匹配重读所得的标签。
       info->timestamp = meta.timestamp;
       // 将共享指针移入当前页任务序列，尚未提交给线程池。
       jobs.push_back(std::move(info));
@@ -711,7 +711,7 @@ CoTryTask<EcWorkerOperatorImpl::ChainStats> EcWorkerOperatorImpl::getStats(flat:
 
   // 与转换共用成功进度，但统计本身不推进进度。
   auto startTime = tracker_[chainId].getSuccessTime();
-  // 统计上界一直延伸到最大时间，近期尚不能转换的块也会计入。
+  // 抽样不检查转换年龄和最小字节数，近期写入的块和小块都可能影响配额。
   auto range = storage::TimestampRange{startTime, UtcTime::max()};
   // 分别跟踪剩余样本额度、实际样本总数和晚于比较基准的数量。
   int64_t maxChunksToScan = config_.ec_convert().flow_control_scan(), scanned = 0, numNewChunks = 0;
@@ -736,7 +736,7 @@ CoTryTask<EcWorkerOperatorImpl::ChainStats> EcWorkerOperatorImpl::getStats(flat:
       auto idx = std::min((int64_t)op.result.chunkMetaVec.size(), maxChunksToScan) - 1;
       // 仅遍历本页落在样本预算内的前缀。
       for (int k = 0; k <= idx; k++) {
-        // 严格晚于该链基准才算新增，首次访问时基准默认为纪元零点。
+        // 基准表只按链取默认值，时间戳大于纪元零点的同一块可在多轮样本中重复计为新增。
         if (op.result.chunkMetaVec[k].timestamp > lastTimestamp_[chainId]) {
           // 同一条链的各页共用新增计数。
           numNewChunks++;
@@ -900,7 +900,7 @@ CoTask<void> EcWorkerOperatorImpl::scanEcTaskSync() {
     // 此处统计计算过额度的链，包含额度为零或没有合格块的链。
     chainCount += maxConvertMap.size();
 
-    // 每个映射固定转换截止时间，保护最近修改的源块。
+    // 每个映射只算一次列举截止时间，任务执行时不会用它复查重读数据的年龄。
     UtcTime end = UtcTime::now() - config_.ec_convert().convert_older_than();
     // 依次让打乱后的源链从本轮共享余额领取名额。
     for (auto &[chainId, groupIdx] : chainIds) {
@@ -937,11 +937,11 @@ CoTask<void> EcWorkerOperatorImpl::scanEcTaskSync() {
         } else {
           // 过滤小块并填入当前组的表版本、分片起点和编码参数。
           auto jobs = getEncodeTasks(op.result.chunkMetaVec, crEcMapping, chainId, groupIdx, maxQueue);
-          // 空页没有可提交项，但仍可能有下一页。
+          // 原始页可能全是非数据块或小块，任务列表为空也要在下方检查续页游标。
           if (!jobs.empty()) {
             // 按扫描顺序尝试提交，各任务实际执行可以并发。
             for (const auto &job : jobs) {
-              // 等待执行器登记和调度任务，最终成败由 EcTask 退出回调写入。
+              // submit 只等登记和调度，EcTask 退出时才通过回调写回这份共享记录。
               auto submitResult = co_await ecExecutor_->submit(this, job);
               // 停机、队列满或链与块组合重复都可能导致提交被拒。
               if (UNLIKELY(!submitResult)) {
@@ -978,18 +978,18 @@ CoTask<void> EcWorkerOperatorImpl::scanEcTaskSync() {
     }
   }
 
-  // 执行器在锁内移出在途任务，随后在锁外阻塞等待各任务结束。
+  // 执行器在锁内取走已登记的任务，再在锁外等各任务结束，join 不汇总编码错误。
   ecExecutor_->join();
   // 任务回调已写回结果，逐链独立计算可推进的时间。
   for (const auto &[chainId, chainJobVec] : chainJobs) {
     // 按提交顺序检查，避免先完成的后续任务把进度推进到失败块之后。
     for (const auto &jobInfo : chainJobVec) {
-      // 仅回调确认成功的任务才能推动进度，提交被拒也会在此截断。
+      // 客户端重读时若源数据已消失也会回报成功，进度推进不代表本次写出了新分片。
       if (jobInfo->success) {
         // 跟踪器只接受更大的时间戳，重启后不会从持久化存储恢复。
         tracker_[chainId].updateSuccessTime(jobInfo->timestamp);
       } else {
-        // 到首个失败即停止本链推进，让下轮从先前成功边界重新列举。
+        // 提交被拒或编码失败都截断本链进度，下次列举仍包含成功时间戳下的候选块。
         break;
       }
     }
@@ -1064,7 +1064,7 @@ std::vector<flat::ChainId> EcWorkerOperatorImpl::getGcChains(const flat::Routing
   return chainIds;
 }
 
-// 分页读取到期的回收记录，由存储客户端删除旧分片并清理源链标记。
+// 先按 Blob 编号分页列举回收记录，再按记录年龄筛选交给客户端清理的条目。
 CoTask<void> EcWorkerOperatorImpl::scanGc() {
   // 在回收间隔内随机错开各工作节点的首批请求。
   co_await folly::coro::sleep(
@@ -1080,7 +1080,7 @@ CoTask<void> EcWorkerOperatorImpl::scanGc() {
   for (auto &[_, crEcMapping] : routingInfo->crEcMappings) {
     // 普通记录必须早于此截止时间才能开始回收。
     UtcTime end = UtcTime::now() - config_.ec_convert().gc_older_than();
-    // 已开始但未完成的记录另有重试窗口，无需重新等待完整保护期。
+    // 已启动记录还可按另一阈值入选，startGC 改写标志和标签时保留记录创建时间。
     UtcTime startedEnd = UtcTime::now() - config_.ec_convert().gc_started_older_than();
 
     // 按连通节点上的最大目标号选出归本机扫描的源链。
@@ -1131,7 +1131,7 @@ CoTask<void> EcWorkerOperatorImpl::scanGc() {
             // window has already elapsed (startGC only runs after it), so wait only the shorter
             // gc_started_older_than window before retrying. Entries with started=false still need
             // to wait out the gc_older_than window.
-            // 已启动记录可按重试阈值提前入选，所有记录也都接受普通阈值，等于截止点时不满足对应条件。
+            // 未启动记录必须早于普通截止点，已启动记录只需严格早于两个截止点中的任意一个。
             if ((gcInfo.gcInfo.started && gcInfo.gcInfo.timestamp < startedEnd) || gcInfo.gcInfo.timestamp < end) {
               // 按记录还原并预检源链及全部分片链，减少对已删除分片的重复条件删除。
               if (auto unserving = getUnservingGcChain(*routingInfo, chainId, gcInfo.gcInfo)) {
@@ -1161,7 +1161,7 @@ CoTask<void> EcWorkerOperatorImpl::scanGc() {
           }
           // 全页都未到期或被阻塞时无需发送回收请求。
           if (!gcios.empty()) {
-            // 客户端按需标记开始，删除分片后再清理回收记录，内部重试会重读该记录。
+            // 客户端先删分片再按标签清除记录，事务重试时重读记录，若已消失则直接返回成功。
             auto gcRes = co_await storageClient->batchGC({gcios.begin(), gcios.end()}, storageUserInfo_);
             // 批次错误只记录日志，下一页仍按已成功的列举结果推进。
             if (gcRes.hasError()) {
@@ -1223,7 +1223,7 @@ CoTask<void> EcWorkerOperatorImpl::validateBlob() {
     for (auto &[crChainId, ecChainIds] : chainGroups) {
       // 当前链已分类的总数包含正常、损坏及未核实三类。
       uint64_t processedChunks = 0;
-      // 本链未核实数单独决定是否允许更新时间。
+      // 即使各页均成功返回，只要本链仍有未核实项就不能刷新完整检查时间。
       uint64_t unverifiedChunks = 0;
       // 按页累加明确损坏的条目，供完整检查日志汇总。
       uint64_t corruptChunks = 0;
@@ -1310,7 +1310,7 @@ CoTask<void> EcWorkerOperatorImpl::validateBlob() {
               unverifiedChunks,
               fmt::join(failedEcChains.begin(), failedEcChains.end(), ","));
       }
-      // 完整覆盖只要求所有页成功且没有未核实项，已确认损坏不阻止记录检查时间。
+      // 所有页成功且无未核实项就记为完整覆盖，损坏数和失败链集合不单独参与判定。
       if (allPagesChecked && unverifiedChunks == 0) {
         // 以完成整条链检查的时刻为准，不采用扫描启动时间。
         auto now = UtcTime::now();
