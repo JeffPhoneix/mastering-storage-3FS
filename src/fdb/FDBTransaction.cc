@@ -127,7 +127,7 @@ struct OpRecorder {
   static monitor::CountRecorder totalRecorder;
 };
 
-// 只记录进入包装器的次数，不能由此推断写入已经提交。
+// 只统计通过准入的调用，原生事务创建失败也计入，不能据此推断已登记写入。
 #define OP_RECORDER_BASIC(op, name)                                              \
   template <>                                                                    \
   struct OpRecorder<op> {                                                        \
@@ -215,7 +215,7 @@ uint32_t convertError(fdb_error_t code, Op op) {
   // so ask the linked client's predicate for these version-dependent codes.
   // 成功码由调用点先行放过，进入转换时必须已有错误。
   assert(code != 0);
-  // 同一类项目状态可以对应多个原生码，策略仍能从事务取出原码。
+  // 多个原生码可映射到同一状态，是否把原码留给重试策略由调用点决定。
   switch (code) {
     // 冲突使这次提交被拒，重试时需要重新读取业务依赖。
     case error_code_not_committed:
@@ -341,11 +341,11 @@ CommitOutcome classifyCommitOutcome(const Result<Void> &result, bool commitStart
     // Rejected before anything was applied.
     // 超限也在应用修改前被拒绝。
     case TransactionCode::kTooLarge:
-      // 目录写入方可以结束本轮登记，无需猜测已提交版本。
+      // Writer::complete 用空版本上界通知目录，本轮没有写入生效。
       return CommitOutcome::NoEffect;
     // 取消、网络错误及未明确列出的失败都缺少未生效的保证。
     default:
-      // 目录写入方保留未决登记，由服务端按先前记录的栅栏恢复。
+      // Writer::complete 跳过完成通知，未决登记留给服务端按登记时的栅栏恢复。
       return CommitOutcome::Unknown;
   }
 }
@@ -377,7 +377,7 @@ struct detail::OpWrapper {
     OpRecorder<op>::totalRecorder.addSample(1);
     // 在准备前开始计时，把首次构造的开销计入触发它的操作。
     auto start = Clock::now();
-    // 两条路径只构造一次结果，兼容只能移动的范围读取返回值。
+    // 准备失败与闭包执行二选一，先保存结果以便共用后面的统计和返回路径。
     std::optional<R> result;
     // 创建或首次设置选项失败时跳过操作闭包，避免使用无效句柄。
     if (const auto errcode = txn.prepare(); UNLIKELY(errcode != 0)) {
@@ -419,7 +419,7 @@ struct detail::OpWrapper {
 
 // 跟踪事务接管引擎创建的对象，调用方须先等所有在途读写结束。
 FDBTransaction::FDBTransaction(FDBTransaction &&other) noexcept
-    // 继承基类记住的拒写和已提交标志，移动不能绕过本轮限制。
+    // 继承基类的拒写和提交准入标志，提交是否成功另由 commitSucceeded_ 记录。
     : IReadWriteTransaction(std::move(other)),
       // 转移共享数据库引用，尚未创建事务时仍使用原先选定的客户端。
       db_(std::move(other.db_)),
@@ -597,7 +597,7 @@ CoTryTask<void> FDBTransaction::addReadConflict(std::string_view key) {
     range.beginKey = key;
     // 以紧邻后继为界，其他同前缀的长键不会被纳入。
     range.endKey = endKey;
-    // 将区间加入本轮读冲突集，例如防止并发创建同名目录项。
+    // 例如 GC 只给选中交接的任务键补读冲突，未选中的快照记录不扩大冲突范围。
     auto result = tr_->addConflictRange(range, FDBConflictRangeType::FDB_CONFLICT_RANGE_TYPE_READ);
     // 同步登记失败时立即返回，调用方不能假定依赖已建立。
     CHECK_FDB_ERRCODE(op, result);
@@ -636,7 +636,7 @@ CoTryTask<void> FDBTransaction::addWriteConflictRange(std::string_view begin, st
   co_return co_await detail::OpWrapper<Op::AddWriteConflict>::run(*this, [&](Op op) -> CoTryTask<void> {
     // 原样借用已经校验过的左闭右开边界。
     fdb::KeyRangeView range{begin, end};
-    // 将范围标为写入，让读取旧版本且读集相交的事务能检测到冲突。
+    // ControlStore::fenceKey 用单键区间建立屏障，使随后提交且读集与之相交的旧快照写事务发生冲突。
     auto result = tr_->addConflictRange(range, FDBConflictRangeType::FDB_CONFLICT_RANGE_TYPE_WRITE);
     // 原生登记失败就终止本次操作，不能依赖尚未建立的栅栏。
     CHECK_FDB_ERRCODE(op, result);
@@ -664,7 +664,7 @@ CoTryTask<void> FDBTransaction::setVersionstampedKey(std::string_view key, uint3
   CO_RETURN_ON_ERROR(beforeVersionstampedKey(key, offset));
   // 先排除偏移越界再做无符号减法，确保键内还容得下十字节版本戳。
   if (offset > key.size() || key.size() - offset < 10) {
-    // 占位区不足时在登记原子操作前报告参数错误。
+    // 这里只返回参数错误，不会像上面的保护前缀检查失败那样阻止其余写入提交。
     co_return makeError(StatusCode::kInvalidArg,
                         fmt::format("setVersionstampedKey: {} + 10 > key.size {}", offset, key.size()));
   }
@@ -683,7 +683,7 @@ CoTryTask<void> FDBTransaction::setVersionstampedValue(std::string_view key, std
   CO_RETURN_ON_ERROR(checkMutation(key));
   // 先验证值内偏移再检查剩余空间，避免无符号下溢误判。
   if (offset > value.size() || value.size() - offset < 10) {
-    // 值中没有完整的十字节占位区时不发送原子操作。
+    // 此时写前钩子已执行，参数错误不会撤销已登记的依赖，也不会向 FDB 发送原子操作。
     co_return makeError(StatusCode::kInvalidArg,
                         fmt::format("setVersionstampedValue: {} + 10 > value.size {}", offset, value.size()));
   }
@@ -733,7 +733,7 @@ CoTryTask<void> FDBTransaction::commit() {
     bool injectMaybeCommitted = false;
     FAULT_INJECTION_ON_COMMIT(FoundationDB, injectMaybeCommitted);
 
-    // 只读上下文会直接拒绝，否则等待原生提交 Future 完成并由回调唤醒协程。
+    // 只读上下文直接拒绝，正常注册回调后即使请求取消也要等回调通知，协程取消异常会跳过下方错误码转换。
     auto result = co_await tr_->commit();
     if (UNLIKELY(injectMaybeCommitted)) {
       errcode_ = error_code_commit_unknown_result;
@@ -744,7 +744,7 @@ CoTryTask<void> FDBTransaction::commit() {
     CHECK_FDB_ERRCODE(op, result.error());
     // 仅确认提交成功后开放版本查询，纯读事务仍可能没有提交版本。
     commitSucceeded_ = true;
-    // 外层驱动收到成功后可交付业务结果，跟踪事务还要先完成目录登记的收尾。
+    // 有目录依赖的跟踪事务还会等待 Writer::complete 返回，目录通知失败不改写本次提交结果。
     co_return Void{};
   });
 }
@@ -760,7 +760,7 @@ void FDBTransaction::reset() {
   // A transaction that never reached FDB has nothing to reset.
   // 尚未创建时保持惰性，创建失败时保留失败状态并跳过无效句柄。
   if (!tr_.has_value() || creationError_) return;
-  // 原生重置清除读版本请求和取消标志，丢弃写集并重新应用默认选项。
+  // 原生重置清除读版本、取消标志和写集，底层恢复默认选项失败会触发致命日志。
   tr_->reset();
   // fdb_transaction_reset() restores the database defaults; keep the one
   // per-transaction tunable so a retry still honours its backoff cap.
@@ -796,7 +796,7 @@ CoTask<bool> FDBTransaction::onError(fdb_error_t errcode) {
   }
   // 只从原生事务就绪后开始测量本次退避。
   auto begin = SteadyClock::now();
-  // 底层先清除共享读版本，再等待 FDB 恢复，成功后还要应用默认选项。
+  // 底层先清除共享读版本，再等待 FDB 恢复并应用默认选项，此路径不显式重设最大退避时间。
   auto ret = co_await tr_->onError(errcode);
   // 客户端返回错误也计入本次等待耗时。
   retryBackoff.addSample(SteadyClock::now() - begin);
@@ -814,7 +814,7 @@ Status FDBTransaction::testFDBError(fdb_error_t errCode, bool commit) {
 CoTryTask<int64_t> FDBTransaction::getReadVersion() {
   // 版本查询同样受提交后禁读限制，不能绕过本轮状态检查。
   co_return co_await detail::OpWrapper<Op::GetReadVersion>::run(*this, [&](Op op) -> CoTryTask<int64_t> {
-    // 原生层按轮共享请求，已发布时直接取结果，否则等待回调兑现共享承诺。
+    // 原生层先检查协程和事务取消状态，再取本轮已发布的版本或等待共享请求完成。
     auto r = co_await tr_->getReadVersion();
     // 预取和按需请求都可能失败，先转换原始错误再使用版本号。
     CHECK_FDB_ERRCODE(Op::GetReadVersion, r.error());
@@ -860,12 +860,12 @@ Result<int64_t> FDBTransaction::getCommittedVersionResult() {
   auto errcode = tr_->getCommittedVersion(&version);
   // 原生查询失败时不可使用输出参数。
   if (errcode != 0) {
-    // 按提交阶段转换查询错误，保留原生诊断信息供目录写入方判断。
+    // 复用提交阶段的错误映射，但不改写重试用的错误槽，也不撤销提交成功标志。
     return makeFDBError(errcode, Op::Commit);
   }
   // 成功提交也可能没有写版本，例如只进行了读取。
   if (version < 0) {
-    // 缺少有效上界时返回失败，仍有登记的目录写入方会按结果未知处理。
+    // 若仍有登记，Writer::complete 按未知结果收尾，ControlStore::withTransaction 则直接返回查询错误。
     return makeError(TransactionCode::kFailed, "Transaction has no committed version");
   }
   // 将确认有效的版本交给跟踪层，供完成登记和标记已提交值使用。

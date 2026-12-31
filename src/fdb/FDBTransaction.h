@@ -65,10 +65,10 @@ class FDBTransaction : public IReadWriteTransaction {
   // 普通范围读参与冲突检查，行数上限为零时仍可能需要按返回标记翻页。
   CoTryTask<GetRangeResult> getRange(const KeySelector &begin, const KeySelector &end, int32_t limit) override;
 
-  // 请求取消原生事务并清理本轮写入跟踪，原生取消状态由重置等恢复路径解除。
+  // 发出取消请求并清理写入跟踪，返回成功不表示在途操作已结束或提交已撤回。
   CoTryTask<void> cancel() override;
 
-  // 不取值也可登记单键读依赖，例如创建目录前保护尚不存在的目录项。
+  // 无需读取键值即可登记单键读依赖，例如 GC 消费者为待处理的任务键补登记冲突。
   CoTryTask<void> addReadConflict(std::string_view key) override;
   // 将左闭右开的键区间纳入读冲突集，用于补充快照读取缺少的校验。
   CoTryTask<void> addReadConflictRange(std::string_view begin, std::string_view end) override;
@@ -86,7 +86,7 @@ class FDBTransaction : public IReadWriteTransaction {
 
   CoTryTask<void> clearRange(std::string_view begin, std::string_view end);  // only used in test.
 
-  // 通过提交前检查即结束本轮读写，失败后也要先恢复才能重用。
+  // 通过 checkCommit 即封闭本轮读写，随后即使创建原生事务失败也要先恢复才能重用。
   CoTryTask<void> commit() override;
   // 丢弃本轮状态，已创建且有效的原生事务会恢复选项后复用。
   void reset() override;
@@ -95,7 +95,7 @@ class FDBTransaction : public IReadWriteTransaction {
   // Safe to call at any time, but must not race the first operation.
   // 保存毫秒级退避上限，须与首次操作错开以免遗漏选项设置。
   Result<Void> setMaxRetryDelay(Duration delay);
-  // 将原始错误交给客户端，返回真才表示本轮限制已经解除。
+  // 须先等在途读写结束，返回真表示客户端恢复和默认选项设置均成功，可以重做业务。
   virtual CoTask<bool> onError(fdb_error_t errcode);
 
   // Lets every attempt's first read also request its read version, for callers
@@ -116,10 +116,10 @@ class FDBTransaction : public IReadWriteTransaction {
 
   // 只登记非空写冲突区间，无需改值也能为旧版本读者建立冲突。
   CoTryTask<void> addWriteConflictRange(std::string_view begin, std::string_view end) override;
-  // 为缓存目录提供可检查的提交版本，未成功提交或无有效版本均返回错误。
+  // 提交成功后仍可能取不到版本，调用方不能据此把已确认的写入当作未生效。
   Result<int64_t> getCommittedVersionResult() override;
 
-  // 供重试策略取留存的 FDB 错误码，恢复成功本身不会在 onError 中清零。
+  // 供重试策略取留存码，显式 reset 和通过准入的 commit 会清零，onError 成功则保留。
   fdb_error_t errcode() const { return errcode_; }
 
  protected:

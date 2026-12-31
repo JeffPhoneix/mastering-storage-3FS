@@ -23,12 +23,12 @@ namespace hf3fs::kv {
 // 判断一次失败后能否重试，业务回放由 OperationDriver 或 WithTransaction 执行。
 class FDBRetryStrategy {
  public:
-  // 首轮本地等待以 10 毫秒为基数，后续才按配置截断。
+  // 初始基数为 10 毫秒，若首轮就走本地退避，即使上限更小也按此基数计算。
   static constexpr Duration kMinBackoff = 10_ms;  // same with FDB, 0.01s
 
   // 调用方按操作的重放条件配置退避和重试次数。
   struct Config {
-    // 同时限制原生重试延迟和本地下一轮抖动前的基数。
+    // 传给 FDB 时截为整毫秒，本地则用它限制下一轮加随机抖动前的基数。
     Duration maxBackoff = 1_s;
     // 首次执行不占额度，设为零时第一次失败即返回。
     size_t maxRetryCount = 10;
@@ -91,11 +91,11 @@ class FDBRetryStrategy {
       retry_++;
     };
 
-    // 根据实际后端决定能否取得 FDB 原始错误码。
+    // 只读接口也可能指向 FDBTransaction，按实际对象选择恢复路径。
     auto *fdbTransaction = dynamic_cast<FDBTransaction *>(txn);
     // 原生事务优先使用客户端提供的恢复机制。
     if (fdbTransaction) {
-      // 等待 FDB 路径结束后将恢复结果传回驱动。
+      // 原生退避也会推进上面的基数，后续改走本地退避时沿用该进度。
       co_return co_await fdbBackoff(fdbTransaction, std::move(error));
     } else {
       // 其他实现通过通用状态判断和显式重置恢复。
@@ -105,7 +105,7 @@ class FDBRetryStrategy {
 
   // 依据所链接客户端的错误判定选择是否调用原生恢复接口。
   CoTryTask<void> fdbBackoff(FDBTransaction *txn, Status error) {
-    // 读取事务留存的原始码，项目状态可能合并了多个 FDB 错误。
+    // 错误槽由并行操作共用，原生恢复成功也不清零，此处不校验留存码与传入状态是否对应。
     auto errcode = txn->errcode();
     // 原始码为零时无法向 FDB 指明失败原因。
     if (UNLIKELY(!errcode)) {
@@ -115,7 +115,7 @@ class FDBRetryStrategy {
                "Failed to get FDB errcode, error {}, stacktrace {}",
                error,
                folly::symbolizer::getStackTraceStr());
-      // 改按项目状态退避，例如跟踪事务在提交前发现写许可过期。
+      // 例如跟踪事务在进入基类提交前发现写许可过期，若槽中无码就按 kRetryable 重置。
       co_return co_await defaultBackoff(txn, std::move(error));
     }
 
@@ -130,7 +130,7 @@ class FDBRetryStrategy {
     }
 
     XLOGF(DBG, "FDBRetryStrategy backoff by FoundationDB");
-    // 等待原生退避和事务恢复完成，之后上层才可重跑业务。
+    // 等待客户端恢复并重新应用默认选项，协程取消异常会跳过下方的布尔结果判断。
     auto ok = co_await txn->onError(errcode);
     // 恢复失败时不能把事务交给下一轮。
     if (!ok) {
@@ -157,11 +157,11 @@ class FDBRetryStrategy {
     // 等待前丢弃本轮修改，避免重放时混入旧写集。
     txn->reset();
 
-    // 按基数的 80% 至 119% 随机错开重试，抖动后不再按上限截断。
+    // 基数按纳秒整除 100 后再乘 80 至 119 的随机整数，结果可能超过 maxBackoff。
     auto duration = Duration(backoff_ / 100 * folly::Random::rand32(80, 120));
     // 将纳秒粒度的时长转换为微秒，挂起当前协程等待。
     co_await folly::coro::sleep(duration.asUs());
-    // 等待结束后由外层决定请求是否仍在期限内。
+    // OperationDriver 在下轮入口复查期限，WithTransaction 则直接重跑回调。
     co_return Void{};
   }
 

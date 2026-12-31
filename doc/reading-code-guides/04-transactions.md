@@ -123,7 +123,7 @@ CO_RETURN_ON_ERROR(co_await txn.commit());
 CHECK_FDB_ERRCODE(op, result.error());
 // 仅确认提交成功后开放版本查询，纯读事务仍可能没有提交版本。
 commitSucceeded_ = true;
-// 外层驱动收到成功后可交付业务结果，跟踪事务还要先完成目录登记的收尾。
+// 有目录依赖的跟踪事务还会等待 Writer::complete 返回，目录通知失败不改写本次提交结果。
 co_return Void{};
 ```
 
