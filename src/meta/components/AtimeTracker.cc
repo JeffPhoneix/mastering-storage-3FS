@@ -44,7 +44,7 @@ monitor::LatencyRecorder atimeFlushLatency("meta_server.atime_flush_latency");
 monitor::ValueRecorder atimeBufferSize("meta_server.atime_buffer_size");
 // 汇总有效去重桶计数，跨桶不再求并集。
 monitor::ValueRecorder atimeDedupSize("meta_server.atime_dedup_size");
-// 按当前桶样本数和采样倍率估算不同文件数。
+// 估算本窗口通过入口去重的不同编号数，包含采样后因缓冲已满被丢弃的项。
 monitor::ValueRecorder atimeEstimatedUnique("meta_server.atime_estimated_unique");
 }  // namespace
 
@@ -64,7 +64,7 @@ size_t AtimeTracker::bufferSize() {
 void AtimeTracker::addInodes(const std::vector<InodeId> &inodes) {
   // 整除分配每片容量，总预算小于分片数时各片都没有可用名额。
   auto maxPerShard = config_.max_buffer_entries() / kNumShards;
-  // 同批样本共用一次接收时间，避免遍历跨界拆散样本。
+  // 本批采样共用接收时刻，近期去重则逐项读取当前时间。
   auto now = UtcClock::now();
 
   // 在去重和容量检查之前记录原始输入量。
@@ -141,7 +141,7 @@ bool AtimeTracker::isDedupRecent(InodeId id) {
   return found;
 }
 
-// 用本轮固定时刻标记已处理文件，避免各批完成时间不同而分散到不同桶。
+// 用写回开始时刻算桶号，窗口宽度仍取登记时的热更新值。
 void AtimeTracker::markDeduped(InodeId id, UtcTime now) {
   // 桶满时放弃标记，后续同一文件仍可能再次进入缓冲。
   dedupBuckets_.current(getBucketId(now)).insert(id, config_.max_dedup_entries());
@@ -196,7 +196,7 @@ void AtimeTracker::stopAndJoin() {
     runner_.reset();
 
     try {
-      // 直接写回剩余项，绕过周期门槛并将事务重试次数设为零。
+      // 即使中途关闭 enable 也取走剩余项，仍遵守 dry_run，实际写回时不重试。
       folly::coro::blockingWait(doFlush(/*bestEffort=*/true));
     // 尾批抛出的标准异常只记录告警，已取走的编号不会恢复。
     } catch (const std::exception &e) {
@@ -214,7 +214,7 @@ CoTask<void> AtimeTracker::tick() {
   auto now = UtcClock::now();
   // 按分片估算等待写回的不同编号数。
   auto count = bufferSize();
-  // 恢复上次定时写回的结束时刻，首次检查使用纪元零值。
+  // 首轮从纪元零值算起，启用写回且沿用默认延迟时，首次发现非空缓冲就满足时间条件。
   auto lastFlush = UtcTime::fromMicroseconds(lastFlushTimeUs_.load(std::memory_order_relaxed));
   // 开启后数量达标即可写回，数量不足则要求缓冲非空且距上轮结束足够久。
   bool shouldFlush = config_.enable() && ((count >= config_.flush_min_count()) ||
@@ -326,7 +326,7 @@ CoTask<void> AtimeTracker::flushSet(BufferSet inodes, UtcTime flushAtime, UtcTim
 
   // 遍历本轮从该片取出的不同文件。
   for (auto inodeId : inodes) {
-    // 编号入缓冲后上一轮可能才完成登记，提交前再过滤一次。
+    // 上轮换走该片后到登记去重前，同一编号可能再次入队，因此组批前要复查。
     if (isDedupRecent(inodeId)) continue;
     // 仅将尚未处理的编号加入当前事务。
     batch.push_back(inodeId);
@@ -360,7 +360,7 @@ CoTask<void> AtimeTracker::flushBatch(const std::vector<InodeId> &batch,
   auto &retryConfig = config_.retry_transaction();
   // 停机仍执行首次尝试，但不再等待失败重试。
   auto retryCount = bestEffort ? 0u : retryConfig.max_retry_count();
-  // 最后一个参数关闭可能已提交错误的重试，避免重复执行结果不明的批次。
+  // 最后一项设为 false，提交结果不明时不重放本批，即使还有重试额度。
   auto strategy = kv::FDBRetryStrategy({retryConfig.max_backoff(), retryCount, false});
   // 为本批创建独立读写事务，不跨批共享提交结果。
   auto txn = kvEngine_->createReadWriteTransaction();
@@ -391,7 +391,7 @@ CoTask<void> AtimeTracker::flushBatch(const std::vector<InodeId> &batch,
         loadTasks.reserve(batch.size());
         // 为本批每个编号安排一次同事务读取。
         for (auto id : batch) {
-          // 先构造加载任务，实际并发由后面的窗口控制。
+          // 普通读把 inode 纳入冲突检查，提交冲突获准重试时整批重读。
           loadTasks.push_back(Inode::load(txn, id));
         }
         // 等所有加载结束并按任务顺序收集结果，再串行修改元数据。
@@ -422,7 +422,7 @@ CoTask<void> AtimeTracker::flushBatch(const std::vector<InodeId> &batch,
 
           // 使用对齐后的统一时刻，不按各个读取任务的返回时刻赋值。
           inode.atime = flushAtime;
-          // 写入错误会终止本次尝试，由外层决定能否重试整批。
+          // store 失败会让包装器跳过提交，本次尝试中此前暂存的修改也不会单独生效。
           CO_RETURN_ON_ERROR(co_await inode.store(txn));
           // 仅累计成功交给事务的写入，此时尚未确认提交。
           ++updated;
@@ -450,7 +450,7 @@ CoTask<void> AtimeTracker::flushBatch(const std::vector<InodeId> &batch,
   // 汇总通过读取但未满足时间条件的项数。
   atimeSkippedRecent.addSample(skippedRecent);
 
-  // 成功后按原始批次登记，包含读取失败、缺失和时间过近的编号。
+  // 即使整批都跳过，只要提交成功也逐项尝试登记，读失败的编号可能因此暂时无法再入队。
   for (auto id : batch) {
     // 仍使用本轮起始时间定位去重桶，桶满时允许后续再次上报。
     markDeduped(id, now);

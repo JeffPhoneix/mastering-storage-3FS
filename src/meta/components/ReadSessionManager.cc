@@ -35,7 +35,7 @@ uint32_t ReadSessionManager::ttlSeconds() const {
 
 // 在任何分片收到请求前先排除非法编号和失效的采样。
 CoTryTask<ReportReadSessionsRsp> ReadSessionManager::report(const ReportReadSessionsReq &req) {
-  // 任一编号超出普通 inode 范围就拒绝整批，包括虚拟编号。
+  // 只检查编号是否超过 normalMax()，不查 inode 是否存在或仍有打开的句柄。
   CO_RETURN_ON_ERROR(req.valid());
   // 用同一个接收端时刻比较批次的过去和未来两个边界。
   const auto now = UtcClock::now();
@@ -43,7 +43,7 @@ CoTryTask<ReportReadSessionsRsp> ReadSessionManager::report(const ReportReadSess
   // old or future batches before they can renew protection with a new receipt timestamp.
   // 容许客户端时钟最多领先五秒，恰好五秒仍可接受。
   const bool future = req.observedAt > now + 5_s;
-  // 任一方向严格超过允许偏差都不能用目录当前时间重新续期。
+  // 采样年龄恰好等于上限仍可转发，目录按自身接收时刻向上取整到秒后计算到期时间。
   if (future || now - req.observedAt > config_.max_report_age()) {
     // 按超前或过期记一次拒绝，计量单位为批次。
     rejectedReadReports.addSample(1, {{monitor::TagKey::kTag, future ? "future" : "stale"}});
@@ -52,21 +52,21 @@ CoTryTask<ReportReadSessionsRsp> ReadSessionManager::report(const ReportReadSess
   }
   // 缺少目录客户端时返回未就绪，不能把本地收到请求视为续期成功。
   if (!client_) co_return makeError(MetaCode::kReadSessionNotReady, "read sessions require the meta cache directory");
-  // 目录客户端跳过旁路分片，其他分片上报出错时返回未就绪，已接收的续期不回滚。
+  // 旁路分片跳过不报错，缺少许可或发送失败则返回未就绪，已成功的续期不回滚。
   CO_RETURN_ON_ERROR(co_await client_->report(toIds(req.inodes)));
   // 成功应答不携带逐项到期时间，客户端仍需周期上报。
   co_return ReportReadSessionsRsp{};
 }
 
-// 为本机 GC 保留可用分片的结果，使单个分片故障只阻塞相关文件。
+// 为本机 GC 保留部分答复，让同页其他文件仍能继续接受回收检查。
 CoTryTask<ReadSessionManager::CheckResult> ReadSessionManager::check(std::vector<InodeId> inodes) {
   // 没有可查询的目录时整批失败，阻止 GC 把未知当作空闲。
   if (!client_) co_return makeError(MetaCode::kReadSessionNotReady, "read sessions require the meta cache directory");
-  // 目录实例收集满一个保护期才答复，客户端核对保护期、数量和状态后按原位置回填。
+  // 目录首次观察到当前实例后须等满一个 TTL 才能答复，旁路分片在查询时也算缺答。
   auto answers = co_await client_->query(toIds(inodes), ttlSeconds());
   // 分片错误和有效答复可以并存，需要区分局部失败与全部不可用。
   if (answers.firstError) {
-    // 初始假定没有任何可用于回收判断的答复。
+    // 只要有一项可用就保留结果向量，不能因首错丢弃其他分片的答复。
     bool any = false;
     // 占用和空闲都算有效答复，只有空槽表示未知。
     for (const auto &answer : answers.states) any = any || answer.has_value();
@@ -96,7 +96,7 @@ CoTryTask<QueryReadSessionsRsp> ReadSessionManager::query(const QueryReadSession
   rsp.remainingSeconds.reserve(answers.states.size());
   // 所有分片都已通过校验，此处可以逐项解引用。
   for (auto answer : answers.states)
-    // 占用时用完整保护期作剩余时间上界，空闲时返回零。
+    // 目录只返回状态，持有项填配置的整秒 TTL，无法据此还原实际到期时刻。
     rsp.remainingSeconds.push_back(*answer == ReadSessionState::kHeld ? rsp.ttlSeconds : 0);
   // 将按请求顺序编码的时间向量返回给旧版调用方。
   co_return rsp;

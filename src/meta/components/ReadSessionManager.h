@@ -28,7 +28,7 @@ class ReadSessionManager {
   // 保存一次 GC 查询中各个文件可独立使用的答复。
   struct CheckResult {
     // Aligned with the checked inodes; nullopt when the owner could not answer.
-    // 下标与输入一一对应，空槽要求 GC 保留待回收记录。
+    // GC 按原下标关联文件，缺答时保留原队列键，明确有读者时改排重试。
     std::vector<std::optional<ReadSessionState>> states;
   };
 
@@ -39,14 +39,14 @@ class ReadSessionManager {
   // 返回与目录协议比较的整秒保护期，供旧版应答复用。
   uint32_t ttlSeconds() const;
 
-  // 校验整批采样时间后转发，失败时已有分片可能接收了上报。
+  // 旁路分片可以跳过，整批成功也不能据此断定每个 inode 都已续期。
   CoTryTask<ReportReadSessionsRsp> report(const ReportReadSessionsReq &req);
   // Served for Meta peers of the previous release, whose GC still broadcasts queries.
   // Fails unless every inode has an answer.
-  // 将完整目录答复转换为旧版协议需要的逐项剩余秒数。
+  // 旧协议以零表示空闲，以完整 TTL 表示占用，缺少任一答复就返回错误。
   CoTryTask<QueryReadSessionsRsp> query(const QueryReadSessionsReq &req);
   // Fails only when no inode has an answer.
-  // 接管待查编号，部分分片不可用时仍把其余状态交给 GC。
+  // GC 在写事务外预查，只有首次事务尝试可在查询开始后十秒内使用这些答复。
   CoTryTask<CheckResult> check(std::vector<InodeId> inodes);
 
  private:

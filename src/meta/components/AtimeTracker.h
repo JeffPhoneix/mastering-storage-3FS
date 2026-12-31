@@ -34,11 +34,11 @@ class AtimeTracker {
     CONFIG_HOT_UPDATED_ITEM(dry_run, false);
 
     // Flush thresholds and concurrency
-    // 后台任务按此间隔检查数量和时间门槛。
+    // 周期从本轮检查开始算，写回耗时计入其中，间隔换算为零微秒时本轮后退出。
     CONFIG_HOT_UPDATED_ITEM(check_interval, 50_ms);
     // 缓冲条目达到此数即可触发定时写回。
     CONFIG_HOT_UPDATED_ITEM(flush_min_count, 1024u);
-    // 非空缓冲距离上轮结束达到此时长时，即使数量不足也写回。
+    // 从上轮定时写回结束计时，长时间空闲后首个编号可在下次检查时直接触发写回。
     CONFIG_HOT_UPDATED_ITEM(flush_max_delay, 30_s);
     // 限制同一分片中单个读写事务容纳的编号数。
     CONFIG_HOT_UPDATED_ITEM(flush_batch_size, 50u, ConfigCheckers::checkPositive);
@@ -60,13 +60,13 @@ class AtimeTracker {
     // Memory limits
     // 总预算均分到各缓冲分片，余数不会分给热点分片。
     CONFIG_HOT_UPDATED_ITEM(max_buffer_entries, (1ll << 20), ConfigCheckers::checkPositive);
-    // 限制单个去重桶接纳的条目数，跨分片并发时可能略超出。
+    // 单个去重桶按近似计数限流，设为零时所有登记都被拒绝。
     CONFIG_HOT_UPDATED_ITEM(max_dedup_entries, (1ll << 30));
 
     // Cardinality estimation
     // 仅选取编号哈希能被该正数整除的文件，估算时乘回此倍数。
     CONFIG_HOT_UPDATED_ITEM(sampling_rate, 1000ll, ConfigCheckers::checkPositive);
-    // 单个采样窗口达到预算后不再接收新样本。
+    // 每个样本桶在加锁前检查预算，并发插入可能同时通过检查。
     CONFIG_HOT_UPDATED_ITEM(max_sample_entries, (100ll << 20));
 
     // FDB transaction retries
@@ -93,7 +93,7 @@ class AtimeTracker {
   // 同步停止周期任务并尝试最后一次写回，不保证每个编号都已更新。
   void stopAndJoin();
 
-  // 按编号合并访问，缓冲已满时可以丢弃，调用者不等待事务。
+  // MetaOperator 已检查开关，转发超时后也会交回本机，两个节点可能都收到同一编号。
   void addInodes(const std::vector<InodeId> &inodes);
 
   // 供请求入口决定是否按目标 Meta 拆分本批。
@@ -178,7 +178,7 @@ class AtimeTracker {
     void clear() {
       // 每片独占清理，已经清过的片可再次接收并发插入。
       shards.iterate([](auto &set) { set.clear(); });
-      // 清完最后一片才归零，因此计数不能充当严格的容量限制。
+      // 已清分片若在归零前又插入编号，集合会保留该编号，但这次增量会被抹去。
       count.store(0, std::memory_order_relaxed);
     }
 
@@ -215,7 +215,7 @@ class AtimeTracker {
 
   // 按服务端时间和配置窗口计算整数桶号。
   int64_t getBucketId(UtcTime t) const;
-  // 检查当前和前一窗口是否已经处理过该编号。
+  // 只设前一窗口这个下界，时钟回拨后桶号较大的槽仍可命中。
   bool isDedupRecent(InodeId id);
   // 将处理过的编号登记到本轮开始时间所属的窗口。
   void markDeduped(InodeId id, UtcTime now);
@@ -234,7 +234,7 @@ class AtimeTracker {
   CoTask<void> doFlush(bool bestEffort = false);
   // 接管一个分片并串行处理其事务批次。
   CoTask<void> flushSet(BufferSet inodes, UtcTime flushAtime, UtcTime now, bool bestEffort);
-  // 借用批次直到事务结束，失败只记指标且不重新入队。
+  // 借用批次直到事务结束，成功后整批尝试登记去重，最终失败的批次不重新入队。
   CoTask<void> flushBatch(const std::vector<InodeId> &batch, UtcTime flushAtime, UtcTime now, bool bestEffort);
 
   // 服务持有配置，接收路径和周期任务都可读取热更新值。

@@ -53,11 +53,11 @@ monitor::OperationRecorder sessionScan("meta_server.session_scan", std::nullopt,
 monitor::CountRecorder sessionScanPages("meta_server.session_scan_pages");
 // 本节点最新完整扫描看到的会话总数。
 monitor::ValueRecorder writeSessions("meta_server.write_sessions", std::nullopt, false, true);
-// 按文件去重后仍持有写会话的 inode 数。
+// 本轮各页读到的写会话涉及多少个不同的 inode。
 monitor::ValueRecorder writeSessionInodes("meta_server.write_session_inodes", std::nullopt, false, true);
 // 从写会话中提取的不同客户端数，不含仅上报心跳的客户端。
 monitor::ValueRecorder writeSessionClients("meta_server.write_session_clients", std::nullopt, false, true);
-// 记录上次成功发布后的 UTC 秒数，便于识别扫描停滞。
+// 上次成功发布时的 Unix 时间戳，单位为秒。
 monitor::ValueRecorder sessionScanLastSuccess("meta_server.session_scan_last_success_time", std::nullopt, false, true);
 
 }  // namespace
@@ -67,7 +67,7 @@ monitor::ValueRecorder sessionScanLastSuccess("meta_server.session_scan_last_suc
 CoTryTask<void> SessionManager::CloseTask::run(SessionManager &manager) {
   // 未安装关闭回调属于致命初始化错误，任务无法自行构造关闭服务。
   XLOGF_IF(FATAL, !manager.close_, "close_ not set");
-  // 用原会话身份请求更新长度，访问和修改时间均不提供客户端样本。
+  // 用原会话标识请求更新长度，使合批逻辑不能推迟发布文件长度，两个时间样本均留空。
   auto req = CloseReq({}, session_.inodeId, SessionInfo(session_.clientId, session_.sessionId), true, {}, {});
   // 请求头也携带原客户端身份，供关闭校验和事件记录使用。
   req.client = session_.clientId;
@@ -177,7 +177,7 @@ CoTryTask<void> SessionManager::updateActiveClients(const Snapshot &snapshot) {
     co_return makeError(MgmtdClientCode::kRoutingInfoNotReady, "Mgmtd is bootstrapping");
   }
 
-  // 从历史表首项开始，允许遍历时直接移除过期状态。
+  // 只有心跳列表就绪后才淘汰历史项，避免初始化期间丢失本机观察起点。
   auto iter = clients_.begin();
   // 逐项检查本轮未再出现的客户端是否已过观察期。
   while (iter != clients_.end()) {
@@ -199,7 +199,7 @@ CoTryTask<void> SessionManager::updateActiveClients(const Snapshot &snapshot) {
 
 // 复扫实际会话，逐条处理失活客户端遗留项和客户端主动提交的清理请求。
 CoTryTask<void> SessionManager::cleanDeadSessions(UtcTime utcTs, SteadyTime steadyTs) {
-  // 热关闭清理时不读标记也不删除会话，独立的全量扫描仍可运行。
+  // 开关只在复扫前检查，运行中关闭不会中断已开始的这一轮。
   if (!config_.enable()) {
     XLOGF_EVERY_MS(INFO, 60000, "SessionManager cleanup disabled");
     // 禁用视为正常跳过，本代次仍已被消费。
@@ -242,10 +242,10 @@ CoTryTask<void> SessionManager::cleanDeadSessions(UtcTime utcTs, SteadyTime stea
           XLOGF(WARN, "Found expired file session {}", session);
           // 这条会话和所属客户端都已超过宽限期。
           dead = true;
-        // 未达到超时条件也可按客户端点名的会话 UUID 清理。
+        // 标记只按会话 UUID 匹配，不比较标记与普通会话的客户端编号。
         } else if (prune->contains(session.sessionId)) {
           XLOGF(WARN, "Found file session need prune {}", session);
-          // 主动清理无需等待所属客户端失活。
+          // 显式请求可跳过会话年龄和客户端失活判断，但仍须先通过本轮心跳检查。
           dead = true;
         }
         // 未命中两种条件的会话不产生删除或关闭任务。
@@ -275,13 +275,13 @@ CoTryTask<void> SessionManager::cleanDeadSessions(UtcTime utcTs, SteadyTime stea
           // 向周期任务返回错误，新的扫描代次才有机会再次清理。
           CO_RETURN_ERROR(result);
         }
-        // 事务已成功返回，后续关闭结果不改变本计数。
+        // 重读时会话已消失也计作成功，仍按下面的开关决定是否补做关闭。
         pruned.addSample(1);
         // Only after the stamp: an earlier close would remove the session, and the stamp skips
         // sessions already gone, while a close without a length change sets no times.
         // 需要补同步长度时才排队，避免关闭抢先删掉用于判定时间更新的会话。
         if (config_.sync_on_prune_session()) {
-          // 复制会话到独占任务并等待队列接纳，实际关闭由消费者异步完成。
+          // 队满时复扫在此等待空位，入队后清除标记无需等关闭结果。
           co_await closeWorkers_->enqueue(std::make_unique<CloseTask>(session));
         }
       }
@@ -323,14 +323,14 @@ CoTryTask<void> SessionManager::removePrune(const std::map<Uuid, FileSession> &p
                         // 全部清除操作成功交给事务后才允许包装器提交。
                         co_return Void{};
                       });
-    // 本批最终失败时不推进游标，后续批次也留待下轮。
+    // 未获提交确认就停止，若结果不明，下轮重新读标记才能知道哪些仍待删除。
     if (result.hasError()) {
       XLOGF(ERR,
             "Remove prune records failed, {} of {} left, error {}",
             std::distance(iter, prune.end()),
             prune.size(),
             result.error());
-      // 将标记清理失败传回调用方，不重复执行已完成的普通会话扫描。
+      // 本轮直接返回错误，下一轮仍会先复扫普通会话再清除剩余标记。
       CO_RETURN_ERROR(result);
     }
     // 收到成功确认后再越过本批。
@@ -351,7 +351,7 @@ CoTryTask<void> SessionManager::pruneSession(const FileSession &session) {
   auto txn = kvEngine_->createReadWriteTransaction();
   // 包装器在回调成功后提交，默认策略允许重试提交结果不明的事务。
   co_return co_await kv::WithTransaction(kv::FDBRetryStrategy{})
-      // 交出事务所有权，每次重试都在回调内重新读取判定依据。
+      // 重试沿用复扫选中的会话，不重新查询心跳或判断超时。
       .run(std::move(txn), [&](IReadWriteTransaction &txn) -> CoTryTask<void> {
         // 禁用时间更新时直接清除会话键，无需加载文件。
         if (!updateTime) co_return co_await session.remove(txn);
@@ -369,7 +369,7 @@ CoTryTask<void> SessionManager::pruneSession(const FileSession &session) {
         CO_RETURN_ON_ERROR(exists);
         // 会话已消失就成功结束，避免提交结果不明后重试再次推进时间。
         if (!exists->has_value()) co_return Void{};
-        // 暂存会话删除，随后文件读写出错时不会单独提交该删除。
+        // 清键后即使 inode 仍存有服务端签发的令牌，截断请求也须通过唯一写会话校验才能用它。
         CO_RETURN_ON_ERROR(co_await session.remove(txn));
         // 在同一事务内重读文件，取得当前类型、不可变标志和时间。
         auto inode = co_await Inode::load(txn, session.inodeId);
@@ -500,7 +500,7 @@ CoTask<void> SessionManager::cleanupTask() {
     // 保留已合并的活动记录，结束本代次处理。
     co_return;
   }
-  // 只让本地路由中编号最小的活跃 Meta 执行删除，无路由时跳过。
+  // 各节点独立按本机路由选编号最小的活跃 Meta，路由视图不同时可能选出不同节点。
   if (isFirstMeta(*mgmtd_, nodeId_)) {
     XLOGF(INFO, "MetaServer {} is first active meta, clean dead sessions", nodeId_);
     // 用同一视图的两种起始时间复扫，避免维护延迟使更多会话越过超时线。

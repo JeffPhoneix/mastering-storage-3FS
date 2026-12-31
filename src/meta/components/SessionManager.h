@@ -50,7 +50,7 @@ class SessionManager {
  public:
   // 分别限制全量扫描、失活判定、清理事务和后续关闭的工作量。
   class Config : public ConfigBase<Config> {
-    // 只控制实际清理，关闭后仍可扫描并发布供 GC 使用的视图。
+    // 关闭后仍发布扫描结果并合并心跳，只跳过复扫、删除会话和清除标记。
     CONFIG_HOT_UPDATED_ITEM(enable, true);
     // 控制全量扫描任务的周期，运行时重新读取。
     CONFIG_HOT_UPDATED_ITEM(scan_interval, 30_s, [](Duration v) { return v > 0_s; });
@@ -60,7 +60,7 @@ class SessionManager {
     CONFIG_HOT_UPDATED_ITEM(scan_batch, 4096u, [](uint32_t v) { return v > 0 && v <= 65536; });
     // 控制清理任务检查新扫描代次的周期。
     CONFIG_HOT_UPDATED_ITEM(cleanup_interval, 1_min, [](Duration v) { return v > 0_s; });
-    // 开启后在删除会话事务成功返回后异步请求关闭并更新长度。
+    // 开启后清理事务成功即排队请求核对长度，即使重读时会话已消失。
     CONFIG_HOT_UPDATED_ITEM(sync_on_prune_session, false);
     // Advance a file's mtime/ctime in the transaction removing its pruned write session.
     // 默认在删除仍存在的会话时一并推进可修改文件的时间戳。
@@ -76,7 +76,7 @@ class SessionManager {
     // Accepted for configuration compatibility; scan_concurrent controls scanning.
     // 兼容旧配置名称，当前扫描由并发窗口调度。
     CONFIG_DEPRECATED(scan_workers);
-    // 配置可选的关闭任务池，避免每个待清理会话都直接启动协程。
+    // 关闭池随管理器启动，sync_on_prune_session 只决定是否向池中投递。
     CONFIG_OBJ(close_workers, CoroutinesPoolBase::Config, [](auto &c) {
       // 默认由三十二个协程消费关闭任务。
       c.set_coroutines_num(32);
@@ -116,13 +116,13 @@ class SessionManager {
   // Every Meta scans the whole key space, so these counts must not be summed across Meta nodes.
   // 记录本节点一次完整分片遍历的汇总，各页可能来自不同读版本。
   struct Snapshot {
-    // 扫描开始的 UTC 时刻，供清理判龄和 GC 检查未来时间。
+    // 以扫描开始的 UTC 时刻判龄，内存模式下 GC 从该时刻扣除宽限期来限制文件入口，重试键免扣。
     UtcTime startedAt;
     // 扫描开始的单调时刻，用于计算视图年龄和本机观察时长。
     SteadyTime steadyStartedAt;
     // 首次发布为一，只有完整扫描成功发布才递增。
     uint64_t generation = 0;
-    // 按文件去重的写会话集合，GC 可据此识别仍有写者的文件。
+    // 只记录各页读到过写会话的文件，GC 在内存模式下命中就推迟回收。
     folly::F14FastSet<InodeId> writingInodes;
     // 统计扫描到的会话条数，同一文件的多次打开可分别计数。
     size_t sessionCount = 0;
@@ -131,7 +131,7 @@ class SessionManager {
   };
   // 读者共享不可变视图，发布新代次后旧视图仍可被已有读者使用。
   using SnapshotPtr = std::shared_ptr<const Snapshot>;
-  // 在同步容器保护下复制指针，首次完整发布之前返回空指针。
+  // 首次发布前返回空指针，之后即使扫描失败也返回上一代，时效由 GcManager::sessionView 另行检查。
   SnapshotPtr snapshot() const { return snapshot_.copy(); }
 
  private:
@@ -161,7 +161,7 @@ class SessionManager {
 
   // 执行一次全量扫描并记录结果，失败时保留上次发布的视图。
   CoTask<void> scanTask();
-  // 每个新代次至多消费一次，只有路由中首个活跃 Meta 实施清理。
+  // 每轮只取最新一代，扫描快于清理时可跳过中间代次，同一代至多尝试一次。
   CoTask<void> cleanupTask();
   // 等所有分片扫描成功后才替换共享视图。
   CoTryTask<void> refreshSnapshot();
@@ -189,7 +189,7 @@ class SessionManager {
     }
   };
 
-  // 停止时置位，扫描与清理在分页或发布边界主动退出。
+  // 停止时置位且 start 不会复位，扫描与清理在分页或发布边界检查它。
   std::atomic_bool stop_{false};
   // 借用服务配置，为各轮扫描和清理提供可更新参数。
   const Config &config_;
