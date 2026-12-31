@@ -15,7 +15,7 @@ class SQLite3Statement {
   static Result<SQLite3Statement> prepare(sqlite3 *db, std::string_view sql) {
     // 先将输出指针置空，交由 SQLite 填入预编译句柄。
     sqlite3_stmt *stmt = nullptr;
-    // 长度传入负值会读到字符串终止符，调用处传入完整的 SQL 字符串。
+    // 长度为 -1 时读取到空字符为止，调用方须传入以空字符结尾的 SQL，不能只靠视图长度截断。
     int rc = sqlite3_prepare_v2(db, sql.data(), -1, &stmt, nullptr);
     // 语句准备失败时不能继续绑定参数或执行。
     if (rc != SQLITE_OK) {
@@ -59,7 +59,7 @@ class SQLite3Statement {
       // 返回文本绑定错误，由调用方提前结束本次操作。
       return makeError(TransactionCode::kFailed, std::move(msg));
     }
-    // 绑定成功后仍需保留原字符串，语句没有接管它的所有权。
+    // insert 和 update 在返回前销毁局部语句，此时上层传入的 JSON 临时字符串仍然有效。
     return Void{};
   }
 
@@ -74,7 +74,7 @@ class SQLite3Statement {
     while ((rc = sqlite3_step(stmt_.get())) == SQLITE_ROW) {
       // 按查询和 RETURNING 约定从第零列取数据库主键。
       auto id = sqlite3_column_int64(stmt_.get(), 0);
-      // 在下一次 step 之前复制第一列的非空 JSON 文本，避免继续引用 SQLite 的行缓冲区。
+      // 下一次 step 前复制下标 1 的正文，直接构造字符串要求列指针非空，建表语句未约束 data 为 NOT NULL。
       std::string data = reinterpret_cast<const char *>(sqlite3_column_text(stmt_.get(), 1));
       // 按数据库返回顺序保存主键和正文，供上层校验行数或还原对象。
       rows.emplace_back(id, data);
@@ -157,7 +157,7 @@ class SQLite3Table : public InnerTable {
 
   // 插入对象正文并取得新主键，供 Table 回填调用者的对象。
   Result<int64_t> insert(const std::string &data) final {
-    // 用 json 校验输入并保留正文中的 id，另由主键列生成新编号，返回两列供 exec 读取。
+    // json($1) 保留插入前的 id，恢复记录的正文可能仍含旧编号，读取时以新生成的主键列为准。
     auto sql = fmt::format("INSERT INTO {} (data) VALUES (json($1)) RETURNING id, data;", tableName_);
     // 先在表所属连接上准备插入语句，失败时不再绑定正文。
     CHECK_RESULT(stmt, sqlite3_->prepare(sql));
@@ -177,7 +177,7 @@ class SQLite3Table : public InnerTable {
 
   // 按主键替换指定 JSON 路径的值，迁移存储借此写入新的 state。
   Result<Void> update(int64_t id, std::string_view key, const std::string &value) final {
-    // 把 key 拼入路径，用 json 解析新值以保留对象结构，并返回更新后的行。
+    // 更新 state 时用 json($1) 将文本解析为对象，后续 find 才能按 state 下的 status 和 updateTime 筛选。
     auto sql = fmt::format("UPDATE {} SET data = json_set(data, '$.{}', json($1)) WHERE id = $2 RETURNING id, data;",
                            tableName_,
                            key);
@@ -201,9 +201,8 @@ class SQLite3Table : public InnerTable {
 
   // 按主键执行删除，调用者只获知语句是否成功结束。
   Result<Void> remove(int64_t id) final {
-    // 这里的 $2 是唯一的命名参数，数字是名称的一部分。
+    // $2 是命名参数，数字属于名称，整条语句只有这一个参数。
     auto sql = fmt::format("DELETE FROM {} WHERE id = $2;", tableName_);
-    // 准备删除语句后，SQLite 按参数出现顺序分配绑定序号。
     CHECK_RESULT(stmt, sqlite3_->prepare(sql));
     // 唯一参数占第一个槽位，因此用序号一绑定待删除的主键。
     RETURN_ON_ERROR(stmt.bind(1, id));

@@ -29,7 +29,7 @@ class InnerTable {
                                                                      const std::string &orderBy) = 0;
 };
 
-// 模板约束检查 JSON 输出能力，迁移记录还需提供可由数据库主键构造的 id 成员。
+// 模板约束只检查 JSON 输出调用，查询还要求能默认构造对象、解析正文并从整数主键构造 id。
 template <serde::SerializableToJson T>
 class Table {
  public:
@@ -41,25 +41,25 @@ class Table {
   Result<Void> insert(T &obj) {
     // 先把完整对象编码为可读模式的 JSON，后端插入失败时保留对象原有的 id。
     CHECK_RESULT(id, inner_->insert(serde::toJsonString(obj)));
-    // 按成员类型构造 JobId 或 FileSyncId，供后续状态更新定位这一行。
+    // CopyTask 重新插入恢复记录时也会得到新 FileSyncId，后续状态更新指向新行，旧行仍在。
     obj.id = decltype(obj.id){id};
-    // 成功返回时调用者已经能从对象读取新主键。
+    // 单条作业插入则由 JobExecutor::submit 从返回的副本中取出 JobId 组装回执。
     return Void{};
   }
 
   // 由编译期成员指针选择更新范围，两个迁移存储都用它替换整个 state。
   template <auto FIELD>
   Result<Void> update(const T &obj) {
-    // 用成员名生成路径，只编码选中的成员值，并以对象主键限定目标行。
+    // 成员名决定 JSON 路径，两个后端都只按主键匹配，后写入的作业快照会覆盖整份 state。
     return inner_->update(obj.id, nameof::nameof_member<FIELD>(), serde::toJsonString(obj.*FIELD));
   }
 
   // 将底层整数主键交给后端，直接向上传递删除结果。
   Result<Void> remove(int64_t id) { return inner_->remove(id); }
 
-  // 省略条件时查询全部记录，默认按主键排序，显式传入的片段会直接进入 SQL。
+  // 省略筛选参数才使用 true，显式传入空串会让两个后端都生成缺少条件的 WHERE 子句。
   Result<std::vector<T>> query(const std::string &filter = "true", const std::string &orderBy = "id") {
-    // 先取回全部原始行，数据库报错时不启动对象解析。
+    // TypedStore 已把空排序参数换成 id，作业轮询和文件恢复默认都按主键升序取回全部匹配行。
     CHECK_RESULT(rows, inner_->query(filter, orderBy));
     XLOGF(DBG5, "Processed query with filter '{}', order by '{}', got {} rows", filter, orderBy, rows.size());
 
@@ -71,7 +71,7 @@ class Table {
     for (auto &row : rows) {
       // 为当前行单独构造对象，避免沿用上一行的字段值。
       T obj;
-      // 按写入时的可读模式将第二列正文解析到对象中。
+      // 先按可读模式解析正文，若其中的 id 无法解码，也会在主键列覆盖它之前报错。
       auto result = serde::fromJsonString(obj, row.second);
       // 任一行解析失败都终止本次查询，已转换的对象随局部容器释放。
       if (result.hasError()) {

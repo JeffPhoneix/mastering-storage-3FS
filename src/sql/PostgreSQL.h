@@ -9,7 +9,7 @@
 
 namespace hf3fs::sql {
 
-// 把迁移记录映射为 PostgreSQL 的主键列和 JSONB 正文列，每次操作单独提交。
+// 作业表和文件表共用 PostgreSQL 会话，每次 exec 单独开启事务。
 class PostgresTable : public InnerTable {
  public:
   // 保存表名并共享建表时的会话，使后续语句仍能访问该会话的临时表。
@@ -29,7 +29,7 @@ class PostgresTable : public InnerTable {
           folly::toDelim<std::string>(", ", std::forward<Args>(args)...));
     // 异常转换覆盖事务创建、语句执行及提交，调用方后续的列转换在此范围之外。
     try {
-      // 每次调用在共享连接上开启独立事务，批量插入的各行不共用事务。
+      // TypedStore::batchInsert 逐行调用此处，后续行失败不会回滚前面已提交的行。
       pqxx::work tx{*conn_};
       // 将实参作为参数值传递，表名和查询表达式已由上层拼入语句。
       auto result = tx.exec_params(sql, std::forward<Args>(args)...);
@@ -39,7 +39,7 @@ class PostgresTable : public InnerTable {
       return result;
     // 数据库操作抛出标准异常时退出事务作用域，此处不重试语句。
     } catch (std::exception &e) {
-      // 保留驱动错误和出错的 SQL，供上层区分失败阶段。
+      // 建事务、执行和提交失败共用一个错误码，消息中保留异常说明和 SQL。
       auto msg = fmt::format("postgres exec error: {}, sql: {}", e.what(), sql);
       // 将异常转换成迁移存储层可传播的事务错误。
       return makeError(TransactionCode::kFailed, std::move(msg));
@@ -52,7 +52,6 @@ class PostgresTable : public InnerTable {
     auto sql = fmt::format("INSERT INTO {} (data) VALUES ($1::jsonb - 'id') RETURNING id;", tableName_);
     // 将整条记录的 JSON 文本绑定到 $1，执行或提交失败时直接返回。
     CHECK_RESULT(result, exec(sql, data));
-    // 保留结果集以同时检查写入行数和 RETURNING 的形状。
     pqxx::result r = result;
     // 要求只插入一行且只返回一个主键值，避免从空结果或多行结果中取值。
     if (r.affected_rows() != 1 || r.size() != 1 || r.columns() != 1) {
@@ -61,7 +60,7 @@ class PostgresTable : public InnerTable {
                              r.affected_rows(),
                              r.size(),
                              r.columns());
-      // 形状异常时不能向对象回填主键，此时事务已经提交。
+      // 此时事务已提交，即使上层没有拿到主键，重新插入也可能新增一行。
       return makeError(TransactionCode::kFailed, std::move(msg));
     }
     // 将唯一返回列转换成上层构造强类型主键所需的整数。
@@ -92,9 +91,8 @@ class PostgresTable : public InnerTable {
     auto sql = fmt::format("DELETE FROM {} WHERE id = {};", tableName_, id);
     // 等待删除事务提交，数据库错误沿 Result 返回。
     CHECK_RESULT(result, exec(sql));
-    // 这里取得执行结果但不检查受影响行数。
+    // 与更新不同，删除不检查受影响行数，重复删除也能成功。
     pqxx::result r = result;
-    // 即使没有行匹配也向上层返回成功。
     return Void{};
   }
 
@@ -122,7 +120,7 @@ class PostgresTable : public InnerTable {
  private:
   // 保留来自存储配置的表名，所有增删改查都使用该名称。
   std::string tableName_;
-  // 共享引用延长会话寿命，操作之间没有在此表层加锁。
+  // 复制和清理任务都能经两张表访问此连接，共享指针只维持会话寿命，表层没有串行化事务。
   std::shared_ptr<pqxx::connection> conn_;
 };
 

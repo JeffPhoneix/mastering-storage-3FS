@@ -53,14 +53,14 @@ class Database {
   // 按配置同步打开连接，成功时返回可供多个存储对象共享的实例。
   static Result<std::shared_ptr<Database>> open(const DatabaseConfig &config);
 
-  // 作业表传入 JobInfo，文件表传入 FileInSync，由同一模板负责 JSON 转换。
+  // JobStore 和 FileStore 分别指定 JobInfo 和 FileInSync，建表时两者都只需主键列和正文列。
   template <serde::SerializableToJson T>
   Result<Table<T>> openTable(const std::string &tableName,
-                             // 两个后端都发出建表语句，只有传入真值才允许同名表已存在。
+                             // 两种取值都会执行 CREATE TABLE，传 true 才附加 IF NOT EXISTS，复用时不核对已有列定义。
                              bool create_if_missing = false,
                              // 传入真值创建当前连接可见的临时表，默认创建普通表。
                              bool temporary_table = false) {
-    // 将表名和两个建表选项原样交给后端，失败时在包装表之前返回错误。
+    // 两张表分别创建，创建文件表失败时，执行器仍持有先前打开的作业表。
     CHECK_RESULT(inner, openInnerTable(tableName, create_if_missing, temporary_table));
     XLOGF(INFO, "Connected and opened table: {}", tableName);
     // 转移底层表的独占所有权，调用者随后按 T 读写记录。
