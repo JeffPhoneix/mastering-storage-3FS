@@ -15,7 +15,7 @@ MgmtdClientFetcher::MgmtdClientFetcher(String clusterId,
     : clusterId_(std::move(clusterId)),
       // 引用启动配置中的网络子对象，供底层客户端注册配置回调。
       clientCfg_(clientCfg),
-      // 保留管理客户端配置引用，创建请求桩时仍由启动器持有配置。
+      // 首次刷新失败后，下一轮仍用这份配置构造管理客户端。
       mgmtdClientCfg_(mgmtdClientCfg) {}
 
 // 将按节点类型查询配置的异步接口适配为启动器的同步加载入口。
@@ -28,12 +28,12 @@ Result<flat::ConfigInfo> MgmtdClientFetcher::loadConfigTemplate(flat::NodeType n
     // 以零作为本地版本，默认非精确查询只在服务端最新版本大于零时返回该记录。
     auto res = co_await mgmtdClient_->getConfig(nodeType, flat::ConfigVersion(0));
     XLOGF(INFO, "Load config from mgmtd finished. res: {}", res.hasError() ? res.error() : Status::OK);
-    // 请求失败向外传递错误，让应用层决定是否再次加载。
+    // 节点类型没有版本表或表为空时，管理端返回参数错误，外层按加载失败重试。
     CO_RETURN_ON_ERROR(res);
-    // 成功响应中没有更新记录时仍可继续配置初始化。
+    // 最新版本仍为零时查询成功但没有更新，外层不会重试或改读本地文件。
     if (!*res) {
       XLOGF(INFO, "Load empty config from mgmtd");
-      // 用零版本、空正文和空描述表示无更新，保留正常返回路径。
+      // 启动器会把这条零版本记录的空正文交给模板渲染器。
       co_return flat::ConfigInfo::create();
     }
     XLOGF(INFO, "Load config from mgmtd version: {}", res->value().configVersion);
@@ -69,7 +69,7 @@ Result<Void> MgmtdClientFetcher::ensureClientInited() {
     client_ = std::move(client);
   }
 
-  // 已有管理客户端时复用首次刷新结果，不为每次读取重新发起刷新。
+  // 一旦保存了实例，重试标签或模板查询都不会再走首次刷新。
   if (!mgmtdClient_) {
     // 为管理服务桩提供按目标地址列表创建请求上下文的回调。
     auto ctxCreator =
@@ -84,11 +84,11 @@ Result<Void> MgmtdClientFetcher::ensureClientInited() {
 
     // 同步等待启动协程完成，确保工作队列的消费者已安排到执行器上。
     folly::coro::blockingWait(
-        // 从网络后台线程池选取执行器运行工作队列，关闭周期性后台任务。
+        // 借用网络后台执行器消费工作队列，启动期不注册自动刷新和心跳等周期任务。
         mgmtdClient->start(&client_->tpg().bgThreadPool().randomPick(), /*startBackground=*/false));
     // 启动时主动请求一次路由，队列接收成功后仍须等待处理结果。
     auto refreshRes =
-        // 非强制刷新沿用当前版本，默认同步路径等到工作项回填结果才返回。
+        // 新客户端没有旧快照，非强制刷新也会携带路由版本零向主节点查询。
         folly::coro::blockingWait(mgmtdClient->refreshRoutingInfo(/*force=*/false, "client_fetcher_startup"));
     // 失败时局部管理客户端析构并停止工作队列，保留网络成员供下次尝试。
     RETURN_ON_ERROR(refreshRes);

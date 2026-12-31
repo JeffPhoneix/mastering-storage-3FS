@@ -8,13 +8,13 @@
 #include "stubs/mgmtd/IMgmtdServiceStub.h"
 
 namespace hf3fs::core {
-// 管理服务启动时装配这些依赖，再将环境交给管理状态和后台任务共享。
+// MgmtdServer 在创建 MgmtdOperator 前装配依赖，环境本身不为后续并发读写提供锁。
 class ServerEnv {
  public:
   // 管理状态从同一份身份初始化自身节点并校验请求的集群名。
   const flat::AppInfo &appInfo() const { return appInfo_; }
 
-  // 保存服务启动后的身份副本，调用方仍负责其中应用指针的生命周期。
+  // 保存 beforeStart 传入的身份副本，其中的应用指针仍由外部管理。
   void setAppInfo(flat::AppInfo appInfo);
 
   // 返回环境持有的引擎句柄，管理状态构造用户存储前必须已注入引擎。
@@ -55,13 +55,13 @@ class ServerEnv {
 
   // 校验函数接收配置正文和说明，返回验证结果而不提交更新。
   using ConfigValidater = std::function<Result<Void>(const String &, const String &)>;
-  // 借出可选校验入口，取出函数本身不会触发配置验证。
+  // 校验入口与更新入口相互独立，SetConfig 写库前没有通过此接口预检。
   const ConfigValidater &configValidater() const { return configValidater_; }
 
   // 注册与更新入口对应的校验函数，供单独验证候选配置。
   void setConfigValidater(ConfigValidater validater);
 
-  // 为管理节点心跳取得当前配置状态的副本。
+  // 管理节点发送心跳时用返回值填写 configStatus，已接受的配置版本由节点信息另行记录。
   ConfigStatus getConfigStatus() const {
     // 根据启动时是否绑定了实例级核心服务选择状态来源。
     if (coreService_) {
@@ -87,7 +87,7 @@ class ServerEnv {
   UtcTimeGenerator utcTimeGenerator_ = &UtcClock::now;
   // 空指针表示未指定外部执行器，环境不负责销毁线程池。
   CPUExecutorGroup *backgroundExecutor_ = nullptr;
-  // 写入管理服务自身配置时，缺少回调仍会推进本机版本，回调返回失败则不推进。
+  // SetConfig 写入管理配置后，缺少回调或回调成功才推进本机版本，回调失败也不撤销已提交的记录。
   ConfigUpdater configUpdater_;
   // 保存独立的候选配置校验回调，设置更新函数不会自动填充此项。
   ConfigValidater configValidater_;

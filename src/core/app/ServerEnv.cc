@@ -16,7 +16,7 @@ void setPtr(Ptr &src, Ptr &dst) {
 }
 }  // namespace
 
-// 复制服务提供的身份信息，后续构造管理状态时从环境读取。
+// 在服务组启动前复制已填入监听地址的身份，管理状态据此识别本机。
 void ServerEnv::setAppInfo(flat::AppInfo appInfo) { appInfo_ = appInfo; }
 
 // 把启动时打开的引擎交给环境共享，重复传入同一对象时保留原句柄。
@@ -31,7 +31,7 @@ void ServerEnv::setUtcTimeGenerator(UtcTimeGenerator generator) { utcTimeGenerat
 // 只记录服务拥有的后台执行器地址，不在环境内启动或停止线程池。
 void ServerEnv::setBackgroundExecutor(CPUExecutorGroup *executor) { backgroundExecutor_ = executor; }
 
-// 移入服务选择的更新回调，实际应用配置时再检查其返回结果。
+// 保存本机更新入口，写入管理配置、取得租约或收到心跳应答时都可能调用。
 void ServerEnv::setConfigUpdater(ConfigUpdater updater) { configUpdater_ = std::move(updater); }
 
 // 单独保存校验回调，注册时不读取或修改运行中的配置。

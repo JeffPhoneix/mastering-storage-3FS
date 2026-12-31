@@ -14,7 +14,7 @@ struct ServerLauncherConfig : public ConfigBase<ServerLauncherConfig> {
   CONFIG_OBJ(ib_devices, net::IBDevice::Config);
   // 为启动期网络客户端提供线程池、连接和请求选项。
   CONFIG_OBJ(client, net::Client::Config);
-  // 指定管理服务地址等参数，供路由刷新和模板查询共用。
+  // 提供启动期管理地址和请求重试参数，周期刷新与心跳在创建启动客户端时另行关闭。
   CONFIG_OBJ(mgmtd_client, client::MgmtdClient::Config);
   // 默认放行开发构建，关闭后要求当前二进制带有发布标志。
   CONFIG_ITEM(allow_dev_version, true);

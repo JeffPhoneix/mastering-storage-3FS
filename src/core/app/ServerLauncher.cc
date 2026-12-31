@@ -11,7 +11,7 @@ Result<Void> ServerLauncherBase::parseFlags(int *argc, char ***argv) {
   RETURN_ON_ERROR(ApplicationBase::parseFlags(appConfigPrefix, argc, argv, appConfigFlags_));
   // 只扫描第一轮保留的参数，失败时不回滚已经提取的应用配置。
   RETURN_ON_ERROR(ApplicationBase::parseFlags(launcherConfigPrefix, argc, argv, launcherConfigFlags_));
-  // 两组解析完成后，调用者仍可提取服务的动态配置项。
+  // 两阶段应用接着从剩余参数提取 --config.*，这组覆盖在服务模板渲染后才生效。
   return Void{};
 }
 

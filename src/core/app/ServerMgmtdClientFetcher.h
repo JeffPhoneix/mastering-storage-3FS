@@ -7,7 +7,7 @@ namespace hf3fs::core::launcher {
 struct ServerMgmtdClientFetcher : public MgmtdClientFetcher {
   // 沿用基类对启动配置的借用约定，不额外创建网络连接。
   using MgmtdClientFetcher::MgmtdClientFetcher;
-  // 按传入身份的节点号补齐标签，路由未就绪时报错，节点缺失时保留原值。
+  // 初始化成功后按节点号查标签，缺少原始路由返回 kRoutingInfoNotReady，查无节点则保留原值并返回成功。
   Result<Void> completeAppInfo(flat::AppInfo &appInfo) final;
 };
 }  // namespace hf3fs::core::launcher

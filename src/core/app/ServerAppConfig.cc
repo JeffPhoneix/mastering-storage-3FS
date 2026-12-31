@@ -5,7 +5,7 @@
 namespace hf3fs::core {
 // 在启动器建立网络资源前确定节点号是否合法。
 void ServerAppConfig::init(const String &filePath, bool dump, const std::vector<config::KeyValue> &updates) {
-  // 导出模式打印默认配置并退出，否则按可选文件、命令行覆盖项的顺序加载。
+  // 导出时打印初值并退出，否则直接解析非空路径的 TOML 文件，再应用 --app_config.* 覆盖项。
   auto res = ApplicationBase::initConfig(*this, filePath, dump, updates);
   // 文件解析或配置更新失败即终止，避免用未完整加载的身份查询路由。
   XLOGF_IF(FATAL, !res, "Init app config failed: {}. filePath: {}. dump: {}", res.error(), filePath, dump);

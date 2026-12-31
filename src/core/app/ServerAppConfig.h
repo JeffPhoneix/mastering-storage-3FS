@@ -9,7 +9,7 @@ namespace hf3fs::core {
 struct ServerAppConfig : public ConfigBase<ServerAppConfig> {
   // 零表示未指定节点号，加载结束时再按开关判断是否可用。
   CONFIG_ITEM(node_id, 0);
-  // 默认接受零值，要求显式节点号的部署可关闭此项。
+  // 默认允许零号通过本地校验，管理端处理服务节点心跳时仍会拒绝零号。
   CONFIG_ITEM(allow_empty_node_id, true);
 
  public:

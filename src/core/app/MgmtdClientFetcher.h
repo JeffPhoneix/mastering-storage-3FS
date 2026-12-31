@@ -5,7 +5,7 @@
 #include "common/net/Client.h"
 
 namespace hf3fs::core::launcher {
-// 为服务节点和 FUSE 的启动流程复用一套按需建立的管理连接。
+// 普通服务和 FUSE 各自在启动期按需创建客户端，查标签和取模板共用同一实例。
 struct MgmtdClientFetcher {
   // 接管集群名并借用两份配置，调用者须让配置存活到客户端销毁。
   MgmtdClientFetcher(String clusterId,
@@ -21,9 +21,9 @@ struct MgmtdClientFetcher {
   // 启动器释放获取器时先收尾管理请求，再停止其依赖的网络线程。
   virtual ~MgmtdClientFetcher() { stopClient(); }
 
-  // 以版本零为起点查询指定节点类型的最新模板，无更新时返回默认配置记录。
+  // 以版本零查询指定类型的最新模板，成功但无更新时返回空正文，查询错误原样传回。
   Result<flat::ConfigInfo> loadConfigTemplate(flat::NodeType nodeType);
-  // 串行启动流程可重复调用，已有管理客户端时不会再次刷新路由。
+  // 由启动线程串行调用，成功表示首次刷新调用已通过，使用路由前仍须检查快照内容。
   Result<Void> ensureClientInited();
   // 显式停止已配对的客户端，仅创建网络层时由成员析构负责回收。
   void stopClient();

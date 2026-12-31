@@ -33,7 +33,7 @@ class ServerLauncherBase {
 template <typename Server>
 class ServerLauncher : public ServerLauncherBase {
  public:
-  // 应用配置负责提供查询节点身份所需的节点号。
+  // 服务从应用配置取得节点号，FUSE 固定返回零并另按主机名查标签。
   using AppConfig = typename Server::AppConfig;
   // 启动配置随服务类型变化，管理服务还需提供 KV 引擎参数。
   using LauncherConfig = typename Server::LauncherConfig;
@@ -61,7 +61,7 @@ class ServerLauncher : public ServerLauncherBase {
     XLOGF_IF(FATAL, !ibResult, "Failed to start IBManager: {}", ibResult.error());
     XLOGF(INFO, "IBDevice inited");
 
-    // 让获取器使用本启动器持有的配置，管理客户端按首次查询的需要创建。
+    // 普通服务的获取器只保存连接参数，管理服务的获取器在构造时就准备 KV 引擎。
     fetcher_ = std::make_unique<RemoteConfigFetcher>(launcherConfig_);
     // 此时可以加载节点信息，服务本身尚未启动。
     return Void{};
@@ -71,17 +71,17 @@ class ServerLauncher : public ServerLauncherBase {
   Result<std::pair<String, String>> loadConfigTemplate() {
     // 按编译期节点类型取配置，具体获取器决定读取管理服务还是 KV。
     auto res = fetcher_->loadConfigTemplate(kNodeType);
-    // 读取错误交给外层退避重试，远程模板加载最多尝试二十次。
+    // 外层独立尝试取模板至多二十次，取回正文后的渲染或校验失败不在重试范围内。
     RETURN_ON_ERROR(res);
     // 正文交给模板渲染器，版本和描述拼成的字符串供加载日志记录。
     return std::make_pair(res->content, res->genUpdateDesc());
   }
 
-  // 先准备模板所需的身份和标签，即使使用本地服务配置也会执行。
+  // 在选择服务模板来源之前补齐身份，指定 --cfg 或 --use_local_cfg 也不会跳过标签查询。
   Result<flat::AppInfo> loadAppInfo() {
     // 将本地节点号与启动配置的集群名合并到本次尝试独有的身份对象。
     auto appInfo = launcher::buildBasicAppInfo(appConfig_.getNodeId(), launcherConfig_.cluster_id());
-    // 补齐标签失败则丢弃本次对象，外层最多尝试二十次，耗尽后终止启动。
+    // 返回错误时外层复用获取器、重建身份，含首次共尝试至多二十次，等待从 10 毫秒翻倍至最多 1 秒。
     RETURN_ON_ERROR(fetcher_->completeAppInfo(appInfo));
     // 两阶段应用接收完整身份后再填入应用指针并渲染配置。
     return appInfo;
@@ -91,10 +91,10 @@ class ServerLauncher : public ServerLauncherBase {
   Result<Void> startServer(Server &server, const flat::AppInfo &appInfo) {
     // 编译期检查获取器是否提供了携带额外启动资源的入口。
     if constexpr (requires { fetcher_->startServer(server, appInfo); }) {
-      // 管理服务通过此路径接管读取配置时已打开的 KV 引擎。
+      // 管理服务在调用 start 时就移走获取器的 KV 引擎引用，启动失败也不会交还。
       return fetcher_->startServer(server, appInfo);
     } else {
-      // 普通服务直接用补齐后的身份启动，启动器保留自己的临时客户端。
+      // 这里只传递身份，存储服务会另建管理客户端来发送心跳和刷新运行期路由。
       return server.start(appInfo);
     }
   }
@@ -102,7 +102,7 @@ class ServerLauncher : public ServerLauncherBase {
   // 调用者只能在启动器存活期间借用已加载的节点配置。
   const auto &appConfig() const { return appConfig_; }
 
-  // 只读暴露解析后的启动参数，引用随启动器销毁而失效。
+  // FUSE 在释放启动器前从这里复制挂载点、集群名和附加参数。
   const auto &launcherConfig() const { return launcherConfig_; }
 
  private:
@@ -111,7 +111,7 @@ class ServerLauncher : public ServerLauncherBase {
   // 持有获取器借用的配置子对象，析构顺序保证其晚于获取器释放。
   LauncherConfig launcherConfig_;
 
-  // 应用启动成功后释放启动器，随之销毁获取器并收回未移交的资源。
+  // 两阶段应用正常启动后释放启动器，若仅导出实际配置则在 stop 中释放。
   std::unique_ptr<RemoteConfigFetcher> fetcher_;
 };
 }  // namespace hf3fs::core
