@@ -71,9 +71,9 @@ monitor::DistributionRecorder batchWriteSize{"common_net_batch_write_size"};
 struct Transport::RDMAReadiness {
   // 让就绪、轮询失败或主动关闭中最先到达的一方发布结果。
   void signal(status_code_t code) {
-    // 原子交换只允许首次通知写入承诺，后来的信号不能覆盖它。
+    // 只有首次交换读到假值，后续通知不能改写握手结果。
     if (!signaled.exchange(true, std::memory_order_acq_rel)) {
-      // 将状态码交给等待中的协程，先完成后取未来值也能读取。
+      // 即使建连协程尚未调用 getFuture，也能在稍后取得这个状态码。
       completion.setValue(code);
     }
   }
@@ -235,7 +235,7 @@ void Transport::deferPathFailureAttribution() {
 
 // 在指定时间内等候数据通道就绪，并排除通知后又关闭的候选。
 CoTryTask<void> Transport::waitForRDMAReady(Duration timeout) {
-  // 跨协程挂起持有强引用，保护下方使用的套接字和承诺对象。
+  // 挂起期间保留连接强引用，避免套接字和握手结果随候选一起销毁。
   auto self = shared_from_this();
   // 后续检查依赖 RDMA 状态机的 READY 状态。
   auto *ib = self->ibSocket();
@@ -311,7 +311,7 @@ std::optional<WriteList> Transport::sendImpl(WriteList list, uint32_t extraFlags
     // 空链无需启动写任务，也不作为连接故障返回。
     return std::nullopt;
   }
-  // 先发布实际节点，确保观察到新消息位的写任务能取到数据。
+  // 先入队再置位，正在运行的写任务可能在下方更新标志前就摘走节点。
   mpscWriteList_.add(std::move(list));
 
   // This is the first write item. Try to start a write task.
@@ -323,7 +323,7 @@ std::optional<WriteList> Transport::sendImpl(WriteList list, uint32_t extraFlags
     ioWorker_.startWriteTask(this, false);
   // 失效可能发生在绑定和发布之间，此时不能依靠后续可写通知。
   } else if (UNLIKELY(flags & kInvalidatedFlag)) {
-    // 取出当前仍在队列中的批次筛选重试项，其他任务可能已经取走部分节点。
+    // 这里摘取共享队列，返回链也可能包含其他发送方的请求，是否再投由调用方决定。
     return mpscWriteList_.takeOut().extractForRetry();
   }
   // 正常路径只确认已交接，调用方还要等待应答或失败信号。
@@ -404,10 +404,10 @@ CoTask<void> Transport::closeIB() {
     // 先禁止继续使用连接并推动两个方向完成清理。
     invalidate();
     XLOGF(DBG, "Wait ib socket {} last read/write finished begin", fmt::ptr(socket_.get()));
-    // 等到未发项处理完且仍绑定此连接的等待项已被通知。
+    // 等待读写任务交出执行权并完成一次等待表扫描，无需等换连接重发的请求返回。
     co_await lastReadAndWriteFinished_;
     XLOGF(DBG, "Wait ib socket {} last read/write finished end", fmt::ptr(socket_.get()));
-    // 由底层尝试正常关闭并在需要时将队列对转入错误态。
+    // 对已建立的队列对，底层尝试优雅关闭后仍会请求切到错误态，切换失败只记日志。
     co_await dynamic_cast<IBSocket *>(socket_.get())->close();
   }
 }
@@ -473,7 +473,7 @@ Transport::Action Transport::tryToSuspend() {
   }
 }
 
-// 独占接收区，连续读取并分派完整请求，直到暂停、暂时无数据或出错。
+// 独占接收区，分派完整的二进制消息批次或单笔 HTTP 请求，直到暂停、暂时无数据或出错。
 void Transport::doRead(bool error, bool logError /* = true */) {
   // 连接池用本次读任务进入时刻判断空闲过期。
   lastUsedTime_.store(RelativeTime::now(), std::memory_order_release);
@@ -609,7 +609,7 @@ void Transport::doRead(bool error, bool logError /* = true */) {
       // 在根据对端给出的长度扩容前拒绝超限帧。
       if (UNLIKELY(size >= kMessageMaxSize)) {
         XLOGF(ERR, "transport {} receive a message with too large size: {}", describe(), size);
-        // 中止本批处理并关闭连接，避免按非法长度继续切分。
+        // 此时尚未分派本批，前面已跳过的完整帧也随缓冲丢弃。
         return tryToCleanUp(false);
       }
       // 校验当前有效区是否已经包含完整头部和全部正文。
@@ -669,7 +669,7 @@ void Transport::doWrite(bool error, bool logError /* = true */) {
     auto newList = mpscWriteList_.takeOut();
     // 只有新旧两条链都空时，才可以提交尾部缓存并考虑挂起。
     if (newList.empty() && inWritingList_.empty()) {
-      // 促使 RDMA 提交未满的发送块，此处未检查 flush 返回的错误。
+      // RDMA 在此提交未满的尾槽，相关写节点已回收，即使 flush 报错也不会在这里重发。
       socket_->flush();
       // 刷新标志快照，检查取链期间是否发布了 HTTP 响应。
       auto flags = flags_.load(std::memory_order_acquire);
@@ -776,7 +776,7 @@ Transport::Action Transport::writeAll() {
     hasSentMessage_.store(true, std::memory_order_release);
     // TCP 可能只写入部分字节，RDMA 也可能仅复制到本地发送块。
     auto result = socket_->send(iov, len);
-    // 错误结果不提供可推进的字节数，保留当前链供失败筛选。
+    // 出错时整批都未调用 advance，已被底层接纳的前缀也可能随原节点重发。
     if (result.hasError()) {
       // 通知外层失效连接，不能继续在同一字节流上续写。
       return Action::Fail;
@@ -918,7 +918,7 @@ void Transport::wakeUpAfterLastReadAndWriteFinished(uint32_t flags) {
   constexpr auto kAllFinished = (kLastReadFinished | kLastWriteFinished);
   // 先结束的一侧只记录完成，由观察到两位齐全的一侧执行通知。
   if ((flags & kAllFinished) == kAllFinished) {
-    // 清扫仍绑定该连接的等待项，已解绑重发和已完成请求不会再收到超时。
+    // 仍绑定本连接的请求按 kTimeout 唤醒，已解绑的重试项跳过本次扫描，原定时任务仍有效。
     Waiter::instance().clearPendingRequestsOnTransportFailure(this);
     // 最后通知等待关闭的协程，允许其进入底层 RDMA 关闭流程。
     lastReadAndWriteFinished_.post();

@@ -14,7 +14,7 @@ namespace hf3fs::net {
 constexpr uint32_t kMessageHeaderSize = 8u;
 // 低字节的高七位标识 serde，最低位留给整包压缩标志。
 constexpr uint8_t kSerdeMessageMagicNum = 0x86;
-// 收发两端都拒绝达到此字节数的线上正文，帧头另计。
+// SerdeBuffer 组帧和 Transport 异步收帧都要求线上正文小于 2 GiB，帧头另计。
 constexpr size_t kMessageMaxSize = 2_GB;
 // 每次分离完整批次后，下一块接收区至少按 32 KiB 申请。
 constexpr size_t kMessageReadBufferSize = 32_KB;
@@ -28,7 +28,7 @@ struct MessageHeader {
 
   // 屏蔽压缩位后识别两种合法标记，具体校验由处理器继续完成。
   bool isSerdeMessage() const { return (checksum & 0xfeu) == kSerdeMessageMagicNum; }
-  // 从当前帧头判断正文是否需要整包解压。
+  // 此位只表示整包压缩，单独压缩的响应载荷由包内标志识别。
   bool isCompressed() const { return isCompressed(checksum); }
   // 处理器拿到独立的校验字段后仍可直接提取最低位。
   static bool isCompressed(uint32_t checksum) { return checksum & 1; }
@@ -72,11 +72,11 @@ class MessageWrapper : folly::MoveOnly {
   bool headerComplete() const { return kMessageHeaderSize <= length(); }
 
   // get the header of current message.
-  // 调用方须先确认头部完整，返回的引用随当前数据区移动而失去原定位。
+  // 须先确认头部完整，调用 next 后原引用仍指向旧帧头，不能用它读取下一帧。
   auto &header() const { return *reinterpret_cast<const MessageHeader *>(buf_->data()); }
 
   // get the length of the current message.
-  // 将正文长度换算为从当前头部到下一帧的字节跨度。
+  // 头长和正文长度按 32 位相加，Transport 在调用前先排除超限正文。
   size_t messageLength() const { return kMessageHeaderSize + header().size; }
 
   // check whether the current message is complete.

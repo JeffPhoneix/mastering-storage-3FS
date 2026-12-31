@@ -114,17 +114,17 @@ class SerdeBuffer {
       // 按包尾布局定位已序列化的时间戳，须在压缩和校验之前修改。
       auto timestamp =
           reinterpret_cast<hf3fs::serde::Timestamp *>(ptr->rawMsg() + messageSize - sizeof(hf3fs::serde::Timestamp));
-      // 请求和响应分别记录本端完成序列化的时刻。
+      // 按方向回填本机 UTC 微秒数，记录的是整包压缩前的时刻。
       if (packet.isRequest()) {
         // 客户端写入请求序列化时间，随包传给服务端。
         timestamp->clientSerialized = UtcClock::now().time_since_epoch().count();
       } else {
-        // 服务端回填应答时间，供客户端区分处理与回程耗时。
+        // 客户端用它减去服务端收包时刻，得到包含排队和编码的服务端耗时。
         timestamp->serverSerialized = UtcClock::now().time_since_epoch().count();
       }
     }
 
-    // 整包压缩按分配容量检查阈值，且压缩级别必须非零。
+    // 级别非零且分配容量达到阈值就尝试整包压缩，容量还包括前缀、帧头和空余空间。
     auto compress = options.compression.enable(capacity);
     // 另建输出块，压缩失败时仍可沿用原始正文。
     if (compress) {
@@ -164,7 +164,7 @@ class SerdeBuffer {
     ptr->header().size = static_cast<uint32_t>(messageSize);
     // 对最终正文计算校验并编码实际压缩状态，避免回退后标记错误。
     ptr->header().checksum = Checksum::calcSerde(ptr->rawMsg(), messageSize, compress);
-    // 将完整帧交给写节点持有，异步发送无需保留原始消息对象。
+    // 异步路径把整帧移入写节点，同步路径直接用帧起点和含头长度调用 sendSync。
     return ptr;
   }
 
@@ -208,9 +208,9 @@ struct WriteItem {
   // 原样保存 HTTP 响应字节，发送时无需添加二进制帧头。
   std::string rawData;
 
-  // 失败筛选时使用递增前的次数判断本次能否重发。
+  // 每次进入 extractForRetry 的请求都递增一次，重试查池时没有可用连接不计次。
   uint32_t retryTimes = 0;
-  // 请求组包时可覆盖默认上限，零表示第一次发送失败后就放弃。
+  // 允许通过失败筛选的次数，零表示首次失败即放弃，通过筛选仍可能因等待项消失而丢弃。
   uint32_t maxRetryTimes = kDefaultMaxRetryTimes;
 
   // 客户端另行写入等待编号，响应节点即使包内有编号也保留此哨兵。
@@ -267,7 +267,7 @@ using WriteItemPtr = WriteItem::Pool::Ptr;
 // 写链只需引用连接类型，实际改绑由实现文件访问等待表。
 class Transport;
 
-// 独占一串待发送节点，未交出的请求在清空时收到发送失败。
+// 独占待发节点，清空时只向仍在等待表中的请求报告发送失败。
 class WriteList {
  public:
   // 空链可作为重试筛选或写入累积的起点。

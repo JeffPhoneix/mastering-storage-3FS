@@ -50,7 +50,7 @@ class Transport : public EventLoop::EventHandler, public hf3fs::enable_shared_fr
   // shortened client budgets from remote-NIC failure attribution.
   // Optional connect-loop history steers later attempts around failed paths.
   // Prefill tracks failed handshakes while keeping its connect RPC retry policy.
-  // 在给定预算内建连，RDMA 还使用运行时、槽位和可选历史选择数据路径。
+  // 多地址 RDMA 协商共用本次地址的预算，单地址按 RPC 分别计时，数据通道就绪另行等待。
   CoTryTask<void> connect(Address addr,
                           Duration timeout,
                           IBSocketRuntime &runtime,
@@ -108,7 +108,8 @@ class Transport : public EventLoop::EventHandler, public hf3fs::enable_shared_fr
   std::string describe() const { return socket_->describe(); }
 
   // send a list asynchronously. return a list to be retried if send failed. [thread-safe]
-  // 移交发送链，返回有值表示遇到失效连接，返回链本身可能为空。
+  // 有返回链表示发布时发现连接已失效，链中只含当时还能摘取并通过重试筛选的节点。
+  // 并发写任务可能已取走本次请求，不能根据返回链判定该请求是否发出。
   std::optional<WriteList> send(WriteList list);
 
   // Resume HTTP reads, or close the connection, after this response has been written.
@@ -116,7 +117,7 @@ class Transport : public EventLoop::EventHandler, public hf3fs::enable_shared_fr
   void sendHttpResponse(std::string response, bool keepAlive);
 
   // invalidate this transport. [thread-safe]
-  // 标记失效并推动双向清理，传入假值时按管理性关闭记录原因。
+  // 标记失效并推动双向清理，传入假值只在关闭原因尚未确定时记作管理性关闭。
   void invalidate(bool logError = true);
 
   // is invalidated or not.
@@ -124,7 +125,7 @@ class Transport : public EventLoop::EventHandler, public hf3fs::enable_shared_fr
   bool invalidated() const;
 
   // close IB socket.
-  // 仅对 RDMA 等待读写清理完成后再执行底层关闭。
+  // RDMA 先等两侧清理再调用 IBSocket::close，TCP 直接返回。
   CoTask<void> closeIB();
 
   // Test-only: monotonic counter of how many times closeIB() actually closed an
@@ -299,7 +300,7 @@ class Transport : public EventLoop::EventHandler, public hf3fs::enable_shared_fr
   MPSCWriteList mpscWriteList_;
 
   // post when last read and write are finished.
-  // 双向收尾且旧连接等待项清扫后才允许关闭协程继续。
+  // 只通知 closeIB 两侧收尾和等待表扫描已结束，单边操作另等各自的完成通知。
   folly::coro::Baton lastReadAndWriteFinished_;
 
   // Test-only counter, see closeIBInvocationCount().

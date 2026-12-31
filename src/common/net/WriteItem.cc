@@ -12,7 +12,7 @@ namespace hf3fs::net {
 monitor::CountRecorder toIOVecCPUTime{"common_net_to_io_vec_cpu_time"};
 monitor::CountRecorder advanceCPUTime{"common_net_advance_cpu_time"};
 
-// 放弃尚未交给套接字的链，逐个结束请求并归还节点。
+// 放弃链中剩余节点，部分写过的首项也按发送失败收尾。
 void WriteList::clear() {
   // 以首项为游标直到整条链清空。
   while (head_ != nullptr) {
@@ -43,7 +43,7 @@ WriteList WriteList::extractForRetry() {
     auto next = head_->next.load(std::memory_order_acquire);
     // 只对请求递增计数，用旧值比较上限，预算为零时不重试。
     if (head_->isReq() && head_->retryTimes++ < head_->maxRetryTimes) {
-      // 在旧连接扫描等待表前解绑，已经结束的请求还会在调度前过滤。
+      // 尝试解绑以避开旧连接清扫，忽略返回值，重试调度前还会按编号过滤。
       Waiter::instance().setTransport(head_->uuid, nullptr);
       // 第一项没有前驱，需同时建立新链两端。
       if (newTail == nullptr) {
@@ -58,7 +58,7 @@ WriteList WriteList::extractForRetry() {
     } else {
       // 仅耗尽重试次数的请求需要通知发送方。
       if (head_->isReq()) {
-        // 将失败交给等待协程，避免继续等到响应期限。
+        // 仍在等待的请求以 kSendFailed 结束，随后断链清扫不会再将它记作超时。
         Waiter::instance().sendFail(head_->uuid);
       }
       // 预算耗尽的请求和不能重发的响应在此回池。
@@ -171,7 +171,7 @@ uint32_t WriteListWithProgress::toIOVec(struct iovec *iovec, uint32_t len, size_
 
   // 统计填入的向量数，和下面累计的字节数分开返回。
   uint32_t n = 0;
-  // 首项可能沿用上轮短写进度，后面的项都是完整帧。
+  // 仅首项可能已有短写进度，后续二进制帧或原始响应都从首字节开始。
   uint32_t offset = firstOffset_;
   // 重置本轮期望写入量，供调用方识别短写。
   size = 0;
@@ -204,7 +204,7 @@ void WriteListWithProgress::advance(size_t written) {
   while (head_ != nullptr && written > 0) {
     // 每换一个节点都要按其实际协议取得完整长度。
     auto currentSize = head_->writeLength();
-    // 恰好写到边界也可释放当前节点。
+    // 套接字已接纳整个节点就可回池，之后断链时写链已无法重发这一项。
     if (written >= currentSize) {
       // 余量用于计算下一项已写多少字节。
       written -= currentSize;
@@ -250,7 +250,7 @@ WriteList MPSCWriteList::takeOut() {
   while (item) {
     // 保存生产者写入的后继，防止反向链接覆盖遍历路径。
     WriteItem *next;
-    // 把等待链接完成限制在当前节点，内部返回只结束等待。
+    // 生产者可能刚交换链头就被抢占，须等它写回旧链头后才能反转当前链接。
     [&] {
       // 只要仍看到未接链标记，就不能解引用或覆盖这个后继。
       for (;;) {
@@ -260,9 +260,8 @@ WriteList MPSCWriteList::takeOut() {
         if (reinterpret_cast<uintptr_t>(next) != kUnconnectedState) return;
         // 逐步增加两次检查之间的自旋间隔，减少争用。
         for (int n = 1; n < 1024; n <<= 1) {
-          // 当前退避轮次执行指定次数的处理器暂停。
+          // 每次复查前的暂停次数从 1 逐轮翻倍到 512。
           for (int i = 0; i < n; ++i) {
-            // 短暂等待生产者完成交换后的尾指针写入。
             folly::asm_volatile_pause();
           }
           // 退避后重新观察链接，不能沿用上次的哨兵值。

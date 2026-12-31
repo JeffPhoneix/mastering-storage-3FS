@@ -9,7 +9,7 @@ static int64_t nowMS() {
   return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-// 所有网络调用共享一套编号分配、等待表和计时线程。
+// 异步 RPC 共用编号分配器、等待表和计时线程，同步调用直接在借出的连接上等响应。
 Waiter &Waiter::instance() {
   // 首次访问时构造，后续请求复用已启动的计时器。
   static Waiter w;
@@ -24,14 +24,14 @@ Waiter::Waiter() {
   folly::setThreadName(thread_.get_id(), "Timer");
 }
 
-// 解除可能的无限期等待，并在成员销毁前回收后台线程。
+// 请求计时线程退出，通知条件变量后等待线程结束。
 Waiter::~Waiter() {
   // 循环在下一轮入口检查停止标志。
   stop_.store(true, std::memory_order_relaxed);
   {
     // 与休眠前的期限复查互斥，避免在持锁检查和等待之间提前通知。
     std::unique_lock lock(mutex_);
-    // 将最近期限提前到零，让尚在比较堆顶的线程放弃本轮休眠。
+    // 若计时线程已重置本轮最早期限，休眠前复查时会看到零并回到循环入口。
     nearestRunTime_ = 0;
   }
   // 释放锁再唤醒，等待线程可重新取得互斥锁。
@@ -72,7 +72,7 @@ void Waiter::TaskShard::exchangeTasks(std::vector<Task> &out) {
 
 // 将发送后的相对超时转换为计时线程可直接比较的期限。
 void Waiter::schedule(uint64_t uuid, std::chrono::milliseconds timeout) {
-  // 从登记时开始计时，连接获取阶段已在此之前完成。
+  // 获取连接不占这段预算，调用方传入的 Duration 截为整毫秒，不足一毫秒时本轮即可到期。
   const int64_t runTime = nowMS() + timeout.count();
   // 按提交线程散列分散写入，同一请求的应答仍按编号查表。
   auto idx = std::hash<std::thread::id>{}(std::this_thread::get_id()) % taskShards_.size();
@@ -134,7 +134,7 @@ void Waiter::run() {
       }
     }
 
-    // 标记是否有尚未收取的任务应排在当前堆顶之前。
+    // 扫描期间登记的任务可能已随某片入堆，也可能留在刚扫过的片中。
     bool pullAgain = false;
     // 连续处理已到期的堆顶，直到堆空、尚未到期或需要重新收集。
     while (!tasks.empty()) {
@@ -162,7 +162,7 @@ void Waiter::run() {
       std::pop_heap(tasks.begin(), tasks.end());
       // 从私有队列移除本次任务，避免下一轮重复执行。
       tasks.pop_back();
-      // 在全局锁外竞争等待项，已被应答摘除的编号不会再次唤醒。
+      // 入堆后收到应答不会撤销定时记录，到期时再按编号摘表，找不到就跳过。
       Waiter::instance().timeout(task1.uuid);
     }
     // 新期限优先时立即开始下一轮收集。

@@ -20,7 +20,7 @@
 namespace hf3fs::net {
 
 // Wake up the waiting caller.
-// 用请求编号关联调用协程与响应、发送失败和超时三条完成路径。
+// 异步调用按编号等待响应，发送失败、定时到期或断链清扫也能结束等待。
 class Waiter {
  public:
   // is singleton.
@@ -37,13 +37,13 @@ class Waiter {
     IOBufPtr buf;
     // 保存解出的响应包，业务返回值由唤醒后的协程继续反序列化。
     serde::MessagePacket<> packet;
-    // 默认允许读取应答，失败路径在唤醒前写入传输错误。
+    // 收到响应时保留 OK，业务成败还要由 ClientContext 解码载荷中的 Result 才能确定。
     Status status = Status::OK;
     // 指向最近绑定的发送连接，准备重试时可暂时清空。
     TransportPtr transport;
     // 反向流控申请成功后由此项持有传输配额，完成时归还。
     RDMATransmissionPermit permit;
-    // 初值用于计算准备耗时，接管许可后改为传输计时起点。
+    // 从等待项构造计到反向申请开始，接管许可时重置，归还时再算占用时长。
     RelativeTime timestamp = RelativeTime::now();
   };
 
@@ -79,7 +79,7 @@ class Waiter {
             // 通知写链过滤掉已无调用方等待的节点。
             return false;
           }
-          // 保存强引用，供反向查询核对连接及超时路径关闭旧通道。
+          // 绑定时保留强引用供反向查询和超时处置，解绑只清空连接，保留编号和原期限。
           it->second.transport = std::move(transport);
           // 允许写链保留这个请求，离锁后仍可能发生超时。
           return true;
@@ -111,7 +111,7 @@ class Waiter {
         uuid);
   }
 
-  // 处理器已完成包级解码，按响应编号将结果交给原调用协程。
+  // 普通响应只按编号匹配，即使请求已改绑，旧连接上的响应仍可先完成它。
   void post(const serde::MessagePacket<> &packet, IOBufPtr buff) {
     // 摘除编号取得唯一完成权，迟到或重复的应答找不到目标。
     auto item = find(packet.uuid);
@@ -131,7 +131,7 @@ class Waiter {
     }
   }
 
-  // 统一完成失败请求，传入空指针意味着其他路径已经完成。
+  // 失败路径须先摘除映射或持有分片锁，空指针表示本次未取得完成权。
   static void error(Item *item, Status status) {
     // 仅持有有效等待项的路径可以发布错误。
     if (item) {
@@ -182,7 +182,7 @@ class Waiter {
         Item *item = &it->second;
         // 跳过其他连接以及已解绑准备重发的请求。
         if (item->transport.get() == tr) {
-          // 此处在分片锁内按超时唤醒，其他完成路径须等本片扫描结束。
+          // 即使原期限未到也按超时唤醒，此处先通知再删除，分片锁阻止其他路径重复完成。
           error(item, Status(RPCCode::kTimeout));
           // 从表内删除引用并接续遍历，避免再次通知同一请求。
           it = map.erase(it);
@@ -194,7 +194,7 @@ class Waiter {
     });
   }
 
-  // 发送交接后按毫秒登记响应期限，任务只保存编号。
+  // ClientContext 交接后登记一次，计时记录只含编号和毫秒期限，换连接重发不重新计时。
   void schedule(uint64_t uuid, std::chrono::milliseconds timeout);
 
  private:

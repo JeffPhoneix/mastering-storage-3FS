@@ -44,13 +44,14 @@ class Socket {
   virtual Result<Events> poll(uint32_t events) = 0;
 
   // receive a piece of buffer. return the received size.
-  // 最多填满给定可写范围，成功返回零表示本轮无数据，TCP 关闭另报错误。
+  // 成功返回写入范围内的字节数，零让读任务尝试挂起，TCP 读到流末尾则返回关闭错误。
   virtual Result<size_t> recv(folly::MutableByteRange buf) = 0;
   // send a batch of buffers. return the send size.
-  // 按序消费 len 个向量并返回实际接纳的字节数，短写部分由连接保留。
+  // len 是向量数，成功值是已接纳的前缀字节数，TCP 发送中可能改写向量的起点和长度。
+  // 返回错误时不提供累计进度，即使前面的向量已经交给内核或网卡。
   virtual Result<size_t> send(struct iovec iov[], uint32_t len) = 0;
   // flush the write buffers.
-  // 提交未填满的发送缓冲，RDMA 提交失败可通过结果返回。
+  // RDMA 提交未满的尾槽，成功返回时无需等到网卡报告完成。
   virtual Result<Void> flush() = 0;
   // check the liveness of the socket.
   // 供连接检查路径探测底层状态，成功不代表某笔请求已应答。

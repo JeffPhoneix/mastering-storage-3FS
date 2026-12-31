@@ -23,7 +23,7 @@ IOBufPtr MessageWrapper::allocate(size_t size) {
 
 // 为下一轮续读分离残帧，使旧缓冲能独立交给消息处理器。
 IOBufPtr MessageWrapper::createFromRemain(size_t minSize) {
-  // 只有完整头部才能给出整帧需求，默认容量不够时一次扩到目标长度。
+  // 头部完整才知道是否需按整帧扩容，头部不足 8 字节时沿用调用方给出的 32 KiB。
   if (headerComplete() && minSize < messageLength()) {
     // 容量须同时容纳已收到的头部与尚未到齐的正文。
     minSize = messageLength();
@@ -39,10 +39,10 @@ IOBufPtr MessageWrapper::createFromRemain(size_t minSize) {
     ::memcpy(newBuf->writableBuffer(), buf_->data(), remainSize);
     // 将复制的字节计入有效长度，下次接收从它们之后开始。
     newBuf->append(remainSize);
-    // 从旧区去掉残帧，回退游标后只会暴露完整消息。
+    // 旧区有效长度归零，已跳过的完整帧仍在前缀中，供 seekBegin 恢复。
     buf_->trimEnd(remainSize);
   }
-  // 新区由连接读任务持有，旧区的生命周期交给原包装对象。
+  // Transport 用新区续读，首帧就需要扩容时旧区随当前包装对象释放。
   return newBuf;
 }
 
