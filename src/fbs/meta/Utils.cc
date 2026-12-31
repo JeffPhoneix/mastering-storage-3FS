@@ -8,14 +8,13 @@ namespace hf3fs::meta {
 
 // Process-wide intern table of the series. Leaked, so that it outlives every
 // guard and collection, including those during static destruction.
-// 客户端和服务端记录器共享操作与结果的编号表，便于采集时从整数键还原标签。
+// 同一进程内的记录器共用编号表，采集时再把操作名和结果还原为标签。
 class OperationRecorder::Registry {
  public:
   // 为请求线程和采集线程提供同一个注册表。
   static Registry &instance() {
     // 只初始化一次且不安排析构，线程退出期间仍能解析已登记的编号。
     static auto &registry = *new Registry;
-    // 返回长寿命引用，调用方无需接管所有权。
     return registry;
   }
 
@@ -25,7 +24,7 @@ class OperationRecorder::Registry {
     auto lock = std::unique_lock(mutex_);
     // 复制两个视图作为持久键，仅首次出现时采用当前队尾下标。
     auto [it, inserted] = ids_.try_emplace({std::string(op), std::string(outcome)}, uint32_t(series_.size()));
-    // 已存在的组合复用原有编号和标签。
+    // 仅新组合需要构造标签，已有组合直接按原编号取回。
     if (inserted) {
       // 用实例维度保存操作名，供在途和完成计数共用。
       monitor::TagSet tags{{monitor::TagKey::kInstance, std::string(op)}};
@@ -60,14 +59,13 @@ class OperationRecorder::Registry {
     tags.addTag(monitor::TagKey::kUid, uidTag(key));
     // 截取高半部的低十六位并转成可读状态名称。
     tags.addTag(monitor::TagKey::kStatusCode, StatusCode::toString(status_code_t(high)));
-    // 每个失败键生成一份独立标签。
     return tags;
   }
 
   // tag=code, uid
   // 状态分布跨操作汇总，键中没有序列编号。
   static monitor::TagSet codeUserTags(monitor::KeyedCountRecorder::Key key) {
-    // 将高半部状态码按数字写入通用标签。
+    // code 指标用十进制码值作 tag，failed 指标才用状态名称作 statusCode。
     return {{monitor::TagKey::kTag, folly::to<std::string>(status_code_t(key >> 32))},
             // 低半部仍按相同方式表示用户。
             {monitor::TagKey::kUid, uidTag(key)}};
@@ -113,7 +111,6 @@ class OperationRecorder::Registry {
 
 // 根据记录器模式及线程退出状态选择共享查找或本地复用。
 const OperationRecorder::Series &OperationRecorder::series(std::string_view op, std::string_view outcome) const {
-  // 引入注册表内部的线程缓存类型以检查其生命周期。
   using ThreadCache = Registry::ThreadCache;
   // 所有路径最终引用同一份进程级序列。
   auto &registry = Registry::instance();
@@ -150,9 +147,9 @@ OperationRecorder::OperationRecorder(std::string_view prefix, bool perThread)
       code_(fmt::format("{}_code", prefix), &Registry::codeUserTags, perThread),
       // 延迟样本在守卫结束时按完成标签写入。
       latency_(fmt::format("{}_latency", prefix)),
-      // 每次操作提交一次累计尝试次数。
+      // 每个守卫析构时提交一个轮次样本，初值为一。
       retry_(fmt::format("{}_retry", prefix)),
-      // 单独统计进入幂等检查的次数。
+      // 记录进入幂等分支的次数，同一操作重试时可再次计入。
       idempotent_(fmt::format("{}_idempotent", prefix)),
       // 重复请求只在守卫结束确认后累计。
       duplicate_(fmt::format("{}_duplicate", prefix)) {}

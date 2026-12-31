@@ -60,7 +60,7 @@ using flat::UserInfo;
 // 用独立的 32 位类型区分 inode 属性和打开标志。
 STRONG_TYPEDEF(uint32_t, IFlags);
 
-// 创建、打开和关闭请求用这对标识关联文件会话。
+// 同一客户端可让同一 inode 的多个写句柄共用这对标识，最后一个引用释放时才取走会话号。
 struct SessionInfo {
   // 记录会话所属客户端，零值表示尚未填写。
   SERDE_STRUCT_FIELD(client, ClientId::zero());
@@ -68,7 +68,7 @@ struct SessionInfo {
   SERDE_STRUCT_FIELD(session, Uuid::zero());
 
  public:
-  // 默认保留两个零值，尚不能作为有效会话使用。
+  // 无会话打开须省略 OpenReq.session，填入默认对象会被 OpenReq::valid 拒绝。
   SessionInfo() = default;
   // 将发起方和本次会话编号一起复制到请求中。
   SessionInfo(ClientId client, Uuid session)
@@ -130,12 +130,11 @@ class BitFlags {
   static Result<Self> serdeFromReadable(std::string_view str) {
     // 按底层位宽扫描十六进制数。
     auto [r, v] = scn::scan_tuple<T>(str, "{:x}");
-    // 扫描失败时没有可用位值。
+    // 文本格式错误按数据损坏返回，保留扫描器给出的类别和原因。
     if (!r)
-      // 将扫描器的错误类别和原因作为数据损坏信息返回。
       return makeError(StatusCode::kDataCorruption,
                        fmt::format("SCN({}): {}", magic_enum::enum_name(r.error().code()), r.error().msg()));
-    // 解码只恢复位值，具体组合由派生类型校验。
+    // 扫描成功只恢复位值，尚未执行请求的标志检查。
     return Self(v);
   }
 
@@ -152,17 +151,15 @@ class OpenFlags : public BitFlags<OpenFlags, int32_t> {
   // 继承从原始整数构造的入口。
   using Base::Base;
 
-  // 创建、截断等额外要求由请求另行检查。
+  // O_TRUNC 不改变访问模式，OpenReq::valid 会另行拒绝只读模式与截断或追加的组合。
   AccessType accessType() const {
     // 只比较访问模式，屏蔽附加选项。
     switch (mask(O_ACCMODE)) {
       // 只读模式编码为零，需按掩码结果识别。
       case O_RDONLY:
-        // 只要求读取能力。
         return AccessType::READ;
       // 只写打开无需读取权限。
       case O_WRONLY:
-        // 交给 ACL 检查写位。
         return AccessType::WRITE;
       // 读写模式和未单列的组合都要求两种权限。
       case O_RDWR:
@@ -196,7 +193,7 @@ class AtFlags : public BitFlags<AtFlags, int32_t> {
 
   // 当前不因未知位或冲突位拒绝请求。
   Result<Void> valid() const { return Void{}; }
-  // 只有显式要求跟随且未禁止时才解引用最后一级链接。
+  // 两位同时设置时禁止跟随优先，单名 stat 也据此决定能否用目录项版本做条件查询。
   bool followLastSymlink() const { return contains(AT_SYMLINK_FOLLOW) && !contains(AT_SYMLINK_NOFOLLOW); }
 };
 
@@ -217,7 +214,7 @@ class InodeId {
   static constexpr InodeId gcRoot() { return InodeId(1); }
   // In a conditional stat reply: the client's copy is current and no inode is
   // sent. No real inode has this id (see normalMax()).
-  // 条件 stat 用全一值通知客户端核对回显版本并复用副本。
+  // 单项 stat 返回全一值时，客户端须持有原副本且 inode 和目录项版本都与请求相符，否则报数据损坏。
   static constexpr InodeId unchanged() { return InodeId(~0ull); }
 
   // InodeId: 0 ~ 0x01ffffffffffffff
@@ -318,7 +315,7 @@ class InodeId {
   // `id` (payloads up to normalMax + 1 fit with room to spare)
   // 删除入口本身占用零载荷。
   static constexpr InodeId rmRf() { return makeVirt(VirtTag::kRmRf); }
-  // 给传入编号加一，使零号根的回复也与入口区分。
+  // RmRfNode 传入被删条目的父目录编号，加一后载荷零仍专指入口。
   static constexpr InodeId rmRfTemporary(InodeId toRemove) { return makeVirt(VirtTag::kRmRf, toRemove.u64() + 1); }
   // 同时排除入口目录和其他节点。
   constexpr bool isRmRfTemporary() const { return virtTag() == VirtTag::kRmRf && virtPayload() != 0; }
@@ -526,9 +523,9 @@ static_assert(!InodeId::setConf().isBlobEntry() && !InodeId::normalMax().isBlobE
 
 // 请求可直接指向 inode，也可从指定目录解析路径。
 struct PathAt {
-  // 无路径时就是目标编号，带相对路径时作为起点。
+  // 无路径时是目标编号，相对路径以它为起点，绝对路径的首个斜杠会把起点重置为根。
   SERDE_STRUCT_FIELD(parent, InodeId(0));
-  // 未提供路径与提供空路径有不同表示，创建时均无效。
+  // PathResolveOp::inode 直接按编号读取无路径请求，显式空路径还需 AT_EMPTY_PATH 才走该分支。
   SERDE_STRUCT_FIELD(path, std::optional<Path>());
 
  public:

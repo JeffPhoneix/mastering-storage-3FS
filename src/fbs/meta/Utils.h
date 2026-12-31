@@ -39,7 +39,7 @@ namespace hf3fs::meta {
 
 // 分开判断预期结果、可重试性、节点故障与会话清理需求，供不同收尾路径使用。
 struct ErrorHandling {
-  // 有值时直接结束重试，只有错误结果才需要按状态码分类。
+  // 有值或得到预期业务错误时，客户端停止重发，服务端操作驱动也跳过事务退避。
   static bool success(const auto &result) { return !result.hasError() || success(result.error()); }
 
   // The operation was performed successfully, or an expected error code was returned
@@ -103,7 +103,7 @@ struct ErrorHandling {
     }
   }
 
-  // 判断失败是否允许再次尝试，实际重发还受预期结果判定和退避期限约束。
+  // 客户端用它筛选可重发的错误，服务端用它决定是否保存幂等错误结果，事务重试另由 FDBRetryStrategy 判定。
   static bool retryable(const Status &status) {
     // 保留完整码值供例外和区间规则比较。
     auto code = status.code();
@@ -149,7 +149,7 @@ struct ErrorHandling {
             return false;
           // 打开过程的截断失败允许重试，还需检查遗留会话。
           case MetaCode::kOTruncFailed:
-          // 单独询问时允许继续删除，客户端主循环会先识别预期答复。
+          // 此处虽返回真，retryImpl 已在 success 分支把该错误交还上层，不会因此重发。
           case MetaCode::kMoreChunksToRemove:
           // 服务繁忙可在退避后再试。
           case MetaCode::kBusy:
@@ -160,7 +160,7 @@ struct ErrorHandling {
             // 允许上层在剩余预算内安排下一轮。
             return true;
           default:
-            // 新增的未单列元数据码按不可重试区间的起点划分。
+            // 未单列的预期码也低于此界，不能仅凭这里返回真就重发。
             return code < MetaCode::kNotRetryable;
         }
       // 元数据操作也可能透传底层存储客户端错误。
@@ -190,7 +190,7 @@ struct ErrorHandling {
     }
   }
 
-  // 判断是否应给当前节点累计一次故障，达到配置阈值后客户端才切换。
+  // 达到故障阈值时 retryImpl 将节点加入避让集合，只有继续重试才会重新选服。
   static bool serverError(const Status &status) {
     // 按故障来源区分连通性问题和业务错误。
     switch (StatusCode::typeOf(status.code())) {
@@ -202,14 +202,14 @@ struct ErrorHandling {
       case StatusCodeType::RPC:
         return true;
       default:
-        // 其余错误不推动节点切换计数。
+        // 读会话上报遇到 kReadSessionNotReady 会单独避让该节点，不累加这里的故障次数。
         return false;
     }
   }
 
-  // 打开请求的错误回调用此判断是否可能遗留会话，最终失败时由所有者清理。
+  // openCreate 累积此标记，重试最终失败且本次负责所传会话时，才据此登记延迟清理。
   static bool needPruneSession(const Status &error) {
-    // 每次失败独立判断，上层会保留此前尝试累积的清理需求。
+    // 后续重试即使成功，openV2 也会把已有标记留给共享会话的最后一个释放者。
     auto code = error.code();
     // 按错误来源判断服务端是否可能已完成部分操作。
     switch (StatusCode::typeOf(code)) {
@@ -332,13 +332,13 @@ class OperationRecorder {
     ~Guard() {
       // 没有结果标签时复用原序列，否则按操作名补查完成序列。
       const auto &completed = outcome_.empty() ? *op_ : recorder_.series(op_->op, outcome_);
-      // 从构造时刻计算整个守卫作用域的耗时。
+      // 客户端在路由等待前就调用 finish，等待耗时仍计入这里，超时也不会改写已记录的 RPC 状态。
       auto latency = RelativeTime::now() - begin_;
       // 按完成序列和用户生成总数键。
       auto userKey = key(completed.id, uid_);
       // 无论成功失败，每次结束都累加一次。
       recorder_.total_.addSample(userKey);
-      // 未调用完成接口也会保留初始失败状态。
+      // 例如客户端选服耗尽退避时间后直接返回，未调用 finish 的守卫仍按失败计数。
       if (!succ_) {
         // A guard that ends without finish() reports code 0.
         // 失败按序列、状态和用户细分，缺少状态时填零。
@@ -354,7 +354,7 @@ class OperationRecorder {
       recorder_.running_.addSample(-1, op_->tags);
       // 耗时按最终结果区分，便于比较缓存命中与回源。
       recorder_.latency_.addSample(latency, completed.tags);
-      // 记录包含首次执行在内的尝试计数。
+      // 轮次初值为一，选服失败后的等待不增加轮次，因此样本可能与实际发出的 RPC 数不同。
       recorder_.retry_.addSample(retry_, completed.tags);
       // 只有调用方确认重放才增加重复请求统计。
       if (duplicate_) {
@@ -401,13 +401,13 @@ class OperationRecorder {
     std::optional<status_code_t> code_;
     // 默认按失败收尾，防止遗漏完成调用时被算作成功。
     bool succ_ = false;
-    // 从一次开始，后续重试逐次累加。
+    // 服务端退避成功后先加一，下一轮仍可能在执行前因超过截止时间退出。
     int retry_ = 1;
     // 仅明确标记的请求计为重复。
     bool duplicate_ = false;
   };
 
-  // 服务端进入幂等检查时计数，未必已经命中历史结果。
+  // 每轮进入幂等分支计一次，错误后重置事务再查历史结果时不重复计数。
   void addIdempotentCount() { idempotent_.addSample(1); }
 
  private:
@@ -421,7 +421,7 @@ class OperationRecorder {
   monitor::CountRecorder running_;
   // 跨操作按状态码和用户汇总。
   monitor::KeyedCountRecorder code_;
-  // 按完成标签记录守卫持续时间。
+  // 按完成标签记录守卫持续时间，LatencyRecorder 以纳秒写入分布。
   monitor::LatencyRecorder latency_;
   // 记录每次调用尝试次数的分布。
   monitor::DistributionRecorder retry_;
@@ -431,7 +431,7 @@ class OperationRecorder {
   monitor::CountRecorder duplicate_;
 };
 
-// 用十六字节散列作为节点权重，客户端和服务端据此推算同一 inode 的归属。
+// 客户端选服和服务端 Distributor 都按十六字节权重预测归属，结果取决于各自看到的候选集合。
 struct Weight : std::array<uint8_t, 16> {
   // 计算指定节点对某一 inode 的候选权重。
   static Weight calculate(flat::NodeId node, InodeId inodeId) {
@@ -448,7 +448,7 @@ struct Weight : std::array<uint8_t, 16> {
     return selectImpl(nodes, inodeId);
   }
 
-  // 按客户端标识计算节点偏好，供 RandomFollow 排序。
+  // RandomFollow 排序传入策略实例创建时生成的随机 UUID，刷新路由时仍用同一个令牌。
   static Weight calculate(flat::NodeId node, Uuid clientId) {
     // todo: maybe should change to client host name?
     // 在节点编号之后拼接 UUID 原始数据，避免引入文本表示差异。
@@ -457,7 +457,7 @@ struct Weight : std::array<uint8_t, 16> {
     return hash(key.data(), key.size());
   }
 
-  // 按客户端标识选取最优候选。
+  // 此重载只返回 UUID 对应的首选节点，RandomFollow 则逐个调用 calculate 排出完整顺序。
   static flat::NodeId select(const std::vector<flat::NodeId> &nodes, Uuid clientId) {
     // 用 UUID 重载计算各节点的得分。
     return selectImpl(nodes, clientId);
@@ -489,15 +489,12 @@ struct Weight : std::array<uint8_t, 16> {
     auto weight = calculate(node, key);
     // 从第二个节点起逐一挑战当前候选。
     for (size_t i = 1; i < nodes.size(); i++) {
-      // 取出本轮待比较的节点编号。
       auto n = nodes.at(i);
-      // 使用与首项相同的键和编码规则。
       auto w = calculate(n, key);
       // 只有严格更大才替换，同分保留先出现者。
       if (w > weight) {
-        // 更新最终可能返回的节点。
+        // 同时保存节点和得分，供下一轮比较。
         node = n;
-        // 同步更新最高分，避免下一轮仍与旧值比较。
         weight = w;
       }
     }
@@ -508,7 +505,7 @@ struct Weight : std::array<uint8_t, 16> {
 // 保证散列输出正好覆盖权重对象。
 static_assert(sizeof(Weight) == 16);
 
-// 客户端在交付响应前检查其中的文件布局能否从当前路由表解析。
+// waitRoutingInfo 缺表时每隔一秒取路由快照复查同一响应，等待超过配置总重试时长的一半仍缺表就返回 kRoutingInfoNotReady。
 struct RoutingInfoChecker {
   // 对没有专门遍历规则的类型提供编译期终点。
   template <typename T>
@@ -539,7 +536,7 @@ struct RoutingInfoChecker {
     return inode;
   }
 
-  // 变体须检查候选类型，运行时才知道实际分支。
+  // 是否访问变体的当前值取决于下面的编译期判定。
   template <typename T>
     requires is_variant_v<T>
   static constexpr bool hasInode() {
@@ -552,7 +549,7 @@ struct RoutingInfoChecker {
   static constexpr bool variantHasInode() {
     // 仅在下标有效时实例化对应候选查询。
     if constexpr (I < std::variant_size_v<T>) {
-      // 此处传入的是 variant_alternative 包装类型，未取其内部 type。
+      // 传入的是 variant_alternative 包装类型，默认重载会返回假，即便实际候选是 Inode。
       if constexpr (hasInode<std::variant_alternative<I, T>>()) {
         // 若该类型被识别为携带 inode，则提前结束。
         return true;
@@ -648,7 +645,7 @@ struct RoutingInfoChecker {
     bool succ = true;
     // 按成员指针读取实际值并合并结果，某项失败仍继续检查其他字段。
     refl::Helper::iterate<T>([&](auto info) { succ &= checkRoutingInfo(t.*info.getter, routing); });
-    // 任一字段缺表都会让整个响应进入等待。
+    // 任一受检字段缺表都会让本轮检查失败，是否继续等待由客户端判断。
     return succ;
   }
 

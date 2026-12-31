@@ -76,9 +76,8 @@ ValueCache::Key ValueCache::Key::inode(InodeId id) {
 // 用父目录与名称共同确定目录项，避免不同目录下的同名项混用。
 ValueCache::Key ValueCache::Key::entry(InodeId parent, std::string_view name) {
   Key key;
-  // 先取父目录的完整编号。
+  // 同名条目以父目录编号区分，长名也只对名称部分取摘要。
   const auto raw = parent.u64();
-  // 所有目录项键都以这八字节开头。
   std::memcpy(key.bytes_.data(), &raw, sizeof(raw));
   // 按名称字节数决定是否能在键内完整保留。
   if (name.size() <= kInlineName) {
@@ -198,7 +197,6 @@ typename ValueCache::Shards<Queue>::SynchronizedShard &ValueCache::Shards<Queue>
 // 按片汇总占用，避免同时锁住全部请求路径。
 template <class Queue>
 size_t ValueCache::Shards<Queue>::bytes() const {
-  // 每次汇总从零开始，累计单位为字节。
   size_t total = 0;
   // 每次只锁一片，读完即释放，前面的片可能已再次变化。
   for (const auto &shard : shards_) total += shard->lock()->bytes;
@@ -251,7 +249,7 @@ ValueCache::Handle ValueCache::Shards<Queue>::put(const Key &key,
   {
     // 将版本比较、队列更改和索引替换放在同一临界区。
     auto shard = synchronized.lock();
-    // 在锁内查当前值，覆盖锁外复制期间其他请求的插入。
+    // 锁外复制期间可能已有其他请求回填，须以拿到片锁后查到的版本为准。
     auto found = shard->index.find(key);
     // 未命中用空指针区分首次插入与同键替换。
     auto *old = found == shard->index.end() ? nullptr : *found;
@@ -313,13 +311,13 @@ void ValueCache::Shards<Queue>::erase(const Key &key, const Entry *only, Metrics
   {
     // 把身份复查与摘除放在同一把锁内，禁止替换穿插。
     auto shard = synchronized.lock();
-    // 重新查找等待版本校验期间可能变化的槽位。
+    // 校验期间同键可能已换成新对象，即便两个对象的读版本相同也要区分。
     auto found = shard->index.find(key);
-    // 键已移除或已换成另一个对象时忽略过期的删除请求。
+    // 未命中直接返回，按句柄删除还要求当前指针与校验时相同。
     if (found == shard->index.end() || (only && *found != only)) return;
     // 取出仍符合条件的驻留对象。
     auto &entry = **found;
-    // 队列和分片都按相同字节数扣减。
+    // 分片扣除整项开销，若条目在 S3FIFO 的小队列中，还要从小队列扣除相同字节数。
     const auto charge = Ops::charge(entry);
     // 先让策略解除挂钩，供回收链表复用。
     shard->queue.erase(entry, charge, tuning);
@@ -353,7 +351,7 @@ size_t ValueCache::Shards<Queue>::evict(size_t maxEntries, Metrics *metrics) {
       }
     }
   }
-  // 调用方可据此决定是否继续分批清理。
+  // 客户端停用条件 stat 缓存后，每批只要有移除就让出执行权，下一轮再检查开关。
   return evicted;
 }
 
@@ -523,13 +521,13 @@ ValueCache::Handle ValueCache::put(const Key &key, uint64_t version, std::option
   return visit(*this, [&](auto &shards) { return shards.put(key, version, value, metrics_); });
 }
 
-// 客户端确认副本失效时可直接按键撤销。
+// MetaCache::erase 按已提交的键撤销本地副本，客户端也用此入口撤销无法继续验证的副本。
 void ValueCache::erase(const Key &key) {
   // 空限定指针表示不检查对象身份。
   visit(*this, [&](auto &shards) { shards.erase(key, nullptr, metrics_); });
 }
 
-// 服务端异步验证结束后只撤销被验证的旧对象。
+// 服务端发现版本低于刷新下限或目录校验未通过时，只撤销当时读到的对象。
 void ValueCache::erase(const Key &key, const Handle &entry) {
   // 空句柄直接忽略，避免被内部接口解释为无条件删除。
   if (!entry) return;

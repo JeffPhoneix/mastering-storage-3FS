@@ -27,7 +27,7 @@ namespace hf3fs::meta {
 // A byte-budgeted cache of FDB-version-labeled inode and directory entry
 // values, evicting with the algorithm chosen when it is created.
 // It does not judge freshness: users validate the version before use.
-// 服务端保存快照值，客户端保存条件 stat 副本，读版本是否可用由各自调用方判断。
+// 服务端保存快照字节，客户端的单名副本只存目标编号，条件 stat 还需另取该编号的属性副本。
 class ValueCache {
  public:
   // A name longer than 16 bytes is keyed by its 128-bit MurmurHash3. Two such
@@ -61,7 +61,7 @@ class ValueCache {
     // 返回读到该值时的版本，调用方用它向缓存目录验证或发起条件请求。
     uint64_t readVersion() const { return readVersion_; }
     // A cached absence.
-    // 真表示在该版本读到键不存在，区别于索引未命中。
+    // 真表示在该版本读到键不存在，服务端允许缓存缺失的目录项，缺失的 inode 只作临时结果。
     bool negative() const { return negative_; }
     // Empty when negative.
     // 返回借用条目存储的视图，读取期间须保留句柄。
@@ -81,7 +81,7 @@ class ValueCache {
     // 返回原始分配请求的字节数，供定长释放和预算估算使用。
     size_t allocated() const;
 
-    // 同一键的迟到快照不能覆盖更高读版本。
+    // 仅与同键当前驻留条目比较，淘汰后索引不再保留版本下限。
     uint64_t readVersion_ = 0;
     // 索引持有一份引用，调用方可跨线程独立持有其他引用。
     mutable std::atomic<uint32_t> refs_{0};
@@ -148,7 +148,7 @@ class ValueCache {
     CONFIG_HOT_UPDATED_ITEM(s3fifo_small_ratio, 0.1, [](double v) { return v > 0.0 && v < 1.0; });
     // 晋升所需命中次数不能超过状态位可累计的三次。
     CONFIG_HOT_UPDATED_ITEM(s3fifo_promote_hits, 2u, [](uint32_t v) { return v >= 1 && v <= 3; });
-    // 历史散列数量按驻留项数折算，设零可关闭历史记录。
+    // 历史窗口按驻留项数乘比例后向下取整，设零后在下次裁剪时清空。
     CONFIG_HOT_UPDATED_ITEM(s3fifo_ghost_ratio, 0.9, [](double v) { return v >= 0.0 && v <= 1.0; });
 
    public:
@@ -179,9 +179,9 @@ class ValueCache {
   // 空句柄表示未命中，非空句柄仍可能代表键不存在。
   Handle get(const Key &key);
   // Returns the entry even when it is not cached. Never replaces a newer value.
-  // 返回本次快照的句柄，是否驻留还取决于读版本和分片预算。
+  // 值长达到 2 MiB 时返回空句柄，否则即使分片拒收，也返回本次传入的快照。
   Handle put(const Key &key, uint64_t version, std::optional<std::string_view> value);
-  // 按键删除当前副本，适用于客户端明确失效的场景。
+  // 服务端提交写入或客户端收到零版本时按键撤销当前副本，不比较版本。
   void erase(const Key &key);
   // Only while `key` still holds `entry`.
   // 验证失败时仅删除当初检查的对象，空句柄不触发删除。
@@ -189,7 +189,7 @@ class ValueCache {
   // 各分片合计最多移除指定数量，返回实际移除数。
   size_t evict(size_t maxEntries);
   // Walks every shard: not for request paths.
-  // 逐片读取计费用量，并发更新期间不保证同一时刻的快照。
+  // 逐片汇总驻留条目的计费字节，不含历史散列表及仅由外部句柄保活的条目，也不保证跨片快照一致。
   size_t bytes() const;
 
  private:
