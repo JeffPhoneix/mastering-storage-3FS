@@ -41,7 +41,7 @@ struct TargetOfflineEvent {
   ChainVer chainVersion;
   // 本机磁盘下标，用于关联同盘故障。
   uint32_t diskIndex;
-  // 目标目录的父路径用于定位磁盘目录。
+  // 保存目标目录全路径，上报时另取父目录作为磁盘路径。
   Path path;
   // 保存切换到离线前的本地状态，便于区分同步中断与已就绪副本下线。
   flat::LocalTargetState previousLocalState;
@@ -66,20 +66,20 @@ class TargetMap {
   // 按编号借用快照内的记录，管理操作也能查到离线目标。
   Result<const Target *> getTarget(TargetId targetId) const;
 
-  // 三种策略分别要求精确匹配、容许旧请求、完全跳过版本比较。
+  // 链内更新要求精确匹配，客户端写可接受旧请求，忽略版本时也允许请求版本领先。
   enum class VersionCheck { Exact, AllowOlderRequest, Ignore };
 
   // The returned target is available and lives as long as this snapshot. A newer request
   // requires a refresh. Accepting an older request also signals a refresh to its caller.
-  // 版本不符时可经输出参数提示刷新，调用者应先置假并在使用返回指针期间持有快照。
+  // 调用者先将刷新标志置假，返回错误时也要检查该标志，成功后须持有快照才能继续使用目标指针。
   Result<const Target *> getByChainId(VersionedChainId vChainId,
                                       VersionCheck check,
                                       bool *needsRefresh = nullptr) const;
-  // 布尔重载供只需严格匹配或跳过版本检查的调用方使用。
+  // 传 true 跳过双向版本比较，传 false 时仅请求版本领先才提示本机刷新。
   Result<const Target *> getByChainId(VersionedChainId vChainId,
                                       bool allowOutdatedChainVer,
                                       bool *localStale = nullptr) const {
-    // 传真也会放过比本地更新的请求，仍需通过目标状态检查。
+    // 两种模式都检查本地状态、存储实例和公开状态。
     return getByChainId(vChainId, allowOutdatedChainVer ? VersionCheck::Ignore : VersionCheck::Exact, localStale);
   }
 
@@ -88,7 +88,7 @@ class TargetMap {
   auto &getTargets() const { return targets_; }
 
   // [observers]
-  // 同步工作线程从这里取得本机紧邻后继正在同步的链及版本。
+  // ResyncWorker 或接管重同步的 VerifyWorker 据此为紧邻后继处于同步状态的链安排任务。
   auto &syncingChains() const { return syncingChains_; }
 
   // [modifiers] add a new target.
@@ -129,7 +129,7 @@ class TargetMap {
                               std::string_view reason,
                               std::vector<TargetOfflineEvent> *offlineEvents);
 
-  // 解除禁用和手动下线标记，可选的迁移链号在重载时写入配置。
+  // 解除手动下线，只有从禁用转为启用时才能新指定重载要写入的链号。
   Result<Void> enableTarget(TargetId targetId, std::optional<ChainId> chainId);
 
   // [modifiers] reject create chunk for targets in path.
@@ -153,7 +153,7 @@ class TargetMap {
   // The chain state of a local target before an update replaces it.
   // 重建链关系前保留比较所需的旧值，避免重置后丢失角色变化。
   struct PreviousChainState {
-    // 同一链版本可复用这份只读成员列表。
+    // 链号和版本均相同时可复用这份只读成员列表。
     std::shared_ptr<const ChainRouting> chainRouting;
     // 旧公开状态决定是否触发同步中断或最后服务副本恢复。
     flat::PublicTargetState publicState;
@@ -190,14 +190,14 @@ class TargetMap {
   friend class AtomicallyTargetMap;
   // 按目标编号持有本机记录，离线记录也保留路径和重载条件。
   robin_hood::unordered_map<TargetId, Target> targets_;
-  // 最近应用的管理路由全局版本，零值尚不拒绝同版输入。
+  // 只随管理快照推进，跟随对端单链路由不改变此值，零值允许再次应用同版快照。
   flat::RoutingInfoVersion routingInfoVersion_;
   // 每条已映射的链指向一个本地目标编号，查询还须回查目标表。
   robin_hood::unordered_map<ChainId, TargetId> chainToTarget_;
   // Chain routing from peers that is newer than the last routing snapshot.
   // 对端领先的单链版本暂存至管理快照追平该链或删链。
   robin_hood::unordered_map<ChainId, std::shared_ptr<const ChainRouting>> carriedChains_;
-  // 保存需向同步中后继发送数据的链版本，换版时撤销旧项。
+  // 整表重建时清空同步候选，安装对端单链时只删除该目标原活动版本的登记。
   std::vector<VersionedChainId> syncingChains_;
   // 按目标编号缓存禁用值及决定时间，目标尚未加载时也能接收更新。
   robin_hood::unordered_map<TargetId, std::pair<bool, UtcTime>> disabledMap_;  // <disabled, disabledTimestamp>
@@ -234,7 +234,7 @@ class AtomicallyTargetMap {
   CoTask<void> waitForChainVersionChange(VersionedChainId observed, std::chrono::steady_clock::time_point deadline);
 
   // [modifiers] set update callback.
-  // 注册发布后同步执行的回调，组件用它更新心跳载荷。
+  // 发布后和重新采样容量时都同步重建心跳载荷，回调完成不代表心跳已送达。
   void setUpdateCallback(auto &&func) {
     // 与发布和容量刷新共用写锁，替换时等待正在执行的回调结束。
     auto lock = std::unique_lock(mutex_);
@@ -245,7 +245,7 @@ class AtomicallyTargetMap {
   // [modifiers] set a callback invoked (at most once concurrently) when getByChainId detects
   // that a request's chainVer exceeds the local target's version, meaning local routing info
   // is stale. The callback is responsible for de-duplication and triggering a fast refresh.
-  // 初始化时装入刷新入口，查询路径直接调用，调度去重由回调侧负责。
+  // 组件在启动时注册，查询路径未加写锁，并发调用的合并交给管理客户端。
   void setOnStaleRoutingInfo(std::function<void()> cb) { onStaleRoutingInfo_ = std::move(cb); }
 
   // [modifiers] add a target.
@@ -278,7 +278,7 @@ class AtomicallyTargetMap {
   // 将同盘受影响目标的状态一起发布，再逐个上报下线事件。
   Result<Void> offlineTargets(const Path &path, std::string_view reason);
 
-  // 发布启用意图，实际重载及管理端确认由后续流程完成。
+  // 成功只表示启用意图已发布，是否就绪由启用请求轮询快照判断。
   Result<Void> enableTarget(TargetId targetId, std::optional<ChainId> chainId);
 
   // [modifiers] reject create chunk for targets in path.
@@ -298,12 +298,12 @@ class AtomicallyTargetMap {
   void updateTargetUsedSize();
 
   // [modifiers] release target map.
-  // 停服时撤销发布器的持有，已借出共享快照的请求仍能延长其寿命。
+  // 停服时先停止请求池再清空入口，已有快照仍有效，依赖非空快照的接口不能再调用。
   void release() { targetMap_.store(nullptr); }
 
  protected:
   // [modifiers] update target map atomically.
-  // 串行执行副本修改，只有可能改变链版本的操作才唤醒等待者。
+  // 修改返回错误就放弃副本，只有标记为可能换版的成功发布才通知等待者复查。
   Result<Void> updateTargetMap(auto &&updateFunc, bool chainVersionsMayChange = false);
   // 接管调用方已有的写锁，使对端路由预检和安装之间无需重新竞争锁。
   Result<Void> updateTargetMapLocked(std::unique_lock<std::mutex> lock, auto &&updateFunc, bool chainVersionsMayChange);

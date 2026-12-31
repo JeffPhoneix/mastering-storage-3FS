@@ -81,7 +81,7 @@
 
 | 编号 | 模块职责或目录 | 文件数 | 代表性源码 |
 |---|---|---:|---|
-| 006 | storage/service · 目标路由快照 | 2 | [TargetMap.cc](../../src/storage/service/TargetMap.cc#L414) |
+| 006 | storage/service · 目标路由快照 | 2 | [TargetMap.cc](../../src/storage/service/TargetMap.cc#L410) |
 | 072 | mgmtd/background · 租约心跳与路由 | 12 | [MgmtdLeaseExtender.cc](../../src/mgmtd/background/MgmtdLeaseExtender.cc#L205) |
 | 073 | mgmtd/service · 路由与链变更 | 9 | [RoutingInfoRelay.cc](../../src/mgmtd/service/RoutingInfoRelay.cc#L107) |
 | 074 | mgmtd/service · 集群内存状态 | 12 | [MgmtdData.cc](../../src/mgmtd/service/MgmtdData.cc#L127) |

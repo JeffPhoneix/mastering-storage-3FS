@@ -93,7 +93,7 @@ void reportTargetOffline(const std::vector<TargetOfflineEvent> &events) noexcept
 }
 
 // A snapshot must list every chain member. Carried chain routing has no target table to check.
-// 按链顺序整理可服务或正在同步的副本，位置不完整时仍保留成员身份。
+// 为校验和重同步按链序保留副本，VerifyWorker 选定比较对象后再检查地址。
 Result<std::vector<ReplicaAddress>> getReplicaAddresses(
     const flat::RoutingInfo *snapshot,
     const std::vector<flat::ChainTargetInfo> &targets,
@@ -134,25 +134,21 @@ Result<std::vector<ReplicaAddress>> getReplicaAddresses(
       continue;
     }
 
-    // 取节点公布的服务组，下面只使用首组端点。
+    // 副本列表直接复制首组端点，后继地址查询则通过 extractAddressesByIndex 应用远端过滤。
     auto &serviceGroups = nodeInfo->second.app.serviceGroups;
-    // 没有服务组就不能访问首项。
     if (UNLIKELY(serviceGroups.empty())) {
       continue;
     }
 
-    // 地址列表取自首组，不合并其他服务组。
     auto &endpoints = serviceGroups.front().endpoints;
     // 首组没有端点时保持地址和节点字段的默认值。
     if (UNLIKELY(endpoints.empty())) {
       continue;
     }
 
-    // 单地址字段使用首个端点。
+    // 保留首端点兼容单地址读法，VerifyWorker 优先用整组端点构造地址列表。
     addresses.back().address = endpoints.front();
-    // 同时保存全组地址，供支持多端点的调用方选择。
     addresses.back().addresses = endpoints;
-    // 从实际提供端点的节点资料补齐节点标识。
     addresses.back().nodeId = nodeInfo->second.app.nodeId;
   }
   // 交回按成员顺序构造的列表，其中可能含无端点的条目。
@@ -240,7 +236,7 @@ Result<const Target *> TargetMap::getByChainId(VersionedChainId vChainId,
   if (check != VersionCheck::Ignore && target->vChainId != vChainId) {
     // 区分本机落后与请求落后，两者的刷新和错误处理不同。
     const bool requestIsNewer = vChainId.chainVer > target->vChainId.chainVer;
-    // 仅在发生比较且不匹配时写输出，允许旧请求的写路径也会收到刷新提示。
+    // 请求领先总要提示刷新，客户端写即使获准沿用旧版本，getHeadForWrite 也会收到提示。
     if (needsRefresh) *needsRefresh = requestIsNewer || check == VersionCheck::AllowOlderRequest;
     // 请求领先时必须拒绝，严格模式还会拒绝落后的请求。
     if (requestIsNewer || check == VersionCheck::Exact) {
@@ -251,7 +247,7 @@ Result<const Target *> TargetMap::getByChainId(VersionedChainId vChainId,
       XLOG(ERR, msg);
       // 使用专门的版本错误，便于上游区分路由缺失和版本冲突。
       Status error(StorageClientCode::kRoutingVersionMismatch, std::move(msg));
-      // 只有本地掌握更新的成员表时，才有可供旧请求方跟随的路由。
+      // 严格匹配拒绝旧请求时，StorageService::update 可把本地成员表随逐项错误发回前驱。
       if (!requestIsNewer && target->chainRouting) {
         // Keep the routing of the snapshot that rejected the request, including after a chunk lock wait.
         // 错误持有本次拒绝请求的路由，即使随后换版也不会附上另一代成员。
@@ -273,7 +269,7 @@ Result<const Target *> TargetMap::getByChainId(VersionedChainId vChainId,
     XLOG(CRITICAL, msg);
     return makeError(StorageCode::kTargetOffline, std::move(msg));
   }
-  // 公开状态仅放行服务、同步和等待，批量读还会单独判断数据是否已追平。
+  // 公开状态仅放行服务、同步和等待，批量读未指定 IGNORE_TARGET_STATE 时还要求本地已追平。
   if (target->publicState != flat::PublicTargetState::SERVING &&
       target->publicState != flat::PublicTargetState::SYNCING &&
       target->publicState != flat::PublicTargetState::WAITING) {
@@ -333,7 +329,7 @@ Result<Void> TargetMap::addStorageTarget(const std::shared_ptr<StorageTarget> &s
 
     // 继承上次公开状态，供管理路由尚未追平时判断恢复条件。
     target.publicState = it->second.publicState;
-    // 保留管理端确认离线的链版本，防止重载归零后接受延迟的对端消息。
+    // 重载让活动版本归零，同链从公开离线转入同步时仍须越过管理端确认的离线版本。
     target.offlineChainVersion = it->second.offlineChainVersion;
     // 启用请求留下迁移意图时，在重新挂入目标表前落实配置。
     if (auto moveToChainId = it->second.moveToChainId) {
@@ -383,7 +379,7 @@ Result<Void> TargetMap::syncReceiveDone(VersionedChainId chainId) {
         chainId,
         targetId,
         magic_enum::enum_name(target->localState));
-  // 本地标记为已追平，公开状态仍由管理路由决定。
+  // 这里只标记本地已追平，既不要求公开状态恰为 SYNCING，也不把它改成 SERVING。
   target->localState = flat::LocalTargetState::UPTODATE;
   return Void{};
 }
@@ -459,7 +455,7 @@ Result<Void> TargetMap::updateChain(VersionedChainId vChainId,
   // 5. update local target.
   // 找到待更新副本里的记录，失败时不发布这轮路由。
   CHECK_RESULT(target, getMutableTarget(targetId));
-  // 只有服务中或同步中的成员能按链位置获得首尾角色。
+  // 首尾角色按公开状态和位置推导，本地离线或缺少实例仍会被 getByChainId 拒绝。
   bool targetIsServing = targetInfo->publicState == flat::PublicTargetState::SERVING ||
                          targetInfo->publicState == flat::PublicTargetState::SYNCING;
   // 保留迁移前的本地状态，用于判断是否首次下线。
@@ -468,7 +464,7 @@ Result<Void> TargetMap::updateChain(VersionedChainId vChainId,
   auto previousPublicState = previous.publicState;
   // 必须同时处于可参与状态且排在首位，才拥有链首身份。
   target->isHead = (targetIsServing && it == members.begin());
-  // 保存活动链号与版本，供请求准入和心跳读取。
+  // 请求按活动链号和版本准入，心跳只为非离线目标填活动版本，链号另取 target.chainId。
   target->vChainId = vChainId;
   // A chain version identifies its membership: keep the routing while the version stays.
   // 同版本复用旧成员表，换版则复制新列表供错误响应和转发共享。
@@ -479,7 +475,7 @@ Result<Void> TargetMap::updateChain(VersionedChainId vChainId,
   if (target->storageTarget != nullptr) {
     // 实例尚未绑定链时，允许管理路由补齐配置。
     if (target->storageTarget->chainId() == ChainId{}) {
-      // 先保存配置再继续，副本发布失败不会撤销已经写出的配置。
+      // 这里只改共享实例及磁盘配置，不回填记录的 chainId，后续放弃副本也不会撤销配置。
       RETURN_AND_LOG_ON_ERROR(target->storageTarget->setChainId(vChainId.chainId));
     }
     // 重新核对实际配置，普通路由更新不能强制把目标迁往另一条链。
@@ -568,7 +564,7 @@ Result<Void> TargetMap::updateChain(VersionedChainId vChainId,
   }
 
   // 6. update successor.
-  // 本地可参与且链中还有成员时只检查紧邻下一位，循环末尾无条件退出。
+  // 公开状态为 SERVING 或 SYNCING 时只看紧邻成员，不跳过 WAITING 或 OFFLINE 去找下一跳。
   while (targetIsServing && ++it != members.end()) {
     // 按与本地成员相同的来源解析下一跳资料。
     auto successorInfo = targetInfoOf(*it);
@@ -608,10 +604,9 @@ Result<Void> TargetMap::updateChain(VersionedChainId vChainId,
       // 仅管理快照本轮缺地址而缓存可用时记录回退。
       XLOGF_IF(WARNING, snapshot && !hasCurrentNodeInfo, "use cached node info for successor {}", it->targetId);
     }
-    // 即使下一位不可服务也不越过它寻找更远的副本。
     break;
   }
-  // 本地能参与服务且未选出直接后继时承担链尾角色。
+  // 紧邻成员未入选和本机排在末位一样，都能让服务中或同步中的成员成为链尾。
   target->isTail = (targetIsServing && !target->successor.has_value());
 
   // 比较新旧链首标记，只记录角色切换。
@@ -688,7 +683,7 @@ Result<size_t> TargetMap::checkChainRouting(const ChainRouting &routing) const {
       return reject("the local target is not ready to sync");
     }
     // Reload resets the version reported in heartbeats. Compare with the OFFLINE decision that preceded it.
-    // 读取重载前保存的管理端离线决定，弥补活动版本已归零的情况。
+    // 例如管理端在版本 8 判离线，即使重载后活动版本为 0，延迟到达的版本 7 也不能启动同步。
     const auto offline = target->offlineChainVersion;
     // 实例和离线决定都须属于该链，且新版本必须越过非零离线版本。
     if (target->storageTarget->chainId() != vChainId.chainId || offline.chainId != vChainId.chainId ||
@@ -766,7 +761,7 @@ Result<Void> TargetMap::updateRouting(std::shared_ptr<hf3fs::client::RoutingInfo
   }
   // 借用客户端包装对象中的原始管理快照，供以下多轮遍历共用。
   auto &routingInfo = r->raw();
-  // 已记录非零全局版本后拒绝重复或倒退的快照，单链版本另行比较。
+  // 非零全局版本只接受递增值，重载后再次应用同版缓存也会在重建链索引前返回错误。
   if (routingInfoVersion_ >= routingInfo->routingInfoVersion && routingInfoVersion_) {
     auto msg = fmt::format("routing info expired! {} >= {}", routingInfoVersion_, routingInfo->routingInfoVersion);
     XLOG(ERR, msg);
@@ -810,7 +805,7 @@ Result<Void> TargetMap::updateRouting(std::shared_ptr<hf3fs::client::RoutingInfo
     auto carried = carriedChains_.find(chain.chainId);
     // 命中即表示该链必须继续使用对端版本。
     const bool useCarried = carried != carriedChains_.end();
-    // 成员顺序与公开状态取自同一来源，不能与较旧的链成员混用。
+    // 沿用对端路由时从成员表取公开状态，普通管理路由还要查目标表确定本机和后继的状态。
     const auto &members = useCarried ? carried->second->targets : chain.targets;
     // 按链顺序找首个已在本机登记的目标。
     auto it = std::find_if(members.begin(), members.end(), [&](const flat::ChainTargetInfo &targetInfo) {
@@ -879,7 +874,7 @@ Result<Void> TargetMap::updateRouting(std::shared_ptr<hf3fs::client::RoutingInfo
     auto target = std::move(*targetResult);
 
     // An incomplete snapshot can still provide the offline recovery decision.
-    // 尚未重建活动链时仍接受目标表的离线或最后服务副本决定。
+    // 缺少活动链时仍接受 OFFLINE 或 LASTSRV，但没有链版本可记入 offlineChainVersion。
     if (target->vChainId.chainId == ChainId{} && (targetInfo.publicState == flat::PublicTargetState::OFFLINE ||
                                                   targetInfo.publicState == flat::PublicTargetState::LASTSRV)) {
       // 保存原状态以判断是否需要交出存储实例。
@@ -988,7 +983,7 @@ Result<Void> TargetMap::offlineTarget(TargetId targetId,
   const bool transitionedOffline = target->localState != flat::LocalTargetState::OFFLINE;
   // 即使原来已离线，也要记住用户要求保持离线。
   target->offlineUponUserRequest = true;
-  // 本地立即拒绝通过链访问，公开状态等待管理端调整。
+  // 发布后按新快照查链会被拒绝，已借出的旧快照仍保留原状态。
   target->localState = flat::LocalTargetState::OFFLINE;
   // 只有记录仍持有实例时才更新弱标记，避免覆盖已有的退出依据。
   if (target->storageTarget) {
@@ -1108,7 +1103,7 @@ Result<Void> TargetMap::batchUpdateDiskState(const robin_hood::unordered_map<Pat
   for (auto &[targetId, target] : targets_) {
     // 按完整路径关联本轮检测结果。
     auto it = state.find(target.path);
-    // 只更新输入中出现的目标，批量路径依赖调用方预先筛选。
+    // CheckWorker 在采样时排除离线和不可恢复目标，这里只匹配路径，不复查采样后的状态变化。
     if (it != state.end()) {
       // 按约定依次取低空间提示和拒绝新建块的决定。
       auto [lowSpace, rejectCreateChunk] = it->second;
@@ -1129,7 +1124,7 @@ Result<Void> TargetMap::batchUpdateDiskState(const robin_hood::unordered_map<Pat
 Result<Void> TargetMap::completeVerification(TargetId targetId) {
   // 目标已被移除时返回查找错误，不重建记录。
   CHECK_RESULT(target, getMutableTarget(targetId));
-  // 记录完成操作发生时的协调世界时，而非校验开始时刻。
+  // VerifyWorker 按目标编号提交结果，这里记录当前 UTC 时间，不再校验任务启动时的链版本。
   target->lastVerifyTimestamp = UtcTime::now();
   return Void{};
 }
@@ -1218,7 +1213,7 @@ CoTask<void> AtomicallyTargetMap::waitForChainVersionChange(VersionedChainId obs
     }
     // 按原截止点重算剩余微秒并向上取整，其他链的唤醒不会延长期限。
     const auto remaining = std::chrono::ceil<std::chrono::microseconds>(deadline - SteadyClock::now());
-    // 已到期、目标消失或链版本变化都正常结束等待。
+    // 到期、链映射或目标消失、版本变化才正常返回，同版下线由转发循环在短期限到达后复查。
     if (remaining <= remaining.zero() || snapshot()->getChainVersion(observed.chainId) != observed.chainVer) co_return;
     // 合并父任务和本轮发布令牌，在无锁状态睡眠，任一取消都会提前返回。
     co_await folly::coro::co_withCancellation(folly::CancellationToken::merge(parent, published),
@@ -1242,7 +1237,7 @@ Result<Void> AtomicallyTargetMap::updateTargetMapLocked(std::unique_lock<std::mu
                                                         bool chainVersionsMayChange) {
   // 在锁内读取基准，包含上一个写者刚发布的所有变更。
   auto map = snapshot();
-  // 若原子替换发现基准已改变，基于回填的快照重新执行修改。
+  // 写锁已串行化常规更新，只有原子比较失败才用回填的基准重做修改，业务错误不在这里重试。
   while (true) {
     // 克隆表内记录和索引，读者仍可访问未改动的原表。
     auto newMap = map->clone();
@@ -1254,7 +1249,7 @@ Result<Void> AtomicallyTargetMap::updateTargetMapLocked(std::unique_lock<std::mu
       break;
     }
   }
-  // 持写锁同步更新已发布视图的心跳载荷，读者此时已经能取得新表。
+  // 读者此时已能取得新表，锁内回调重建心跳载荷，载荷变化时由巡检再触发额外发送。
   updateCallback_(*snapshot());
   // 只改状态或容量时无需通知链版本等待者，返回时自动解锁。
   if (!chainVersionsMayChange) return Void{};
@@ -1314,7 +1309,7 @@ Result<Void> AtomicallyTargetMap::updateRouting(std::shared_ptr<hf3fs::client::R
 
 // 将对端提供的更新版本安装到本机已有链，重复到达时避免重复复制整表。
 Result<Void> AtomicallyTargetMap::updateChainRouting(const ChainRouting &routing) {
-  // 从预检到安装始终持有同一写锁，防止其他发布改变校验依据。
+  // Components 已尝试调度整图刷新，持同一写锁预检并安装，防止监听回调在两步之间换表。
   auto lock = std::unique_lock(mutex_);
   // Concurrent requests carry the same routing. Only the first one installs it.
   // 在锁内重新读取快照，调用方先前的版本判断可能已经过时。
@@ -1467,7 +1462,7 @@ void CheckWorker::reloadOfflineTargets() {
         // 重新登记成功只恢复本地记录，还需依据管理路由确定链角色。
         } else {
           XLOGF(INFO, "CheckWorker@{} reload target {} succ", fmt::ptr(this), target.path);
-          // 尝试应用管理客户端当前路由，此处不检查刷新结果也不撤销加载。
+          // 这里只重用客户端缓存，同版被拒也不撤销加载，活动版本可保持为零直到后续路由更新。
           components_.refreshRoutingInfo();
         }
       // 实例尚在使用时不阻塞巡检，留到后续轮次再判断。
@@ -1487,7 +1482,7 @@ CoTryTask<CreateTargetRsp> StorageOperator::createTarget(const CreateTargetReq &
     XLOGF(ERR, "create target {} failed {}", req, createResult.error());
     co_return makeError(std::move(createResult.error()));
   }
-  // 创建流程成功即应答，不等待管理端把目标调整为服务状态。
+  // 允许复用时已有记录且指定目录存在也可成功，应答不保证新建了实例或已经能服务。
   co_return CreateTargetRsp{};
 }
 
@@ -1549,7 +1544,7 @@ CoTryTask<RemoveTargetRsp> StorageOperator::removeTarget(const RemoveTargetReq &
     co_return makeError(StorageCode::kTargetStateInvalid, std::move(msg));
   }
 
-  // 旧实例存活标记未失效时拒绝删除，此处检查的是记录中的弱引用。
+  // 此处只查旧实例的弱标记，按盘下线会保留强引用，弱标记过期不能证明当前记录没有实例。
   if (!target.weakStorageTarget.expired()) {
     auto msg = fmt::format("remove failed: target is still in use! {}", target);
     XLOG(ERR, msg);
@@ -1612,15 +1607,15 @@ CoTryTask<EnableTargetRsp> StorageOperator::enableTarget(const EnableTargetReq &
     // 本轮的共享指针固定各项判断所见的状态。
     auto &target = *targetResult;
 
-    // 要求本地已在线或追平、公开状态满足配置要求，且管理端已持久化同一次决定。
+    // 本地须在线或已追平，开启公开状态等待时还须处于服务、等待或同步状态。
     if ((target->localState == flat::LocalTargetState::ONLINE ||
          target->localState == flat::LocalTargetState::UPTODATE) &&
         (target->publicState == flat::PublicTargetState::SERVING ||
          target->publicState == flat::PublicTargetState::WAITING ||
          target->publicState == flat::PublicTargetState::SYNCING ||
-         // 关闭公开状态等待仅放宽这一组判断，仍要检查本地状态和时间戳。
+         // 默认关闭这项等待，仍要核对下方的持久化时间戳。
          !config_.wait_for_public_state_in_enable_target()) &&
-        // 用时间相等确认管理端持久化的决定与当前目标记录对应。
+        // 比较本轮快照中的两个时间戳，未保存请求发起时的决定时间，两者同为默认值也能通过。
         target->disabledPersistTimestamp == target->disabledTimestamp) {
       // 指定迁移时还要核实重新加载后实际使用的配置链号。
       if (req.moveToChainId) {

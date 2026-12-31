@@ -120,9 +120,9 @@ CO_RETURN_ON_ERROR(response->result.lengthInfo);
 
 本地覆盖范围走完后再核目标。RPC 有响应还不够，响应内的 lengthInfo 也必须成功。若回包丢失，目标可能已推进而发起方仍得到错误，下一次查看双方状态时必须带上具体链版本。
 
-**[目标本地写入 UPTODATE · TargetMap.cc L387–388](../../src/storage/service/TargetMap.cc#L387)**
+**[目标本地写入 UPTODATE · TargetMap.cc L383–384](../../src/storage/service/TargetMap.cc#L383)**
 
-<a href="../../src/storage/service/TargetMap.cc#L387">
+<a href="../../src/storage/service/TargetMap.cc#L383">
 
 ```cpp
 target->localState = flat::LocalTargetState::UPTODATE;
@@ -131,7 +131,7 @@ return Void{};
 
 </a>
 
-从 [接收 RPC](../../src/storage/service/StorageOperator.cc#L3911) 进入 [目标图发布检查](../../src/storage/service/TargetMap.cc#L1284)，过期请求会被拒绝。这里修改 localState。此时没有证据说明其他客户端已接收新路由。
+从 [接收 RPC](../../src/storage/service/StorageOperator.cc#L3911) 进入 [目标图发布检查](../../src/storage/service/TargetMap.cc#L1279)，过期请求会被拒绝。这里修改 localState。此时没有证据说明其他客户端已接收新路由。
 
 **[管理端将同步目标推进为服务目标 · updateChain.cc L80–93](../../src/mgmtd/service/updateChain.cc#L80)**
 
