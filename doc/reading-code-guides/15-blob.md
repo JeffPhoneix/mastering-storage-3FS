@@ -159,9 +159,9 @@ meta.etag = newEtag;
 
 KVCache 有自己的 [CR 写入](../../src/client/kvcache/KvCacheWrite.cc#L379) 和 [EC 写入](../../src/client/kvcache/KvCacheWrite.cc#L729)。后者经过开始、分片、提交三步。此处先检查批次根错误，成功后才把新标签交给结果对象。
 
-**[按存储类型决定读取方式 · KvCacheRead.cc L532–545](../../src/client/kvcache/KvCacheRead.cc#L532)**
+**[按存储类型决定读取方式 · KvCacheRead.cc L529–542](../../src/client/kvcache/KvCacheRead.cc#L529)**
 
-<a href="../../src/client/kvcache/KvCacheRead.cc#L532">
+<a href="../../src/client/kvcache/KvCacheRead.cc#L529">
 
 ```cpp
 if (meta.storageType == StorageType::CR) {
@@ -184,9 +184,9 @@ if (meta.storageType == StorageType::CR) {
 
 同一个键的元数据可以描述 CR 正文或 EC 分片。前者走数据校验，后者按布局收片。两者在上层都交回元数据与有效长度。文件系统中的条带号无法直接用于推算这里的分片编号。
 
-**[读出内容与修复冗余分开 · KvCacheRead.cc L1472–1481](../../src/client/kvcache/KvCacheRead.cc#L1472)**
+**[读出内容与修复冗余分开 · KvCacheRead.cc L1469–1478](../../src/client/kvcache/KvCacheRead.cc#L1469)**
 
-<a href="../../src/client/kvcache/KvCacheRead.cc#L1472">
+<a href="../../src/client/kvcache/KvCacheRead.cc#L1469">
 
 ```cpp
 auto reconstructResult =
@@ -203,7 +203,7 @@ if (!reconstructResult) {
 
 </a>
 
-[读时重建策略](../../src/client/kvcache/KvCacheRead.cc#L1431) 和带宽、期限可能让修复被跳过。此处记录尽力修复失败。它不等价于用户内容无法解码，判断读成功要回到前面的有效片和数据校验。
+[读时重建策略](../../src/client/kvcache/KvCacheRead.cc#L1428) 和带宽、期限可能让修复被跳过。此处记录尽力修复失败。它不等价于用户内容无法解码，判断读成功要回到前面的有效片和数据校验。
 
 ## 顺着源码复盘
 

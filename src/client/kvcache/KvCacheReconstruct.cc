@@ -57,13 +57,12 @@ CoTryTask<void> KvCacheClient::reconstructOnRead(KvExecutionContextWrapper &cont
            total);
 
   // Check if any fragment needs repair
-  // 先判断是否有写回对象，避免无目标时额外读取元数据。
+  // 即使解码补出了数据片，也要先确认读阶段确实发现过缺块或错版。
   bool needsRepair = false;
   // 从数据区到校验区逐个检查本轮读取留下的判断。
   for (uint32_t i = 0; i < total; i++) {
     // 只有明确缺块或读到其他版本才允许写回，超时和未读位置都跳过。
     if (fragmentStates[i].status == detail::ECFragmentReadStatus::kDefinitiveFailure) {
-      // 找到一个确定失效的位置就需要继续做版本复查。
       needsRepair = true;
       // 此处只判断是否值得复查，完整写入名单稍后再收集。
       break;
@@ -71,7 +70,6 @@ CoTryTask<void> KvCacheClient::reconstructOnRead(KvExecutionContextWrapper &cont
   }
   // 没有确定失效的片时，解码所得原文已经足够完成前台读取。
   if (!needsRepair) {
-    // 直接结束修复，不向任何链发起写入。
     co_return Void{};
   }
 
@@ -97,7 +95,7 @@ CoTryTask<void> KvCacheClient::reconstructOnRead(KvExecutionContextWrapper &cont
       // 放弃整组修复，保留调用方已经成功读取的内容。
       co_return Void{};
     }
-    // 此处比较对象级标签，防止用旧快照去修复已经换版的对象。
+    // 这里只核对复读时的对象标签，复查与跨链写回之间仍可能发生覆盖或删除。
     if (crResult->meta->etag != meta.etag) {
       XLOGF(INFO,
             "reconstructOnRead: skip, MetaChunk etag changed for blob key={} chain={}: {} -> {}",
@@ -134,11 +132,11 @@ CoTryTask<void> KvCacheClient::reconstructOnRead(KvExecutionContextWrapper &cont
   // Fragments are written under the EC group's own etag (fragEtag); it equals meta.etag for the common
   // single-group blob but may diverge for a group written at a different time, so use the group's etag.
   // IMPORTANT: two-phase construction.
-  // 写入的目标标签取自分片组，可能不同于刚复查的对象版本。
+  // 写回沿用读片时匹配的组标签，只有组未提供标签时才由 resolveReadEcGroup 补入对象标签。
   const ETag &fragEtag = ecGroup.group.etag;
   // 用紧凑列表保存待写片号，随后按列表顺序配对内存描述和写请求。
   std::vector<uint32_t> writeChainIndices;
-  // 再次遍历全组，这一轮收集全部目标而非找到首个问题就停止。
+  // 重新编码后各片都有可用内容，写回范围仍由解码前的读状态决定。
   for (uint32_t i = 0; i < total; i++) {
     // 仅对已知缺失或错版的位置构造条件写，避免改动其他可用片。
     if (fragmentStates[i].status == detail::ECFragmentReadStatus::kDefinitiveFailure) {
@@ -149,7 +147,6 @@ CoTryTask<void> KvCacheClient::reconstructOnRead(KvExecutionContextWrapper &cont
 
   // 写操作借用内存描述的地址，先单独构造并持有全部描述。
   std::vector<IOBuffer> iobuffers;
-  // 按待修复数量预留空间，使后续取址对应固定的存储位置。
   iobuffers.reserve(writeChainIndices.size());
   // 只为实际写回的分片包装缓冲区，顺序与目标列表一致。
   for (auto i : writeChainIndices) {
@@ -161,7 +158,6 @@ CoTryTask<void> KvCacheClient::reconstructOnRead(KvExecutionContextWrapper &cont
 
   // 每个目标链生成独立更新，允许部分片成功、部分片发生冲突。
   std::vector<UpdateOp> writes;
-  // 一个目标对应一项写入，后续按相同次序读取结果。
   writes.reserve(writeChainIndices.size());
   // 所有分片沿用同一对象的分片块号，具体位置由各自的链区分。
   auto ecChunkId = getKvChunkId(blobId, KvECFragmentChunk);
@@ -173,7 +169,7 @@ CoTryTask<void> KvCacheClient::reconstructOnRead(KvExecutionContextWrapper &cont
     auto &[rdmabuf, checksum] = (*fragments)[i];
     // 使用读阶段实际看到的旧标签作为覆盖条件，缺块时该标签为空。
     auto expectedTag = fragmentStates[i].currentEtag;
-    // 空标签只允许新建，非空标签要求旧版本仍匹配，限制元数据复查之后的并发覆盖。
+    // 缺块只允许新建，错版只允许覆盖读到的旧标签，若旧片已被删除则不会补建。
     auto flags = expectedTag.empty() ? UpdateFlags::FailIfExists : UpdateFlags{};
     // 在原链从偏移零写入整片，将旧标签条件、目标组标签和校验值一起提交。
     writes.push_back(context.createPut(ecChains[i],
@@ -192,15 +188,14 @@ CoTryTask<void> KvCacheClient::reconstructOnRead(KvExecutionContextWrapper &cont
 
   // 若没有生成任何写请求，省去一次空批次调度。
   if (writes.empty()) {
-    // 无需写回也按修复尝试成功结束。
     co_return Void{};
   }
 
-  // 并行提交各链条件写并等待结果回填，链不可用时快速失败，整批不提供跨链原子性。
+  // 等待各链独立回填结果，链不可用时请求快速失败，单片冲突不会回滚其他链的成功写入。
   co_await context.batchUpdate({writes.begin(), writes.end()}, true, context.ioTagCache.reconstruct_writeFrags);
 
   // Log failures but don't fail the operation
-  // 逐片检查写入结果，某一片失败不撤销其他片已完成的更新。
+  // 逐片查看最终结果，本层不再重读旧标签或发起第二批写入。
   for (auto [idx, write] : folly::enumerate(writes)) {
     // 只有失败响应需要进一步区分目标已正确与仍未修复。
     if (!write.status()) {
@@ -219,7 +214,6 @@ CoTryTask<void> KvCacheClient::reconstructOnRead(KvExecutionContextWrapper &cont
               serverEtag);
       } else {
         XLOGF(INFO,
-              // 其余失败只留下诊断，本轮不更换旧标签再次覆盖。
               "reconstructOnRead: best-effort write for blob key={} chain={} fragment failed: {}",
               blobKey,
               crChainId,

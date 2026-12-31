@@ -307,7 +307,7 @@
 | 142 | client/kvcache · 缓存写入和迁移 | 2 | [KvCacheWrite.cc](../../src/client/kvcache/KvCacheWrite.cc#L1021) |
 | 145 | client/blob_kv · 对象打包和写入 | 5 | [PackEngine.cc](../../src/client/blob_kv/PackEngine.cc#L280) |
 | 146 | client/kvcache/lib · 导出接口 | 3 | [KvCacheLib.cc](../../src/client/kvcache/lib/KvCacheLib.cc#L996) |
-| 147 | client/kvcache · 缓存读取及恢复 | 2 | [KvCacheRead.cc](../../src/client/kvcache/KvCacheRead.cc#L759) |
+| 147 | client/kvcache · 缓存读取及恢复 | 2 | [KvCacheRead.cc](../../src/client/kvcache/KvCacheRead.cc#L756) |
 | 148 | client/blob_kv · 对象读取 | 7 | [ReadPlanner.cc](../../src/client/blob_kv/ReadPlanner.cc#L318) |
 | 149 | client/blob_kv · 块分配与落点 | 7 | [ChunkFooter.cc](../../src/client/blob_kv/ChunkFooter.cc#L172) |
 | 150 | client/blob_kv · 请求类型和特性 | 6 | [BlobKVTypes.h](../../src/client/blob_kv/BlobKVTypes.h#L739) |

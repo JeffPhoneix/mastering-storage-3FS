@@ -32,7 +32,7 @@ using ECFragmentReadStatus = detail::ECFragmentReadStatus;
 ECFragmentReadStatus classifyFragmentRead(const ReadIO &read, const ETag &expectedEtag) {
   // 先取存储层最终状态，失败响应中的标签不能当成有效版本。
   auto statusCode = read.statusCode();
-  // 只有读成功且标签命中本组版本的分片才计入解码所需的 k 片。
+  // 读成功且组标签匹配即归为可用片，此处不另查返回字节数是否等于片长。
   if (statusCode == StatusCode::kOK && read.result.etag == expectedEtag) return ECFragmentReadStatus::kSuccess;
   // 读到了其他版本，保留其标签可在修复时做条件覆盖。
   if (statusCode == StatusCode::kOK) return ECFragmentReadStatus::kDefinitiveFailure;  // etag mismatch
@@ -59,7 +59,6 @@ Result<std::vector<uint32_t>> selectFragmentsToRead(const flat::RoutingInfo &rou
   auto total = (uint32_t)(k + m);
   // 候选项只保存位置，实际链号仍由解析后的 EC 组提供。
   std::vector<uint32_t> availableIndices;
-  // 按全部链均可用的上限预留候选空间。
   availableIndices.reserve(total);
 
   // 按原顺序检查每个位置，供优先读数据片的策略沿用。
@@ -86,7 +85,6 @@ Result<std::vector<uint32_t>> selectFragmentsToRead(const flat::RoutingInfo &rou
 
   // 将首批读计划与全部候选分开，保留每项对应的原始位置。
   std::vector<uint32_t> selectedIndices;
-  // 两种选择策略都只需容纳本轮计划读取的片数。
   selectedIndices.reserve(numToRead);
 
   // 本轮命中数据优先策略时，尽量让读出的内容能直接交给调用方。
@@ -108,7 +106,7 @@ Result<std::vector<uint32_t>> selectFragmentsToRead(const flat::RoutingInfo &rou
       }
     }
   } else {
-    // 用请求上下文提供的种子初始化本次洗牌，事务重试沿用该种子。
+    // 同一键重试时沿用洗牌种子，但选中的组、可用链和是否优先读数据片都可能变化。
     std::mt19937 rng(randomSeed);
     // 混排全部可用位置，使校验链也有机会分担首轮读取。
     std::shuffle(availableIndices.begin(), availableIndices.end(), rng);
@@ -314,7 +312,7 @@ CoTask<std::vector<Result<std::optional<KvBlobReadRsp>>>> KvCacheClient::read(co
   // Fast path for metaOnly (check): bypass transaction framework.
   // 仅元数据检查且表启用快路径时，绕过逐键事务。
   if (metaOnly && config.enable_check_fast_path) {
-    // 将时限和禁止更新时间戳的选择一并交给快路径，直接返回其逐键结果。
+    // 快路径自行重试未决项并处理显式 EC 回滚，不进入下方的单键事务。
     co_return co_await checkFastPath(table, reqs, timeout_us, skipUpdateAccessTs);
   }
 
@@ -339,7 +337,7 @@ CoTask<std::vector<Result<std::optional<KvBlobReadRsp>>>> KvCacheClient::read(co
     metaReadFlags = metaOnly ? ReadFlags::UPDATE_ACCESS_TS_SECONDARY : ReadFlags::UPDATE_ACCESS_TS_PRIMARY;
   }
 
-  // 在分派前固定批次起点，后续重试不能重新获得完整的副作用时间预算。
+  // 整批共用这个起点判断是否还有时间启动修复或清理分片，单键重试不重置起点。
   auto readStartTime = RelativeTime::now();
   // 为每个键建立独立事务，等待整批结束后按原下标取回各次尝试的最终结果。
   auto results = co_await startTransactions<KvBlobReadReq, std::optional<KvBlobReadRsp>>(
@@ -395,7 +393,7 @@ CoTask<std::vector<Result<std::optional<KvBlobReadRsp>>>> KvCacheClient::read(co
   if (notFoundCount > 0) {
     num_blob_not_found.addSample(notFoundCount, tableTagSet);
   }
-  // 保留三种结果交给库层转换，缓冲区内容只在对应读取成功时有效。
+  // 库层透传逐键错误，将空结果转为 kChunkNotFound，命中时从元数据取对象长度。
   co_return results;
 }
 
@@ -455,11 +453,10 @@ CoTask<Result<std::optional<KvBlobReadRsp>>> KvCacheClient::readImpl(KvExecution
   }
 
   // Read CR.
-  // 先将结果置为未初始化，两条互斥的读取路径都要填入真实结果。
   Result<detail::KvCRReadResult> crResult = makeError(StorageClientCode::kNotInitialized);
   // 需要触达首尾时将元数据读取与正文读取分离。
   if (updateAllReplicas) {
-    // 等待两路访问时间请求结束，按首选结果取得元数据。
+    // 等两路都完成再选结果，偏向链首的请求即使报缺块也优先于尾路命中。
     crResult = co_await readCRMetaAllReplicas(context, crChainId, blobId, req.key, metaReadFlags);
   } else {
     // 按掩码一次提交元数据和可选的数据前缀，时间戳标志只给元数据。
@@ -510,7 +507,7 @@ CoTask<Result<std::optional<KvBlobReadRsp>>> KvCacheClient::readImpl(KvExecution
     // treat the absent DataChunk as corruption.
     // 空对象没有数据块，缺少正文符合写入布局。
     if (meta.length == 0) {
-      // 返回带元数据的命中结果，无须分配或访问用户数据区。
+      // 首轮即使携带探读请求，此处也不再补读或要求调用方提供缓冲区。
       co_return KvBlobReadRsp{std::move(meta), 0};
     }
     // 非空对象必须能一次容纳完整正文，前缀探读成功也不例外。
@@ -686,7 +683,7 @@ CoTryTask<uint64_t> KvCacheClient::readAndValidateCRData(KvExecutionContextWrapp
               "CR blob key={} chain={} meta changed on re-read (concurrent overwrite/remove), retrying",
               blobKey,
               chainId);
-        // 事务适配层将标签冲突转成等待重试，能否再试取决于事务预算。
+        // 只向调度器发送 kTxnWaitAndRetry，若重试耗尽，结果槽仍保留最后一次业务错误。
         co_return makeError(StorageClientCode::kChunkETagMismatch, "CR meta changed on re-read (concurrent write)");
       }
       // The meta is still the SAME version we just validated, yet the DataChunk is missing (or its
@@ -700,7 +697,7 @@ CoTryTask<uint64_t> KvCacheClient::readAndValidateCRData(KvExecutionContextWrapp
             chainId,
             meta.etag,
             reRead->dataResult ? fmt::format("etag={}", reRead->dataResult->etag) : "missing");
-      // 返回外层错误，区别于首次找不到元数据时的正常空结果。
+      // 以默认不重试的 kChunkNotFound 结束本次尝试，在客户端内计为失败而非未命中。
       co_return makeError(StorageClientCode::kChunkNotFound,
                           "CR DataChunk missing/etag-mismatch under stable meta (corruption)");
     }
@@ -725,7 +722,7 @@ CoTryTask<uint64_t> KvCacheClient::readAndValidateCRData(KvExecutionContextWrapp
 
   // 两条路径汇合后，数据结果由调用方传入的 CR 结果对象持有。
   auto &dataResult = *crResult.dataResult;
-  // 以存储返回的实际字节数决定复制范围和响应长度。
+  // 补读后不再与 meta.length 比较，复制和内部响应均使用存储实际返回的字节数。
   auto dataLen = static_cast<uint64_t>(*dataResult.lengthInfo);
 
   // When RDMA read directly into user buffer (non-inline mode), allocatedBuf is empty
@@ -735,7 +732,7 @@ CoTryTask<uint64_t> KvCacheClient::readAndValidateCRData(KvExecutionContextWrapp
   bool directRead = dataResult.allocatedBuf.data.empty();
 
   // Copy only if RDMA didn't read directly into user's buffer.
-  // 仅当返回值持有正文副本时才需要额外复制。
+  // 存储客户端已向指定地址复制内联载荷，这里仍会从保留的响应再复制一次。
   if (!directRead) {
     // 在结果对象释放前借用其内部字节地址。
     auto dataPtr = (uint8_t *)dataResult.allocatedBuf.data.data();
@@ -743,7 +740,7 @@ CoTryTask<uint64_t> KvCacheClient::readAndValidateCRData(KvExecutionContextWrapp
     memcpy(buffer.ptr(), dataPtr, dataLen);
   }
 
-  // 返回用户可消费的字节数，响应元数据由上层组装。
+  // read 用此长度统计读出字节，库层 toLibType 则用 meta.length 填写公开响应。
   co_return dataLen;
 }
 
@@ -959,7 +956,7 @@ CoTryTask<detail::KvCRReadResult> KvCacheClient::readCR(KvExecutionContextWrappe
     if (dataLen >= crResult.meta->length) {
       // 通过响应是否持有字节区分直接写入和内联返回。
       bool directRead = dr.allocatedBuf.data.empty();
-      // 从实际承载数据的位置取地址，避免校验尚未复制的用户区。
+      // 内联时直接校验响应载荷，非内联时校验传入的目标区。
       auto dataPtr = directRead ? dataBuffer.ptr() : (const uint8_t *)dr.allocatedBuf.data.data();
       // 对读到的完整区间重新计算 CRC32C，而非复用单独补读的校验路径。
       auto dataChecksum = ChecksumInfo::create(ChecksumType::CRC32C, dataPtr, dataLen);
@@ -995,7 +992,7 @@ CoTryTask<void> KvCacheClient::readEC(KvExecutionContextWrapper &context,
                                       net::RDMABuf buffer) {
   // 本轮选择策略、冗余读取数和校验开关均取自事务的表配置。
   const auto &config = context.config;
-  // 隐式布局从 CR 链映射合成组，显式布局选取一个组，空组标签回退到元数据标签。
+  // 隐式组由 CR 链映射合成，多个显式组中随机选一个，本次全扫也不切换到其他组。
   auto ecGroupResult = resolveReadEcGroup(chainId, meta);
   // 组或链表无法解析时尚未读取任何分片，直接返回定位错误。
   CO_RETURN_ON_ERROR(ecGroupResult);
@@ -1343,7 +1340,7 @@ CoTryTask<void> KvCacheClient::readECWithFullScan(KvExecutionContextWrapper &con
             chainId,
             permanentlyBadCount,
             m);
-      // 等待按原元数据版本尝试清理，传入的时间阈值只限制后续分片回收。
+      // 判据只来自所选组，清理却针对整个对象，撤下元数据前不会探测其他组。
       auto cleanupResult = co_await cleanupUnrecoverableBlob(context,
                                                              chainId,
                                                              blobId,
@@ -1359,7 +1356,7 @@ CoTryTask<void> KvCacheClient::readECWithFullScan(KvExecutionContextWrapper &con
               chainId,
               cleanupResult.error());
       }
-      // 即使清理成功，本次读也返回不可恢复错误，不转换成正常未命中。
+      // 无论清理成功还是发生版本冲突，都返回默认不重试的不可恢复错误。
       co_return makeError(StorageClientCode::kECBlobUnrecoverable, "not enough matching EC fragments for recovery");
     } else {
       // 确定损失未超过冗余上限时，未知位置仍有可能补足所需片数。
@@ -1399,7 +1396,7 @@ CoTryTask<void> KvCacheClient::readECWithFullScan(KvExecutionContextWrapper &con
   // Best-effort reconstruct-on-read for definitively missing/mismatched fragments.
   // 两轮中任一轮发现确定失效都可触发修复判断。
   if (needsReconstruct) {
-    // 等待受预算限制的修复流程，仍未查明状态的片不会被改写。
+    // 只对确认失效的片尝试写回，未读或暂时出错的数据槽即使已解码也不写回。
     co_await maybeReconstructOnRead(context, chainId, blobId, blobKey, meta, buffer, ecGroup, fragmentStates);
   }
 
@@ -1456,11 +1453,11 @@ CoTask<void> KvCacheClient::maybeReconstructOnRead(KvExecutionContextWrapper &co
     // 让前台读直接结束，不为修复排队。
     co_return;
   }
-  // 有截止时间且阈值非零时，剩余时间至少达到阈值才继续，已扣的额度不会在此退回。
+  // 未设截止时间或阈值为零时放行，否则仅在启动修复前检查剩余时间是否达到阈值。
   if (!context.shouldAttemptSideEffect(config.read_side_effect_skip_threshold)) {
     // 将时间预算不足与带宽不足分开记录。
     num_reconstruct_skipped_deadline.addSample(1, context.ioTagCache.opTagSet);
-    // 放弃本次附带写入，不把它转换为读取超时。
+    // 跳过写回不影响读成功，也不退还前面已扣的带宽额度。
     co_return;
   }
 
@@ -1517,7 +1514,7 @@ CoTryTask<void> KvCacheClient::cleanupUnrecoverableBlob(KvExecutionContextWrappe
     existingGc = std::move(crResult->gcInfo);
   }
 
-  // 隐式布局登记映射位置，显式布局登记元数据中的各组，并合入遗留待清理项。
+  // 隐式布局登记映射槽，显式布局登记全部已提交组，旧记录中的 pendingGroups 也转入待删列表。
   auto gcInfo = KvCacheGcInfo::forCleanup(meta, existingGc);
   {
     // 将撤下元数据和保存回收依据放入同一个同链更新批次。
@@ -1584,7 +1581,7 @@ CoTryTask<void> KvCacheClient::cleanupUnrecoverableBlob(KvExecutionContextWrappe
   // cleanupGcChunk resolves each group's chains correctly (mapping for implicit, the group's own chain
   // table for explicit), so it works for both implicit and per-blob blobs. On failure the GcChunk is
   // kept for the next GC scan.
-  // 按回收记录清理隐式槽和显式组，全部处理后再尝试删除回收块。
+  // 清完各组后才尝试删除回收块，cleanupGcChunk 忽略最后这次删除的错误，返回真仍可能留下记录。
   auto cleaned = co_await cleanupGcChunk(context, crChainId, blobId, gcInfo);
   // 删除出错或被其他操作抢占时仅告警，后续扫描可再处理仍存在的记录。
   if (!cleaned || !*cleaned) {
