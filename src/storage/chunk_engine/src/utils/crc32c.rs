@@ -1,3 +1,4 @@
+// 重写块时按逻辑顺序拼接前缀和下一片的校验值，复用旧片时无需为合并重读数据。
 /// Compute the CRC32C of the concatenation of two byte sequences, given:
 /// - `crc1`: CRC32C of the first sequence
 /// - `crc2`: CRC32C of the second sequence
@@ -6,41 +7,64 @@
 /// This does NOT process any data bytes — it uses a mathematical combination.
 /// Prefer `crc32c_append` when you have the actual data for the second sequence.
 pub fn crc32c_combine(crc1: u32, crc2: u32, len2: usize) -> u32 {
+    // 后段长度按有效字节计，空后段不会改变前缀在整个序列中的位置。
     if len2 == 0 {
+        // 即使调用方传入非零的后段校验值，长度为零时也直接沿用前缀值。
         return crc1;
     }
+    // 库接口统一使用 64 位参数，按后段长度推进前缀的贡献后与后段校验值异或，结果取回 32 位。
     crc_fast::checksum_combine(
+        // 与写入时直接计算分片校验值的 crc32_iscsi 使用同一套 CRC32C 参数。
         crc_fast::CrcAlgorithm::Crc32Iscsi,
+        // 前缀是此前各片的累计结果，首片之前的空前缀校验值为零。
         crc1 as u64,
+        // 后段传入单独计算的分片校验值，不能传入已经包含前缀的累计值。
         crc2 as u64,
+        // 尾片只计逻辑数据，若把对齐填充也算入长度，前缀的贡献就会错位。
         len2 as u64,
     ) as u32
 }
 
+// 仅当后段恰好占满一个逻辑分片时，才能复用固定长度的变换表。
 /// Combine with a complete logical fragment using the cached CRC shift for 64 KiB.
 pub(crate) fn crc32c_combine_full_fragment(crc1: u32, crc2: u32) -> u32 {
+    // 与重写循环切分数据的粒度保持一致，当前每片为 64 KiB。
     use crate::FRAGMENT_SIZE;
+    // 首次访问时由一个线程建表，同时到达的线程等待初始化完成。
     use std::sync::LazyLock;
 
+    // 四张表分别记录前缀校验值各字节的 256 种取值经过一整片长度变换后的贡献。
     static SHIFT: LazyLock<[[u32; 256]; 4]> = LazyLock::new(|| {
+        // 从最低有效字节开始逐表构造，同一数值在不同字节位置对应不同的二进制位。
         std::array::from_fn(|byte| {
             // The shift is linear over XOR. Build each byte table from the
             // shifts of its eight individual bits.
+            // 每个字节只需对八个单独置位的前缀求变换，其他取值可由这些结果异或得到。
             let basis: [u32; 8] =
+                // 后段校验值传零以单独提取前缀的贡献，长度仍为整片，零并不代表一片零字节的校验值。
                 std::array::from_fn(|bit| crc32c_combine(1 << (byte * 8 + bit), 0, FRAGMENT_SIZE));
+            // 输入字节为零时没有置位，对应的贡献保留为零。
             let mut table = [0; 256];
+            // 从一递增到 255，确保每轮清除最低置位后得到的较小下标已经填好。
             for value in 1usize..table.len() {
+                // 只去掉最低的一个置位，保留其余位以复用先前的异或结果。
                 let without_lowest_bit = value & (value - 1);
+                // 非零字节的末尾零数正是被清除的位号，范围为 0 到 7。
                 table[value] = table[without_lowest_bit] ^ basis[value.trailing_zeros() as usize];
             }
+            // 将当前位置的完整查找表交给外层数组，后续合并只读这些表项。
             table
         })
     });
+    // 显式按低位到高位拆成下标，使查表顺序与建表位号一致，不依赖主机字节序。
     let [a, b, c, d] = crc1.to_le_bytes().map(usize::from);
+    // 解引用触发首次初始化，之后各次调用直接借用同一份静态表。
     let shift = &*SHIFT;
+    // 四项异或还原整个前缀推进一片后的贡献，再计入这一片自身的校验值。
     crc2 ^ shift[0][a] ^ shift[1][b] ^ shift[2][c] ^ shift[3][d]
 }
 
+// 追加写已有新字节时，从整块或未满尾片的旧校验值继续计算，无需读取旧前缀。
 /// Compute the CRC32C of the concatenation `[existing_data || new_data]` given:
 /// - `existing_crc`: CRC32C of existing_data
 /// - `new_data`: the actual bytes being appended
@@ -51,14 +75,20 @@ pub(crate) fn crc32c_combine_full_fragment(crc1: u32, crc2: u32) -> u32 {
 /// GF(2) matrix multiplication and instead leverages the streaming CRC hardware.
 #[inline]
 pub fn crc32c_append(existing_crc: u32, new_data: &[u8]) -> u32 {
+    // 空切片没有字节需要送入摘要器，跳过状态恢复和收尾。
     if new_data.is_empty() {
+        // 原值已经做过最终异或，可直接交给元数据更新方。
         return existing_crc;
     }
     // CRC32-iSCSI xorout = 0xFFFFFFFF. Internal state = finalized ^ xorout.
+    // 先在 32 位内撤销最终异或，再扩宽到库的状态类型，避免高 32 位也被置一。
     let internal_state = (existing_crc ^ 0xFFFFFFFF) as u64;
+    // 用旧数据处理完毕时的内部状态初始化本次调用独享的摘要器。
     let mut digest =
         crc_fast::Digest::new_with_init_state(crc_fast::CrcAlgorithm::Crc32Iscsi, internal_state);
+    // 只借用本次追加的字节，更新旧尾片时调用方会将切片限制在该片剩余空间内。
     digest.update(new_data);
+    // 重新执行最终异或并返回 32 位校验值，由调用方写回整块或尾片的元数据。
     digest.finalize() as u32
 }
 
