@@ -24,7 +24,7 @@ class MgmtdStore {
   MgmtdStore() = default;
 
   // return current lease
-  // 尝试以本节点身份取得或延长租约，返回的持有者仍可能是其他节点。
+  // 尝试取得或延长租约，成功返回的也可能是其他节点的租约或因版本回退而保留的过期记录。
   CoTryTask<flat::MgmtdLeaseInfo> extendLease(kv::IReadWriteTransaction &txn,
                                               const flat::PersistentNodeInfo &nodeInfo,
                                               std::chrono::microseconds leaseLength,
@@ -33,7 +33,7 @@ class MgmtdStore {
                                               bool checkReleaseVersion = true);
   // With `leaseStart`, also requires the stored lease to be that same lease (not a later lease of
   // the same node).
-  // 校验指定时刻的主节点身份，可再限定租约开始时间以拒绝跨任期写入。
+  // 要求持有者匹配且截止时间不早于 now，传入 leaseStart 时还须属于同一任期。
   CoTryTask<void> ensureLeaseValid(kv::IReadOnlyTransaction &txn,
                                    flat::NodeId nodeId,
                                    UtcTime now,
@@ -56,7 +56,7 @@ class MgmtdStore {
   // 扫描节点表并核对键值中的编号，供主节点重建节点索引。
   CoTryTask<std::vector<flat::PersistentNodeInfo>> loadAllNodes(kv::IReadOnlyTransaction &txn);
 
-  // 读取共享租约，缺键与读取失败分别用空值和错误表示。
+  // 读取共享租约原值，不过滤过期记录，缺键返回空值。
   CoTryTask<std::optional<flat::MgmtdLeaseInfo>> loadMgmtdLeaseInfo(kv::IReadOnlyTransaction &txn);
 
   // 将指定租约写入事务并回传该租约，调用方仍需等待提交。
@@ -69,7 +69,7 @@ class MgmtdStore {
   // 返回各节点类型的历史配置，供新主节点建立分类型版本表。
   CoTryTask<std::vector<std::pair<flat::NodeType, flat::ConfigInfo>>> loadAllConfigs(kv::IReadOnlyTransaction &txn);
 
-  // 按类型取排序最靠前的配置，没有该类型时返回空值。
+  // 取指定类型中版本号最大的配置，缺记录返回空值，首条损坏则报错。
   CoTryTask<std::optional<flat::ConfigInfo>> loadLatestConfig(kv::IReadOnlyTransaction &txn, flat::NodeType type);
 
   // 按类型和确切版本点查，缺失时不回退到最新版。
@@ -97,7 +97,7 @@ class MgmtdStore {
 
   // snapshot=false adds a read-conflict range so concurrent writers of the chain record
   // (e.g. UpdateChain) conflict with this transaction.
-  // 默认快照点查，后台写目标前可传入假值以检测链成员并发变化。
+  // 默认快照点查，后台持久化目标时传入 snapshot=false，让并发改链参与提交冲突检查。
   CoTryTask<std::optional<flat::ChainInfo>> loadChainInfo(kv::IReadOnlyTransaction &txn,
                                                           flat::ChainId cid,
                                                           bool snapshot = true);
@@ -133,10 +133,10 @@ class MgmtdStore {
   // 写入目标自身的持久状态，后台持久化前由调用方核对链版本。
   CoTryTask<void> storeTargetInfo(kv::IReadWriteTransaction &txn, const flat::TargetInfo &ti);
 
-  // 移除链成员时可在改写链的同一事务内清除目标记录。
+  // UpdateChain 在普通移除时随链更新清除目标记录，强制移除保留该记录。
   CoTryTask<void> clearTargetInfo(kv::IReadWriteTransaction &txn, flat::TargetId tid);
 
-  // 从给定编号开始读取一批目标，调用方按末项编号继续扫描。
+  // 包含起始编号，非空时加载器用末项目标编号加一续读，直到读到空批次。
   CoTryTask<std::vector<flat::TargetInfo>> loadTargetsFrom(kv::IReadOnlyTransaction &txn, flat::TargetId tid);
 
   // 按映射编号保存复制链表与纠删码链表的版本对应关系及编码参数。

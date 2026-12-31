@@ -23,7 +23,7 @@ std::string_view getMgmtdLeaseKey() {
   return key;
 }
 
-// 为所有路由变更定位共享的全局版本记录。
+// 接管和持久化路由变更共用此键，内存中的版本也可单独推进。
 std::string_view getRoutingInfoVersionKey() {
   // 将版本记录放在单值区，避免落入节点或链的前缀扫描。
   static const std::string key = fmt::format("{}RoutingInfoVersion", kv::toStr(kv::KeyPrefix::Single));
@@ -109,7 +109,7 @@ auto getChainTableKeyPrefix() { return kv::toStr(kv::KeyPrefix::ChainTable); }
 // 只扫描链记录，目标独立保存的状态另由后台加载。
 auto getChainInfoKeyPrefix() { return kv::toStr(kv::KeyPrefix::ChainInfo); }
 
-// 链编号差分后的序列统一按 Zstd 第三级压缩。
+// 压缩路径对差分后的整张链表使用 Zstd 级别 3。
 constexpr int kChainTableCompressionLevel = 3;
 
 // 本层对最终写入的单个链表值设置一百万字节上限。
@@ -310,7 +310,7 @@ Result<std::tuple<flat::NodeType, flat::ConfigVersion>> decodeConfigKey(std::str
   auto reversedLittleVer = folly::Endian::big64(reversedBigVer);
   // 再做一次最大值减法，恢复原配置版本。
   auto ver = std::numeric_limits<uint64_t>::max() - reversedLittleVer;
-  // 将键中的类型和版本交给解包方核对。
+  // 这里只解析到版本字段，未检查键尾是否还有多余字节。
   co_return std::make_tuple(*type, flat::ConfigVersion(ver));
 }
 
@@ -365,7 +365,7 @@ CoTryTask<std::pair<flat::NodeType, flat::ConfigInfo>> unpackConfigInfo(const kv
 }
 }  // namespace
 
-// 后台续租不持有路由写锁，靠同一事务内的租约读写协调并发竞选。
+// 后台任务在同一事务中先检查本机禁用标签，再竞争租约，期间不持有路由写锁。
 CoTryTask<flat::MgmtdLeaseInfo> MgmtdStore::extendLease(kv::IReadWriteTransaction &txn,
                                                         const flat::PersistentNodeInfo &nodeInfo,
                                                         std::chrono::microseconds leaseLength,
@@ -376,7 +376,7 @@ CoTryTask<flat::MgmtdLeaseInfo> MgmtdStore::extendLease(kv::IReadWriteTransactio
   auto fetchResult = co_await loadMgmtdLeaseInfo(txn);
   // 读取失败不能按无主处理，否则可能覆盖有效租约。
   CO_RETURN_ON_ERROR(fetchResult);
-  // 保留旧租约，无法续租时仍需向调用方返回实际持有者。
+  // 未改写时返回本次事务读到的记录，持有者和期限都沿用旧值。
   std::optional<flat::MgmtdLeaseInfo> storedLeaseInfo = std::move(*fetchResult);
 
   // 用候选节点、当前时刻、微秒租期和程序版本构造新任期。
@@ -387,7 +387,7 @@ CoTryTask<flat::MgmtdLeaseInfo> MgmtdStore::extendLease(kv::IReadWriteTransactio
     // 启用版本检查时，较旧程序即使遇到过期租约也不能接管。
     if (checkReleaseVersion && newLeaseInfo.releaseVersion < storedLeaseInfo->releaseVersion) {
       // releaseVersion should not rollback
-      // 原样返回旧记录，调用方还需核对主节点身份和有效期。
+      // 即使记录指向本机也不续期，返回成功只表示读到了旧租约。
       co_return *storedLeaseInfo;
     }
     // 后续期限判断都以本次事务读到的截止时间为准。
@@ -406,7 +406,7 @@ CoTryTask<flat::MgmtdLeaseInfo> MgmtdStore::extendLease(kv::IReadWriteTransactio
     }
     // 有效租约仅允许原持有节点延长。
     if (storedLeaseInfo->primary.nodeId == nodeInfo.nodeId) {
-      // 保留开始时间，让同一任期内已计算好的写请求仍可通过校验。
+      // 保留任期起点，单纯延长截止时间不会让 changedReason 判为换届。
       newLeaseInfo.leaseStart = storedLeaseInfo->leaseStart;
       // extend lease
       // 将延长后的期限和本次节点信息写入事务，等待外层提交。
@@ -420,7 +420,7 @@ CoTryTask<flat::MgmtdLeaseInfo> MgmtdStore::extendLease(kv::IReadWriteTransactio
   }
 }
 
-// 写事务重试时重新核实主节点和任期，阻止旧任期算出的修改跨任期提交。
+// withReadWriteTxn 要求本机为主且开启写前校验时，每次执行写回调前都用固定的任期起点复查。
 CoTryTask<void> MgmtdStore::ensureLeaseValid(kv::IReadOnlyTransaction &txn,
                                              flat::NodeId nodeId,
                                              UtcTime now,
@@ -438,11 +438,11 @@ CoTryTask<void> MgmtdStore::ensureLeaseValid(kv::IReadOnlyTransaction &txn,
       // 返回非主错误并附带读到的主节点编号。
       co_return makeError(MgmtdCode::kNotPrimary, fmt::format("{}", storedLeaseInfo->primary.nodeId));
     }
-    // 截止时间已过时，即使编号相同也拒绝写入。
+    // 此处允许截止时间等于 now，MgmtdState::currentLease 则要求截止时间严格晚于当前时刻加安全余量。
     if (storedLeaseInfo->leaseEnd < now) co_return makeError(MgmtdCode::kNotPrimary);
-    // 若调用方固定了开始时间，同一节点失去租约再接管也会被识别。
+    // 同一节点重新接管时编号不变，只有比对开始时间才能识别旧任期的请求。
     if (leaseStart && storedLeaseInfo->leaseStart != *leaseStart) {
-      // 报出预期和实际开始时间，阻止本轮继续执行写回调。
+      // 以微秒报告两个起点，kNotPrimary 不属于外层可重试的事务错误。
       co_return makeError(MgmtdCode::kNotPrimary,
                           fmt::format("lease changed: expected leaseStart {}, stored {}",
                                       leaseStart->toMicroseconds(),
@@ -487,7 +487,7 @@ CoTryTask<std::optional<flat::PersistentNodeInfo>> MgmtdStore::loadNodeInfo(kv::
     co_return co_await flat::PersistentNodeInfo::load(txn, nodeKey);
 }
 
-// 主节点查询、竞选和写前校验共用租约读取路径。
+// 主节点查询回退到 KV 时直接取记录中的主节点，写前校验另行检查期限和任期。
 CoTryTask<std::optional<flat::MgmtdLeaseInfo>> MgmtdStore::loadMgmtdLeaseInfo(kv::IReadOnlyTransaction &txn) {
   // 普通读后解包，分别保留缺键、数据损坏和事务错误。
   co_return co_await flat::MgmtdLeaseInfo::load(txn, getMgmtdLeaseKey());
@@ -500,7 +500,7 @@ CoTryTask<flat::MgmtdLeaseInfo> MgmtdStore::storeMgmtdLeaseInfo(kv::IReadWriteTr
   auto res = co_await leaseInfo.store(txn, getMgmtdLeaseKey());
   // 写入失败时不能向续租任务回报候选租约。
   CO_RETURN_ON_ERROR(res);
-  // 外层事务提交成功后，续租任务才据此更新本地租约槽。
+  // 提交成功后续租任务才发布租约，本机接任时还要等 onNewLease 成功才解除引导状态。
   co_return leaseInfo;
 }
 
@@ -538,7 +538,7 @@ CoTryTask<void> MgmtdStore::storeRoutingInfoVersion(kv::IReadWriteTransaction &t
   // 只写底层整数，与读取端的长度检查对应。
   ser.put(version.toUnderType());
 
-  // 等待单值写入结果，事务成功后上层才发布内存路由。
+  // updateStoredRoutingInfo 在事务外按内存版本算好后继值，重试时仍写同一版本。
   co_return co_await txn.set(getRoutingInfoVersionKey(), buf);
 }
 
@@ -613,7 +613,7 @@ CoTryTask<std::vector<std::pair<flat::NodeType, flat::ConfigInfo>>> MgmtdStore::
   co_return res;
 }
 
-// 管理服务启动和集群初始化都按节点类型查找最新配置。
+// 管理服务启动时按 MGMTD 类型读取最新配置模板。
 CoTryTask<std::optional<flat::ConfigInfo>> MgmtdStore::loadLatestConfig(kv::IReadOnlyTransaction &txn,
                                                                         flat::NodeType type) {
   // 前缀包含完整类型名及其长度，排除其他类型的配置。
@@ -650,7 +650,7 @@ CoTryTask<std::optional<flat::ConfigInfo>> MgmtdStore::loadConfig(kv::IReadOnlyT
                                                                   flat::ConfigVersion version) {
   // 使用请求类型和版本生成与写入时相同的倒序键。
   auto key = getConfigKey(type, version);
-  // 普通点读并解包值，缺键时保留空值语义。
+  // 普通点读只解包值，缺键返回空值，此路径不再比对值内版本与请求版本。
   co_return co_await flat::ConfigInfo::load(txn, key);
 }
 
@@ -670,7 +670,7 @@ CoTryTask<void> MgmtdStore::storeChainTable(kv::IReadWriteTransaction &txn,
     // 将原编号序列写入事务，等待上层统一提交版本和链表。
     co_return co_await txn.set(key, raw);
   }
-  // 达到阈值后对链编号做差分并压缩整张表。
+  // 达到阈值后对链编号做差分并压缩整张表，即使压缩帧更大也不改选原值。
   auto valueRes = compressChainTableValue(chainTable);
   // 压缩失败时中止本轮事务，不回退到普通格式。
   CO_RETURN_ON_ERROR(valueRes);
@@ -699,7 +699,7 @@ CoTryTask<std::vector<flat::ChainTable>> MgmtdStore::loadAllChainTables(kv::IRea
     // 移入已解码的链序列和描述，避免复制大表。
     res.push_back(std::move(*unpackRes));
   }
-  // 接管方根据值内表号和版本建立两级索引。
+  // 接管方按值内表号和版本建立两级索引，此处未与键中的表号和版本交叉核对。
   co_return res;
 }
 
@@ -735,7 +735,7 @@ CoTryTask<std::vector<flat::ChainInfo>> MgmtdStore::loadAllChains(kv::IReadOnlyT
     auto unpackRes = flat::ChainInfo::unpackFrom(kv.value);
     // 遇到损坏的成员记录时停止加载。
     CO_RETURN_ON_ERROR(unpackRes);
-    // 移交链对象及其成员数组，供后续建立目标索引。
+    // 接管时先按链成员建立目标索引，独立目标记录稍后只向已有条目合并信息。
     res.push_back(std::move(*unpackRes));
   }
   // 全部解码后才交回链集合。
@@ -890,15 +890,15 @@ CoTryTask<void> MgmtdStore::shutdownAllChains(kv::IReadWriteTransaction &txn) {
 CoTryTask<void> MgmtdStore::storeTargetInfo(kv::IReadWriteTransaction &txn, const flat::TargetInfo &ti) {
   // 键只包含目标编号，链归属随目标值保存。
   auto key = getTargetInfoKey(ti.targetId);
-  // 提交后后台任务还须取得写锁并复查任期、目标和链版本，才能回填禁用持久化时间。
+  // 提交后后台任务再持写锁复查任期、目标归属和链版本，按已提交的副本回填位置和禁用时间基准。
   co_return co_await ti.store(txn, key);
 }
 
-// 移除链成员时同步清除其独立目标记录。
+// UpdateChain 仅在 REMOVE 分支清除独立目标记录，FORCE_REMOVE 保留该键。
 CoTryTask<void> MgmtdStore::clearTargetInfo(kv::IReadWriteTransaction &txn, flat::TargetId tid) {
   // 以被移除的目标编号生成与后台写入相同的键。
   auto key = getTargetInfoKey(tid);
-  // 删除与链版本变更在同一事务提交，使旧候选在重试时可被识别。
+  // 删除与链升版一起提交，后台写入若因改链冲突而重试，会跳过链版本不符的候选。
   co_return co_await txn.clear(key);
 }
 
@@ -928,7 +928,7 @@ CoTryTask<std::optional<flat::ChainInfo>> MgmtdStore::loadChainInfo(kv::IReadOnl
     // 读取事务快照中的链，缺失时交回空值。
     co_return co_await flat::ChainInfo::snapshotLoad(txn, key);
   }
-  // 持久化任务传入假值，普通读使并发改链可触发冲突，重试时重新核对版本。
+  // 持久化任务每次执行事务回调都重建链缓存，同链候选共用这次普通读的结果。
   co_return co_await flat::ChainInfo::load(txn, key);
 }
 
@@ -944,11 +944,11 @@ CoTryTask<std::vector<flat::TargetInfo>> MgmtdStore::loadTargetsFrom(kv::IReadOn
   // 终点也包含在范围内，避免遗漏上界对应的键。
   auto endSel = kv::IReadOnlyTransaction::KeySelector(endKey, true);
 
-  // 零表示不指定条数上限，这里只发起一次快照范围读取，后端仍可分批返回。
+  // 零表示不指定条数上限，每次只取一页，加载器另开只读事务续读，跨页不共享快照。
   auto res = co_await txn.snapshotGetRange(beginSel, endSel, 0);
   // 读取失败时调用方不会据此推进下一批起点。
   CO_RETURN_ON_ERROR(res);
-  // 结果按后端返回的键顺序保存，末项供加载器续读。
+  // 加载器用末条值内的目标编号推进游标，依赖编号与键一致，这里不解码键来核对。
   std::vector<flat::TargetInfo> targets;
   // 遍历本批值，以记录内部的目标编号作为身份。
   for (const auto &[_, v] : res->kvs) {
@@ -956,12 +956,12 @@ CoTryTask<std::vector<flat::TargetInfo>> MgmtdStore::loadTargetsFrom(kv::IReadOn
     auto unpack = flat::TargetInfo::unpackFrom(v);
     // 单条解码失败时整批报错，避免跨过尚未恢复的目标。
     CO_RETURN_ON_ERROR(unpack);
-    // 从持久值恢复的禁用时间已写入存储，用它初始化后台判断是否待写的基准。
+    // 用库中的禁用时间重设持久化基准，若心跳已带来更新的时间，合并后仍能识别待写变化。
     unpack->disabledPersistTimestamp = unpack->disabledTimestamp;
     // 移入已校准时间戳的目标，保留扫描次序。
     targets.push_back(std::move(*unpack));
   }
-  // 空批次表示加载结束，非空批次由调用方复查任期后合入内存。
+  // 此处不返回 hasMore，加载器读到空页后仍须复查任期并补齐初始化标记，才记录本轮完成。
   co_return targets;
 }
 
