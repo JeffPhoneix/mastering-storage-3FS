@@ -63,7 +63,7 @@ CoTryTask<InterruptEncodeResult> StorageClientBlobImpl::interruptEncodeImpl(Exec
 
   // 每个更新对象持有自己的序列化字节，直至批量写结束。
   std::vector<UpdateOp> updates;
-  // 逐条判断是否需要中断，已启动的记录也计入扫描进度。
+  // 按源链逐条处理，既不按记录年龄筛选，也不检查布局是否包含待重建的分片链。
   for (auto &chunk : list.result.chunkMetaVec) {
     // 回收块缺少内联内容会触发致命检查。
     XLOGF_IF(FATAL, chunk.inlineData.empty(), "GC Chunk {} doesn't have inline data", chunk.chunkId);
@@ -72,14 +72,14 @@ CoTryTask<InterruptEncodeResult> StorageClientBlobImpl::interruptEncodeImpl(Exec
     auto gcInfo = GcInfo{};
     // 解码失败立即退出，此前组装的更新尚未发出。
     CO_RETURN_ON_ERROR(gcInfo.deserialize(interrupt.chainId(), chunk));
-    // 重试遇到已经启动的记录时跳过，避免再次更换标签。
+    // 已启动的记录仍占本页名额，重试再遇到它时不改标签，也不计入 interrupted。
     if (gcInfo.started) {
       continue;
     }
 
     // 仅修改待写副本的启动标志，保留原分片标签和时间戳。
     gcInfo.started = true;
-    // 为回收块分配新标签，使旧标签不能再匹配后续条件写。
+    // 换标成功后，编码端按旧 gcEtag 删除回收块的提交条件就不再成立。
     auto newGCEtag = Uuid::random().asString();
     // 以列举时的回收标签为前提写入新状态，并由更新对象接管内联缓冲区。
     updates.push_back(context.createInlineWrite(interrupt.chainId(),
@@ -99,7 +99,7 @@ CoTryTask<InterruptEncodeResult> StorageClientBlobImpl::interruptEncodeImpl(Exec
     // 首个失败结束本次尝试，此处不会撤销其他已成功的更新。
     if (!status) {
       XLOGF(WARN, "Failed to start GC {}@{}, error {}", update.chunkId, interrupt.chainId(), status);
-      // 标签冲突由外层转换为等待重试，再次列举最新状态。
+      // 标签冲突交给事务层等待重试，若获重试则从原范围重新列举，先前的成功项不会累加。
       co_return makeError(status);
     }
     // 成功项保留实际写入的回收块编号及其前缀。
@@ -123,7 +123,7 @@ CoTryTask<void> StorageClientBlobImpl::batchInterruptEncode(std::span<InterruptE
                              options,
                              validateChunkIdRange,
                              failedIOs);
-  // 重同步协调器还需逐项检查结果，再按各自的游标翻页。
+  // createRecoveryTarget 逐链检查状态，再按 nextRange 续扫，即使本页没有改写任何记录。
   co_return Void{};
 }
 

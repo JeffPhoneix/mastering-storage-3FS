@@ -54,7 +54,7 @@ namespace {
 
 // One blob-level inconsistency discovered by checkBlobs, with a category used only for the
 // corruption report message.
-// 暂存一项待复核的异常，只有元数据版本未变时才会上报。
+// 暂存一项待复核的异常，复读只比较元数据标签，不比较提交版本号。
 struct Suspect {
   // 分类借用下方字符串字面量，仅用于组织报告。
   std::string_view category;
@@ -69,7 +69,7 @@ struct Suspect {
 // 仅用清点得到的数据片元信息重算编码时的校验关系。
 std::optional<Suspect> combinedFragmentCrcMismatch(const BlobMeta &meta,
                                                    const std::vector<const ChunkMeta *> &dataFragments) {
-  // 元数据未保存原文校验值时跳过本项，不能据此判为损坏。
+  // 没有原文校验值就直接返回，下面的数据片长度检查也会跳过。
   if (meta.checksum.type == ChecksumType::NONE) {
     return std::nullopt;
   }
@@ -82,7 +82,7 @@ std::optional<Suspect> combinedFragmentCrcMismatch(const BlobMeta &meta,
   for (size_t idx = 0; idx < dataFragments.size(); idx++) {
     // 指针借自当前窗口的分片列表，在本轮分类期间有效。
     auto &fragment = *dataFragments[idx];
-    // 算法不同就放弃本次拼接，保留此前对存在性和标签的判断。
+    // 算法不同就停止拼接，当前片及后续片的长度也不会再查。
     if (fragment.checksum.type != meta.checksum.type) {
       // e.g. checksumming disabled on the storage side: the etag verdict stands, the CRC
       // invariant just cannot be checked.
@@ -195,7 +195,7 @@ CoTryTask<BlobMetaPage> listBlobMetaPage(ExecutionContextWrapper &context,
     auto blobMeta = BlobMeta{};
     // 任何记录解码失败都会终止这一页，避免带着残缺布局推进游标。
     CO_RETURN_ON_ERROR(blobMeta.deserialize(crChain, chunk));
-    // 留存初次列举的标签，供最后排除并发改写。
+    // 复核疑点时以本页标签为准，避免把换代后的分片与旧布局比较所得的差异报成损坏。
     page.blobs[blobId] = blobMeta;
   }
   // 服务端多查到记录时，当前返回页的最后一项才是续扫边界。
@@ -618,12 +618,12 @@ CoTryTask<CheckBlobsResult> StorageClientBlobImpl::checkBlobsImpl(ExecutionConte
 
   // 只对明确疑点追加副本链读取，降低正常扫描的读取量。
   auto corruptBlobs = co_await confirmSuspects(context, checkBlobs.chainId(), page->blobs, verdicts.suspects);
-  // 复读失败时不交付尚未确认的结果或下一页范围。
+  // 复读遇到块不存在会略过该对象，其他读错误才会使整页失败。
   CO_RETURN_ON_ERROR(corruptBlobs);
 
   // 分别组装三类对象以及独立的链级失败信息。
   BlobList blobList;
-  // 分页只看副本链的剩余记录，与本页匹配数无关。
+  // 复读时已消失或换标的对象不计入三类结果，续扫仍以最初列出的元数据页为准。
   if (page->nextEnd) {
     // 保留原扫描下界与每页上限。
     blobList.nextRange = checkBlobs.range;
@@ -645,7 +645,7 @@ CoTryTask<CheckBlobsResult> StorageClientBlobImpl::checkBlobsImpl(ExecutionConte
     // 即使缺少分片观测也保留原始元数据。
     blobList.unverifiedBlobs.push_back({blobId, page->blobs.at(blobId)});
   }
-  // 即使已列出的片都能匹配，也要向上层暴露列举失败的链。
+  // 失败链先前列出的片仍可匹配，validateBlob 单独汇总链号，不按失败链数推算未核实对象数。
   blobList.failedEcChains.assign(listing.failedChains.begin(), listing.failedChains.end());
   // 将通过版本复核的损坏报告转交给调用者。
   blobList.corruptBlobs = std::move(*corruptBlobs);
@@ -665,7 +665,7 @@ CoTryTask<void> StorageClientBlobImpl::batchCheckBlobs(std::span<CheckBlobsOp> c
                              options,
                              validateChunkIdRange,
                              failedIOs);
-  // 批次结束后后台任务还要检查操作结果，再决定是否继续翻页。
+  // validateBlob 遇到单项错误就停止当前源链的翻页，成功页中有未核实项仍可续扫。
   co_return Void{};
 }
 

@@ -23,9 +23,9 @@ namespace hf3fs::storage::client::blob {
 inline constexpr std::array<uint64_t, 3> kRotationSeeds3 = {2, 12, 1};
 // 四条链按偏移选种子，表项值写入元数据而非偏移本身。
 inline constexpr std::array<uint64_t, 4> kRotationSeeds4 = {7, 12, 15, 101};
-// 五片布局只能在五条链的排列上解释这些种子。
+// 种子 101 在五片表中表示左移四位，在四片表中则表示左移三位。
 inline constexpr std::array<uint64_t, 5> kRotationSeeds5 = {32, 28, 23, 195, 101};
-// 六片布局的首项虽非零，恢复出的链顺序仍与原序相同。
+// 例如四个数据片加两个校验片时，种子 134 对应原序，1047 让首个数据片落在第二条链上。
 inline constexpr std::array<uint64_t, 6> kRotationSeeds6 = {134, 1047, 309, 45, 2202, 1457};
 // 七条链共用一个旋转量，数据片和校验片一起移动。
 inline constexpr std::array<uint64_t, 7> kRotationSeeds7 = {1489, 6701, 1947, 3684, 1021, 911, 2950};
@@ -88,7 +88,7 @@ static_assert([] {
   return true;
 }());
 
-// 读写两端都以分片总数查找候选表。
+// 以选出的分片链数查表，外层链表可能包含更多链。
 inline constexpr std::span<const uint64_t> rotationSeedsFor(size_t chainCount) {
   // 超过最大链数时交由调用方走通用洗牌路径。
   if (chainCount >= kRotationSeedTables.size()) return {};
@@ -112,7 +112,7 @@ inline std::optional<size_t> shuffleSeedRotationOffset(size_t chainCount, uint64
 // 编码端从可复现的旋转排列中抽取一个持久化种子。
 inline std::optional<uint64_t> randomRotationShuffleSeed(size_t chainCount) {
   const auto seeds = rotationSeedsFor(chainCount);
-  // 无对应表时让编码端继续寻找兼容的普通种子。
+  // 无表时编码端改用 find_safe_seed，搜索失败则在登记回收块前返回等待重试。
   if (seeds.empty()) return std::nullopt;
   // 等概率选择偏移后返回表值，避免总由同一条链承载首片。
   return seeds[folly::Random::rand32(seeds.size())];

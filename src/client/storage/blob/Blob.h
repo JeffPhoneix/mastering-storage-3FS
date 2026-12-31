@@ -176,7 +176,7 @@ struct BlobMeta {
  public:
   // 从块响应取得的版本标签，用于和各分片核对同一次编码。
   ETag etag;
-  // 解析成功后保留读响应，供上层提取提交版本等信息。
+  // 读取时保存元数据读结果，编码提交后则用 MetaChunk 写应答提供版本号。
   std::optional<IOResult> ioresult;
 
   // 校验内联元数据字节并在解析成功后接管读响应。
@@ -208,7 +208,7 @@ struct BlobMeta {
   Result<Void> deserialize(flat::ChainId chainId, const ChunkMeta &chunk) {
     // 要求调用方已按元数据前缀筛选记录。
     XLOGF_IF(FATAL, chunk.chunkId.data()[0] != ChunkType::MetaChunk, "BUG");
-    // 沿用列表中的版本和标签，校验字段传默认值而非对象校验值。
+    // 列表适配时校验类型为 NONE，后续只解析布局，不再校验内联字节。
     auto ioresult = IOResult(chunk.inlineData.size(),
                              chunk.commitVer,
                              chunk.updateVer,
@@ -301,12 +301,12 @@ struct BlobMeta {
     return ALIGN_UPPER(length, dataFragments) / dataFragments;
   }
 
-  // 用元数据版本和本次读取的字节数、校验值合成对象级响应。
+  // 用元数据块的版本和调用方给出的字节数、校验值合成对象级读写结果。
   IOResult createBlobIOResult(size_t readLength, ChecksumInfo checksum) const {
-    // 仅手工构造布局无法提供提交版本，必须已有读响应。
+    // 本地构造的布局尚无版本，编码端须先填入提交成功的元数据写应答。
     XLOGF_IF(FATAL, !ioresult, "BUG: createBlobIOResult on a BlobMeta without ioresult");
     // chunkTotalLen carries the full blob length, matching what CR reads report.
-    // 首项为此次读取量，末项为完整对象长度，支持局部读。
+    // 首项是本次操作报告的字节数，局部读或零字节写都不会缩短末项的对象全长。
     return IOResult(readLength,
                     ioresult->commitVer,
                     ioresult->updateVer,
@@ -317,21 +317,21 @@ struct BlobMeta {
   }
 };
 
-// 回收记录独立保存旧布局，以便元数据消失后仍能定位待删分片。
+// 编码前登记拟写的分片布局，删除已编码对象时也用同一结构保留待清理的布局。
 struct GcInfo {
-  // 条件删除分片时匹配旧编码标签，避免直接删除其他版本。
+  // 首轮按编码标签删片，冲突时 removeECFragmentsIfUnneed 会复查引用后再决定能否按实际标签删除。
   SERDE_STRUCT_FIELD(ecEtag, ETag());
-  // 用旧对象所属链表找回目标链组。
+  // 与版本号一起指定这次编码选链所用的链表。
   SERDE_STRUCT_FIELD(ecTableId, flat::ChainTableId());
-  // 记录旧布局版本，链表更新后仍按原版本查找。
+  // 链表更新后仍按原版本查找，缺失时无法还原回收目标。
   SERDE_STRUCT_FIELD(ecTableVersion, flat::ChainTableVersion());
-  // 从该下标开始环形选取旧分片链。
+  // 从该下标开始环形选链，再按种子还原片序。
   SERDE_STRUCT_FIELD(ecChainStart, uint32_t(0));
   // 回收覆盖全部分片，无需再区分数据片和校验片。
   SERDE_STRUCT_FIELD(ecChainCnt, uint32_t(0));
-  // 真值允许进入分片清理阶段，不代表删除已经完成。
+  // 编码登记时为假，中断编码或移除已发布布局时可直接置真，gcImpl 据此跳过 startGC。
   SERDE_STRUCT_FIELD(started, false);
-  // 记录构造时的时间，后台扫描结合启动标志判断是否到期。
+  // scanGc 按记录创建时间判断是否超过普通等待期，已启动的记录还可按另一等待期入选。
   SERDE_STRUCT_FIELD(timestamp, UtcTime{});
   // 保留编码时的洗牌参数以复原原始分片下标。
   SERDE_STRUCT_FIELD(shuffleSeed, uint64_t{0});
@@ -353,7 +353,7 @@ struct GcInfo {
       XLOGF(DFATAL, "GcInfo {}@{}, result {}, actual checksum {}", blobId, chainId, ioresult, checksum);
       return makeError(StorageClientCode::kDataCorruption, "GcInfo checksum mismatch");
     }
-    // 解码旧链组、分片标签和回收进度。
+    // 解码链组、分片标签和启动标志，记录中没有逐片删除进度。
     auto result = serde::deserialize(*this, ioresult.allocatedBuf);
     // 无法解析的记录作为数据损坏上报，不能视作没有待清理对象。
     if (!result) {
@@ -390,7 +390,7 @@ struct GcInfo {
 
   // 从对象布局建立回收记录，调用者可指定启动状态和独立的回收块标签。
   GcInfo(const BlobMeta &blobMeta, bool started, std::optional<ETag> etag = std::nullopt)
-      // 分片条件删除始终使用原元数据标签。
+      // 分片和回收块初始可共用标签，启动回收时只更换后者。
       : ecEtag(blobMeta.etag),
         ecTableId(blobMeta.ecTableId),
         ecTableVersion(blobMeta.ecTableVersion),

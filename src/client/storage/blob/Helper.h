@@ -182,7 +182,7 @@ inline V unwrap(Result<V> v) {
 
 // Summarize the highest selected detail level, except expected misses are INFO
 // in aggregate. An all-OK batch has no summary.
-// 按原顺序收集所有非成功操作的借用指针，日志分级不会过滤失败项。
+// 按输入顺序向已有列表追加失败操作的地址，块不存在也会入列，使用这些指针期间原操作须保持有效。
 #define collectFailedOps(ops, failedOps, methodType, userInfo)                                               \
   do {                                                                                                       \
     using LogLevel = ::hf3fs::storage::client::OperationLogLevel;                                            \
@@ -247,7 +247,7 @@ inline V unwrap(Result<V> v) {
     }                                                                                   \
   } while (false)
 
-// 统一借用不同容器中的操作地址，原对象必须活到批处理结束。
+// 取出原操作地址供事务回写，包装为空或构造失败时返回空指针。
 template <typename Op, typename T>
 inline Op *getPtrOfOp(T &op) {
   // 可选项未构造时没有可提交的操作。
@@ -458,7 +458,7 @@ std::vector<Op *> validateChunkIdRange(const std::vector<Op *> &ops) {
         continue;
       }
     }
-    // 通用检查允许两端相等，更严格的非空要求由具体操作判断。
+    // 这里放行两端相等的范围，checkBlobsImpl 会再以 kInvalidArg 拒绝空区间。
     if (op->range.begin > op->range.end || op->range.maxNumChunkIdsToProcess == 0) {
       XLOGF(ERR,
             "#{}/{} Invalid chunk id range: begin {} > end {} or maxNumChunkIdsToProcess == 0",
