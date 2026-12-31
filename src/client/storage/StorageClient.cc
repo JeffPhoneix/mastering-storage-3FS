@@ -28,21 +28,19 @@ std::shared_ptr<StorageClient> StorageClient::create(ClientId clientId,
   // 所有后端共用一个返回槽，未匹配任何类型时保持为空。
   std::shared_ptr<StorageClient> client;
 
-  // RPC 后端从管理客户端取得路由并通过存储消息通道访问节点。
+  // RPC 启动时先开消息通道，再读取管理客户端已有的路由并注册监听。
   if (config.implementation_type() == ImplementationType::RPC) {
-    // 传入客户端身份及借用的配置和管理客户端，启动时才订阅路由。
+    // 首份路由缺失或按客户端标识注册监听失败，都会使下方的 start 返回路由错误。
     client = std::make_shared<StorageClientImpl>(clientId, config, mgmtdClient);
   // 内存后端直接在进程内提供块操作。
   } else if (config.implementation_type() == ImplementationType::InMem) {
-    // 保持相同的构造参数，使上层仍可通过统一接口创建操作。
     client = std::make_shared<StorageClientInMem>(clientId, config, mgmtdClient);
   // Blob 后端负责在链式副本和纠删码数据之间选择读写路径。
   } else if (config.implementation_type() == ImplementationType::Blob) {
-    // 启动时由该实现继续启动内部事务客户端和 DMA 内存池。
+    // Blob 启动时等待 DMA 池初始化，但未检查池返回的 Result，工厂只能看到后端上报的错误。
     client = std::make_shared<blob::StorageClientBlobImpl>(clientId, config, mgmtdClient);
   // 事务后端在 RPC 客户端之上提供事务执行能力。
   } else if (config.implementation_type() == ImplementationType::Txn) {
-    // 复用同一客户端身份访问存储服务。
     client = std::make_shared<txn::StorageClientTxn>(clientId, config, mgmtdClient);
   }
 
@@ -76,7 +74,7 @@ ReadIO StorageClient::createReadIO(ChainId chainId,
                                    uint8_t *data,
                                    IOBuffer *buffer,
                                    void *userCtx) {
-  // 保留块内字节区间和借用的目的地址，用户上下文随操作交回上层。
+  // 读项以零号占位，RPC 组包时才为同一消息中的读项填入共同的请求号。
   return ReadIO{chainId, chunkId, offset, length, data, buffer, userCtx};
 }
 
@@ -91,7 +89,7 @@ WriteIO StorageClient::createWriteIO(ChainId chainId,
                                      void *userCtx) {
   // 并发构造只需原子取号，宽松内存序不负责发布写缓冲区内容。
   RequestId requestId(nextRequestId_.fetch_add(1, std::memory_order_relaxed));
-  // 将本次写入长度与块容量分别保存，供发送前检查边界。
+  // 同一写项重试沿用此编号，PioV 在前置截断部分失败后重建的写项则重新取号。
   return WriteIO{requestId, chainId, chunkId, offset, length, chunkSize, data, buffer, userCtx};
 }
 
@@ -142,7 +140,7 @@ RemoveChunksOp StorageClient::createRemoveOp(ChainId chainId,
                                              void *userCtx) {
   // 删除会改变块状态，构造时即从更新请求共用的计数器取号。
   RequestId requestId(nextRequestId_.fetch_add(1, std::memory_order_relaxed));
-  // 保留本次处理上限，后续分配更新通道时也用它预留序号。
+  // RPC 范围删除按处理上限预留序号，精确单块区间则转成独立的 MultiUpdateIO。
   return RemoveChunksOp{requestId, chainId, {chunkIdBegin, chunkIdEnd, maxNumChunkIdsToProcess}, userCtx};
 }
 
@@ -215,7 +213,7 @@ ListChunksOp StorageClient::createListCRChunksByTimestampOp(ChainId chainId,
                                                             TimestampRange range,
                                                             uint32_t maxNumChunkIdsToProcess,
                                                             void *userCtx) {
-  // 保留时间范围中的续读位置，单独传入本页块数上限。
+  // 续页沿用原结束时间，从上页末项的修改时间和块号之后继续，避免漏掉同一时刻的其他块。
   return ListChunksOp(chainId, range, maxNumChunkIdsToProcess, userCtx);
 }
 
@@ -241,7 +239,7 @@ Result<IOBuffer> StorageClient::registerIOBuffer(uint8_t *buf, size_t len) {
   // 底层为设备注册用户地址，注册出错时返回无效句柄并清理已注册部分。
   auto rdmabuf = hf3fs::net::RDMABuf::createFromUserBuffer(buf, len);
 
-  // 只有持有底层注册对象时才能将这段内存交给后续传输。
+  // valid 只检查本地是否持有注册对象，远端访问描述要到组包时才生成。
   if (rdmabuf.valid()) {
     // 每次注册成功只计一次，与涉及的设备数无关。
     iobuf_reg_success_ops.addSample(1);

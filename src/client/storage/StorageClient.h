@@ -56,7 +56,7 @@ class RoutingTarget {
   ChainId chainId;
   // 选中目标时记录的链版本，链成员变化后重试可重新取得。
   ChainVer chainVer;
-  // 本轮选路使用的全局路由表版本，与单条链的版本分开记录。
+  // 记录选路快照的全局版本，普通写排队后复查的是批内各链的 chainVer。
   flat::RoutingInfoVersion routingInfoVer;
   // 保存选中的目标及所在节点，后续据此组织发往同一节点的请求。
   SlimTargetInfo targetInfo;
@@ -118,7 +118,7 @@ inline bool isPermanentError(status_code_t statusCode) {
   return false;
 }
 
-// 判断本轮失败是否应计入目标的连续失败和冷却统计。
+// RPC 重试按目标、链号和链版本汇总这些错误，同轮多项命中同一组合只记一次失败。
 inline bool isTemporarilyUnavailable(status_code_t statusCode) {
   // 只将通信、远端读写及目标离线等失败归因于目标可用性。
   switch (statusCode) {
@@ -132,7 +132,6 @@ inline bool isTemporarilyUnavailable(status_code_t statusCode) {
     case StorageClientCode::kConnectTimeout:
     // 目标离线时重试循环还会标记路由可能过期。
     case StorageClientCode::kTargetOffline:
-      // 记录失败目标时同时带上链号和链版本。
       return true;
   }
 
@@ -140,17 +139,16 @@ inline bool isTemporarilyUnavailable(status_code_t statusCode) {
   return false;
 }
 
-// 识别需要缩短下一轮等待时间的状态，仍受总重试预算约束。
+// 任一项命中就把整组重试前的等待限制在初始额度的一半以内，下一轮仍须有剩余预算。
 inline bool isFastRetryError(status_code_t statusCode) {
   // 这些错误可能在路由更新、块提交或事务推进后消失。
   switch (statusCode) {
-    // 链路由版本不匹配时尽早按新路由重选。
+    // 仍有待重试项时异步请求刷新路由，下一轮取快照时可能仍看到旧版本。
     case StorageClientCode::kRoutingVersionMismatch:
     // 块尚未提交时允许稍后再读。
     case StorageClientCode::kChunkNotCommit:
     // 事务实现也可显式请求快速重试。
     case StorageClientCode::kTxnFastRetry:
-      // 重试循环将等待时间压到至多初始等待的一半。
       return true;
   }
 
@@ -241,7 +239,7 @@ class OpBase {
     return fmt::format("routing target: {}, chunk range: {}", routingTarget, chunkRange());
   }
 
-  // 开始新一轮批量调用前清空旧结果，保留请求参数和路由字段。
+  // RPC 进入重试循环前只重置一次，后续轮次未发出的项可能仍保留上轮错误。
   virtual void resetResult() { result = initialResult(); };
 
   // 接收一次操作结果并统一错误码，使后续分类不依赖底层错误域。
@@ -322,7 +320,7 @@ class OpBase {
 
   // 将通道申请交给批量分配器，新通道要等批次提交成功后才能使用。
   virtual void allocateChannel(UpdateChannelAllocator::Batch &chanBatch, bool reallocate) {
-    // 默认沿用已占用的通道，要求重分配时已有通道也会换序号。
+    // 已有通道默认连同序号一起复用，要求重分配时保留编号并立即换序号。
     if (reallocate || routingTarget.channel.id == ChannelId{0}) {
       // 按最多处理的块数预留连续序号，首次申请会暂存通道地址直至提交。
       chanBatch.allocate(routingTarget.channel, chunkRange().maxNumChunkIdsToProcess);
@@ -336,7 +334,6 @@ class OpBase {
       XLOGF(DBG7, "Released {} of operation {} with {}", routingTarget.channel, fmt::ptr(this), requestId);
       // 批次保存待还编号并清空当前通道，提交时可先归还再分配。
       chanBatch.release(routingTarget.channel);
-      // 将操作明确标为未持有通道，后续释放和析构检查均以此为准。
       routingTarget.channel.id = ChannelId{0};
     }
   }
@@ -361,7 +358,7 @@ class OpBase {
   RequestId requestId;
   // 随操作保留本轮目标和更新通道，重试时可重新选路。
   RoutingTarget routingTarget;
-  // 借用的上层标识可为空，PioV 将其解释为原始向量下标。
+  // PioV 把原请求下标编码在这里，合并片段时转回整数，空指针也可表示第零项。
   void *const userCtx;
   // 每项操作独立保存结果，批调用返回后仍需逐项检查。
   ResultType result = initialResult();
@@ -374,7 +371,7 @@ class OpBase {
 
   /// When set, selectRoutingTargetForOps will route this op to the specified target
   /// instead of using the TargetSelectionStrategy. The target must be in servingTargets.
-  // 指定目标必须在可服务候选中，找不到时写入路由错误而不改选其他副本。
+  // RPC 候选为空时报链不可用，有候选却找不到指定目标时报路由错误，均不改选其他副本。
   std::optional<TargetId> preferredTargetId;
 };
 
@@ -437,10 +434,10 @@ class IOBuffer : public folly::MoveOnly {
   // 给出当前视图的字节长度，供调用方划分数据区。
   size_t size() const { return rdmabuf.size(); }
 
-  // 同时检查起点和末尾，要求整段用户数据落在底层容量范围内。
+  // contains 按当前起点加底层 capacity 检查末端，子视图的 size 可能更小。
   bool contains(const uint8_t *data, uint32_t len) const { return rdmabuf.contains(data, len); }
 
-  // 按字节偏移生成共享注册的本地视图，超出当前长度时底层返回无效句柄。
+  // 从当前视图起点按字节截取共享注册的子视图，偏移与长度之和超过 size 时返回无效句柄。
   net::RDMABuf subrange(size_t offset, size_t length) const { return rdmabuf.subrange(offset, length); }
 
   // Convert a subrange to a remote buffer without creating an intermediate RDMABuf.
@@ -455,7 +452,7 @@ class IOBuffer : public folly::MoveOnly {
   // 底层句柄维持注册对象的引用计数，用户提供的原始内存仍归用户。
   const hf3fs::net::RDMABuf rdmabuf;
 
-  // 读写基类通过友元权限取注册基址并截取子视图，外部调用方只需保留封装对象。
+  // IOBase 借用此对象计算数据地址相对视图起点的偏移，提交期间不能移动或销毁该对象。
   friend class IOBase;
   friend class StorageClient;
   friend class StorageClientImpl;
@@ -510,7 +507,7 @@ class IOBase : public PointOpBase<IOResult>, folly::MoveOnly {
 
   // 分别检查远端块内范围和本地注册内存范围。
   virtual bool validateDataRange() const {
-    // 块容量为零时跳过容量检查，否则要求请求末端不超过块容量。
+    // 容量为零时跳过块边界检查，否则用 32 位无符号加法计算末端，调用方须避免回绕。
     if (this->chunkSize > 0 && this->offset + this->length > this->chunkSize) {
       XLOGF(ERR,
             "IO range is out of the chunk boundary: offset {}, length {}, chunk size {}",
@@ -559,7 +556,7 @@ class IOBase : public PointOpBase<IOResult>, folly::MoveOnly {
   // 本次发送实际选择的内联模式，已注册的小批量数据也可能走内联。
   bool inlineXmit;
 
-  // 缺少注册句柄时只能内联，有句柄时仍可按批次选择内联。
+  // RPC 组批先把无注册句柄的项分到独立一组，有句柄的读写仍可按大小改走内联。
   bool inlineOnly() const { return buffer == nullptr; }
 
   // 这些友元可访问单块操作的受保护成员，读写和复制共用同一套区间表示。
@@ -582,7 +579,7 @@ concept IOType = std::is_base_of_v<IOBase, T>;
 /// returning that etag count as usable. Not owned by the IOs — must outlive the batchRead call.
 // 同组读取共享可用成功数，达标只停止重试剩余失败项，不撤销已发出的读取。
 struct ReadQuorum {
-  // 支持把此前已取得的可用分片一并计入当前组的门槛。
+  // KV 缓存补读时以首轮已匹配的片数初始化计数，只对未决分片发起新读。
   ReadQuorum(uint32_t required, ETag expectedEtag = {}, uint32_t alreadySatisfied = 0)
       : required(required),
         // 保存期望标签副本，避免不同版本的成功读取混入同一计数。
@@ -592,7 +589,7 @@ struct ReadQuorum {
 
   // 重试循环先汇总本轮所有成功项，再决定哪些失败项仍需重发。
   void recordSuccess(const ETag &etag) {
-    // 未指定标签或标签相符才原子加一，宽松计数不承担发布数据内容的职责。
+    // 标签不符的成功读既不计数也不改成失败，调用方仍须按标签筛选解码输入。
     if (expectedEtag.empty() || etag == expectedEtag) satisfied.fetch_add(1, std::memory_order_relaxed);
   }
 
@@ -684,7 +681,7 @@ class ReadIO : public IOBase {
       return false;
     }
 
-    // 未注册的内联读取可不提供目的地址，此时数据留在结果的载荷中。
+    // RPC 读可同时省略两个指针，此时载荷留在 result.allocatedBuf，verifyChecksum 也会跳过复算。
     return IOBase::validateDataRange();
   }
 
@@ -798,7 +795,7 @@ class CopyIO : public IOBase {
       // 以字节累加，源块内偏移不计入目标长度。
       totalLength += c.length;
     }
-    // 将总长度用于目标块范围描述和批次字节计量。
+    // RPC 批复制逐项拒绝总长为零或超过目标容量的请求，其余项仍可发送。
     return totalLength;
   }
 
@@ -867,25 +864,25 @@ class DebugOptions : public hf3fs::ConfigBase<DebugOptions> {
   }
 };
 
-// 调用级数值为零时继承客户端设置，重试循环使用合并后的值。
+// 调用级数值为零时继承客户端设置，RPC 的失败阈值和冷却时长仍直接取客户端配置。
 class RetryOptions : public hf3fs::ConfigBase<RetryOptions> {
   // 初始等待决定首轮请求超时，也作为快速重试的时间基准。
   CONFIG_HOT_UPDATED_ITEM(init_wait_time, Duration::zero());  // if set to zero, use the value from client config
-  // 限制指数增长后的单轮等待时间。
+  // 单轮额度逐轮翻倍，上限至少为初始额度，重试前只从扣除本轮耗时的余量中取等待时间。
   CONFIG_HOT_UPDATED_ITEM(max_wait_time, Duration::zero());   // if set to zero, use the value from client config
-  // 整次重试的时间预算包含已耗时间，余量不足时不再发送。
+  // 总预算至少为单轮上限，余量不超过初始额度一半时停止，保留已有错误，仅给未初始化项补超时。
   CONFIG_HOT_UPDATED_ITEM(max_retry_time, Duration::zero());  // if set to zero, use the value from client config
   // 允许将永久错误重新排队，已取消请求仍会退出。
   CONFIG_HOT_UPDATED_ITEM(retry_permanent_error, false);
-  // 目标连续失败触发冷却的阈值，RPC 计数路径直接读取客户端级配置。
+  // 同一目标在同一链版本下的连续失败计数达到阈值时开始冷却并清零计数。
   CONFIG_HOT_UPDATED_ITEM(max_failures_before_failover,
                           0U);  // max number of failed retries before switching to alternative targets;
                                 // if set to zero, use the value from client config
-  // 冷却窗口以秒配置，RPC 选路直接将客户端级配置换算为毫秒。
+  // 冷却时长以秒计，只有允许任选副本的策略才按此避让，固定链头写不据此换副本。
   CONFIG_HOT_UPDATED_ITEM(cooldown_secs_after_failure,
                           0U);  // duration in seconds to skip a target after it crosses the failure threshold;
                                 // if set to zero, use the value from client config
-  // 首次遇到建连超时时，倍率大于一才放大退避时间和总预算。
+  // 首次建连超时且倍率大于一时放大后续额度和总预算，已耗时间仍从原起点计算。
   CONFIG_HOT_UPDATED_ITEM(connect_timeout_multiplier,
                           0U);  // scale retry timeouts by this factor on connect timeout;
                                 // if set to zero, use the value from client config
@@ -1035,7 +1032,7 @@ class ListChunksOp : public RangeOpBase<ListChunksResult>, folly::MoveOnly {
  public:
   // 有值时按修改时间扫描，RPC 校验会跳过普通块号端点检查。
   const std::optional<TimestampRange> timestampRange;
-  // 时间扫描成功且仍有后续页时，用末项时间、块号和原结束时间生成续读条件。
+  // RPC 仅在时间页成功且 moreChunksInRange 为真时写入，复用操作前须注意 resetResult 不清除此游标。
   mutable std::optional<TimestampRange> nextTimestampRange;
 
  public:
@@ -1082,7 +1079,7 @@ class RemoveChunksOp : public RangeOpBase<RemoveChunksResult>, folly::MoveOnly {
   UpdateFlags flags{};
   // 非空时要求待删块满足旧标签条件。
   ETag expectedEtag;
-  // 零表示禁用访问时间保护，非零时主、次访问时间都不能超过各自上限。
+  // 高低各 32 位分别是主、次访问时间的 Unix 秒数上限，普通删除传全零关闭检查，否则任一超限即拒绝。
   uint64_t maxAccessTimestamp = 0;
 
  public:
@@ -1164,9 +1161,9 @@ class StorageClient : public folly::MoveOnly {
     batchRead = 0,
     // 一次调用提交多个块写入。
     batchWrite,
-    // 标识单项读取入口。
+    // RPC 单读复用 batchRead，请求上下文也按批读计数。
     read,
-    // 标识单项写入入口。
+    // RPC 单写复用 batchWrite，请求上下文也按批写计数。
     write,
     // 按链查询范围末块及长度统计。
     queryLastChunk,
@@ -1275,11 +1272,11 @@ class StorageClient : public folly::MoveOnly {
     CONFIG_HOT_UPDATED_ITEM(max_concurrent_requests, 32U);
     // 同一服务节点另受此限制，避免全部许可集中在一台机器。
     CONFIG_HOT_UPDATED_ITEM(max_concurrent_requests_per_server, 8U);
-    // 单次调用内可并发的批次数，零表示不额外限制。
+    // 限制单次调用并发执行的批数，零表示不额外限制，普通写在每批内仍逐项发送，遇首错即停。
     CONFIG_HOT_UPDATED_ITEM(max_concurrent_batches_per_call, 0U);
     // 限制同时进入该类操作的用户调用数，零映射为不限额的许可数。
     CONFIG_HOT_UPDATED_ITEM(max_concurrent_user_calls, 0U);
-    // 允许随机安排请求，操作结果仍写回原对象。
+    // RPC 只打乱分好的批次，保留批内顺序，结果仍写回原操作。
     CONFIG_HOT_UPDATED_ITEM(random_shuffle_requests, true);
     // 旧配置关闭并行时，下方计算会强制每次只执行一批。
     CONFIG_HOT_UPDATED_ITEM(process_batches_in_parallel, true);  // legacy, kept for config compatibility
@@ -1315,9 +1312,9 @@ class StorageClient : public folly::MoveOnly {
     // 迁移复制按拼接后的目标长度计入复制批次。
     CONFIG_OBJ(copy, HotLoadOperationConcurrency);
     // Merge compatible read and multiread batches while waiting for concurrency permits.
-    // 等待并发许可时可合并兼容的读批，减少随后发送的请求数。
+    // 普通读和组合读各自排队合并，纯内联批跳过节点与全局读许可，也不参与合并。
     CONFIG_HOT_UPDATED_ITEM(merge_pending_read_batches, false);
-    // 开启后写入等操作可按尝试重新申请通道，范围删除另有强制重分配路径。
+    // 开启后普通写每轮发送结束即归还剩余通道，关闭时可重试的失败项可沿用原通道和序号。
     CONFIG_HOT_UPDATED_ITEM(reallocate_channel, false);
 
    public:
@@ -1379,11 +1376,11 @@ class StorageClient : public folly::MoveOnly {
     CONFIG_HOT_UPDATED_ITEM(offload_checksum_computation, false);
     // 默认检查批内读目的区是否重叠，避免多个响应写入同一内存。
     CONFIG_HOT_UPDATED_ITEM(check_overlapping_read_buffers, true);
-    // 默认允许多个写操作引用重叠的源数据区。
+    // RPC 默认允许写源区重叠，Blob 写另行检查重叠，不受此开关控制。
     CONFIG_HOT_UPDATED_ITEM(check_overlapping_write_buffers, false);
     // 整批请求字节数不超过非零阈值时，即使有注册区也可内联返回。
     CONFIG_HOT_UPDATED_ITEM(max_inline_read_bytes, Size{0});
-    // 按整批写入总字节数判断是否内联，零只关闭小批量优化。
+    // 普通 RPC 写逐项比较字节数，组合更新按本次发送的总字节数比较，零不影响无注册区的内联写。
     CONFIG_HOT_UPDATED_ITEM(max_inline_write_bytes, Size{0});
     // 允许为非内联批读准备拉取票据，未完成的票据在返回前取消回收。
     CONFIG_HOT_UPDATED_ITEM(enable_batch_read_rdma_pull, false);
@@ -1403,25 +1400,25 @@ class StorageClient : public folly::MoveOnly {
     CONFIG_DEPRECATED(buffer_allocator);
     // 为 Blob 编解码和分片传输设置注册内存池的默认参数。
     CONFIG_OBJ(dma_pool, blob::DmaPoolAllocatorConfig, [](auto &config) {
-      // 默认池容量上限为 4 GB，实际准入还要考虑预留空间。
+      // 默认容量为 4 GiB，池的有效上限至少容纳一个注册块。
       config.set_cap_bytes(4_GB);
-      // 每次按 128 MB 的默认粒度注册内存，池内再切分给各次申请。
+      // 默认注册块为 128 MiB，单次申请的各段总长不能超过一块。
       config.set_chunk_bytes(128_MB);
-      // 空闲整块默认保留三十秒，再由后台回收。
+      // 空块数超过常驻量时，后台才会淘汰已空闲至少三十秒的最老一块。
       config.set_decay_time(30_s);
     });
-    // 限制等待 DMA 内存分配的时长，避免资源不足时无限排队。
+    // 仅限制申请在 DMA 池中排队等候的时间，不含取得额度后的内存注册耗时。
     CONFIG_HOT_UPDATED_ITEM(dma_pool_alloc_timeout, 30_min);
-    // 纠删码读取按分片区间大小判断是否需要额外的注册缓冲区。
+    // 无法直接写入输出区的辅助读段默认可内联至 128 KiB，超过阈值才另找注册空间。
     CONFIG_HOT_UPDATED_ITEM(ec_inline_read_size, 128u << 10);
     CONFIG_HOT_UPDATED_ITEM(fault_injection_ec_read, false);  // only for debug
     // Verify reconstructed data against BlobMeta.checksum before writing the target
     // fragment (see verifyBlobChecksumForReconstruct). Hot-updatable kill switch.
     // 重建写回前按 Blob 元数据中的校验值复核恢复出的内容。
     CONFIG_HOT_UPDATED_ITEM(verify_blob_checksum_on_reconstruct, true);
-    // 允许符合条件的整块写直接生成纠删码分片。
+    // 允许从块首写满容量的非排他写尝试直接编码，FailIfExists 必须先检查副本数据。
     CONFIG_HOT_UPDATED_ITEM(direct_write_ec, false);
-    // 直接纠删码写的最小字节数，仍需同时满足整块写等条件。
+    // 默认至少写入 8 MiB 才尝试直接编码，找不到链映射时仍回退到副本写。
     CONFIG_HOT_UPDATED_ITEM(direct_wirte_ec_threshould, 8ul << 20);
     // Skip the readCR probe before a direct EC write: optimistically assume no blob
     // meta / gc info exists (existing CR data is simply overwritten by the full-chunk
@@ -1517,7 +1514,7 @@ class StorageClient : public folly::MoveOnly {
      the registered `buffer' and does not overlap with other IOs in the same batch (can be disable by
      setting `check_overlapping_read_buffers').
    */
-  // 构造块内读描述，提交后须保持目的区有效，未注册时可从内联结果取数据。
+  // RPC 读可同时省略目的地址和注册句柄，Blob 读只有在长度为零、仅探测元数据时才可省略目的地址。
   virtual ReadIO createReadIO(ChainId chainId,
                               const ChunkId &chunkId,
                               uint32_t offset,
@@ -1532,7 +1529,7 @@ class StorageClient : public folly::MoveOnly {
      setting `check_overlapping_write_buffers').
      If option `chunk_checksum_type' is not none, a checksum will be calculated for the write buffer.
    */
-  // 构造普通写，调用方应在异步写完成前保持源字节不变。
+  // 写项只借用源区，直到批写返回都应保持源字节不变，RPC 可内联未注册的数据，Blob 写要求注册。
   virtual WriteIO createWriteIO(ChainId chainId,
                                 const ChunkId &chunkId,
                                 uint32_t offset,
@@ -1546,7 +1543,7 @@ class StorageClient : public folly::MoveOnly {
    * fails and returns StorageClientCode::kChunkETagMismatch error.
    * If `desiredTag' is not empty and the the write succeeds, the etag of chunk being updated is set to `desiredTag'.
    */
-  // 条件写分别指定旧标签约束和新标签，非空旧标签不匹配时写入失败。
+  // RPC 条件写用 expectedTag 比较旧值、用 desiredTag 指定新值，Blob 写拒绝任一非空标签。
   virtual WriteIO createWriteIO(ChainId chainId,
                                 const ChunkId &chunkId,
                                 uint32_t offset,
@@ -1567,7 +1564,7 @@ class StorageClient : public folly::MoveOnly {
      For ordered IDs (first byte >= 0x80), only an empty range or the exact-point range
      [id, id.rangeEndForCurrentChunk()) is supported; other ranges return kInvalidArg.
   */
-  // 查询左闭右开区间的末块，有序块号仅支持空范围或精确单点范围。
+  // FileOperation 查文件末端时每链只取一块，统计总量时传 UINT32_MAX，RPC 逐项拒绝零上限。
   virtual QueryLastChunkOp createQueryOp(ChainId chainId,
                                          ChunkId chunkIdBegin,
                                          ChunkId chunkIdEnd,
@@ -1618,7 +1615,7 @@ class StorageClient : public folly::MoveOnly {
      The truncated/extended chunk size is returned as `lengthInfo' in the IO result;
      the user should check if the chunk size is expected.
   */
-  // 指定目标长度和块容量，只扩展模式下已有长度更大时不会缩短。
+  // 第五参控制是否只扩展，第六参才是结果关联用的 userCtx，只扩展时返回长度可能大于 chunkLen。
   virtual TruncateChunkOp createTruncateOp(ChainId chainId,
                                            const ChunkId &chunkId,
                                            uint32_t chunkLen,
@@ -1673,13 +1670,13 @@ class StorageClient : public folly::MoveOnly {
   // 注册已有用户内存，传输与本地注册视图使用完毕前调用方须保留原内存。
   virtual Result<IOBuffer> registerIOBuffer(uint8_t *buf, size_t len);
 
-  // 批读借用操作数组并逐项写回结果，可选失败列表保存原项指针，批调用成功仍需检查各项。
+  // RPC 批读返回成功仍须逐项检查结果，可选的 failedIOs 追加失败项指针，使用期间须保持原数组地址有效。
   virtual CoTryTask<void> batchRead(std::span<ReadIO> readIOs,
                                     const flat::UserInfo &userInfo,
                                     const ReadOptions &options = ReadOptions(),
                                     std::vector<ReadIO *> *failedIOs = nullptr) = 0;
 
-  // 批写完成后按项检查实际写入长度或错误，失败列表中的指针依赖原数组存活。
+  // RPC 批写即使因一项范围非法而整批未发送也可返回成功，此时每项的 lengthInfo 都是 kInvalidArg。
   virtual CoTryTask<void> batchWrite(std::span<WriteIO> writeIOs,
                                      const flat::UserInfo &userInfo,
                                      const WriteOptions &options = WriteOptions(),
@@ -1690,14 +1687,14 @@ class StorageClient : public folly::MoveOnly {
                                const flat::UserInfo &userInfo,
                                const ReadOptions &options = ReadOptions()) = 0;
 
-  // 单项写复用批写路径，调用方还需读取操作结果确认写入状态。
+  // RPC 单写以单元素视图调用 batchWrite，调用方仍须检查 writeIO.result.lengthInfo。
   virtual CoTryTask<void> write(WriteIO &writeIO,
                                 const flat::UserInfo &userInfo,
                                 const WriteOptions &options = WriteOptions()) = 0;
 
   // the following interfaces are assumed to be used at server-side (e.g. in meta service)
 
-  // 按链返回末块与累计信息，文件操作逐项检查状态后再合并各链结果。
+  // RPC 只重试通过范围校验的项，FileOperation 汇总时跳过缺块链，其他逐项错误会中止汇总。
   virtual CoTryTask<void> queryLastChunk(std::span<QueryLastChunkOp> ops,
                                          const flat::UserInfo &userInfo,
                                          const ReadOptions &options = ReadOptions(),
@@ -1724,13 +1721,13 @@ class StorageClient : public folly::MoveOnly {
   // Merge ordered [begin, end) ranges over distinct chains with one global limit.
   // Equal IDs are retained in input-chain order. There is no cross-chain snapshot or
   // pagination cursor: resuming at lastId + '\0' requires globally unique chunk IDs.
-  // 对互异链应用同一全局条数上限，同号按输入链顺序保留，跨链不提供一致快照。
+  // RPC 要求链号互异且两端均为有序块号，重试后仍有失败则返回首个失败状态，否则按全局条数上限归并。
   virtual CoTryTask<MergeQueryChunksRsp> mergeQueryChunks(std::span<const ChainId> chainIds,
                                                           const ChunkIdRange &range,
                                                           const flat::UserInfo &userInfo,
                                                           const ReadOptions &options = ReadOptions());
 
-  // 批量提交目标块复制，源版本变化时需重新确认源数据后再决定是否重试。
+  // RPC 把源版本变化记在对应复制项上，CopyTask 等批调用返回后重新列举目标块，核对块数和累计校验值。
   virtual CoTryTask<void> batchCopy(std::span<CopyIO> copyIOs,
                                     const flat::UserInfo &userInfo,
                                     const WriteOptions &options = WriteOptions(),
