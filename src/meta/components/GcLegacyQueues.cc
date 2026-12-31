@@ -16,7 +16,7 @@
 namespace hf3fs::meta::server {
 namespace {
 
-// 区分持久化元数据损坏与可在下轮重新尝试的普通错误。
+// 损坏类错误在发现或迁移现场报告，外层据此跳过重复日志。
 bool isCorruption(const Status &error) {
   // 目录关系不一致和数据解码损坏都由发现或迁移边界重点报告。
   return error.code() == MetaCode::kInconsistent || error.code() == StatusCode::kDataCorruption;
@@ -103,7 +103,7 @@ CoTryTask<DirEntry> GcLegacyQueues::open(IReadWriteTransaction &txn,
     // 返回已经核实的目录项，供搬移时再次比对编号。
     co_return std::move(**entry);
   }
-  // 未传分配器只允许打开已有目录，后台复查不会重建消失的源。
+  // 未传分配器时只打开已有目录，后台复查不会重建已消失的源目录。
   if (!allocator) co_return makeError(MetaCode::kNotFound, fmt::format("legacy GC directory {} does not exist", name));
   // 创建前检查回收根自身的存活状态。
   auto root = co_await Inode::load(txn, InodeId::gcRoot());
@@ -237,7 +237,7 @@ CoTryTask<size_t> GcLegacyQueues::move(IReadWriteTransaction &txn,
     if (size > GcQueues::kMoveBatchBytes - bytes) {
       // 首项就超限必须报错，返回零会被当成源已空。
       if (!moved) co_return makeError(StatusCode::kInvalidArg, "legacy GC task exceeds move batch byte limit");
-      // 未搬项仍留在源目录，下一次从它开始。
+      // 未搬项仍留在源目录，下次重新读取当时的队首。
       break;
     }
     // 只替换父目录编号，不解析旧时间戳和任务类别。
@@ -269,7 +269,7 @@ CoTryTask<size_t> GcLegacyQueues::move(IReadWriteTransaction &txn,
 void GcLegacyQueues::start(CPUExecutorGroup &executor) {
   // 独立持有迁移调度器，便于管理器先停迁移再停新队列。
   runner_ = std::make_unique<BackgroundRunner>(executor);
-  // 同名任务串行等待上一轮迁移返回。
+  // 这条调度循环等整轮迁移返回后，才会再次发现旧目录。
   runner_->start(
       "GcLegacyMigrate",
       [this]() -> CoTask<void> {
@@ -319,11 +319,11 @@ CoTryTask<std::vector<DirEntry>> GcLegacyQueues::discover() {
     if (page->entries.empty()) break;
     // 移走本页条目前先复制末项名称。
     cursor = page->entries.back().name;
-    // 每项独立判定归属，不能把离群节点的队列自动接管。
+    // 只按目录名判定归属，不因其他节点离群而接管其队列。
     for (auto &entry : page->entries) {
       // Only migrate this node's directories, including historical shard 0. Ownership is not
       // inferred from routing information when a node has left the cluster.
-      // 旧格式的无分片名和带分片名都可以解析。
+      // 无分片后缀和分片号为零的旧目录都参与匹配。
       auto node = owner(entry.name);
       // 只移交本节点匹配项，其他节点的记录原样留在库中。
       if (node && *node == manager_.nodeId_) directories.push_back(std::move(entry));
@@ -353,7 +353,7 @@ CoTryTask<void> GcLegacyQueues::migrate() {
       if (!result && !isCorruption(result.error())) {
         XLOGF(ERR, "GC legacy migration of {} failed: {}", it->name, result.error());
       }
-      // 失败或读完都暂时退出本轮目录集合。
+      // 单目录错误不向上传播，和已读完的目录一样等下次周期发现。
       if (!result || *result) {
         // 仅移除内存候选，不删除旧队列目录本身。
         it = directories->erase(it);
@@ -367,11 +367,11 @@ CoTryTask<void> GcLegacyQueues::migrate() {
   co_return Void{};
 }
 
-// 在一次读写事务内把一页旧任务换成新入口记录。
+// 每次事务尝试从旧目录队首取一页，首项允许超出字节预算，其余项按剩余额度迁移。
 CoTryTask<bool> GcLegacyQueues::migrateDirectory(const DirEntry &dir) {
   // Task names are opaque keys. Restart the delay in the new entry queue, including legacy batch
   // directories; their previous timestamp and lane are irrelevant.
-  // 事务重试时重新取队首并重建本次的迁移计数。
+  // 若上次提交已生效但回执丢失，重试会从剩余任务继续，不按旧页副本重复入队。
   auto result = co_await manager_.runReadWrite([&](IReadWriteTransaction &txn) -> CoTryTask<bool> {
     // Discovery supplied persisted metadata, not a caller-provided CLI argument.
     // 发现阶段读到的非法项属于持久化数据异常。
@@ -400,7 +400,7 @@ CoTryTask<bool> GcLegacyQueues::migrateDirectory(const DirEntry &dir) {
     // 按页内顺序转换，遇到损坏直接让整页事务失败。
     for (const auto &entry : page->entries) {
       // The snapshot already read this key at this transaction's version.
-      // 为快照读出的单个任务补读冲突，防止与旧消费者同时迁走。
+      // 为快照读出的任务键补读冲突，旧消费者或搬移事务先清掉它时本次提交会冲突。
       CO_RETURN_ON_ERROR(co_await entry.addIntoReadConflict(txn));
       // 在解引用 inode 前校验旧任务的目录项。
       CO_RETURN_ON_ERROR(validatePersistedEntry(entry));
@@ -424,7 +424,7 @@ CoTryTask<bool> GcLegacyQueues::migrateDirectory(const DirEntry &dir) {
       // 之后的记录开始受剩余字节数限制。
       ++migrated;
       // Older directory tasks recorded no user: fall back to the owner of the removed inode.
-      // 优先沿用删除者与路径，缺失时用 inode 属主和空路径。
+      // 仅普通目录会保存删除者和路径，旧项缺少这组信息时用 inode 属主和空路径。
       auto info = entry.gcInfo.value_or(GcInfo{inode->acl.uid, Path()});
       // 由新入口按当前时间重新计时，不沿用旧名称中的时间。
       CO_RETURN_ON_ERROR(co_await queues_.add(txn, *inode, std::move(info)));

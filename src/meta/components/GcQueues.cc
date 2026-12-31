@@ -151,7 +151,7 @@ const GcQueues::Spec &GcQueues::spec(Type type) {
       {"entry-dir", 1, false, false, Kind::Directory},
       // 对象目录到期后从入口直接派发清扫。
       {"entry-blob", 1, false, true, Kind::Blob},
-      // 普通目录按提交顺序交给独立工作池。
+      // 普通目录按版本戳和序号取出，独立工作池可并发执行，完成顺序不限。
       {"exec-dir", 1, true, true, Kind::Directory},
       // 文件执行分四片，片内先按优先级再按提交顺序排列。
       {"exec-file", 4, true, true, Kind::FileBatch},
@@ -287,13 +287,13 @@ Result<GcQueues::Entry> GcQueues::decode(std::string_view key, std::string_view 
   if (!rest.starts_with(prefix)) return invalid("prefix");
   // 去掉固定空间标记后才是节点编号。
   rest.remove_prefix(prefix.size());
-  // 节点之后至少还要有类型、分片及任务标记，填充键在此被拒绝。
+  // 先读节点号，再检查类型和分片之后的任务标记，排除同一队列内的填充键。
   if (!getBigEndian(rest, node) || rest.size() < 3 || rest[2] != kTaskSpace) return invalid("layout");
   // 按无符号字节解释类型，避免直接用非法值查询规格表。
   auto type = magic_enum::enum_cast<Type>(static_cast<uint8_t>(rest[0]));
   // 未定义的队列类型无法确定后续布局。
   if (!type) return invalid("type");
-  // 从键恢复归属和分片，分片字节在这里按原值保留。
+  // 原样保留节点号和分片字节，这里不校验节点是否非零或分片是否越界。
   entry.queueId = QueueId{flat::NodeId(node), *type, static_cast<uint8_t>(rest[1])};
   // 跳过类型、分片和任务标记，独立保存用于排序和去重的部分。
   entry.sortKey = std::string(rest.substr(3));
@@ -682,7 +682,7 @@ CoTryTask<size_t> GcQueues::move(IReadWriteTransaction &txn,
     }
     // 直接复制任务值，搬移本身不重置计时或进度。
     CO_RETURN_ON_ERROR(co_await txn.set(key, record.value));
-    // 在同一事务删除源键，提交后任务才切换归属。
+    // 在同一事务删除源键，提交后扫描归属切换，原节点已派发的回调仍可能在运行。
     CO_RETURN_ON_ERROR(co_await txn.clear(record.key));
     // 下一次预算检查扣除本条的估算开销。
     bytes += size;
@@ -782,7 +782,7 @@ CoTryTask<void> GcQueues::add(IReadWriteTransaction &txn, const Inode &inode, Gc
     GcPendingFile pending;
     // 此阶段只持久化编号，转移时重读文件的实际布局。
     pending.inode = inode.id;
-    // 以本次入队时刻为等待起点，写入仍属于原删除事务。
+    // 在摘链或旧队列迁移的事务中取当前时间，文件入口不保存传入的删除者和路径。
     co_return co_await append(txn, Type::EntryFile, pending, UtcTime::now());
   }
   // 除文件外只接受目录，其他类型没有相应清理流程。
@@ -801,7 +801,7 @@ CoTryTask<void> GcQueues::add(IReadWriteTransaction &txn, const Inode &inode, Gc
   }
   // 普通目录用根列表保存遍历入口。
   GcDirectory dir;
-  // 根的记录时间与等待队列的排序时间取同一次采样。
+  // 根的入队时间供进度统计使用，到期判断读取键里同一时刻的微秒值。
   const auto now = UtcTime::now();
   // 把删除者和路径随目录根保存，供后续遍历使用。
   dir.directories.push_back(GcDirectoryItem{inode.id, std::move(info), now});
@@ -932,7 +932,7 @@ CoTryTask<bool> GcQueues::reclaim(IReadWriteTransaction &txn,
     if (sessions.memory) {
       // 内存模式必须已有获准使用的完整快照，缺失不能视为空集合。
       XLOGF_IF(FATAL, !sessions.snapshot, "GC memory session view was not admitted");
-      // 命中写入集合表示扫描时仍有写会话。
+      // 只要所用快照收录了该文件就推迟回收，即使写者在扫描后已关闭文件。
       busy = sessions.snapshot->writingInodes.contains(inode.id);
     // 事务模式直接检查当前版本的会话索引，无需依赖后台扫描。
     } else {
@@ -965,7 +965,7 @@ CoTryTask<bool> GcQueues::reclaim(IReadWriteTransaction &txn,
 CoTryTask<size_t> GcQueues::transfer(const Queue &queue) {
   // Entry-file and retry queues hold pending files. Directory entry only waits on time;
   // the chosen executor checks its own scan.
-  // 普通目录入口只等待时间，文件入口和混合重试都可能遇到待检查文件。
+  // 启用内存写会话检查时，文件入口和整个重试队列都要等快照就绪，即使重试页只有目录。
   const bool files = queue.id.type != Type::EntryDir;
   // 只有可能删除文件 inode 的队列才需要预查读会话。
   const bool readProtected = files && manager_.config_.read_sessions().enable();
@@ -990,7 +990,7 @@ CoTryTask<size_t> GcQueues::transfer(const Queue &queue) {
       // already follows the original admission; do not apply the grace period again.
       // 重试键已记录下次到期时间，原入口宽限期无需再扣一次。
       const auto grace = queue.id.type == Type::Retry ? 0_s : manager_.config_.gc().session_check_grace();
-      // 同时满足墙钟到期和扫描开始时间约束，避免漏掉尚未扫描的会话。
+      // 文件入队时间加宽限期须不晚于扫描开始，混合重试则要求到期时间不晚于扫描开始。
       cutoff = std::min(cutoff, sessions.snapshot->startedAt - grace);
     }
     // 上界排他，增加一微秒以包含恰好到期的全部版本戳。
@@ -1035,7 +1035,7 @@ CoTryTask<size_t> GcQueues::transfer(const Queue &queue) {
       // instance keeps a live record on the queried one; the TTL covers this bound and the gap.
       // 从请求发出前开始计时，远端响应耗时也占用有效期。
       const auto started = SteadyClock::now();
-      // 调用元数据服务安装的读会话检查回调，未安装时按查询失败处理。
+      // MetaOperator 安装的回调按编号批量查询读会话，未安装时按查询失败处理。
       auto result = manager_.readSessionCheck_
                         ? co_await manager_.readSessionCheck_(inodes)
                         : Result<ReadSessionManager::CheckResult>(
@@ -1085,7 +1085,7 @@ CoTryTask<size_t> GcQueues::transfer(const Queue &queue) {
   // 每次尝试重新列队和构造批次，回调成功后由事务包装器提交。
   auto result = co_await manager_.runReadWrite([&](IReadWriteTransaction &txn) -> CoTryTask<TransferResult> {
     // Answers are not reused across transaction retries, and expire 10s after the query started.
-    // 首次进入就消耗使用资格，重试或已过十秒都不能复用查询结果。
+    // 只有首次尝试且距查询开始不足十秒才能用答复，事务重试时受保护文件留到下轮扫描。
     const bool useHolds = std::exchange(firstAttempt, false) && holds && SteadyClock::now() < holds->validUntil;
     // 为本次事务重新选择会话视图，避免沿用预查时已经过期的快照。
     const auto sessions = manager_.sessionView();
@@ -1115,7 +1115,7 @@ CoTryTask<size_t> GcQueues::transfer(const Queue &queue) {
           if (found != holds->states.end()) readHold = found->second;
         }
         // Without a current answer, keep the durable key unchanged while other tasks progress.
-        // 未查询、新出现或缺失答复的文件保持原状，不阻挡后面的候选。
+        // 没有可用答复的文件保留原键，仍可继续处理同页内的其他任务。
         if (!readHold) continue;
       }
       // Budget the source/destination keys, payload and mutation overhead. Pending files also
@@ -1138,7 +1138,7 @@ CoTryTask<size_t> GcQueues::transfer(const Queue &queue) {
           // A reader renews its reports for as long as it keeps the file open, so the hold
           // has no predictable end. Recheck after the ordinary retry delay rather than at
           // report expiry, which would query long-lived readers every TTL.
-          // 以查询完成时间加重试延迟为准，同时保证至少再等一秒。
+          // 到期时间取两个时刻中的较晚者，即查询完成后一个重试间隔或当前时间加一秒。
           auto due = std::max(UtcTime::now() + 1_s, holds->checkedAt + manager_.config_.gc().retry_delay());
           // 保留原文件编号，新的到期键控制下次查询。
           CO_RETURN_ON_ERROR(co_await append(txn, Type::Retry, entry.payload, due));
@@ -1158,7 +1158,7 @@ CoTryTask<size_t> GcQueues::transfer(const Queue &queue) {
       auto result = co_await transferOne(txn, entry, batches, sessions, bytes, transferred == 0);
       // 成功返回假表示展开后放不下，保留本项及后续源键。
       if (result && !*result) break;
-      // 区分需整批重试的事务失败和单条任务异常。
+      // 事务错误中止整次尝试，由事务策略判断能否重放，其他错误按单条任务处理。
       if (!result) {
         auto error = result.error();
         // 事务错误直接交回重试策略，不能当作单条坏任务转走。
@@ -1179,7 +1179,7 @@ CoTryTask<size_t> GcQueues::transfer(const Queue &queue) {
     auto admitted = countFiles(batches);
     // 将清块批次和 inode 删除、源键清除合并提交。
     CO_RETURN_ON_ERROR(co_await flush(txn, batches));
-    // 处理耗时也可能用尽答复期限，依赖答复时在回调返回前复查。
+    // 只有用过无读者答复才在回调末尾复查十秒期限，这次检查不包含随后的提交耗时。
     if (usedAnswer && SteadyClock::now() >= holds->validUntil) {
       // 以事务过旧中止本次提交，下一次尝试不再使用原答复。
       co_return makeError(TransactionCode::kTooOld, "GC read-report check expired before commit");
@@ -1189,7 +1189,7 @@ CoTryTask<size_t> GcQueues::transfer(const Queue &queue) {
   });
   // 失败的事务不计入成功入队量。
   CO_RETURN_ON_ERROR(result);
-  // 按源队列类型归因本次新接纳的文件。
+  // 只统计最终成功尝试中新生成的文件描述符，重试队列里已有的清块批次不重复计数。
   recordEnqueuedFiles(result->files, typeName(queue.id.type));
   // 扫描器据已转移的任务数决定是否清除空闲退避。
   co_return result->transferred;
@@ -1464,7 +1464,7 @@ CoTryTask<std::vector<GcQueues::Entry>> GcQueues::listFileWindow(IReadOnlyTransa
     if (entries.size() > before) next = (i + 1) % lanes.size();
   }
   // Give surplus and unused reservations to the largest available files first.
-  // 余量按文件从大到小分配，空档的预留位置也可借出。
+  // 余量先给较大文件所在的档，档内仍按键序取批次，空档的预留位置也可借出。
   for (size_t i = 0; i < lanes.size() && entries.size() < slots; ++i) {
     // 当前档最多取走全部剩余位置，优先消耗已读缓存。
     CO_RETURN_ON_ERROR(co_await take(i, slots - entries.size()));
@@ -1498,9 +1498,9 @@ CoTryTask<size_t> GcQueues::dispatch(const std::shared_ptr<Queue> &queue) {
   if (queue->id.type == Type::ExecDir) {
     // Validate after listing: tasks admitted while the read was in flight must also
     // be covered. Hold this complete scan across worker-queue and transaction waits.
-    // 列队完成后再捕获会话视图，随回调跨越工作池等待。
+    // 读完候选页再获取快照并随任务排队，目录遍历在每次事务尝试时还可换用更新的快照。
     sessions = manager_.sessionView();
-    // 此处按内存模式标志直接要求快照，缺失时整页暂不派发。
+    // 目录派发直接检查内存模式，即使关闭写会话检查，缺少合格快照也会暂缓整页。
     if (sessions.memory && !sessions.snapshot) co_return 0;
   }
   // 本轮只统计新登记并交付的任务。
@@ -1589,7 +1589,7 @@ CoTryTask<void> GcQueues::execute(const std::shared_ptr<Queue> &queue, Entry ent
   std::optional<GcDirectoryItem> current;
   // 普通目录遍历需要会话视图，对象目录则根据墓碑清扫存储。
   auto result = type == Type::ExecDir ? co_await directory(entry, std::move(sessions), &current) : co_await blob(entry);
-  // 两条成功路径已自行处理持久化状态，无需再次清源。
+  // 成功只表示本次执行可以退出，目录可能已续排，对象墓碑也可能还在等待下一轮。
   if (result) co_return Void{};
   XLOGF(ERR, "GC {} task {} failed: {}", typeName(type), folly::hexlify(entry.sortKey), result.error());
   // Shutting down: leave the task where it is. A restart resumes it immediately, while moving it to
@@ -1612,7 +1612,7 @@ CoTryTask<void> GcQueues::execute(const std::shared_ptr<Queue> &queue, Entry ent
 // 用源键存在性保护交接回调，数据库暂不可用时只重试元数据收尾。
 CoTryTask<void> GcQueues::finish(const Entry &entry,
                                  folly::Function<CoTryTask<void>(IReadWriteTransaction &)> handoff) {
-  // 事务包装器重试仍失败时，外层从十毫秒开始等待。
+  // 每次 runReadWrite 最多重试十次，未停机时外层对任何返回错误都继续退避重试。
   auto backoff = 10_ms;
   // 停机前持续持有在途名额，避免同一任务被扫描器再次派发。
   while (!manager_.stop_) {
@@ -1624,7 +1624,7 @@ CoTryTask<void> GcQueues::finish(const Entry &entry,
       CO_RETURN_ON_ERROR(present);
       // An ambiguous commit is safe to replay: the handoff and deletion of this unique key share
       // one transaction, so an absent source means that no further work is needed.
-      // 若上次提交实际已生效，源键缺失会阻止重复生成后继。
+      // 源键可能已随上次交接删除，也可能被搬到其他节点，两种情况都跳过回调。
       if (!*present) co_return Void{};
       // 回调在同一事务内登记后继或更新墓碑，失败时不清源。
       CO_RETURN_ON_ERROR(co_await handoff(txn));
@@ -1638,7 +1638,7 @@ CoTryTask<void> GcQueues::finish(const Entry &entry,
     // storage results already collected. Shutdown is checked when the current wait returns.
     // 异步等待期间保留已有存储结果，不重新发起清块请求。
     co_await folly::coro::sleep(backoff.asUs());
-    // 连续失败时等待翻倍，最长一秒后再次检查停机。
+    // 外层休眠从十毫秒翻倍至一秒，事务执行和内部重试耗时另计。
     backoff = std::min(Duration(backoff * 2), 1_s);
   }
   // 循环开始前已经停机也允许退出，由重启恢复未完成的键。
@@ -1668,7 +1668,7 @@ CoTryTask<void> GcQueues::files(const Entry &entry) {
       // 未开始的文件以中断结果参与汇总，不能当作已清理。
       co_return makeError(StatusCode::kInterrupted, "GC stopped before starting this file");
     }
-    // 选取存储客户端，按配置重试并分批清理主布局和可用的次布局。
+    // FileHelper 先清主布局再清副布局，批量上限按链生效，任一布局失败都按整个文件重试。
     co_return co_await manager_.fileHelper_->remove(*manager_.pickStorageClient(),
                                                     file,
                                                     manager_.config_.gc().retry_remove_chunks(),
@@ -1721,7 +1721,7 @@ CoTryTask<void> GcQueues::files(const Entry &entry) {
   }
   // 完成持久化交接和成功项记录后才向工作池传播错误。
   for (const auto &result : results) {
-    // 返回首个失败状态，重试队列已保留所有失败项。
+    // 首个错误交给 runGcJob 做失败统计，工作池不会据此重新投递整批。
     CO_RETURN_ON_ERROR(result);
   }
   co_return Void{};
@@ -1788,7 +1788,7 @@ CoTryTask<void> GcQueues::blob(const Entry &entry) {
   if (!*inode) co_return Void{};
   // 标记提交后若停机或禁用则原地退出，下次按中断路径重新等待。
   if (manager_.stop_ || !manager_.config_.gc().enable()) co_return Void{};
-  // 按目录布局清理索引和数据两类对象，返回本轮实际移除数。
+  // 清扫索引及各布局的数据对象，返回本轮逻辑删除数，不能据此推算已释放的物理空间。
   auto removed = co_await manager_.scavengeBlobDirChunks(**inode);
   // 存储出错交给执行层安排重试，不能进入空扫收尾。
   CO_RETURN_ON_ERROR(removed);

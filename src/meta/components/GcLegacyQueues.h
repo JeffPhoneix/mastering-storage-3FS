@@ -58,7 +58,7 @@ class GcLegacyQueues {
   // Move one bounded raw page, changing only the DENT parent prefix. Queue identities are
   // rechecked in this transaction; task names, values and referenced inodes are untouched.
   // The caller commits the transaction and must not retry an ambiguous commit.
-  // 在旧格式队列间轮转搬移一页，返回本事务待提交的记录数。
+  // 在旧队列间轮转搬移，提交结果不明时须停止，否则重读队首可能搬走下一批。
   static CoTryTask<size_t> move(IReadWriteTransaction &txn,
                                 const DirEntry &source,
                                 std::span<const DirEntry> targets,
@@ -73,7 +73,7 @@ class GcLegacyQueues {
   CoTryTask<std::vector<DirEntry>> discover();
   // 轮流推进各目录，失败的目录留到下次发现时重试。
   CoTryTask<void> migrate();
-  // 成功值为真表示本次所见目录已读完，为假表示还需从头取页。
+  // 返回真只表示本次快照已读尽，返回假时下轮重读队首，不保存跨事务游标。
   CoTryTask<bool> migrateDirectory(const DirEntry &dir);
 
   // 借用管理器读取配置并执行带重试的元数据事务。

@@ -93,7 +93,7 @@ class GcQueues {
     std::string taskKey;  // Full FDB key, used for reads, conflict checks and deletion.
     // 去掉任务前缀后的字节串，也是本分片在途集合的去重依据。
     std::string sortKey;  // Priority/time + versionstamp + sequence; unique within queueId.
-    // 值中保存本阶段继续执行所需的编号、布局或目录进度。
+    // 文件待查时只存编号，清块批次自带布局，目录根保存累计统计而不保存遍历栈。
     Payload payload;
 
     // 从当前值的备选下标还原任务种类，避免另存一份可能失配的标签。
@@ -117,7 +117,7 @@ class GcQueues {
   void stopAndJoin();
   // Queue an inode that just lost its last link: files wait in entry-file, directories in
   // entry-dir or entry-blob.
-  // 将失去最后链接的对象放入调用者事务，保留 inode 等候后续处理。
+  // 调用方负责保留零链接 inode，add 只在同一事务登记入口任务，不复查链接数。
   CoTryTask<void> add(IReadWriteTransaction &txn, const Inode &inode, GcInfo info);
 
   // Shard count of one queue type. Fixed at compile time: changing it is a format change, because
@@ -170,11 +170,11 @@ class GcQueues {
                                 size_t targetOffset = 0);
   // 一次搬移最多选取一百二十八条任务。
   static constexpr size_t kMoveBatchSize = 128;
-  // 单次搬移按键值和额外开销估算，预算为一兆字节。
+  // 搬移按键值及额外开销估算，首条就超过 1 MiB 时整批报错。
   static constexpr size_t kMoveBatchBytes = 1024 * 1024;
 
   // Target serialized size of a small-file execution batch.
-  // 小文件按描述符累计大小切批，单条超出目标仍可独立成批。
+  // 再加一条会使描述符总量超过 48 KiB 时先写出已有批次，单条超限仍可独立成批。
   static constexpr size_t kMaxBatchBytes = 48 * 1024;
 
  private:
@@ -189,7 +189,7 @@ class GcQueues {
     QueueId id;
     // Dispatched tasks, counted as tasks rather than files. Each scan copies this set before
     // opening its transaction, so completion during that read cannot redispatch an old entry.
-    // 互斥锁保护已派发的排序后缀，执行退出时才释放本地名额。
+    // 从派发登记到 execute 退出，每个后缀占一个分片名额，排队中的整批文件也只占一个。
     folly::Synchronized<std::set<std::string>, std::mutex> inflight;
     // Only the serial scanner updates these. Empty/error scans back off; useful work resets it.
     // 记录下一轮优先补足保留名额的文件档位下标。
@@ -265,7 +265,7 @@ class GcQueues {
                                                       size_t limit);
   // 把可执行任务交给工作池，返回本次派发数。
   CoTryTask<size_t> dispatch(const std::shared_ptr<Queue> &queue);
-  // 在事务内把到期任务转入后续队列，返回已交接的源任务数。
+  // 返回本次成功尝试交接的源键数，忙文件转重试也计入，缺读会话答复而跳过的文件不计。
   CoTryTask<size_t> transfer(const Queue &queue);
   // False leaves this task untouched when its expanded file descriptor exceeds the remaining budget.
   // The first task may exceed that budget so a single large descriptor can still make progress.
@@ -280,9 +280,9 @@ class GcQueues {
   CoTryTask<void> execute(const std::shared_ptr<Queue> &queue, Entry entry, GcSessionView sessions);
   // Retire the source and optionally persist its successor in one transaction. Keep ownership
   // until the commit is confirmed, or the worker observes shutdown and leaves recovery to restart.
-  // 在源键仍存在时执行交接回调并同事务清源，停机可中止等待。
+  // 仅在源键仍存在时重放交接并同事务清源，停机也可返回成功，此时源键可能仍在。
   CoTryTask<void> finish(const Entry &entry, folly::Function<CoTryTask<void>(IReadWriteTransaction &)> handoff);
-  // 汇总一批文件的清块结果，仅将失败文件写回重试队列。
+  // 正常收尾时把全部失败文件合成一个重试批次，再向工作池返回首个文件错误。
   CoTryTask<void> files(const Entry &entry);
   // On failure, `current` receives the root being reclaimed with the progress to persist.
   // 由目录遍历实现推进各根，失败时可向调用者交还当前根进度。
