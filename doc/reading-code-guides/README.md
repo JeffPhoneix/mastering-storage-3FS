@@ -295,7 +295,7 @@
 
 | 编号 | 模块职责或目录 | 文件数 | 代表性源码 |
 |---|---|---:|---|
-| 129 | client/kvcache · 缓存客户端与选项 | 1 | [KvCacheClient.h](../../src/client/kvcache/KvCacheClient.h#L1815) |
+| 129 | client/kvcache · 缓存客户端与选项 | 1 | [KvCacheClient.h](../../src/client/kvcache/KvCacheClient.h#L1810) |
 | 130 | client/blobdir · 对象读取与删除 | 6 | [Read.cc](../../src/client/blobdir/Read.cc#L261) |
 | 131 | client/blob_kv · 客户端接口 | 3 | [BlobKVClient.cc](../../src/client/blob_kv/BlobKVClient.cc#L964) |
 | 132 | client/blob_kv · 空间整理 | 3 | [Cleanup.cc](../../src/client/blob_kv/Cleanup.cc#L374) |

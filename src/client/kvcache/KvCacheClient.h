@@ -75,7 +75,7 @@ using hf3fs::storage::TargetId;
 using hf3fs::storage::UpdateFlags;
 // 结果检查按更新种类区分需要新标签的写入和可不带标签的删除。
 using hf3fs::storage::UpdateType;
-// 客户端 I/O 描述符同时保存请求参数和异步完成后回填的逐项结果。
+// IOBuffer 持有 RDMA 注册区视图，同组分片可共用它并分别指定读写地址。
 using hf3fs::storage::client::IOBuffer;
 // 快速检查据此排除无需继续重试的错误，避免重复查询已确定的失败项。
 using hf3fs::storage::client::isPermanentError;
@@ -145,7 +145,7 @@ struct KvBlobUpdate {
   /// Validate input consistency.
   // 写入前先排除键、数据范围和父子层级矛盾，此处不访问存储确认父节点存在。
   Result<Void> validate() const {
-    // 先检查键与根非空、根节点身份以及可选版本标签是否合法。
+    // 键中若带标签只检查非空，写入的新标签由 write 为每个请求另行生成。
     RETURN_ON_ERROR(key.validate());
     // A zero-length blob is stored as MetaChunk only (no DataChunk), so it needs no buffer at all.
     // For non-empty data the buffer must be present and large enough.
@@ -153,12 +153,10 @@ struct KvBlobUpdate {
     if (dataLength > 0) {
       // 非空写必须能从缓冲区起点取到原始字节。
       if (!buffer) {
-        // 缺少数据来源时直接拒绝该项，后续不会计算校验值。
         return makeError(StorageClientCode::kInvalidArg, "buffer is null");
       }
       // 这里只核对原文长度，编码所需的填充和校验分片空间由 EC 路径另查。
       if (dataLength > buffer.size()) {
-        // 越界输入返回参数错误，避免写入截断后的内容。
         return makeError(StorageClientCode::kInvalidArg, "data length exceeds buffer size");
       }
     }
@@ -168,17 +166,14 @@ struct KvBlobUpdate {
       RETURN_ON_ERROR(parentKey->validate());
       // 根标识不同说明这条父子边会跨树。
       if (parentKey->root != key.root) {
-        // 拒绝把另一棵树的键记为当前节点的父键。
         return makeError(StorageClientCode::kInvalidArg, "parentKey root mismatch");
       }
       // 深度为零已是根，必须在计算上一层深度之前拒绝父键。
       if (key.depth == 0) {
-        // 即使父键与根同名也不能给根添加父节点。
         return makeError(StorageClientCode::kInvalidArg, "root node (depth=0) must not have parentKey");
       }
       // 父节点必须紧邻当前层，不能跨层挂到更早的祖先上。
       if (parentKey->depth != key.depth - 1) {
-        // 层级不连续时把错误返回给当前写事务。
         return makeError(StorageClientCode::kInvalidArg, "parentKey depth must be depth-1");
       }
     }
@@ -317,7 +312,7 @@ enum KvCRReadMask : uint8_t {
 struct KvCRReadResult {
   // 零表示尚未选择块，实际读路径写入所请求类型的按位组合。
   uint8_t readMask = 0;
-  // 保存正文读取的长度、标签和校验信息，字节本身在调用方缓冲区。
+  // 直读时正文已在用户缓冲区，内联传输时还要从结果的 allocatedBuf 复制正文。
   std::optional<IOResult> dataResult;
   // 请求后仍为空表示没有已发布的元数据，普通读据此返回未命中。
   std::optional<KvCacheBlobMeta> meta;
@@ -343,7 +338,7 @@ struct EcWriteDecision {
 /// stable when the transaction framework retries writeImpl.
 // 每个写入或迁移项各持一份上下文，生命周期跨越事务回调的多次执行。
 struct BlobWriteCtx {
-  // 同一次调用沿用新版本标签，回读它可识别提交成功但应答丢失的情况。
+  // 每个输入位置独立生成标签，即使同批键名相同也只认本项重试前的提交。
   ETag etag;
   // 在事务外生成轮转种子，组宽确定后再取模。
   uint32_t ecOffsetSeed;
@@ -387,7 +382,7 @@ struct KvWriteRsp {
 struct KvRemoveRsp {
   /// If a blob was actually removed, this contains its metadata.
   /// std::nullopt if the blob didn't exist (force remove is idempotent).
-  // 按键强删遇到已不存在的对象可成功返回空值。
+  // 强删成功却没有旧元数据时，库层 remove 向调用者返回 kChunkNotFound。
   std::optional<KvCacheBlobMeta> removedMeta;
 
   /// If GC was performed (EC fragment cleanup), this contains the GC info.
@@ -447,7 +442,7 @@ struct KvBlobMigrateReq {
 struct KvBlobInfo {
   // 去掉物理表前缀后恢复逻辑键，并从元数据补齐根和深度。
   KvBlobKey key;
-  // 条件删除取快照中的标签和访问时间，避免删掉已覆盖或新近访问的对象。
+  // 条件删除比较快照标签，访问时间打包值非零时还要分别比较主、次访问秒数。
   KvCacheBlobMeta meta;
   // 有来源链时直接定位，未配置表的维护删除必须提供非零链号。
   std::optional<flat::ChainId> chainId =
@@ -484,7 +479,7 @@ struct GcScanResult {
   uint32_t processed = 0;  // GcChunks fully cleaned (fragments removed + GcChunk deleted).
   // 尚在保护期或并发接管导致清理返回假时计入跳过。
   uint32_t skipped = 0;    // GcChunks skipped (started=false, writer still within gc_mark_started_after).
-  // 单项处理返回错误才计失败，其他项仍可继续回收。
+  // 两种扫描都把单项清理错误转成事务永久错误并计入失败，本批不重跑该项。
   uint32_t failed = 0;     // GcChunks where cleanup failed (IO error or preempted by concurrent writer).
 
   // 扫描方据此继续同一链，处理失败的条目不会自动回退游标。
@@ -495,9 +490,9 @@ struct GcScanResult {
 /// blobs can be passed directly to remove(span<KvBlobRemove>) for conditional delete.
 // 已知表的一页对象可直接交给回收方筛选并按快照删除。
 struct KvBlobList {
-  // 记录按块号降序排列，多目标列举以选定的主结果为基础合并时间。
+  // 多目标列举只保留主结果的键，按同名键分别取创建时间和两项访问时间的最大值。
   std::vector<KvBlobInfo> blobs;
-  // 下一次列举沿用该边界，避免重复返回同一页末尾的键。
+  // 单目标仅在存储提示还有块且本页解出对象时生成游标，整页解码失败也会返回空游标。
   std::optional<ListCursor> nextCursor;  // Set if more blobs exist; pass to next listBlobs call.
 };
 
@@ -589,7 +584,7 @@ struct KvExecutionContextWrapper {
 
   /// Absolute deadline for the current read operation (steady clock).
   /// Set by read() before calling readImpl(). std::nullopt = no deadline.
-  // 普通读的所有重试共用从批次开始计算的单调时钟截止点。
+  // 正数 timeout_us 才设置此截止点，各轮沿用批次读起点，仅用于决定是否追加修复或清片。
   std::optional<RelativeTime> readDeadline;
 
   /// Check whether enough time remains to attempt a side-effect write.
@@ -819,7 +814,7 @@ struct KvExecutionContextWrapper {
   /// @param maxAccessTimestamp  When non-zero, the server rejects the remove if the chunk's
   ///   access_timestamp exceeds this bound (returns kChunkETagMismatch). Used by conditional
   ///   delete to skip blobs that have been accessed since the caller's snapshot.
-  // 按块类型生成条件删除，访问时间上限非零时还会检查主、次两项时间。
+  // 时间上限的高、低 32 位分别存主、次访问时间的纪元秒数，整个参数为零才关闭时间检查。
   UpdateOp createRemoveUpdate(const ChainId &chainId,
                               const ChunkId &blobId,
                               KvChunkType chunkType,
@@ -853,7 +848,7 @@ struct KvExecutionContextWrapper {
              prefix < KvDataChunk || prefix > KvECFragmentChunk,
              "BUG: createRemoveUpdate with invalid kvcache chunkId prefix: 0x{:02x}",
              prefix);
-    // 块引擎在任一访问时间超过非零上限时返回 kChunkAccessTimestampMismatch，零值关闭此检查。
+    // 非同步请求启用时间检查后，任一分量超过对应上限就返回 kChunkAccessTimestampMismatch。
     return client.createRemoveUpdate(chainId, chunkId, UpdateFlags::FromBlobClient, expectedTag, maxAccessTimestamp);
   }
 
@@ -927,7 +922,7 @@ struct KvExecutionContextWrapper {
     // 以本轮选中的分片数量统计请求规模和整轮等待时间。
     monitor::ScopedLatencyWriter lat(io_latency, step.tagSet);
     io_num_ops.addSample(readIOs.size(), step.tagSet);
-    // 逐片设置带宽受限时的处理方式，补读可以选择不等待限流恢复。
+    // EC 首轮和全量补读都要求遇到带宽限流就快速失败，链不可用另有开关。
     for (auto &read : readIOs) {
       // 该开关独立于链不可用时是否快速失败的参数。
       read.failFastIfBandwidthThrottled = failFastIfBandwidthThrottled;
@@ -1285,7 +1280,7 @@ class KvTableConfig : public ConfigBase<KvTableConfig> {
 
   // Optional per-blob EC group allocator.
   // writeEC selects groups deterministically by key when enabled. Otherwise it uses implicit CrEcMapping.
-  // 只有 EC 写入需要此分配器，正文是否走 EC 仍取决于长度阈值。
+  // 非空新写达到 EC 阈值后才选择分组方式，迁移已有 EC 对象时也用此配置计算目标组。
   CONFIG_OBJ(per_blob_ec_group, PerBlobEcGroupConfig);
 
   // Hot-reloadable table settings inherit global defaults unless overridden.
@@ -1295,7 +1290,7 @@ class KvTableConfig : public ConfigBase<KvTableConfig> {
   CONFIG_HOT_UPDATED_ITEM(max_tolerated_failures, std::optional<uint32_t>(std::nullopt));
   // 限制覆盖已提交版本的最小存续时间，按元数据创建时间判断。
   CONFIG_HOT_UPDATED_ITEM(overwrite_existing_after, std::optional<Duration>(std::nullopt));
-  // 新分片覆盖全部在途旧链时使用这段较短的接管保护期。
+  // 新 EC 组覆盖全部在途旧链时按此时长保护旧写者，未配置时继承全局值。
   CONFIG_HOT_UPDATED_ITEM(overwrite_in_progress_after, std::optional<Duration>(std::nullopt));
   // 无法完全覆盖在途分片时延迟接管，减少旧写稍后留下孤片的风险。
   CONFIG_HOT_UPDATED_ITEM(preempt_inprogress_write_after, std::optional<Duration>(std::nullopt));
@@ -1319,7 +1314,7 @@ class KvTableConfig : public ConfigBase<KvTableConfig> {
   CONFIG_HOT_UPDATED_ITEM(enable_checksum_on_read, std::optional<bool>(std::nullopt));
   // 仅影响只取元数据的请求，开启后直接批读并自行组织外层重试。
   CONFIG_HOT_UPDATED_ITEM(enable_check_fast_path, std::optional<bool>(std::nullopt));
-  // 检查需更新次访问时间时，可同时向链头和链尾发送请求。
+  // 检查需更新次访问时间时，可并发发起两路读，分别优先选择链头和链尾。
   CONFIG_HOT_UPDATED_ITEM(check_update_all_replicas_access_ts, std::optional<bool>(std::nullopt));
   // 完整读需更新主访问时间时，可让头尾两路都读取元数据。
   CONFIG_HOT_UPDATED_ITEM(read_update_all_replicas_access_ts, std::optional<bool>(std::nullopt));
@@ -1329,7 +1324,7 @@ class KvTableConfig : public ConfigBase<KvTableConfig> {
   CONFIG_HOT_UPDATED_ITEM(read_side_effect_skip_threshold, std::optional<Duration>(std::nullopt));
 
   // Access time protection during removal
-  // 按键强删要求主、次访问时间均早于或等于计算出的截止秒。
+  // 强删保护期为正时，从当前秒数扣除保护期的整秒数，下限为零，主、次访问时间都不能晚于该值。
   CONFIG_HOT_UPDATED_ITEM(force_remove_min_access_age, std::optional<Duration>(std::nullopt));
 
   // Removed migration scheme: accept and ignore historical configuration nodes.
@@ -1402,7 +1397,7 @@ class KvTableConfig : public ConfigBase<KvTableConfig> {
 /// Resolved per-blob EC group allocator — present only when the per-table
 /// allocator is enabled. Groups all attributes needed to allocate a per-blob
 /// EC group and to decide (by key) whether a write uses one.
-// 已解析的显式组设置供写入和迁移共享，回滚或未启用时表内不保留此项。
+// 写入和迁移共享显式组配置，未启用、回滚或非扩散布局的基础参数无效时回退到隐式映射。
 struct ResolvedPerBlobEcGroup {
   // 分配时查找的 EC 链表编号也会记入新组。
   flat::ChainTableId chain_table_id;
@@ -1444,7 +1439,7 @@ struct ResolvedTableConfig {
   Size direct_write_ec_threshold;
   // 同时约束写前链可用性检查和写片结束后的失败计数。
   uint32_t max_tolerated_failures;
-  // 普通覆盖比较当前时间与旧对象创建时间之差，正值内拒绝覆盖。
+  // 旧版本年龄小于正的保护时长时拒绝覆盖，回滚期间已提交的显式组对象例外。
   Duration overwrite_existing_after;
   // 能原地替换全部在途片时，用 GC 记录年龄判断是否已过保护期。
   Duration overwrite_in_progress_after;
@@ -1484,7 +1479,7 @@ struct ResolvedTableConfig {
   bool enable_check_fast_path;
   // 检查时若未禁用时间更新，则据此决定是否双路更新次访问时间。
   bool check_update_all_replicas_access_ts;
-  // 读正文时若允许触碰元数据，则据此决定是否同时访问链头和链尾。
+  // 完整读允许更新主访问时间且此项开启时，首轮只发两路元数据读，不预读正文。
   bool read_update_all_replicas_access_ts;
   // Read side effects
   // 与单调时钟截止点配合，给返回读结果预留时间。
@@ -1522,9 +1517,9 @@ struct CheckBatchContext {
   const flat::UserInfo &userInfo;
   // 包含校验和单次读重试策略，两路读取分别复制后修改目标偏好。
   const ReadOptions &readOptions;
-  // 仅允许更新次访问时间，要求无触碰检查时不设置更新标志。
+  // 跳过访问时间更新时不设标志，否则只请求更新元数据的次访问时间。
   ReadFlags metaReadFlags;
-  // 为真时并行读取头尾，尾端结果仅用于补救头端尚未解决的项。
+  // 两路并行读完后先处理首选链头的一路，命中、未命中和永久错误均不再用另一路替换。
   bool updateAllReplicasAccessTs;
   // 每批分配一个编号，把各轮各目标的调用信息关联到最终错误汇总。
   uint64_t checkId;
@@ -1565,7 +1560,7 @@ class KvCacheClientConfig : public ConfigBase<KvCacheClientConfig> {
   /// of an in-progress write. Protects active writers from being preempted.
   /// This is the IN-PLACE case: an implicit write overwrites the old fragments on the same mapping
   /// chains, so preempting it leaves no orphans — a small value is safe.
-  // 是否能用较短的等待期取决于新链能否覆盖所有外来在途分片。
+  // 新组覆盖其他写者的全部在途链时，默认保护旧写者 30 秒，按 GC 记录的时间戳计算。
   CONFIG_HOT_UPDATED_ITEM(overwrite_in_progress_after, 30_s);
 
   /// Conservative takeover threshold for an in-progress write whose preemption would leave orphans.
@@ -1656,11 +1651,11 @@ class KvCacheClientConfig : public ConfigBase<KvCacheClientConfig> {
   CONFIG_HOT_UPDATED_ITEM(enable_check_fast_path, true);
 
   /// Send check batchRead to both head and tail targets to update access timestamps on all replicas.
-  // 默认检查走单路，启用后仅在允许更新访问时间时同时请求链头和链尾。
+  // 检查默认只读一路，启用且允许更新时间时才分别以链头和链尾为首选目标。
   CONFIG_HOT_UPDATED_ITEM(check_update_all_replicas_access_ts, false);
 
   /// Send read batchRead to both head and tail targets to update access timestamps on all replicas.
-  // 完整读默认向头尾发出元数据读，正文读取仍由布局决定。
+  // 完整读默认并发发起两路元数据读，跳过访问时间更新时改走单路并允许预读 CR 正文。
   CONFIG_HOT_UPDATED_ITEM(read_update_all_replicas_access_ts, true);
 
   /// Enable INFO logging when a blob is not found during read.
@@ -1742,7 +1737,7 @@ class KvCacheClientConfig : public ConfigBase<KvCacheClientConfig> {
     c.set_max_wait_time(500_ms);
     c.set_max_retry_time(5_s);
   });
-  // 单次底层读有独立退避和两秒重试预算，耗尽后才由调用方判断是否重跑。
+  // 底层读默认重试预算为两秒，永久错误可提前返回，外层再按业务结果决定是否重跑。
   CONFIG_OBJ(read_retry, storage::client::RetryOptions, [](auto &c) {  // Read I/O retries
     c.set_init_wait_time(500_ms);
     c.set_max_wait_time(1_s);
@@ -1844,7 +1839,7 @@ class KvCacheClient {
   ///        Only MetaChunk's access timestamp is updated (per-chunk ReadFlags).
   /// @return Vector of Result<std::optional<KvBlobReadRsp>>, one per request.
   ///         std::nullopt means blob not found; error means IO failure.
-  // 按输入顺序区分错误、未命中和命中，完整读默认更新主访问时间，只查元数据默认更新次访问时间。
+  // 逐项返回错误、成功空值或命中响应，库层的 read 和 check 会把成功空值转成 kChunkNotFound。
   CoTask<std::vector<Result<std::optional<KvBlobReadRsp>>>> read(const std::string &table,
                                                                  std::span<KvBlobReadReq> reqs,
                                                                  bool metaOnly,
@@ -1853,7 +1848,7 @@ class KvCacheClient {
 
   /// Fast-path check: bypass transaction framework, directly call batchMultiRead.
   /// Only reads MetaChunk (no data, no GC).
-  // 只查元数据时可跳过事务调度，直接批读并在微秒预算内重试未解决的条目。
+  // 直接批读元数据，只重试未解决项，退避结束时保留最后的具体错误，仅给仍未初始化的项补超时。
   CoTask<std::vector<Result<std::optional<KvBlobReadRsp>>>> checkFastPath(const std::string &table,
                                                                           std::span<KvBlobReadReq> reqs,
                                                                           std::optional<uint64_t> timeout_us,
@@ -1875,7 +1870,7 @@ class KvCacheClient {
   /// @param keys     Blob keys to remove.
   /// @param timeout  Optional timeout in microseconds. 0 or nullopt means use default.
   /// @return Vector of Result<KvRemoveRsp>, one per key.
-  // 按键读取现状后尝试强删，已不存在可成功返回，活跃写者和近期访问仍可能阻止删除。
+  // 没有元数据时强删可成功返回空结果，即使仍有受保护的在途写，调用方也不能据此断定分片已清空。
   CoTask<std::vector<Result<KvRemoveRsp>>> remove(const std::string &table,
                                                   std::span<KvBlobKey> keys,
                                                   std::optional<uint64_t> timeout_us = std::nullopt);
@@ -1890,7 +1885,7 @@ class KvCacheClient {
   /// @param targets  Blob info with expected metadata (e.g. from listBlobs).
   /// @param timeout  Optional timeout in microseconds. 0 or nullopt means use default.
   /// @return Vector of Result<KvRemoveRsp>, one per target.
-  // 按列举快照的版本和访问时间删除，未知表还必须携带原链号和可用于清理的布局。
+  // 按列举快照条件删除，未知表须显式给出非零链号，成功后目标中的元数据会移入响应。
   CoTask<std::vector<Result<KvRemoveRsp>>> remove(const std::string &table,
                                                   std::span<KvBlobInfo> targets,
                                                   std::optional<uint64_t> timeout_us = std::nullopt);
@@ -2159,7 +2154,7 @@ class KvCacheClient {
 
   /// Meta-only read sent to both head and tail targets to update access timestamps on all replicas.
   /// Does NOT read DataChunk — caller must use readAndValidateCRData afterwards for CR blobs.
-  // 并发请求链头和链尾以更新时间，头端未命中也算确定结果，其他错误才尝试采用尾端。
+  // 等两路读完，首选链头的一路若报缺块便返回未命中，只有其他读错误才尝试采用另一路的成功或缺块结果。
   CoTryTask<detail::KvCRReadResult> readCRMetaAllReplicas(KvExecutionContextWrapper &context,
                                                           flat::ChainId chainId,
                                                           const ChunkId &blobId,
@@ -2168,7 +2163,7 @@ class KvCacheClient {
 
   /// Handle CR data: re-read if truncated, verify etag/checksum, copy to user buffer.
   /// Returns actual data length on success.
-  // 正文缺失或预读不足时单独补读，版本不符再复查元数据以区分并发变化和稳定版本损坏。
+  // 单读正文缺块或标签不符时复查元数据，元数据消失或换版则请求重试，仍为原版则报 kChunkNotFound。
   CoTryTask<uint64_t> readAndValidateCRData(KvExecutionContextWrapper &context,
                                             flat::ChainId chainId,
                                             const ChunkId &blobId,
@@ -2206,7 +2201,7 @@ class KvCacheClient {
   /// EC read full-scan path: read all k+m fragments, group by etag,
   /// decode from k matching fragments. Reuses already-classified fragment states from
   /// the normal path to skip re-reading definitive results.
-  // 复用已确定的好坏片，只补读其余可用链，确定坏片超过 m 时尝试清理并报告不可恢复。
+  // 补读后仍不足 k 片时，确定坏片超过 m 才尝试清理并报不可恢复，否则保留对象并报可重试的服务错误。
   CoTryTask<void> readECWithFullScan(KvExecutionContextWrapper &context,
                                      flat::ChainId chainId,
                                      const ChunkId &blobId,
@@ -2248,7 +2243,7 @@ class KvCacheClient {
 
   /// Write large data as EC — unified flow for both new and overwrite.
   /// Flow: atomic(delete Meta/Data + GcChunk) → EC fragments → atomic commit.
-  // 先撤下旧版本并登记在途组，写片达到容忍要求后再凭 GC 标签发布元数据和剩余清理记录。
+  // 首次写先撤下旧版本并登记在途组，重试认出自己的在途组时直接续写分片，最后凭 GC 标签发布元数据。
   CoTask<Result<KvWriteRsp>> writeEC(KvExecutionContextWrapper &context,
                                      flat::ChainId chainId,
                                      uint32_t crChainIdx,
@@ -2283,7 +2278,7 @@ class KvCacheClient {
   /// fragment chain of the victim writer (its implicit write when usePerBlob, plus each foreign
   /// pendingGroup)? Full coverage means each victim fragment is CAS-overwritten in place, leaving
   /// no orphan — which lets writeEC use the small overwrite_in_progress_after window.
-  // 逐组检查其他写者的在途链是否全被覆盖，无法解析或覆盖不全时使用较长保护期。
+  // 无法解析旧组或有旧链未被覆盖时返回假，写入方改用 preempt_inprogress_write_after 判断能否接管。
   bool ecWriteCoversInProgressWriters(const KvCacheEcGroup &group,
                                       const ECChainsView &ecChains,
                                       flat::ChainId chainId,
@@ -2312,7 +2307,7 @@ class KvCacheClient {
   ///                  ecChains): non-empty → TagMatchOrCreate (CAS if present, create if empty);
   ///                  empty entry → FailIfExists. An empty vector means "all empty" (all FailIfExists).
   ///                  Wrong per-chain guesses are corrected per-fragment in round 2.
-  // 首轮冲突可凭目标标签认出已写片，改用实际旧标签重试前须确认元数据未出现且 GC 归属未变。
+  // 同标签冲突算已写成，异版片最多再尝试一次条件写，复查时若仍有元数据或所传 GC 标签失效则返回冲突。
   CoTryTask<void> writeECFragments(KvExecutionContextWrapper &context,
                                    flat::ChainId crChainId,
                                    const ChunkId &blobId,
@@ -2338,14 +2333,14 @@ class KvCacheClient {
 
   /// Force delete: reads CR state, dispatches to removeCR/removeEC, retries on CAS failure.
   /// Returns OK if blob does not exist (idempotent).
-  // 强删先读元数据与 GC 记录，保护活跃写者和近期访问，再以当前版本撤下对象并尝试清片。
+  // 无元数据且疑似写入仍在进行时，仅在接管时长为正且已到期时尝试把 GC 记录转为待清理。
   CoTask<Result<KvRemoveRsp>> removeForceImpl(KvExecutionContextWrapper &context,
                                               const std::string &table,
                                               KvBlobKey &key);
 
   /// Conditional delete: skips readCR, uses provided metadata, returns kStaleVersion on CAS failure.
   /// Also returns kStaleVersion if blob does not exist (CAS on MetaChunk fails).
-  // 条件删除直接使用目标快照，版本冲突返回过期，EC 已有 GC 记录时拒绝接管并终止本次事务。
+  // 条件删除把元数据标签冲突转成 kStaleVersion，EC 创建 GC 记录遇到已有记录则报 kTxnPermanentError。
   CoTask<Result<KvRemoveRsp>> removeConditionalImpl(KvExecutionContextWrapper &context,
                                                     const std::string &table,
                                                     KvBlobInfo &target);
@@ -2630,7 +2625,7 @@ class KvCacheClient {
 
   /// Build outer retry config for checkFastPath, consistent with sendOpsWithRetry's
   /// config_.retry().mergeWith(options.retry()) pattern: zero fields resolve to storage defaults.
-  // 将普通事务配置换算成外层退避器，快速检查另有可覆盖参数的专用版本。
+  // 此辅助函数只合并普通事务参数，快速检查实际调用 buildCheckOuterRetry 叠加检查专用配置。
   ExponentialBackoffRetry buildOuterRetry(std::optional<uint64_t> timeout_us) const {
     // 缓存层未指定的等待时长由底层默认重试配置补足。
     const auto &storageRetry = storageConfig_.retry();
@@ -2699,7 +2694,7 @@ class KvCacheClient {
       // 对外层循环单独取较小预算，不改变每次读的配置对象。
       maxRetry = std::min(maxRetry, Duration(std::chrono::microseconds(*timeout_us)));
     }
-    // 检查循环按毫秒取得下一轮等待时间，返回零时结束重试。
+    // 转为整毫秒后，退避器会把总预算抬到至少容纳一次最大等待，短超时不能保证按时返回。
     return ExponentialBackoffRetry(initWait.asMs(), maxWait.asMs(), maxRetry.asMs());
   }
 
@@ -2742,7 +2737,7 @@ class KvCacheClient {
 
   /// Build the TransactionOptions for a batch: merge the policy's retry overrides over the config
   /// defaults, cap all max_retry_time by timeout_us, and set the read/write checksum flags.
-  // 分别合并事务、读和写预算并用正超时截短，写校验始终开启。
+  // 正数 timeout_us 分别限制事务、读、写的重试配置，三者不共用倒计时，写校验始终开启。
   txn::TransactionOptions buildTxnOptions(const ApiTxnPolicy &policy,
                                           bool enableChecksumOnRead,
                                           std::optional<uint64_t> timeout_us) const;
@@ -2859,7 +2854,7 @@ class KvCacheClient {
             auto result = co_await func(contexts[i], ops[i]);
             // 无论本轮成功或失败都汇总已发生的块操作，下一轮再清零。
             contexts[i].chunkIO.flush(contexts[i].ioTagCache);
-            // 用最近一次业务结果覆盖该槽，调用者最终不会收到中间的重试信号。
+            // 先保存本轮业务结果，重试耗尽时仍可返回原始冲突码，下一轮执行后才会覆盖它。
             results[i] = std::move(result);
             // 只判断外层结果是否成功，读取未命中的空可选值也属于正常完成。
             if (results[i]) {
@@ -2886,7 +2881,7 @@ class KvCacheClient {
           }()));
     }
 
-    // 等待底层完成整批调度及失败项的重试，逐项业务结果由上面的回调写入。
+    // batchTransaction 返回只表示调度结束，逐项成败取自回调写入的 results，未执行的槽仍为 kNotInitialized。
     co_await txnClient_->batchTransaction({transactions.begin(), transactions.end()}, userInfo, txnOptions);
 
     // Log final transaction failures — the txn client only logs at DBG3 level.
@@ -2986,7 +2981,7 @@ class KvCacheClient {
   /// group) is synthesized from the global CrEcMapping. Randomly picks one group when
   /// several exist, then resolves its chains from the chain table.
   /// Returns an owning, ecOffset-rotated view.
-  // 显式组有多个时随机选一组，否则合成隐式组，空组标签回退到对象版本。
+  // 显式组只有一个时直接使用，多个时随机选一个，列表为空才合成隐式组，组标签为空则沿用对象标签。
   Result<ResolvedEcGroup> resolveReadEcGroup(flat::ChainId crChainId, const KvCacheBlobMeta &meta);
 
   /// Allocate a per-blob EC group from the chain table specified in config.
