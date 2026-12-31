@@ -6,7 +6,7 @@
 // clang-format off
 // Inode 按编号定位，跟踪事务要求该键具有点依赖。
 DEFINE_PREFIX(Inode,            "INOD")
-// 目录项按父目录和名字定位，写入还要登记父目录前缀依赖。
+// 目录项写入既要登记完整键的点依赖，也要登记前十二字节的父目录前缀依赖。
 DEFINE_PREFIX(Dentry,           "DENT")
 // Distributor 在前缀后拼接连字符和节点编号，按此前缀加载服务节点集合。
 DEFINE_PREFIX(MetaDistributor,  "META")
@@ -25,13 +25,13 @@ DEFINE_PREFIX(ChainInfo,        "CHIF")
 DEFINE_PREFIX(InodeSession,     "INOS")
 // 按客户端组织会话的旧键族仍保留编码，当前文件会话走 INOS。
 DEFINE_PREFIX(ClientSession,    "CLIS") // deperated
-// 幂等记录把请求标识放在客户端标识之前，重试可据此查回结果。
+// 幂等键依次拼接请求 UUID 和客户端 UUID，重发须沿用两者才能查回尚未清理的结果。
 DEFINE_PREFIX(MetaIdempotent,   "IDEM")
 // 通用标签在此前缀后拼接标识，管理服务也可按前缀整体列举。
 DEFINE_PREFIX(UniversalTags,    "UTGS")
 // 配置按节点类型分组，组内反向编码版本号使新版排在前面。
 DEFINE_PREFIX(Config,           "CONF")
-// 管理服务把目标编号按大端序附在此前缀后。
+// 目标编号按八字节大端序追加，按键续扫时编号也递增。
 DEFINE_PREFIX(TargetInfo,       "TGIF")
 // 管理服务按映射编号区分各条 CR 与 EC 映射记录。
 DEFINE_PREFIX(CrEcMappingInfo,  "CEMI")
@@ -43,7 +43,7 @@ DEFINE_PREFIX(KvNamespace,      "KVNS")
 DEFINE_PREFIX(KvWorkerGroup,    "KVWG")
 // 缓存目录控制键追加一字节分片号，控制视图据此区分分片。
 DEFINE_PREFIX(MetaCacheControl, "RDCC")
-// 缓存提交屏障键追加大端令牌，写冲突范围可只覆盖该键。
+// 缓存提交屏障键追加四字节大端令牌，写冲突范围只需覆盖这个八字节键。
 DEFINE_PREFIX(MetaCacheFence,   "RDCF")
 // 持久化回收队列再按节点、队列类型和分片划分连续键区间。
 DEFINE_PREFIX(GcQueue,          "GCQU")

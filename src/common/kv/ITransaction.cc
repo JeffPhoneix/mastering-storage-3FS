@@ -11,7 +11,7 @@ Result<Void> IReadWriteTransaction::beforeClearRange(std::string_view begin, std
   for (const auto family : {KeyPrefix::Inode, KeyPrefix::Dentry}) {
     // 以键族的四字节前缀作为该族最小的候选键。
     const auto prefix = toStr(family);
-    // 删除起点早于族上界且终点越过族起点时拒绝，相邻半开区间可以通过。
+    // 只比较两端与键族边界，不查实际键，也不先判断 begin 是否小于 end。
     if (begin < TransactionHelper::prefixListEndKey(prefix) && end > prefix) {
       // 无法从范围参数列出被删键的依赖，错误会经 checkClearRange 记入本轮事务。
       return makeError(StatusCode::kInvalidArg, "Range deletion of INOD/DENT cannot track individual dependencies");
@@ -27,7 +27,7 @@ bool TransactionHelper::isTransactionError(const Status &error) {
   return StatusCode::typeOf(error.code()) == StatusCodeType::Transaction;
 }
 
-// 通用退避路径按错误码判断能否重放，重试次数由外层策略控制。
+// FDBRetryStrategy 在非 FDB 事务或原生错误码为零时走此判断，有原生码时改用 FDB 谓词。
 bool TransactionHelper::isRetryable(const Status &error, bool allowMaybeCommitted) {
   // 对可恢复的事务错误逐项放行，未列出的错误保守返回失败。
   switch (error.code()) {
@@ -50,7 +50,7 @@ bool TransactionHelper::isRetryable(const Status &error, bool allowMaybeCommitte
 
     // 提交结果未知意味着前一轮写入可能已经生效。
     case TransactionCode::kMaybeCommitted:
-      // 只有调用方接受这种重放风险才允许再次执行。
+      // DefaultRetryStrategy 固定传 false，管理服务在外层换新事务前则传 true。
       return allowMaybeCommitted;
 
     // 通用策略不依据网络故障自行判断事务是否可重放。
@@ -112,7 +112,7 @@ auto TransactionHelper::listByPrefix(IReadOnlyTransaction &txn,
   assert(!prefix.empty() && prefix[0] != '\xff');
   // 整轮固定使用快照读或普通读，后者在读写事务中登记读冲突。
   auto loadFunc = options.snapshot ? &IReadOnlyTransaction::snapshotGetRange : &IReadOnlyTransaction::getRange;
-  // 用自有字符串保存跨挂起点和跨页使用的起点。
+  // 起点会随翻页改写，另借用原 prefix 逐条校验，调用方须保留其底层字节直到扫描结束。
   String beginKey(prefix);
   // 只按原前缀计算一次终点，翻页时不能随起点移动。
   String endKey = prefixListEndKey(beginKey);
@@ -126,7 +126,7 @@ auto TransactionHelper::listByPrefix(IReadOnlyTransaction &txn,
   auto limit = options.limit;
   // 达到非零上限即停止，即便最后一页还提示有后续记录。
   while (limit == 0 || limit > res.size()) {
-    // 每页只申请剩余条数，无总上限时传零让后端选择分页大小。
+    // 无上限时传零，否则剩余条数直接传给 int32_t 形参，调用方须保证首轮额度可表示。
     auto result = co_await (txn.*loadFunc)(begin, end, limit ? limit - res.size() : 0);
     // 读取错误直接返回调用者，不能把前几页当成完整结果。
     CO_RETURN_ON_ERROR(result);

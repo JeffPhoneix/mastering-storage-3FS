@@ -7,7 +7,7 @@ namespace hf3fs::kv {
 // fixed size prefix
 // 输入数组容纳四个字符和末尾空字符，只有前四字节参与编码。
 inline constexpr uint32_t makePrefixValue(const char (&s)[5]) {
-  // 首字符放在最低八位，按小端顺序写出这个整数即可得到原前缀。
+  // 首字符占最低八位，例如 INOD 对应 0x444f4e49，按小端写出后与 toStr 返回的字节一致。
   return s[0] + (static_cast<uint32_t>(s[1]) << 8) + (static_cast<uint32_t>(s[2]) << 16) +
          (static_cast<uint32_t>(s[3]) << 24);
 }
@@ -15,7 +15,7 @@ inline constexpr uint32_t makePrefixValue(const char (&s)[5]) {
 // use enum for avoiding duplicated prefixes.
 // 同一份键族清单生成枚举和反查分支，编码重复会产生同值的 case。
 enum class KeyPrefix : uint32_t {
-  // 未识别的键族使用独立的四字节占位符。
+  // Unknown 单独定义，不参与下方清单生成的 case 重复检查。
   Unknown = makePrefixValue("UNKW"),
 // 枚举值由持久化前缀决定，与声明次序无关。
 #define DEFINE_PREFIX(name, s) name = makePrefixValue(s),

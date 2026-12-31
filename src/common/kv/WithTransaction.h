@@ -14,7 +14,7 @@
 
 namespace hf3fs::kv {
 
-// 把一次业务调用和必要的提交放在同一重试循环中，回调必须允许策略要求的重放。
+// 重试会再次调用同一个回调，事务重置不会撤销回调对外部对象的修改。
 template <typename RetryStrategy>
 class WithTransaction : public folly::MoveOnly {
  public:
@@ -41,7 +41,7 @@ class WithTransaction : public folly::MoveOnly {
   // 借用调用方的只读事务和回调，二者须在整个异步执行期间有效。
   template <typename Handler>
   std::invoke_result_t<Handler, IReadOnlyTransaction &> run(IReadOnlyTransaction &txn, Handler &&handler) {
-    // 每次 run 只初始化一次策略，避免每轮重置重试计数。
+    // 策略的计数和退避进度由各轮共用，同一包装对象上的多次 run 应串行执行。
     auto result = strategy_.init(&txn);
     // 设置后端重试参数失败时还未执行回调，直接返回初始化错误。
     CO_RETURN_ON_ERROR(result);
@@ -72,11 +72,11 @@ class WithTransaction : public folly::MoveOnly {
 
     // 每轮都从业务回调开始，以便重置后重新建立读冲突和待提交写集。
     while (true) {
-      // 等待整轮结果，提交失败也必须回到这里交给策略判断。
+      // 回调和提交共用重试额度，提交冲突后也要重跑回调中的读取和校验。
       auto result = co_await runAndCommit(txn, std::forward<Handler>(handler));
       // 这个成功结果已经过提交确认，无需再次提交。
       if (!result.hasError()) {
-        // 只交付最终成功轮次的业务值，之前提交失败的结果已被丢弃。
+        // Distributor::update 在非退出路径上若收到 true，就另开事务回读已更新的名单。
         co_return std::move(result);
       }
       // 提交结果未知时能否重放由策略决定，包装层不会自行判作未提交。
@@ -95,9 +95,9 @@ class WithTransaction : public folly::MoveOnly {
   std::invoke_result_t<Handler, IReadWriteTransaction &> runAndCommit(IReadWriteTransaction &txn, Handler &&handler) {
     // 回调先读取并暂存变更，返回值暂时保留到提交结束。
     auto result = co_await handler(txn);
-    // 业务失败时跳过提交，避免把此前已暂存的部分变更写入数据库。
+    // 回调失败只跳过提交，策略若不再重试，借入的事务仍可能保留部分写入。
     if (!result.hasError()) {
-      // 等待事务实现完成提交，包括跟踪事务在目录侧的收尾。
+      // 跟踪事务带着目录登记发起原生提交后还会等待 Writer::complete，未知结果留给目录服务恢复。
       auto commitResult = co_await txn.commit();
       // 提交错误优先于暂存的成功值，由外层据此决定是否重放。
       CO_RETURN_ON_ERROR(commitResult);
@@ -114,7 +114,7 @@ class WithTransaction : public folly::MoveOnly {
 // transactions (each batch retried via the given strategy) so that listing a large range
 // does not hit single-transaction limits (e.g. FDB 5s transaction_too_old).
 // Note: there is no snapshot consistency across batches.
-// 将大范围拆为独立的只读批次，供 ResyncUtils 等调用方避开单个长事务的时限。
+// 每批用新事务取一页，批次之间若有新键插到已扫过的区间，本次列举不会回头补读。
 template <typename RetryStrategy>
 CoTryTask<std::vector<IReadOnlyTransaction::KeyValue>> listByPrefixMultiTxn(
     IKVEngine &engine,
@@ -140,7 +140,7 @@ CoTryTask<std::vector<IReadOnlyTransaction::KeyValue>> listByPrefixMultiTxn(
     size_t limit = options.limit == 0 ? batchLimit : std::min(batchLimit, options.limit - res.size());
     // 每批复制策略并独立初始化预算，失败时只重试当前范围。
     auto batch = co_await WithTransaction(strategy).run(
-        // 从引擎新取只读事务，读版本可能与前一批不同。
+        // run 会直接解引用工厂结果，调用方须确保引擎能返回非空事务。
         engine.createReadonlyTransaction(),
         // 回调借用本批边界和额度，等待重试结束前外层不会移动游标。
         [&](IReadOnlyTransaction &txn) -> CoTryTask<IReadOnlyTransaction::GetRangeResult> {

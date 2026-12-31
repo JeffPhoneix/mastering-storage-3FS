@@ -126,7 +126,7 @@ class IReadOnlyTransaction {
   // 普通范围读沿用相同边界和条数约定，读写事务还需跟踪读冲突。
   virtual CoTryTask<GetRangeResult> getRange(const KeySelector &begin, const KeySelector &end, int32_t limit) = 0;
 
-  // 请求取消当前尝试并等待后端处理，取消后复用事务仍应先重置。
+  // FDB 发出取消后不等在途操作逐个返回，取消成功也不能证明先前的提交未生效。
   virtual CoTryTask<void> cancel() = 0;
   // 舍弃当前尝试的读写状态，让重试回调重新建立读版本和变更集。
   virtual void reset() = 0;
@@ -170,7 +170,7 @@ class IReadWriteTransaction : public IReadOnlyTransaction {
   // conditional reads: nullopt when the attempt did not write it, otherwise the
   // commit version when the committed value is known exactly, or 0. Untracked
   // transactions cannot tell and always answer 0.
-  // 批量操作用返回值选择条件读标签，空值表示未写，零表示不能给出可信提交版本。
+  // 提交成功后，批量创建仅在返回空值时回退到读版本，返回零则禁止用旧读版本标记该键。
   virtual std::optional<uint64_t> committedLabel(std::string_view) const { return uint64_t(0); }
 
   // 按键族判断是否必须经过跟踪，具体键长和依赖完整性由跟踪层核验。
@@ -195,7 +195,7 @@ class IReadWriteTransaction : public IReadOnlyTransaction {
   // older version, and a transaction with only write conflict ranges still
   // commits and obtains a committed version. Every backend must implement
   // this fence contract explicitly.
-  // 对非空半开区间声明写冲突而不改值，缓存目录据此建立提交屏障。
+  // 仅登记非空半开区间的写冲突也能在成功提交后取得版本，缓存目录据此建立屏障而无需改值。
   virtual CoTryTask<void> addWriteConflictRange(std::string_view begin, std::string_view end) = 0;
 
   // A versionstamp is a 10 byte, unique, monotonically (but not sequentially) increasing value for each committed
@@ -249,9 +249,9 @@ class IReadWriteTransaction : public IReadOnlyTransaction {
     return checkedMutation(beforeClearRange(begin, end));
   }
   // Admits a commit and ends the attempt.
-  // 在原生提交前集中核对本轮状态、拒写记录和跟踪层授权。
+  // 调用方须等并行变更结束再串行提交，下面的检查和置位不是一次原子操作。
   Result<Void> checkCommit() {
-    // 防止同一轮已放行的提交被再次送给后端。
+    // 上次提交一经放行，即使后端报告冲突或结果未知，也须先恢复事务才能再次提交。
     RETURN_ON_ERROR(checkUsable());
     // 此前任一受保护变更被拒绝，剩余写集就可能只包含部分业务操作。
     if (mutationRejected_) {
@@ -260,7 +260,7 @@ class IReadWriteTransaction : public IReadOnlyTransaction {
     }
     // 有目录依赖时须经 Writer 授权，若在此被拒绝，本轮仍未进入原生提交。
     RETURN_ON_ERROR(beforeCommit());
-    // 放行即关闭本轮读写入口，后端提交成功与否由实际返回值表示。
+    // 先关闭本轮读写入口，FDB 另在确认原生提交成功后才置 commitSucceeded_。
     committed_ = true;
     // 通知引擎可以开始提交，调用方仍须等待引擎完成。
     return Void{};
@@ -297,7 +297,7 @@ class IReadWriteTransaction : public IReadOnlyTransaction {
     // A changed key cannot register its exact point dependency. Also reject a
     // stamp overlapping the family prefix, even when the placeholder is not
     // itself an INOD/DENT key.
-    // 已属元数据键或戳覆盖前四字节且固定部分仍匹配任一保护前缀时拒绝。
+    // 原键已受保护或戳前的固定字节仍可能补成 INOD、DENT 时拒绝，偏移为零时所有键都被拒绝。
     if (isMetadataKey(key) || (offset < 4 && (toStr(KeyPrefix::Inode).starts_with(key.substr(0, offset)) ||
                                               toStr(KeyPrefix::Dentry).starts_with(key.substr(0, offset))))) {
       // 将无法预先确定依赖键的错误记为拒写，阻断本轮其余变更的提交。
