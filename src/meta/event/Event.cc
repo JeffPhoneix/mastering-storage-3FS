@@ -12,7 +12,7 @@
 
 namespace hf3fs::meta::server {
 namespace {
-// 各类别复用文件内的日志器，创建文件的记录可按独立分类配置输出。
+// 各类文本事件复用文件内的日志器，可按 eventlog 下的分类分别配置输出。
 folly::Logger create("eventlog.Create");
 // 单独接收创建目录的事件，便于与普通文件创建分开筛选。
 folly::Logger mkdir("eventlog.Mkdir");
@@ -24,7 +24,7 @@ folly::Logger remove("eventlog.Remove");
 folly::Logger truncate("eventlog.Truncate");
 // 写打开分类保留打开时的长度及是否请求截断。
 folly::Logger openWrite("eventlog.OpenWrite");
-// 写关闭分类可结合清理标记区分会话关闭来源。
+// 写关闭的 prune 字段来自关闭请求，与清理前的 PruneSession 事件分开记录。
 folly::Logger closeWrite("eventlog.CloseWrite");
 // 改名分类将源位置与目标位置放在同一条记录中。
 folly::Logger rename("eventlog.Rename");
@@ -34,11 +34,11 @@ folly::Logger symlink("eventlog.Symlink");
 folly::Logger gc("eventlog.GC");
 // 孤儿迁移尝试单列，避免与直接回收混在一起。
 folly::Logger gcOrphan("eventlog.GCOrphan");
-// 按权限变更分类查找访问控制信息的修改。
+// 权限事件的 perm 字段保存整个结果 ACL 的 JSON 字符串。
 folly::Logger setPermission("eventlog.SetPermission");
 // 会话清理分类记录被选中清理的会话。
 folly::Logger pruneSession("eventlog.PruneSession");
-// 为显式输出的同步事件保留分类，结构化追踪走独立写入器。
+// 保留同步日志分类，当前批量同步的 Sync 追踪不经过这里。
 folly::Logger sync("eventlog.Sync");
 // 特殊节点创建在此记录具体种类。
 folly::Logger mknod("eventlog.Mknod");
@@ -48,56 +48,39 @@ folly::Logger gcProgress("eventlog.GCProgress");
 folly::Logger unknown("eventlog.Unknown");
 }  // namespace
 
-// 按事件类型返回静态日志器的引用，调用方无需管理分类的生命周期。
+// 按事件类型选择日志器，JSON 载荷中的 event 字段不参与路由。
 static folly::Logger &getLogger(Event::Type type) {
-  // 逐项映射类别，未匹配的枚举值落到末尾诊断路径。
   switch (type) {
-    // 仅新建文件的事件进入创建分类。
     case Event::Type::Create:
       return create;
-    // 目录创建与文件创建使用不同的过滤配置入口。
     case Event::Type::Mkdir:
       return mkdir;
-    // 将新增目录项指向已有节点的操作归入硬链接。
     case Event::Type::HardLink:
       return hardLink;
-    // 这里记录移除动作，不能据此确认事务最终提交。
     case Event::Type::Remove:
       return remove;
-    // 带截断版本的长度变更走截断分类。
     case Event::Type::Truncate:
       return truncate;
-    // 写会话开启和关闭分别路由，便于按阶段筛选。
     case Event::Type::OpenWrite:
       return openWrite;
-    // 即使由清理触发，关闭事件仍按写关闭输出。
     case Event::Type::CloseWrite:
       return closeWrite;
-    // 跨父目录移动也沿用改名分类。
     case Event::Type::Rename:
       return rename;
-    // 将携带目标路径的链接创建送入符号链接分类。
     case Event::Type::Symlink:
       return symlink;
-    // 目录和文件回收均由生产者用载荷字段区分。
     case Event::Type::GC:
       return gc;
-    // 权限修改按独立类别输出，避免混入文件内容变动。
     case Event::Type::SetPermission:
       return setPermission;
-    // 清理尝试与实际关闭写会话各自记录。
     case Event::Type::PruneSession:
       return pruneSession;
-    // 只有调用文本日志接口的同步事件才会经过此分支。
     case Event::Type::Sync:
       return sync;
-    // 孤儿迁移保留独立类别，以便按源和目标核对尝试结果。
     case Event::Type::GCOrphan:
       return gcOrphan;
-    // 特殊节点的具体类型留在事件内容中。
     case Event::Type::Mknod:
       return mknod;
-    // 任务阶段变化进入进度分类，避免计作逐项回收。
     case Event::Type::GCProgress:
       return gcProgress;
   }
@@ -113,7 +96,7 @@ Event &Event::addRequestIps(const ReqBase &req) {
   addField("peerIp", req.peerIp);
   // 仅转发时采纳请求中的来源字段，直连请求不据此声明客户端地址。
   if (req.forward) {
-    // 转发端把它观察到的对端复制到此字段，本端仍单独保留转发端地址。
+    // 正常转发时上游把所见对端复制到 clientIp，接收端仅凭转发标记无法验证该地址。
     addField("clientIp", req.clientIp);
   }
   // 返回同一事件，让调用方继续追加操作特有的字段。
@@ -128,15 +111,13 @@ void MetaEventTrace::setRequestIps(const ReqBase &req) {
   clientIp = req.forward ? std::make_optional(req.clientIp) : std::nullopt;
 }
 
-// 默认输出紧凑格式，具体序列化和错误处理共用带选项的重载。
+// 默认输出紧凑 JSON，不保证字段顺序。
 void Event::log() const {
-  // 为本次输出创建独立选项，其他设置沿用库默认值。
   folly::json::serialization_opts opts;
   // 关闭美化缩进，避免为排版把单个事件拆成多行。
   opts.pretty_formatting = false;
   // 省去按键排序的开销，消费者应按字段名取值。
   opts.sort_keys = false;
-  // 将格式选项传给同步调用，局部选项在序列化期间有效。
   return log(opts);
 }
 
@@ -145,11 +126,11 @@ void Event::log(const folly::json::serialization_opts &opts) const {
   try {
     // 先生成 JSON 字符串，打印失败时不会向事件分类发送部分内容。
     auto msg = folly::json::serialize(data, opts);
-    // 使用构造时保存的类别选择日志器，载荷中的同名字段不参与路由。
+    // 序列化先于日志级别检查，即使分类关闭也可能触发打印异常。
     auto logger = getLogger(type);
     // 按信息级别提交消息，实际输出受该分类的日志配置控制。
     FB_LOG(logger, INFO, msg);
-  // 仅捕获 JSON 打印异常，记录错误后放弃本条输出，不向元数据操作返回错误。
+  // 这里只捕获 JSON 打印异常，记录错误后正常返回，调用方仍可继续追加结构化追踪。
   } catch (folly::json::print_error &exception) {
     XLOGF(ERR, "Event failed to serialize to json, type {}, error {}", magic_enum::enum_name(type), exception.what());
   }

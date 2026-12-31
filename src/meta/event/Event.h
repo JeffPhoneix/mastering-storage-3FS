@@ -30,23 +30,23 @@ struct ReqBase;
 
 namespace hf3fs::meta::server {
 
-// Operation 在成功收尾时输出缓存事件，RemoveOp 则在提交前直接记录，重试可能重复输出。
+// Operation 成功收尾时输出暂存事件，直接调用 log 的路径不受事务回滚影响。
 struct Event {
-  // 枚举名写入 JSON，同时作为结构化追踪区分各组有效字段的依据。
+  // 文本日志和结构化追踪共用类别，但同一操作未必同时生成两种记录。
   enum class Type {
-    // 批量创建路径仅在实际新建文件时记录，打开已有文件另行判断。
+    // 批量创建成功时，新建文件或同一等待者重试认出先前创建的文件才记这一项。
     Create,
-    // 记录新建目录的父目录和名称，便于定位新增的目录项。
+    // 递归建目录时每个新建层级各记一项，已有层级跳过。
     Mkdir,
     // 为已有 inode 增加一个名字，记录增加后的链接数。
     HardLink,
-    // 删除目录项时记录被移除的名字，文件块可能留待后台回收。
+    // 普通空目录直接删除时暂存两种记录，走 removeEntry 时则在其成功后、事务提交前输出，重试可能重复。
     Remove,
     // 文件同步请求携带截断信息时记录更新后的长度和截断版本。
     Truncate,
     // 标识以非只读方式打开文件，尚不能据此推断写入了多少数据。
     OpenWrite,
-    // 记录写会话关闭时的文件状态，也可来自后台清理。
+    // 写会话和无会话写入都可产生关闭记录，重放已完成的关闭时跳过。
     CloseWrite,
     // 用源和目标两组目录项坐标描述改名或跨目录移动。
     Rename,
@@ -54,15 +54,15 @@ struct Event {
     Symlink,
     // 后台回收目录时记录目录位置，回收文件时记录块数。
     GC,
-    // 权限变更可在追踪附加信息中携带更新后的访问控制信息。
+    // 请求指定属主、属组、权限位或 inode 标志时记录结果 ACL，即使指定值与原值相同也可能记录。
     SetPermission,
-    // 会话管理器在尝试清理失效会话前记录，后续清理仍可能失败。
+    // 会话超时且客户端失活，或会话被点名清理时先记录，随后删除会话的事务仍可能失败。
     PruneSession,
-    // 批量同步成功且未截断时为文件追加结构化记录。
+    // 未重放的普通文件同步成功且未携带截断信息时，只追加结构化追踪。
     Sync,
     // 记录移往孤儿目录的尝试，事务重试时同一源项可能出现多次。
     GCOrphan,
-    // 创建特殊节点时用独立类别保留节点种类。
+    // 创建特殊节点时仅 JSON 保留具体 kind，追踪中的节点类型统一为 Special。
     Mknod,
     // Event log only: progress of a directory GC task, not an audit record of a removal.
     // 目录回收任务按阶段报告进展，不能按这些记录累计删除数。
@@ -79,7 +79,7 @@ struct Event {
       : Event(type, folly::dynamic::object()) {
     // 以枚举符号名标识操作，让文本日志无需依赖枚举序号。
     addField("event", magic_enum::enum_name(type));
-    // 采集构造时的 UTC 微秒时间戳，延迟输出时仍保留这一时刻。
+    // ts 取构造时距纪元的微秒数，不能据此确定事务提交时间。
     addField("ts", UtcClock::now().toMicroseconds());
   }
   // 接收现成载荷时原样接管内容，调用方自行提供类别名和时间字段。
@@ -88,7 +88,7 @@ struct Event {
         data(std::move(data)) {}
 
   // Always log the observed socket peer; only forwarded requests log the claimed IP.
-  // 追加本跳对端和有条件的转发来源，返回当前事件供继续填字段。
+  // 总是写入 peerIp，直连时跳过 clientIp，已有的同名字段不会被清除。
   Event &addRequestIps(const ReqBase &req);
 
   // 以紧凑 JSON 写入事件对应的日志分类，接口不返回持久化状态。
@@ -105,12 +105,13 @@ struct Event {
   }
 };
 
-// 各事件共用一套追踪列，读取时应按类别区分实测值和未填写的默认值。
-// Operation 重试时只清空文本事件，已缓存的追踪仍可能随最终成功的操作一起追加。
+// 各类追踪共用一套列，未填写的字段保留默认值，须按事件类别解读。
+// Operation::retry 只清空文本事件，先前尝试的追踪可能随最终成功的结果一起追加。
+// StructuredTraceLog 禁用时直接跳过追加，启用时另取追加时的纪元秒数作为时间戳。
 struct MetaEventTrace {
   // 生产者显式指定操作类别，省略时会被解释为创建文件。
   SERDE_STRUCT_FIELD(eventType, Event::Type::Create);
-  // 关联发生操作的 inode，同一节点有多个硬链接时还需目录项坐标。
+  // 通常指向操作对象，Symlink 未填此列，需用父目录和名字定位链接。
   SERDE_STRUCT_FIELD(inodeId, InodeId());
   // 标识目录项所在的父目录，移动操作在此保存源父目录。
   SERDE_STRUCT_FIELD(parentId, InodeId());
@@ -122,21 +123,21 @@ struct MetaEventTrace {
   SERDE_STRUCT_FIELD(dstEntryName, std::string());
   // 保存操作对象的属主，例如写打开时取自 inode 的访问控制信息。
   SERDE_STRUCT_FIELD(ownerId, Uid(0));
-  // 记录发起操作的用户，可能与对象属主不同。
+  // 多数请求取调用者的用户编号，Mkdir 取新目录 ACL 中的属主编号。
   SERDE_STRUCT_FIELD(userId, Uid());
   // 关联请求客户端或被清理会话的客户端，未填时使用全零标识。
   SERDE_STRUCT_FIELD(client, ClientId{Uuid::zero()});
-  // 创建文件时从布局取复制链表的标识，用于关联文件的数据放置配置。
+  // Create 和 Mkdir 分别从新文件和新目录的布局中取链表编号。
   SERDE_STRUCT_FIELD(tableId, flat::ChainTableId());
-  // 删除等操作可填入实际节点类型，缺省的文件类型不足以判定对象种类。
+  // Remove 和 GCOrphan 填实际类型，目录 GC 也沿用默认的 File，不能单凭此列判定类型。
   SERDE_STRUCT_FIELD(inodeType, InodeType::File);
   // 硬链接记录递增后的计数，删除追踪取移除前的计数，与删除日志中的减一值不同。
   SERDE_STRUCT_FIELD(nlink, uint16_t(0));
   // 记录当时文件的逻辑字节长度，不能用它计算本次写入量。
   SERDE_STRUCT_FIELD(length, uint64_t(0));
-  // 与文件长度配对的截断版本，用于区分截断前后的长度状态。
+  // 写打开、写关闭和截断记录文件的截断版本，普通 Sync 虽有长度却未填写版本。
   SERDE_STRUCT_FIELD(truncateVer, uint64_t(0));
-  // 取自文件的动态条带设置，文件中零表示未启用，未采集时也默认为零。
+  // 动态条带宽度以布局槽位数计，零可表示文件未启用动态条带或该事件未采集此值。
   SERDE_STRUCT_FIELD(dynStripe, uint32_t(0));
   // 写打开保存打开标志，改名复用此列保存改名标志，解读前须看类别。
   SERDE_STRUCT_FIELD(oflags, OpenFlags());
@@ -148,9 +149,9 @@ struct MetaEventTrace {
   SERDE_STRUCT_FIELD(pruneSession, false);
   // 保存符号链接自身携带的目标路径，无需解析到目标节点。
   SERDE_STRUCT_FIELD(symLinkTarget, Path());
-  // 记录删除目录或迁移前可还原的原路径，改名未取得路径时留空。
+  // 删除目录走回收路径时才拼出原路径，孤儿迁移和移入回收站的改名也可填此列。
   SERDE_STRUCT_FIELD(origPath, Path());
-  // 删除请求填入其 UUID，便于关联同一请求的多次记录。
+  // Remove 沿用请求 UUID，普通删除可为零，非零也不代表已启用幂等记录。
   SERDE_STRUCT_FIELD(requestId, Uuid::zero());
   // 按类别承载补充内容，例如权限信息、会话时间或孤儿迁移的尝试标记。
   SERDE_STRUCT_FIELD(extraInfo, std::string());
@@ -166,9 +167,8 @@ struct MetaEventTrace {
 
   // entry names and paths are arbitrary bytes, not necessarily UTF-8: the trace log stores
   // them as parquet BINARY so they are kept verbatim (see StructuredTraceLog)
-  // 向结构化日志写入器声明需按二进制列保存的名字和路径。
+  // StructuredTraceLog 创建写入器时用这些字段名配置 Parquet 二进制列。
   static std::vector<std::string> traceBinaryColumns() {
-    // 列名与序列化字段逐一对应，避免把任意路径字节当作 UTF-8 文本。
     return {"entryName", "dstEntryName", "symLinkTarget", "origPath"};
   }
 };
