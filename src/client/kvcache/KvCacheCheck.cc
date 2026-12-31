@@ -107,7 +107,7 @@ bool deserializeMetaInto(Result<std::optional<KvBlobReadRsp>> &result,
     // 通知调用方将本项纳入下一轮候选。
     return false;
   }
-  // 仅返回元数据，实际读入的对象数据长度为零。
+  // 响应中的正文读取量为零，库接口仍从 meta.length 取得对象的逻辑字节数。
   result = KvBlobReadRsp{std::move(meta), 0};
   // 解码成功后由上层决定回滚期间是否隐藏该对象。
   return true;
@@ -174,7 +174,7 @@ CoTask<std::vector<size_t>> KvCacheClient::processPrimaryResults(
     if (skipResolved) {
       // 读取首端写入的原始结果槽，成功但无值也属于已决结果。
       auto &r = results[entry.reqIdx];
-      // 命中、未命中和永久错误均保留首端结论。
+      // 即使尾端命中，也不覆盖首端的正常未命中、回滚隐藏或永久错误。
       if (r || isPermanentError(r.error().code())) {
         // 跳过尾端解码，也不再把该项加入下一轮。
         return false;
@@ -331,7 +331,7 @@ CoTask<std::vector<Result<std::optional<KvBlobReadRsp>>>> KvCacheClient::checkFa
 
   // 默认不主动要求更新访问时间。
   auto metaReadFlags = ReadFlags{};
-  // 调用者未要求跳过时，检查也要留下访问痕迹。
+  // 未跳过时请求更新次访问时间，后续条件删除会核对这个分量。
   if (!skipUpdateAccessTs) {
     // 标志随元数据读传到块引擎，指定更新次访问时间。
     metaReadFlags = ReadFlags::UPDATE_ACCESS_TS_SECONDARY;
@@ -370,7 +370,7 @@ CoTask<std::vector<Result<std::optional<KvBlobReadRsp>>>> KvCacheClient::checkFa
   // --- Phase 2: Outer retry loop ---
   // 合并检查专用读重试与校验和设置，正的微秒超时会限制读重试时间。
   auto readOptions = buildCheckReadOptions(config.enable_checksum_on_read, timeout_us);
-  // 仅当允许更新时间且配置要求覆盖所有副本时才同时发起首尾读。
+  // 允许更新时间且开启全副本选项时并发发起两批读，首尾偏好不保证遍历所有副本。
   bool updateAllReplicas = !skipUpdateAccessTs && config.check_update_all_replicas_access_ts;
   // 批号只用于关联日志，原子递增无需同步其他请求的数据。
   auto checkId = nextCheckId.fetch_add(1, std::memory_order_relaxed);
@@ -387,7 +387,7 @@ CoTask<std::vector<Result<std::optional<KvBlobReadRsp>>>> KvCacheClient::checkFa
     pendingIndices.push_back(i);
   }
 
-  // 单独建立外层退避计时器，正的 timeout_us 参与限制总重试预算。
+  // 选链后才启动外层计时，退避器按毫秒计算总预算，取值不会低于单轮等待上限。
   auto backoffRetry = buildCheckOuterRetry(timeout_us);
 
   // 每轮只读上一轮尚未解决的条目，全部完成即退出。
@@ -405,9 +405,9 @@ CoTask<std::vector<Result<std::optional<KvBlobReadRsp>>>> KvCacheClient::checkFa
 
     // 仍有失败项才计重试和让出协程。
     if (!pendingIndices.empty()) {
-      // 按待重读的键数计数，不按批次数计数。
+      // 此处统计待重读的键数，休眠后若预算耗尽，这些键不会再发读。
       num_txn_retries.addSample(pendingIndices.size(), tableTagSet);
-      // 异步等待本轮预取的退避间隔，醒来后再次核对预算。
+      // 完整等待发读前取出的间隔，不扣除本轮读耗时，醒来后才重新检查预算。
       co_await folly::coro::sleep(waitBudget);
     }
   }
@@ -519,7 +519,7 @@ CoTask<std::vector<size_t>> KvCacheClient::checkBatchRead(const CheckBatchContex
   // 同一批号附加首尾标记，区分两组请求的来源。
   auto headCallerInfo = fmt::format("check#{}:head", ctx.checkId);
   auto tailCallerInfo = fmt::format("check#{}:tail", ctx.checkId);
-  // 将第一组操作标为首端优先。
+  // callerInfo 只标识请求来源，实际选点偏好在下方的读选项中设置。
   for (auto &io : readIOs) {
     io.callerInfo = headCallerInfo;
   }
@@ -549,7 +549,7 @@ CoTask<std::vector<size_t>> KvCacheClient::checkBatchRead(const CheckBatchContex
     // 返回空集合，结束外层重试。
     co_return headRetryIndices;
   }
-  // 尾端仍按完整批次下标配对，只补救未决项，剩余失败再交给外层。
+  // 尾端响应没有压缩，仍用原批次下标配对，只有首端未决的槽才会被尾端结果改写。
   co_return co_await processPrimaryResults(ctx, pendingIndices, tailReadIOs, results, /*skipResolved=*/true);
 }
 

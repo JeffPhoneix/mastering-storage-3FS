@@ -54,13 +54,13 @@ CoTryTask<KvBlobInspectResult> KvCacheClient::inspect(const std::string &table,
       KvApiType::kInspect,
       timeout_us);
 
-  // 配置路由或读块失败时直接向管理端传递该项错误。
+  // 选链、同链读取或解析 EC 组失败时返回事务错误，单片读失败则留在分片状态中。
   CO_RETURN_ON_ERROR(results[0]);
   // 转移巡检结果，保留各类块独立的缺失状态。
   co_return std::move(*results[0]);
 }
 
-// 先检查可见元数据及同链残留，再按元数据指定的布局查看分片版本。
+// 巡检按实际读到的元数据查看布局，不套用普通读在回滚期间隐藏显式 EC 组的规则。
 CoTryTask<KvBlobInspectResult> KvCacheClient::inspectImpl(KvExecutionContextWrapper &context,
                                                           const std::string &table,
                                                           const KvBlobKey &key,
@@ -90,7 +90,7 @@ CoTryTask<KvBlobInspectResult> KvCacheClient::inspectImpl(KvExecutionContextWrap
   auto dataBuf = net::RDMABuf::allocate(std::max<uint64_t>(config.direct_write_ec_threshold, kInspectMinDataProbeSize));
   // 同一次 multiRead 请求元数据、数据和回收记录，便于发现残留块。
   auto crResult = co_await readCR(context, crChainId, blobId, key, kReadMeta | kReadData | kReadGc, dataBuf);
-  // readCR 容忍缺块，但会传播无效缓冲区、解码错误及 CR 数据版本冲突。
+  // readCR 允许缺块，但 EC 元数据与 CR 数据块共存或 CR 两块版本不符都会使本次巡检失败。
   CO_RETURN_ON_ERROR(crResult);
 
   // 先填充 CR 观察结果，未要求分片详情时即可直接返回。
@@ -114,7 +114,7 @@ CoTryTask<KvBlobInspectResult> KvCacheClient::inspectImpl(KvExecutionContextWrap
     // 解析结果同时持有组描述和按分片顺序访问的链视图。
     auto &ecGroup = *ecGroupResult;
 
-    // 用选中组的数据片数计算单片长度，校验片也按此长度请求。
+    // 对象字节数除以数据片数后向上取整，数据片和校验片都按这个字节数请求。
     auto fragmentLen = result.meta->fragmentLength(ecGroup.group.ecDataFragments);
 
     // Read all EC fragments in parallel (no data buffer needed, just check existence)
@@ -134,7 +134,7 @@ CoTryTask<KvBlobInspectResult> KvCacheClient::inspectImpl(KvExecutionContextWrap
 
     // 为每个探测位置保留一个结果，包括缺片和读取失败的位置。
     result.ecFragments.reserve(ecGroup.size());
-    // 按请求顺序汇总，单片失败不会中断对后续链的检查。
+    // 逐片汇总本组选定链的读结果，单片失败不会触发换组、重建或整笔巡检重试。
     for (size_t i = 0; i < ecGroup.size(); i++) {
       // 每片独立初始化，失败时不会沿用前一片的版本。
       KvBlobInspectResult::ECFragmentStatus status;
@@ -186,7 +186,7 @@ Result<std::vector<flat::ChainId>> KvCacheClient::getAllCRChainIds(const std::st
 
   // 持有当前路由快照，使下方借用的链表在复制完成前有效。
   auto routing = txnClient_->getCurrentRoutingInfo();
-  // 同时按编号和版本定位，沿用该表配置的链顺序。
+  // 版本为零时取当前快照中该编号的最新链表，非零版本缺失时不回退。
   auto chainTable = routing->raw()->getChainTable(config.cr_chain_table_id, config.cr_chain_table_version);
   // 当前路由未包含指定版本时无法枚举该表的链。
   if (!chainTable) {

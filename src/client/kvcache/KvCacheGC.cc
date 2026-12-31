@@ -56,7 +56,7 @@ CoTryTask<bool> KvCacheClient::removeECFragmentsForGroup(KvExecutionContextWrapp
   co_return co_await removeFragmentsOnChains(context, crChainId, blobId, *chains, gcGroup.etag, ownGcEtag, blobKey);
 }
 
-// 对整组分片先按预期版本删除，遇到异版再核对当前引用，失去清理权时返回假。
+// 先按待删版本清理整组，只有异版补删才复查引用，回收记录失效或补删再次遇到版本冲突时返回假。
 CoTryTask<bool> KvCacheClient::removeFragmentsOnChains(KvExecutionContextWrapper &context,
                                                        flat::ChainId crChainId,
                                                        const ChunkId &blobId,
@@ -198,7 +198,7 @@ CoTryTask<bool> KvCacheClient::removeFragmentsOnChains(KvExecutionContextWrapper
     // 回收记录已经消失时，首轮看到的分片不再能由本次清理接管。
     if (!crResult->gcInfo) {
       XLOGF(WARN, "Blob {}@{} GcChunk not found during fragment removal retry, giving up", blobId, crChainId);
-      // 返回跳过信号，禁止调用方继续删除其他组或收尾。
+      // 通知 cleanupGcChunk 停止处理后续组，也不再按旧版本删除回收记录。
       co_return false;
     }
     // 引用这次复读到的记录，用它核对版本及尚在写入的组。
@@ -320,7 +320,7 @@ CoTryTask<bool> KvCacheClient::removeFragmentsOnChains(KvExecutionContextWrapper
               crChainId,
               idx,
               chains[idx]);
-        // 不追着新版本继续删除，通知上层跳过并保留回收记录。
+        // 本次不再追删新版本，扫描方把这条记录计为跳过，前台已提交的逻辑删除不受影响。
         co_return false;
       }
       XLOGF(ERR,
@@ -431,7 +431,7 @@ CoTryTask<bool> KvCacheClient::processGcChunk(KvExecutionContextWrapper &context
     CO_RETURN_ON_ERROR(casOpResult);
     // 保留写操作至异步更新结束，以便读取接管结果。
     auto casOp = std::move(*casOpResult);
-    // 等待同链条件写，原写入者之后无法再凭旧回收版本完成提交。
+    // 只有条件写成功，原写入者再用旧 gcEtag 提交时才会因这次接管而失配。
     co_await context.multiUpdate({&casOp, 1}, false, context.ioTagCache.scanGC_markStarted);
 
     // 接管未成功时不得使用本地生成的新记录清理。
@@ -468,7 +468,7 @@ CoTryTask<bool> KvCacheClient::processGcChunk(KvExecutionContextWrapper &context
 // no implicit, and no pendingGroups). Callers must promote first (promotedForCleanup / forCleanup with existingGc).
 // ============================================================================
 
-// 前台删除、覆盖、迁移和后台扫描共用此流程，先清分片再尝试删除跟踪记录。
+// 删除、覆盖、迁移、读到不可恢复对象后的清理和后台扫描都先清分片，再尝试删除回收记录。
 CoTryTask<bool> KvCacheClient::cleanupGcChunk(KvExecutionContextWrapper &context,
                                               flat::ChainId chainId,
                                               const ChunkId &blobId,
@@ -501,7 +501,7 @@ CoTryTask<bool> KvCacheClient::cleanupGcChunk(KvExecutionContextWrapper &context
     // 成功返回假表示发生竞争，本次清理应停止。
     if (!*r) {
       XLOGF(DBG3, "GC skip: blob {}@{} preempted during implicit fragment removal", blobId, chainId);
-      // 把跳过信号传回扫描方，剩余组仍由记录跟踪。
+      // 本次不再处理显式组，回收记录可能已经消失或被其他请求改写。
       co_return false;
     }
   }
@@ -513,7 +513,7 @@ CoTryTask<bool> KvCacheClient::cleanupGcChunk(KvExecutionContextWrapper &context
     auto r = co_await removeECFragmentsForGroup(context, chainId, blobId, g, gcInfo.gcEtag);
     // 任一组出错即保留记录，下一轮可幂等重查之前已清的组。
     CO_RETURN_ON_ERROR(r);
-    // 组内失去清理权时同样禁止继续删除后续组。
+    // 复查发现回收记录失效或补删时分片再次换版，都要停止处理后续组。
     if (!*r) {
       XLOGF(DBG3, "GC skip: blob {}@{} preempted during group fragment removal", blobId, chainId);
       // 告知上层本次未完成，避免使用旧版本收尾。
@@ -525,7 +525,7 @@ CoTryTask<bool> KvCacheClient::cleanupGcChunk(KvExecutionContextWrapper &context
   // 等待删除回收记录但忽略其错误，残留记录仍可能被后续扫描发现。
   IGNORE_RESULT(co_await removeGC(context, chainId, blobId, gcInfo));
   // removeGC failures (e.g. GcChunk already removed) are treated as success.
-  // 真值表示分片阶段通过，不能据此断言回收记录已删。
+  // 即使收尾失败，扫描仍会计入 processed，但 removeGC 只有成功或缺块时才增加 num_gc_completed。
   co_return true;
 }
 
@@ -565,7 +565,7 @@ CoTryTask<KvCacheClient::GcListResult> KvCacheClient::listGcChunksImpl(KvExecuti
   // 保存表范围上界，用于首屏请求及续页校验。
   ChunkId gcEnd(endStr);
 
-  // 续页时只采用已配置表扫描的排他上界语义。
+  // 已配置表始终排除游标所指的块，这里不读取未知表续扫用的 inclusive 标志。
   if (cursor) {
     // 上界必须大于起点且不得超过本表终点。
     if (cursor->chunkIdEnd <= gcBegin || cursor->chunkIdEnd > gcEnd) {
@@ -708,16 +708,16 @@ CoTryTask<GcScanResult> KvCacheClient::scanAndGC(const std::string &table,
     // 借用本批连续区间，无需复制每条记录的组列表。
     auto batch = std::span<GcEntry>{entries.data() + start, end - start};
 
-    // 每条记录独立创建事务，微秒超时参数逐批传入。
+    // 每批重新用 timeout_us 配置重试窗口，前面的列举和清理耗时不会从本批预算中扣除。
     auto processResults = co_await startTransactions<GcEntry, bool>(
         batch,
         [this, chainId](KvExecutionContextWrapper &context, GcEntry &entry) -> CoTask<Result<bool>> {
           // 依据扫描时的版本处理该链上的一个对象，必要时先条件接管。
           auto r = co_await processGcChunk(context, chainId, entry.blobId, entry.gcInfo);
-          // 只有错误结果才需要阻止事务框架重试。
+          // 区分清理报错与主动跳过，后者是成功的布尔结果，不进入错误重试。
           if (!r) {
             // GC is best-effort: don't retry on failure, report as permanent error.
-            // 将清理错误转为事务永久错误，留给以后重新扫描新状态。
+            // 将清理错误标为永久错误，默认不再用同一页的旧版本重跑事务，底层读写仍有各自的重试。
             co_return makeError(StorageClientCode::kTxnPermanentError, r.error().message());
           }
           // 保留真和假的区别，分别表示完成分片阶段与跳过。
@@ -772,7 +772,7 @@ CoTryTask<GcScanResult> KvCacheClient::scanAndGCUnknownTables(flat::ChainId chai
       // 不指定首选目标，由存储客户端在给定链上选点。
       std::nullopt,
       timeout_us);
-  // 范围、顺序、键格式或列举错误都使本页在删除前失败。
+  // 列举或校验失败时尚未发出删除，scanAndGcOnChain 会结束本链本轮的未知表扫描。
   CO_RETURN_ON_ERROR(page);
 
   // Validate the complete page before issuing any cleanup. Group only by physical
@@ -844,7 +844,7 @@ CoTryTask<GcScanResult> KvCacheClient::scanAndGCUnknownTables(flat::ChainId chai
             auto cleaned = co_await processGcChunk(context, chainId, entry.blobId, entry.gcInfo);
             // 清理失败时保留原错误消息供诊断。
             if (!cleaned) {
-              // 转成永久事务错误，避免对同一个扫描快照反复接管。
+              // 与已配置表一样标为永久错误，默认等下一次扫描重新取回记录再尝试。
               co_return makeError(StorageClientCode::kTxnPermanentError, cleaned.error().message());
             }
             // 保留竞争退出或宽限期内跳过的假值。

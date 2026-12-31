@@ -65,7 +65,7 @@ CoTask<std::vector<Result<KvRemoveRsp>>> KvCacheClient::remove(const std::string
       num_failed_blobs.addSample(1, errorTagSet(tableTagSet, results[i].error().code()));
     }
   }
-  // 库接口按 removedMeta 是否存在区分实际移除与原本缺失。
+  // 库接口把成功但没有 removedMeta 的项转为 kChunkNotFound，即使本次协助清理了残留分片。
   co_return results;
 }
 
@@ -158,7 +158,7 @@ CoTask<std::vector<Result<KvRemoveRsp>>> KvCacheClient::remove(const std::string
       KvApiType::kRemoveCond,
       // 将调用方给定的微秒超时传给事务重试策略。
       timeout_us,
-      // 未知表关闭 CR 链表预解析，已配置表仍允许按键选链。
+      // 只有未知表跳过 CR 链表预解析，已配置表即使每项都带链号也要先查到链表。
       !isUnknownTable /*resolveCrChains*/);
   // 统计本批目标总数，包含参数被拒绝的条目。
   num_blobs.addSample(targets.size(), tags);
@@ -204,12 +204,12 @@ CoTask<Result<KvRemoveRsp>> KvCacheClient::removeConditionalImpl(KvExecutionCont
   // 生成统一对象号，元数据、数据和回收记录只在类型前缀上不同。
   auto blobId = blobKeyToChunkId(physicalKey);
 
-  // 借用目标内的快照，成功时才移入响应，失败重试仍可使用。
+  // 重试仍沿用调用方的版本和访问上限，成功时才把这份快照移入响应。
   auto &meta = target.meta;
 
   // Record secondary access time age for observability.
   {
-    // 取调用方元数据中的次访问秒数，GC 工作线程可在此传入扫描截止值。
+    // flushEvictBatch 把主次时间都设为扫描起始秒，此时下方采样的是扫描至今的时长。
     auto secondaryTs = meta.accessTimestamp.secondaryTs();
     // 零值没有可计算的次访问年龄。
     if (secondaryTs != 0) {
@@ -254,13 +254,13 @@ CoTask<Result<KvRemoveRsp>> KvCacheClient::removeConditionalImpl(KvExecutionCont
     std::vector<UpdateOp> updates;
     // 固定首项为元数据删除，次项为数据删除。
     updates.reserve(2);
-    // 用快照版本和打包访问上限保护元数据，非零上限要求主次时间分别不超界。
+    // 非空版本要求匹配，非零访问上限按主次分量分别比较，GC 扫描起点同秒的访问不会因时间被拒绝。
     updates.push_back(
         context.createRemoveUpdate(crChainId, blobId, KvMetaChunk, meta.etag, meta.accessTimestamp.raw()));
     // 数据块不另设版本条件，依靠同批元数据校验保护，空对象也可提交此项。
     updates.push_back(context.createRemoveUpdate(crChainId, blobId, KvDataChunk, ""));
 
-    // 等待同链原子更新，单事务直发可直接等待读写完成，队列模式由调度器写回结果后通过 Baton 唤醒。
+    // 等待同链原子更新完成，队列模式下调度器先写回操作结果，再通过 Baton 唤醒本协程。
     co_await context.multiUpdate({updates.begin(), updates.end()}, false, context.ioTagCache.removeCond_CR);
 
     // Meta operation is authoritative — if meta succeeds, data must also succeed (multiUpdate atomicity).
@@ -362,7 +362,7 @@ CoTask<Result<KvRemoveRsp>> KvCacheClient::removeConditionalImpl(KvExecutionCont
       // residual. The caller should retry after GC settles, or use force remove.
       // 若回收记录已存在，首项可能只显示整批中止，真正冲突在第二项。
       if (!updates[1].status() && updates[1].statusCode() == StorageClientCode::kChunkAlreadyExists) {
-        // 阻止框架持续重试创建，待原记录清理后再由调用方决定是否重试。
+        // 将创建冲突改为永久错误，默认不重跑事务，flushEvictBatch 会把该目标计为跳过。
         co_return makeError(StorageClientCode::kTxnPermanentError,
                             "conditional delete: GcChunk already exists, retry later or use force remove");
       }
@@ -484,7 +484,7 @@ CoTask<Result<KvRemoveRsp>> KvCacheClient::removeForceImpl(KvExecutionContextWra
     // GcChunk handled above (cleanable or stale taken over).
     // Active-writer suspect, recent → active writer, blob not visible → treat as not existing.
     // All cases: return OK (idempotent delete).
-    // 无记录、未到接管条件以及接管写返回失败都会落入缺失统计。
+    // 无记录、未达到接管条件或接管写返回任何失败状态都计为缺失，后者不会触发外层事务重试。
     num_remove_not_found.addSample(1, context.ioTagCache.opTagSet);
     // 客户端内部按幂等成功返回空响应，库接口据此报告未找到。
     co_return KvRemoveRsp{};
@@ -563,7 +563,7 @@ CoTask<Result<KvRemoveRsp>> KvCacheClient::removeForceImpl(KvExecutionContextWra
     // 从当前秒数减去保护期并将负数截到零，防止无符号转换绕回。
     auto cutoffSec = static_cast<uint32_t>(
         std::max<int64_t>(0, now.toSeconds() - config.force_remove_min_access_age.asSec().count()));
-    // 将同一截止秒写入高低两个半字，块引擎分别检查主次访问时间。
+    // 高低各 32 位填入同一截止秒，若截到零则块引擎跳过时间校验，下方本地预检仍执行。
     forceRemoveMaxAccessTs = (static_cast<uint64_t>(cutoffSec) << 32) | cutoffSec;
 
     // Client-side early rejection: skip the multiUpdate round trip if the locally-read
@@ -660,7 +660,7 @@ CoTask<Result<KvRemoveRsp>> KvCacheClient::removeForceImpl(KvExecutionContextWra
     std::vector<UpdateOp> updates;
     // 预留两个固定位置以分别判断元数据与回收记录的状态。
     updates.reserve(2);
-    // 用当前对象版本和访问截止值限制删除，防止预读之后对象被改写或访问。
+    // 提交本轮读到的版本，非零访问上限还可拦截预读后推进到截止秒之后的访问。
     updates.push_back(context.createRemoveUpdate(crChainId, blobId, KvMetaChunk, meta.etag, forceRemoveMaxAccessTs));
     // GcChunk: CAS-update if one already exists (relaxed coexistence), else FailIfExists create.
     // 创建内联回收写操作，写入新 gcEtag 供后续复查及收尾使用。
@@ -713,13 +713,13 @@ CoTask<Result<KvRemoveRsp>> KvCacheClient::removeForceImpl(KvExecutionContextWra
   }
 
   // Best-effort cleanup of EC fragments (implicit + explicit groups) + GcChunk.
-  // 逻辑删除已提交，再按合并记录依次尝试清除隐式和显式组。
+  // 回收写已成功，即使元数据项报告更新时缺块，也会按合并后的记录尝试删片。
   auto cleaned = co_await cleanupGcChunk(context, crChainId, blobId, gcInfo);
   // 清理出错或遇到竞争只记录告警，后续扫描可重新处理仍存在的记录。
   if (!cleaned || !*cleaned) {
     XLOGF(WARN, "Force removeEC key={} chain={}: cleanup incomplete, keeping GcChunk for later GC", key, crChainId);
   }
-  // 返回被删元数据和本次清理计划，成功响应不保证跨链分片已经全部消失。
+  // removedMeta 取自本轮预读，库接口据此报告成功，不要求逐片确认物理删除。
   co_return KvRemoveRsp{.removedMeta = std::move(meta), .gcInfo = std::move(gcInfo)};
 }
 
