@@ -10,7 +10,7 @@
 
 namespace hf3fs::storage::client::blob {
 
-// 为回收工作线程创建单链扫描请求，范围使用逻辑 Blob 标识。
+// EC 工作节点的 scanGc 从源链的完整 Blob 范围起扫，每页最多请求 1024 条回收记录。
 ListGCInfos StorageClientBlobImpl::createListGCInfos(ChainId chainId,
                                                      ChunkId chunkIdBegin,
                                                      ChunkId chunkIdEnd,
@@ -20,7 +20,7 @@ ListGCInfos StorageClientBlobImpl::createListGCInfos(ChainId chainId,
   return ListGCInfos(chainId, ChunkIdRange{chunkIdBegin, chunkIdEnd, maxNumChunkIdsToProcess}, userCtx);
 }
 
-// 枚举一页回收记录，是否达到回收时间由工作线程根据记录决定。
+// 枚举一页 GcChunk，保留尚未到期的记录，供 scanGc 统一判断。
 CoTryTask<GcInfoList> StorageClientBlobImpl::listGCInfosImpl(ExecutionContextWrapper &context,
                                                              const ListGCInfos &listGCInfos) {
   // 转换回收块前缀前核对逻辑范围，允许以数据块前缀的下一值作为排他上界。
@@ -46,7 +46,7 @@ CoTryTask<GcInfoList> StorageClientBlobImpl::listGCInfosImpl(ExecutionContextWra
 
   // 本次尝试独立组装记录和续页范围，只有整页成功才返回。
   GcInfoList gcInfoList;
-  // 按本页回收块数预留结果空间，尚未按时间或链状态筛选。
+  // 每个回收块对应一项，分片数不占用额外的分页额度。
   gcInfoList.gcInfos.reserve(list.result.chunkMetaVec.size());
   // 有后续记录时当前页保证非空，可直接取末项作为边界。
   if (list.result.moreChunksInRange) {
@@ -62,14 +62,13 @@ CoTryTask<GcInfoList> StorageClientBlobImpl::listGCInfosImpl(ExecutionContextWra
     XLOGF_IF(FATAL, chunk.inlineData.empty(), "GC Chunk {} doesn't have inline data", chunk.chunkId);
     // 将回收块前缀换回数据块前缀，得到后续回收使用的逻辑标识。
     auto blobId = getBlobId(chunk.chunkId);
-    // 为当前记录单独保存分片布局、时间和开始标志。
     auto gcInfo = GcInfo{};
-    // 解码内联记录并从块标签取得回收版本，失败时丢弃整页局部结果。
+    // 分片标签 ecEtag 和时间戳来自内联记录，条件更新用的 gcEtag 来自块标签，解码失败则整页报错。
     CO_RETURN_ON_ERROR(gcInfo.deserialize(listGCInfos.chainId(), chunk));
-    // 把逻辑标识与回收记录配对，工作线程筛选后据此创建 GCIO。
+    // scanGc 接受早于普通截止时间的记录，已启动的记录早于重试截止时间也可入选。
     gcInfoList.gcInfos.push_back({getBlobId(chunk.chunkId), gcInfo});
   }
-  // 没有下一范围时工作线程完成当前链的枚举。
+  // 即使整页都未到期，scanGc 也按 nextRange 继续，直到没有下一范围。
   co_return gcInfoList;
 }
 
@@ -88,7 +87,7 @@ CoTryTask<void> StorageClientBlobImpl::listGCInfos(std::span<ListGCInfos> listOp
                              validateChunkIdRange,
                              // 需要失败明细时返回指向调用方操作数组的指针。
                              failedOps);
-  // 批量调用结束仍需逐项确认成功，失败页不能用于推进扫描范围。
+  // scanGc 还会检查单项状态，枚举失败就停止本轮对该链的扫描。
   co_return Void{};
 }
 

@@ -19,7 +19,7 @@ ListECBlobs StorageClientBlobImpl::createListECBlobs(ChainId chainId,
   return ListECBlobs(chainId, ChunkIdRange{chunkIdBegin, chunkIdEnd, maxNumChunkIdsToProcess}, userCtx);
 }
 
-// 从元数据块还原一页已编码的 Blob，供重同步统计和选择重建对象。
+// 重同步先逐页统计进度，再从头枚举并分批重建，两遍扫描各自读取源链元数据。
 CoTryTask<BlobList> StorageClientBlobImpl::listECBlobsImpl(ExecutionContextWrapper &context,
                                                            const ListECBlobs &listECBlobs) {
   // 检查两个边界是否落在数据块标识空间允许的范围内。
@@ -28,7 +28,7 @@ CoTryTask<BlobList> StorageClientBlobImpl::listECBlobsImpl(ExecutionContextWrapp
     co_return makeError(StorageClientCode::kInvalidArg);
   }
 
-  // 将首尾映射到元数据块区间，整段扫描的排他上界改为元数据前缀的下一值。
+  // 起点必须带数据块前缀，只有排他上界可以用下一前缀，转换时换成元数据前缀的下一值。
   auto metaRange = getChunkIdRange(listECBlobs.range, ChunkType::MetaChunk);
   // 沿用原链和页大小创建底层请求，无需读取各条分片链。
   auto list = txnClient_->createListChunksOp(listECBlobs.chainId(),
@@ -60,14 +60,13 @@ CoTryTask<BlobList> StorageClientBlobImpl::listECBlobsImpl(ExecutionContextWrapp
     XLOGF_IF(FATAL, chunk.inlineData.empty(), "Blob Meta Chunk {} doesn't have inline data", chunk.chunkId);
     // 替换类型前缀，让重建请求可用逻辑标识定位同一对象。
     auto blobId = getBlobId(chunk.chunkId);
-    // 每个对象独立保存解码出的布局和版本信息。
     auto blobMeta = BlobMeta{};
-    // 从内联字节解析编码布局并保留块标签，解析失败则整页返回错误。
+    // 从内联字节解析布局并保留元数据块的 ETag，解析失败则整页返回 kDataCorruption。
     CO_RETURN_ON_ERROR(blobMeta.deserialize(listECBlobs.chainId(), chunk));
-    // 将逻辑标识与对应布局配对，供重同步判断涉及哪些分片链。
+    // 第二遍按对象标识和元数据构造 ReconstructIO，启用限速时按 blobMeta.length 计入本批字节数。
     blobList.blobs.push_back({blobId, blobMeta});
   }
-  // 返回完整页，未设置下一范围时调用方结束本链扫描。
+  // nextRange 为空只表示本遍已到链尾，重建进度还要等本页各批处理完毕。
   co_return blobList;
 }
 
@@ -86,7 +85,7 @@ CoTryTask<void> StorageClientBlobImpl::listECBlobs(std::span<ListECBlobs> listOp
                              validateChunkIdRange,
                              // 按需收集校验失败和事务执行失败的原操作指针。
                              failedOps);
-  // 调用结束后重同步方还要检查单项结果再读取本页。
+  // 重同步还要检查单项结果，失败时保留当前源链，下次从完整范围重新统计。
   co_return Void{};
 }
 

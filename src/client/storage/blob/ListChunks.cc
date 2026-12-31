@@ -26,11 +26,11 @@ ListChunksResult combineBlobLists(ChainId chainId,
                                   const ChunkIdRange &blobRange,
                                   const ListChunksOp &dataList,
                                   const ListChunksOp &metaList) {
-  // 判断另一路未返回的部分是否还可能含有比候选标识更大的对象。
+  // 只有另一路已扫过候选标识，才能把它作为下一页的排他上界。
   auto noMoreBlobAfter = [&](auto &list, auto blobId) -> bool {
     // 比较双方边界前必须统一为数据块前缀，否则类型字节会主导排序。
     XLOGF_IF(FATAL, !isBlobId(blobId), "BUG");
-    // 另一路已扫完或候选不小于其页尾时，未读条目都排在候选之后。
+    // 例如另一路降序返回 9、7 且还有续页，候选 8 可以交付，候选 5 要等可能存在的 6。
     return !list.result.moreChunksInRange || blobId >= getBlobId(list.result.chunkMetaVec.back().chunkId);
   };
 
@@ -60,9 +60,8 @@ ListChunksResult combineBlobLists(ChainId chainId,
     auto blobId = getBlobId(metaChunk.chunkId);
     // 仅在数据页也已覆盖该标识时才解码，避免越过尚未读取的数据块。
     if (noMoreBlobAfter(dataList, blobId)) {
-      // 用独立对象承接当前块的内联编码信息。
       auto blobMeta = BlobMeta{};
-      // 无法解析逻辑长度时使整页失败，避免把元数据自身大小当成文件数据长度。
+      // 解析失败使整个逻辑页报错，底层查询重试已结束，本层不会重发这对请求。
       RETURN_ON_ERROR(blobMeta.deserialize(chainId, metaChunk));
 
       // create chunk meta from blob meta
@@ -103,7 +102,7 @@ ListChunksResult combineBlobLists(ChainId chainId,
              blobRange);
     // 最终输出必须全部使用逻辑前缀。
     XLOGF_IF(FATAL, !isBlobId(iter->second.chunkId), "Not blob id");
-    // 两路各自满足上限时合并仍可能超量，这里按逻辑对象数再次截断且下限为一。
+    // 两路各自最多返回一页，合并后再按逻辑对象数截断，入口已拒绝零上限。
     if (chunkVec.size() < std::max(blobRange.maxNumChunkIdsToProcess, 1u)) {
       // 按降序追加，使最后交付的标识可以用作下一页的排他上界。
       chunkVec.push_back(iter->second);
@@ -214,19 +213,19 @@ CoTryTask<void> StorageClientBlobImpl::listChunksByTimestamp(std::span<ListChunk
   // 底层负责重试，并在过滤前用末项时间戳和标识设置续页位置。
   co_await txnClient_->listChunks(ops, userInfo, options);
 
-  // 为逐项结果检查提供本批共用的块类型标签。
+  // 时间页共用检查入口，但只检查续页非空，不做按块类型的计数。
   ChunkTagSets chunkTagSets{requestTagSet};
   // 分别处理每个时间范围，某一项失败不影响其他成功页。
   for (auto op : ioPtrs) {
     // Checks the pre-filter invariant (moreChunksInRange implies a non-empty page).
-    // 时间页只需在过滤前满足有续页则非空的约束，无需按标识降序。
+    // 原始页按时间扫描，块号不必严格降序。
     checkAndRecordListResult(*op, chunkTagSets);
     // 失败项保留底层状态，不能把它解释成没有候选对象。
     if (!op->status()) {
       // 跳过过滤，稍后统一收集失败指针。
       continue;
     }
-    // 只修改结果数组，哪怕整页被删空也保留底层续页标志和游标。
+    // 末项即使是被滤掉的元数据块，也要保留它的时间戳和块号，才能接着扫同一时间戳下的其他块。
     std::erase_if(op->result.chunkMetaVec,
                   // 按前缀剔除元数据、回收记录和纠删码分片等非数据块。
                   [](const ChunkMeta &chunk) { return !chunk.chunkId.data().starts_with(ChunkType::DataChunk); });
@@ -238,7 +237,7 @@ CoTryTask<void> StorageClientBlobImpl::listChunksByTimestamp(std::span<ListChunk
   collectFailedOps(ioPtrs, *failedOps, MethodType::listChunks, userInfo);
   // 检查失败项是否仍占用已分配的通道，发现残留时触发诊断。
   reportNumFailedOps(*failedOps, MethodType::listChunks, userInfo);
-  // 调用方应依据时间游标决定是否续扫，不能凭过滤后的页长判断。
+  // 过滤后可能一项不剩，scanEcTaskSync 在配额未满时仍按 nextTimestampRange 续扫。
   co_return Void{};
 }
 
@@ -316,7 +315,7 @@ CoTryTask<void> StorageClientBlobImpl::listChunksBypassTxn(std::span<ListChunksO
       multiOps.push_back(txnClient_->createMultiListChunksOp(std::span<ListChunksOp>(subOps).subspan(i * 2, 2)));
     }
 
-    // 等待底层按组合重试，同链范围由服务端批量查询并共用块引擎迭代器快照。
+    // 同一对范围随组合请求一起重试，成功时两页来自同一快照，后续翻页会重新取快照。
     co_await txnClient_->batchMultiListChunks(multiOps, userInfo, options);
 
     // 复用块类型标签，分别统计两路返回的物理块。
@@ -359,7 +358,7 @@ CoTryTask<void> StorageClientBlobImpl::listChunksBypassTxn(std::span<ListChunksO
   co_return Void{};
 }
 
-// 把逻辑降序页转换为末块及本页统计，供元数据层计算文件长度。
+// 从逻辑页首项取末块，供 FileOperation 按链推算文件长度或按单块范围查询块长。
 CoTryTask<void> StorageClientBlobImpl::queryLastChunk(std::span<QueryLastChunkOp> ops,
                                                       const flat::UserInfo &userInfo,
                                                       const ReadOptions &options,
@@ -378,7 +377,7 @@ CoTryTask<void> StorageClientBlobImpl::queryLastChunk(std::span<QueryLastChunkOp
   std::vector<ListChunksOp> listOps;
   // 每个查询生成一个同链同范围的枚举操作，不跨链合并统计。
   for (auto op : opsPtrs) {
-    // 沿用原页大小和用户上下文，保留调用方对统计条数的限制。
+    // queryChunksByChain 只查末块时每链取一项，要求统计全部块时把上限设为 UINT32_MAX。
     auto listOp = createListChunksOp(op->chainId(),
                                      op->chunkRange().begin,
                                      op->chunkRange().end,
@@ -403,7 +402,6 @@ CoTryTask<void> StorageClientBlobImpl::queryLastChunk(std::span<QueryLastChunkOp
     if (!list.status()) {
       // 保留原错误供文件操作层区分块不存在与其他失败。
       op.result = {list.status()};
-      // 失败列表此时指向外部容器或本地备用容器。
       if (failedOps) {
         // 追加原查询地址，避免返回即将销毁的临时枚举操作。
         failedOps->push_back(&op);
@@ -412,10 +410,10 @@ CoTryTask<void> StorageClientBlobImpl::queryLastChunk(std::span<QueryLastChunkOp
     } else if (list.chunkMetaVec()->empty()) {
       // 标识扫描的空页不能带续页标志，否则没有可用于推进的末项。
       XLOGF_IF(FATAL, list.result.moreChunksInRange, "BUG");
-      // 以空标识和零计数表示范围内无块，文件操作层据此跳过该链。
+      // FileOperation 按零计数跳过空范围，避免把存在但长度为零的块误判为缺块。
       op.result = QueryLastChunkResult{Void{}, ChunkId(), 0, 0, 0, false};
     } else {
-      // 降序首项即范围内最大标识，取其逻辑长度并保留续页标志，累计值从零开始。
+      // queryChunksByChain 用最大块号乘布局块大小再加末块字节数，空洞也计入文件长度。
       op.result = QueryLastChunkResult{Void{},
                                        list.result.chunkMetaVec[0].chunkId,
                                        list.result.chunkMetaVec[0].length,

@@ -20,7 +20,7 @@
 #include "fmt/core.h"
 
 namespace hf3fs::storage::client::blob {
-// 把工作线程筛出的回收记录封装成单个 Blob 的请求，实际删除由批量入口驱动。
+// scanGc 按记录时间和链可用性筛选后，为每个入选的 Blob 创建一项回收请求。
 GCIO StorageClientBlobImpl::createGCIO(ChainId chainId, ChunkId blobId, GcInfo gcInfo, void *userCtx) {
   // 分配请求号并保存链、逻辑标识和回收记录，用户上下文只随操作透传。
   return GCIO(nextRequestId(), chainId, std::move(blobId), std::move(gcInfo), userCtx);
@@ -53,25 +53,25 @@ CoTryTask<void> StorageClientBlobImpl::gcImpl(ExecutionContextWrapper &context, 
       // 按成功结束，避免再用旧记录删除分片。
       co_return Void{};
     }
-    // 同时换用当前记录的分片布局、开始标志和版本标签。
+    // 即使标签已变也改用当前记录的布局和状态，事务重试不会再按扫描时的截止时间筛选。
     gcInfo = *crResult->gcInfo;
   }
   // 在首次可能修改存储之前标记重试，使后续事务尝试重新读取记录。
   gc.retry = true;
 
-  // 保留逻辑标识，收尾时由它定位原链上的回收块。
   auto blobId = gc.chunkId;
   // 已开始的记录可直接继续清理，无需再次改写标签。
   if (!gcInfo.started) {
-    // 以旧标签为条件写入开始标志，成功后副本持有新标签，失败则不删分片。
+    // 用旧 gcEtag 条件写入 started 并更换 gcEtag，使仍持旧标签的编码事务无法提交。
     CO_RETURN_ON_ERROR(co_await startGC(context, gc.chainId(), gc.chunkId, gcInfo));
   }
-  // 按编码标签批删分片，缺失视为已删，标签冲突需复查引用，失败时保留回收记录。
+  // 按 ecEtag 分链删片，缺片视为成功，标签冲突时复查源链的元数据和回收记录。
+  // 删片失败时不回滚其他链上已完成的删除，也不继续删除回收记录。
   CO_RETURN_ON_ERROR(co_await removeECFragments(context, gc.chainId(), gc.chunkId, gcInfo));
-  // 分片清理成功后才按当前回收标签删除记录，避免误删随后写入的版本。
+  // 用当前 gcEtag 条件删除回收块，此处遇到缺块仍返回错误，只有重入后读不到记录才按成功结束。
   CO_RETURN_ON_ERROR(co_await removeGC(context, gc.chainId(), blobId, gcInfo));
 
-  // 两阶段删除都已返回成功，本次事务无需再重试。
+  // 源链已确认删除本轮持有的回收记录。
   co_return Void{};
 }
 
@@ -80,7 +80,7 @@ CoTryTask<void> StorageClientBlobImpl::batchGC(std::span<GCIO> gcIOs,
                                                const flat::UserInfo &userInfo,
                                                const txn::TransactionOptions &options,
                                                std::vector<GCIO *> *failedIOs) {
-  // 等待整批事务结束，标签冲突可触发重试，回收遇到链不可用则按永久事务错误处理。
+  // 标签冲突可触发等待重试，链不可用则终止该项事务，原始错误仍写回 GCIO。
   co_await startTransactions(MethodType::batchGC,
                              gcIOs,
                              &StorageClientBlobImpl::gcImpl,
@@ -90,7 +90,7 @@ CoTryTask<void> StorageClientBlobImpl::batchGC(std::span<GCIO> gcIOs,
                              noop,
                              // 可选失败列表保存调用方原始操作的指针。
                              failedIOs);
-  // 批量协程正常结束时仍可能存在失败项。
+  // scanGc 逐项检查结果，即使有失败也按枚举游标翻页，未清除的记录可在后续扫描中再次入选。
   co_return Void{};
 }
 

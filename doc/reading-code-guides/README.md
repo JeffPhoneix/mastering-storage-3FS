@@ -277,7 +277,7 @@
 | 031 | client/storage/blob · 副本和纠删读 | 6 | [ECRead.cc](../../src/client/storage/blob/ECRead.cc#L476) |
 | 035 | client/storage/blob · 写入截断和删除 | 4 | [Remove.cc](../../src/client/storage/blob/Remove.cc#L28) |
 | 037 | client/storage/blob · 纠删编解码及重建 | 5 | [Encode.cc](../../src/client/storage/blob/Encode.cc#L372) |
-| 039 | client/storage/blob · 枚举与回收 | 4 | [ListChunks.cc](../../src/client/storage/blob/ListChunks.cc#L246) |
+| 039 | client/storage/blob · 枚举与回收 | 4 | [ListChunks.cc](../../src/client/storage/blob/ListChunks.cc#L245) |
 | 091 | fbs/gc_worker | 3 | [SerdeService.h](../../src/fbs/gc_worker/SerdeService.h#L134) |
 | 096 | fbs/ec_worker | 4 | [Constants.h](../../src/ec_worker/protocol/Constants.h#L23) |
 | 119 | ec_worker/service · 纠删操作 | 5 | [EcWorkerOperatorImpl.cc](../../src/ec_worker/service/EcWorkerOperatorImpl.cc#L778) |
