@@ -237,7 +237,7 @@ CoTask<IOResult> StorageClientBlobImpl::directWriteECImpl(ExecutionContextWrappe
   //    committed despite a reported transient error.
   // 只有开启乐观模式且本事务尚无编码标签时才跳过复制链预读。
   if (config_.direct_write_ec_optimistic() && context.encodeEtags.empty()) {
-    // 空状态表示本轮未探测旧数据，提交时无需保留旧内容。
+    // 未读 DataChunk 就没有旧标签，encodeWrite 提交整块覆盖时会用空期望标签删除数据块。
     auto emptyCRState = CRReadResult{};
     // 默认让事务层处理失败，只有编码方明确允许时才能立即改写复制链。
     auto fallback = EncodeFallback::kRetry;
@@ -268,7 +268,7 @@ CoTask<IOResult> StorageClientBlobImpl::directWriteECImpl(ExecutionContextWrappe
     if (fallback != EncodeFallback::kRetry) {
       // Nothing of the attempt is left on disk: switch to a CR write right away, hinting
       // whether the blob meta already exists so writeCRImpl can skip its speculative write.
-      // 单独记录触发即时回退的直接写冲突。
+      // 这里也统计本地编码准备失败后的回退，即使撤销 GcChunk 失败也可能走到这里。
       direct_write_ec_conflicts.addSample(1, context.requestTagSet);
       // 仅在明确发现元数据时提示跳过注定失败的复制链试写。
       co_return co_await writeCRImpl(context, write, {.metaExists = fallback == EncodeFallback::kWriteCRMetaExists});
@@ -280,7 +280,7 @@ CoTask<IOResult> StorageClientBlobImpl::directWriteECImpl(ExecutionContextWrappe
       // 按请求标签统计需要交还事务层的冲突。
       direct_write_ec_conflicts.addSample(1, context.requestTagSet);
     }
-    // 保留失败结果和上下文里的编码标签，供下一轮辨认已完成的步骤。
+    // 分片开始写入后不再就地回退，若事务获准重试且仍走直接编码，就凭保留的标签复查原链。
     co_return result;
   }
 
@@ -329,7 +329,7 @@ CoTask<IOResult> StorageClientBlobImpl::directWriteECImpl(ExecutionContextWrappe
 
   // 读后编码仍由被调方明确指出能否直接回退。
   auto fallback = EncodeFallback::kRetry;
-  // 带上已读版本和可能属于本事务的回收记录，先清旧片再尝试新编码。
+  // 提交时沿用读到的数据块标签，若还有本事务的回收记录则在登记新布局前先清旧片。
   auto result = co_await encodeWrite(context,
                                      write.chainId(),
                                      write.chunkId,
@@ -353,7 +353,7 @@ CoTask<IOResult> StorageClientBlobImpl::directWriteECImpl(ExecutionContextWrappe
   } else if (fallback != EncodeFallback::kRetry) {
     // Nothing of the attempt is left on disk: switch to a CR write right away, hinting
     // whether the blob meta already exists so writeCRImpl can skip its speculative write.
-    // 将读后编码回退计入直接写冲突。
+    // 与乐观路径一样，凡是立即回退的尝试都计入冲突指标。
     direct_write_ec_conflicts.addSample(1, context.requestTagSet);
     // 传递元数据存在提示，避免重复尝试与已知状态冲突的更新。
     co_return co_await writeCRImpl(context, write, {.metaExists = fallback == EncodeFallback::kWriteCRMetaExists});
@@ -376,7 +376,7 @@ CoTask<IOResult> StorageClientBlobImpl::writeCRImpl(ExecutionContextWrapper &con
   // i.e. neither a DataChunk (CR state) nor a MetaChunk (EC state) is present. Conflicts
   // surface as kBlobAlreadyExists — kChunkAlreadyExists is reserved for internal
   // conflicts and would be remapped to a retryable error by toTransactionError.
-  // 排他创建把已有逻辑块视为业务冲突，不能当作普通内部竞争反复重试。
+  // 排他创建遇到其他版本时返回 kBlobAlreadyExists，事务层默认不重试这个业务错误。
   const auto isCreate = (write.flags & UpdateFlags::FailIfExists) != UpdateFlags{};
 
   // 已知元数据存在就足以判定排他创建失败。
@@ -443,7 +443,7 @@ CoTask<IOResult> StorageClientBlobImpl::writeCRImpl(ExecutionContextWrapper &con
           write.checksum = ChecksumInfo::create(ChecksumType::CRC32C, write.data, write.length);
           // 沿用现有数据块的返回信息，仅修正本次创建的完成状态。
           auto result = updates[0].result;
-          // 用请求字节数替换已存在错误，恢复原创建应答。
+          // 只把长度改为请求字节数，其余字段来自本轮冲突响应，未重读原创建应答。
           result.lengthInfo = write.length;
           // 直接报告成功，避免再次修改已创建的数据。
           co_return result;
@@ -469,7 +469,8 @@ CoTask<IOResult> StorageClientBlobImpl::writeCRImpl(ExecutionContextWrapper &con
   }
 
   // restore from EC and write CR
-  // 在本客户端分片集合中登记块号，同块恢复冲突即快速重试，退出时守卫注销且等待期间不持互斥锁。
+  // 本实例只按块号登记恢复写，重复登记返回 kTxnFastRetry，截断和删除不经过此处。
+  // 分片锁只保护集合的插入和移除，协程等待期间保留登记，返回时由守卫注销。
   LOCK_BLOB(write.chunkId);
   // 统计进入纠删码内容恢复路径的写入尝试。
   num_write_ec.addSample(1, context.requestTagSet);
@@ -485,7 +486,7 @@ CoTask<IOResult> StorageClientBlobImpl::writeCRImpl(ExecutionContextWrapper &con
     blobMetaStorage = *hint.blobMeta;
   } else {
     // read meta
-    // 只有存在性提示时重新读取内联元数据，获取布局、长度和版本。
+    // 试写发现元数据或上游只传了存在性提示时，都要读出布局、长度和标签。
     auto crReadResult = co_await readCR(context, write.chainId(), write.chunkId, 0, 0, net::RDMABuf{}, READ_META);
     // 无法读出可信布局时停止恢复，退出时释放本地登记。
     CO_RETURN_ON_ERROR(crReadResult);
@@ -534,7 +535,7 @@ CoTask<IOResult> StorageClientBlobImpl::writeCRImpl(ExecutionContextWrapper &con
     // 此路径传输区就是用户载荷，两者共用校验值。
     write.checksum = checksum;
   } else {
-    // 按旧逻辑长度记录需要恢复的写入规模。
+    // 指标按旧对象全长计字节，包含即将覆盖的区间，不能据此推算分片传输量。
     write_ec_read_bytes.addSample(blobMeta.length, context.requestTagSet);
     // rdmabuf is empty, so readEC allocates DMA-pool buffers and sets `buffer`
     // to alias into them. We move ECReadResult::alloc to readAlloc below to
@@ -603,7 +604,7 @@ CoTryTask<void> StorageClientBlobImpl::batchWrite(std::span<WriteIO> writeIOs,
                              options,
                              validateDataRange,
                              failedIOs);
-  // 批次返回只表示调度已结束，PioV 还会汇总每项的长度或错误。
+  // 返回时各项重试已结束，PutSession::writeImpl 若从 lengthInfo 发现失败，会关闭会话并清理本代数据。
   co_return Void{};
 }
 

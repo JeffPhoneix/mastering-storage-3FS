@@ -42,7 +42,7 @@ CoTryTask<void> StorageClientBlobImpl::writeECFragments(ExecutionContextWrapper 
   iobuffers.reserve(fragments.size());
   // 按编码输出顺序包装内存，校验值仍由原数组提供。
   for (auto &[rdmabuf, checksum] : fragments) {
-    // 这里只包装已有内存，编码方须让分片内容存活到异步写完。
+    // IOBuffer 只借用分片内存，encodeWrite 等待本协程返回期间仍持有原文视图和校验片分配。
     iobuffers.emplace_back(rdmabuf);
   }
 
@@ -87,7 +87,7 @@ CoTryTask<void> StorageClientBlobImpl::writeECFragments(ExecutionContextWrapper 
             fragmentIdx,
             ecChain,
             writeEC.status());
-      // 将原错误交给编码方，分片已存在会触发事务重试。
+      // encodeWrite 将分片已存在转为 kTxnWaitAndRetry，其余错误原样上交。
       co_return makeError(writeEC.status());
     }
 
@@ -103,7 +103,7 @@ CoTryTask<void> StorageClientBlobImpl::writeECFragments(ExecutionContextWrapper 
             ecChain,
             writeEC.result,
             checksum);
-      // 即使写请求成功，内容不符也要阻止提交并留下回收线索。
+      // 编码开始时已登记 GcChunk，校验失败就停止发布，保留记录供后续清理。
       co_return makeError(StorageClientCode::kChecksumMismatch);
     }
   }
@@ -169,7 +169,7 @@ CoTryTask<void> StorageClientBlobImpl::removeECFragments(ExecutionContextWrapper
     // 通知调用方可以继续移除或替换本代回收记录。
     co_return Void{};
   } else {
-    // 统一复查冲突分片，避免仅凭标签不同就删除并发编码的数据。
+    // 只有首轮全是成功、缺片或标签冲突才会走到这里，复查范围限于标签冲突的片。
     co_return co_await removeECFragmentsIfUnneed(context, chainId, blobId, mismatches);
   }
 }
@@ -191,7 +191,7 @@ CoTryTask<void> StorageClientBlobImpl::removeECFragmentsIfUnneed(
   // 发现已发布的纠删码表示时，整组冲突分片都暂不删除。
   if (crResult->blobMeta) {
     XLOGF(ERR, "blob {}@{} meta exists, can't remove fragments", blobId, chainId);
-    // 让事务退避后重新读取状态，避免沿用过期判断。
+    // gcImpl 和 encodeStart 会传播重试请求，已提交的复制写只保留清理记录。
     co_return makeError(StorageClientCode::kTxnWaitAndRetry);
   }
 
@@ -266,7 +266,7 @@ CoTryTask<void> StorageClientBlobImpl::startGC(ExecutionContextWrapper &context,
   XLOGF_IF(FATAL, !isBlobId(blobId) || gcInfo.started, "BUG");
   // 先修改本地副本，使序列化的内联内容带上已启动标志。
   gcInfo.started = true;
-  // 为回收块生成新版本，分片对应的编码标签保持不变。
+  // 只更换回收块的 gcEtag，内联记录中的 ecEtag 仍须匹配原分片。
   auto newGCEtag = Uuid::random().asString();
   // 仅当服务端仍持有原回收标签时才允许替换记录。
   auto update =
@@ -302,7 +302,7 @@ CoTryTask<void> StorageClientBlobImpl::removeGC(ExecutionContextWrapper &context
   // 此处保留包括记录缺失在内的错误，由调用方决定是否继续。
   if (!removeGC.status()) {
     XLOGF(ERR, "Failed to remove GcInfo of blob {}@{}, error {}", blobId, chainId, removeGC.status());
-    // 后台回收会检查此错误，已提交的数据写回则允许稍后再清理。
+    // gcImpl 会传播错误，若事务重入则重读回收块，届时记录已缺失才按完成返回。
     co_return makeError(removeGC.status());
   }
   // 本轮所持版本的回收记录已删除。
@@ -328,7 +328,7 @@ CoTask<IOResult> StorageClientBlobImpl::writeCRAndRemoveEC(ExecutionContextWrapp
            blobId,
            chainId);
 
-  // 从旧元数据复制布局和编码标签，直接登记为可以清理的状态。
+  // 旧元数据标签同时作为分片和回收块的初始标签，started 为真，提交后无需再调用 startGC。
   auto gcInfo = GcInfo(blobMeta, true);
   // 为借用的写回区建立描述，底层分配仍由调用协程持有。
   auto iobuffer = IOBuffer(rdmabuf);
@@ -381,7 +381,7 @@ CoTask<IOResult> StorageClientBlobImpl::writeCRAndRemoveEC(ExecutionContextWrapp
   // 优先传播引起整批中止的真实错误，失败时不触碰旧分片。
   CO_RETURN_ON_ERROR(checkUpdateResults(updateCRs));
 
-  // 新数据已提交，按回收记录清理旧片不会改变本次写入的返回状态。
+  // 新数据已提交，写入和截断都等待清理尝试结束，但不把清理错误交给事务层重放数据写入。
   auto cleanFragments = co_await removeECFragments(context, chainId, blobId, gcInfo);
   // 仅在所有旧片都确认清理后才能撤掉后台回收线索。
   if (cleanFragments) {

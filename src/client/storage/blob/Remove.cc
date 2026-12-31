@@ -52,7 +52,6 @@ CoTask<RemoveChunksResult> StorageClientBlobImpl::removeChunksImpl(ExecutionCont
     const auto blobId = remove.chunkRange().begin;
     // 两个结果槽位分别表示数据块和元数据块是否存在。
     std::vector<ReadIO> reads;
-    // 一次为两种表示预留读取操作。
     reads.reserve(2);
     // 用零长度读取探测数据块，无需把待删内容传回客户端。
     reads.push_back(context.createReadIO(remove.chainId(), blobId, ChunkType::DataChunk, 0, 0, nullptr, nullptr));
@@ -99,11 +98,9 @@ CoTask<RemoveChunksResult> StorageClientBlobImpl::removeChunksImpl(ExecutionCont
       auto &meta = metaChunks.emplace_back();
       // 恢复元数据类型前缀，满足反序列化对物理键的要求。
       meta.chunkId = getChunkId(blobId, ChunkType::MetaChunk);
-      // 保留更新版本，供重建元数据读取结果使用。
+      // BlobMeta::deserialize 会用这三个版本字段重建内联读取结果。
       meta.updateVer = ioresult.updateVer;
-      // 单独保留已提交版本，避免与更新版本混用。
       meta.commitVer = ioresult.commitVer;
-      // 链版本取自本次提交对应的链配置。
       meta.chainVer = ioresult.commitChainVer;
       // 记录内联元数据块的完整字节数，逻辑内容长度另由反序列化取得。
       meta.length = ioresult.chunkTotalLen;
@@ -165,7 +162,8 @@ CoTask<RemoveChunksResult> StorageClientBlobImpl::removeChunksImpl(ExecutionCont
     num_empty_removes.addSample(1, context.requestTagSet);
   }
 
-  // 请求上限也用于判断后续窗口失败时能否先交付已有进度。
+  // 两类键各自最多列出 maxChunks 项，成功窗口跨轮累加，返回总数可能超过这个值。
+  // 只有窗口更新的常规错误才按此阈值交付已有进度，下面显式识别的冲突会先返回重试。
   const auto maxChunks = remove.chunkRange().maxNumChunkIdsToProcess;
   // Number of blobs coalesced into one multiUpdate.  With batchSize == 1 each window
   // holds a single blob, so the per-blob handling below is identical to the legacy,
@@ -207,7 +205,7 @@ CoTask<RemoveChunksResult> StorageClientBlobImpl::removeChunksImpl(ExecutionCont
       for (auto &update : updates) {
         // 取出本项状态码，区分表示变化与一般更新错误。
         auto code = update.statusCode();
-        // 数据已消失或元数据已出现都要求重新列举当前范围。
+        // 收到更新缺块或元数据已存在时，下一轮从原范围重新点查或列举。
         if (code == StorageClientCode::kUpdateChunkNotFound || code == StorageClientCode::kChunkAlreadyExists) {
           // 统计引发范围重试的冲突，一次窗口失败只记一次。
           num_remove_conflict_retry.addSample(1, context.requestTagSet);
@@ -237,7 +235,7 @@ CoTask<RemoveChunksResult> StorageClientBlobImpl::removeChunksImpl(ExecutionCont
   // EC blobs: coalesce the per-blob [remove MetaChunk, write GcChunk] pairs into a
   // single multiUpdate per window, then clean up the EC fragments concurrently.
   {
-    // 元数据列表中的每项都需要先登记回收才能安全移除引用。
+    // 每个元数据块都要与对应回收记录在同一窗口内原子交接。
     auto &chunks = metaChunks;
     // 按窗口推进纠删码块，每轮先完成逻辑删除再尝试物理清理。
     for (size_t base = 0; base < chunks.size(); base += batchSize) {
@@ -251,7 +249,6 @@ CoTask<RemoveChunksResult> StorageClientBlobImpl::removeChunksImpl(ExecutionCont
       std::vector<GcInfo> gcInfos;
       // 为每个块预留两个原子更新槽位。
       updates.reserve(count * 2);
-      // 块号数组按窗口内的逻辑块数分配空间。
       blobIds.reserve(count);
       // 回收记录与块号一一对应，两者在异步清理结束前保持有效。
       gcInfos.reserve(count);
@@ -303,7 +300,7 @@ CoTask<RemoveChunksResult> StorageClientBlobImpl::removeChunksImpl(ExecutionCont
           co_return makeError(StorageClientCode::kTxnWaitAndRetry);
         }
       }
-      // 其余失败由通用检查优先选出真实错误，包括标签不匹配。
+      // 标签不匹配走通用检查，只有未按下方阈值返回进度时，事务层才会将它转成等待重试。
       auto result = checkUpdateResults(updates);
       // 更新未全部成功时只能交付此前窗口的进度。
       if (!result) {
@@ -322,7 +319,7 @@ CoTask<RemoveChunksResult> StorageClientBlobImpl::removeChunksImpl(ExecutionCont
 
       // Fragment + GcChunk cleanup is best-effort (leftovers are reclaimed later by
       // the GC scanner) and batched by chain across the whole window.
-      // 借用本窗口的块号和回收记录等待清理，遗留项交给后台扫描。
+      // 等本窗口的清理尝试结束才进入下一窗，清理失败不扣减已确认的逻辑删除数。
       co_await removeECBlobsBatched(context, remove.chainId(), {blobIds.begin(), blobIds.end()}, gcInfos);
     }
   }
@@ -359,7 +356,6 @@ CoTask<void> removeByChainWithRetry(ExecutionContextWrapper &context,
                                     const std::function<void(const RemoveOpTask &, const Status &)> &onResult) {
   // 没有待清理任务时无需建立链分组或调用回调。
   if (tasks.empty()) {
-    // 空任务集不产生任何结果通知。
     co_return;
   }
 
@@ -453,7 +449,6 @@ CoTask<void> StorageClientBlobImpl::removeECBlobsBatched(ExecutionContextWrapper
   XLOGF_IF(FATAL, gcInfos.size() != n, "BUG, blobIds/gcInfos size mismatch {} {}", n, gcInfos.size());
   // 空窗口无需获取路由或启动清理。
   if (n == 0) {
-    // 直接结束且不产生回收任务。
     co_return;
   }
 
@@ -504,7 +499,7 @@ CoTask<void> StorageClientBlobImpl::removeECBlobsBatched(ExecutionContextWrapper
         // 只结束当前回调，其他片的失败标记不会被成功结果重置。
         return;
       }
-      // 包括标签变化在内的未决错误都要保留该块的回收凭据。
+      // 批删遇到标签冲突不在这里换标签再删，保留回收记录供 gcImpl 调用 removeECFragments 复查。
       cleaned[b] = false;
       XLOGF(ERR,
             "Failed to remove blob {}@{} fragment {}@{}, error {}",
@@ -601,7 +596,7 @@ CoTryTask<void> StorageClientBlobImpl::removeChunks(std::span<RemoveChunksOp> re
                              options,
                              validateRemoveOps,
                              failedOps);
-  // 批次完成后仍需逐项检查状态，FileOperation 会汇总成功数量和续扫标志。
+  // BlobDirectory::removeRangeOnChains 逐链检查状态并累加删除数，只对仍需续扫的链重发原范围。
   co_return Void{};
 }
 

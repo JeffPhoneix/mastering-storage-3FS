@@ -16,12 +16,10 @@ namespace hf3fs::storage::client::blob {
 static std::vector<TruncateChunkOp *> validateChunkSize(const std::vector<TruncateChunkOp *> &ops) {
   // 这里只保存借用的指针，事务结果仍写回调用方的操作数组。
   std::vector<TruncateChunkOp *> validOps;
-  // 按全部通过时的数量预留位置，筛选过程中无需扩容。
   validOps.reserve(ops.size());
 
   // 逐项核对目标字节数，一项越界不妨碍其余块提交。
   for (size_t opIndex = 0; opIndex < ops.size(); opIndex++) {
-    // 保留原数组中的位置，便于将错误对应到具体请求。
     auto op = ops[opIndex];
     // 目标长度可以等于块容量，超过容量才拒绝。
     if (op->chunkLen > op->chunkSize) {
@@ -54,7 +52,7 @@ CoTask<IOResult> StorageClientBlobImpl::truncateImpl(ExecutionContextWrapper &co
 
   // truncate CR
   {
-    // 两个操作按固定顺序保存，第二项负责判定是否需要恢复分片。
+    // 第一项返回截断结果，第二项检查当前块是否已切换到纠删码布局。
     std::vector<UpdateOp> updates{};
     // write CR data
     // 将目标长度、容量和只扩展标志交给块引擎，并为本次变更生成新标签。
@@ -72,7 +70,7 @@ CoTask<IOResult> StorageClientBlobImpl::truncateImpl(ExecutionContextWrapper &co
     // 两项在同一链上原子执行，元数据存在时数据块的截断也会中止。
     co_await context.multiUpdate({updates.begin(), updates.end()});
 
-    // 只有第二项明确发现元数据才转入纠删码路径。
+    // 元数据已存在时，第一项可能只报同批中止，须先看第二项才能识别布局冲突。
     if (updates[1].statusCode() != StorageClientCode::kChunkAlreadyExists) {
       // 其余情况沿用第一项的长度或错误，由事务层决定是否重试。
       co_return updates[0].result;
@@ -97,7 +95,7 @@ CoTask<IOResult> StorageClientBlobImpl::truncateImpl(ExecutionContextWrapper &co
   auto buffer = net::RDMABuf{};
   // 写回复制链时需要覆盖整个新内容的校验值。
   auto checksum = ChecksumInfo{};
-  // 只扩展模式保留较长的旧内容，普通截断则严格采用指定字节数。
+  // 只扩展时取新旧长度的较大值，即使长度不变，下方仍会把纠删码内容写回复制链。
   auto newLength = truncate.onlyExtendChunk ? std::max(truncate.chunkLen, blobMeta.length) : truncate.chunkLen;
   // When readEC allocates buffers (rmdabuf was empty), we move the Allocation
   // out of ECReadResult to keep it alive past the else block — `buffer` aliases
@@ -137,7 +135,7 @@ CoTask<IOResult> StorageClientBlobImpl::truncateImpl(ExecutionContextWrapper &co
     // 传入空视图时，非空结果必须附带分配对象。
     XLOGF_IF(FATAL, !readAlloc, "expected alloc: rdmabuf was empty");
 
-    // 在写入零字节前确认缓冲区容得下扩展后的完整内容。
+    // 缓冲区须同时容纳保留的前缀和可能需要补零的尾部。
     XLOGF_IF(FATAL, buffer.size() < newLength, "BUG, {} {}", newLength, buffer.size());
 
     // 待覆盖区从前缀末尾开始，第一段校验值已包含全部保留字节。
@@ -191,7 +189,7 @@ CoTryTask<void> StorageClientBlobImpl::truncateChunks(std::span<TruncateChunkOp>
                              options,
                              validateChunkSize,
                              failedOps);
-  // 批次结束后仍需检查各项结果，PioV 会跳过截断失败所关联的写入。
+  // PioV::executeWrite 按失败项的 userCtx 剔除同一请求的全部写片段，其他请求仍可提交。
   co_return Void{};
 }
 
