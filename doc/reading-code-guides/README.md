@@ -115,7 +115,7 @@
 | 070 | meta/store/ops · 目录查询和清理 | 4 | [List.cc](../../src/meta/store/ops/List.cc#L54) |
 | 084 | fbs/meta · 通用类型和缓存 | 5 | [Utils.h](../../src/fbs/meta/Utils.h#L107) |
 | 085 | fbs/meta · 元数据编码 | 4 | [Schema.cc](../../src/fbs/meta/Schema.cc#L86) |
-| 086 | fbs/meta · 元数据服务协议 | 1 | [Service.h](../../src/fbs/meta/Service.h#L1826) |
+| 086 | fbs/meta · 元数据服务协议 | 1 | [Service.h](../../src/fbs/meta/Service.h#L1828) |
 | 128 | client/meta · 元数据请求实现 | 2 | [MetaClientImpl.cc](../../src/client/meta/MetaClientImpl.cc#L670) |
 | 164 | client/meta · 路由和目录遍历 | 5 | [RecursiveDirectoryIterator.cc](../../src/client/meta/RecursiveDirectoryIterator.cc#L59) |
 | 195 | stubs/MetaService | 3 | [MetaServiceStub.h](../../src/stubs/MetaService/MetaServiceStub.h#L11) |

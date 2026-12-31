@@ -73,18 +73,15 @@ enum class ClientFeature : uint8_t {
   // 声明可读带版本的对象索引，当前 inode 检查尚未以此位限制访问。
   BlobDirVersionedETagRead = 1u << 4,
 };
-// MetaClientImpl 在发送边界写入本客户端实现的能力集合。
+// MetaClientImpl::retryImpl 在校验请求前填入能力位，同一请求重试时沿用这组能力。
 inline constexpr uint8_t kSupportedClientFeatures =
-    // 文件寻址和尾块长度解析各占独立一位。
     uint8_t(ClientFeature::ProgressiveStripeLayout) | uint8_t(ClientFeature::LazyEof) |
-    // 对象数据布局与特殊节点解码可分别协商。
     uint8_t(ClientFeature::BlobDirDataLayout) | uint8_t(ClientFeature::SpecialInode) |
-    // 提前通告新版 ETag 的读取能力，供后续格式切换使用。
     uint8_t(ClientFeature::BlobDirVersionedETagRead);
 
 // 所有元数据请求共享调用身份、重试标识和原始客户端的格式能力。
 struct ReqBase {
-  // 业务操作用该用户做权限判断，需认证的入口先由 MetaOperator 核验。
+  // 启用认证时，调用 AUTHENTICATE 的入口先核验用户，再用处理后的身份检查权限。
   SERDE_STRUCT_FIELD(user, UserInfo{});
   // 发包时填入客户端实例标识，目录锁按其中的 UUID 区分持有者。
   SERDE_STRUCT_FIELD(client, ClientId::localZero());
@@ -185,7 +182,7 @@ struct ReqBase {
   // 利用响应的成员形状同时支持单节点、批量和无属性应答。
   template <typename Rsp>
   Result<Void> checkResponseFeatures(const Rsp &rsp) const {
-    // 有单项属性时先检查它，失败即停止构造可交付的响应。
+    // 单项属性不兼容时直接返回错误，不能像批查那样只隐藏一项。
     if constexpr (requires { rsp.stat; }) RETURN_ON_ERROR(checkInodeFeatures(rsp.stat));
     // 仅对含节点数组的响应实例化逐项检查。
     if constexpr (requires { rsp.inodes; }) {
@@ -228,7 +225,7 @@ struct ReqBase {
             inode.reset();
             // 只有响应定义了并行版本数组才尝试清理标签。
             if constexpr (requires { rsp.versions; }) {
-              // 兼容空或较短的版本数组，清零后客户端不会误用旧副本。
+              // 清零对应版本，防止客户端把隐藏后的空槽当成缓存命中。
               if (i < rsp.versions.size()) rsp.versions[i] = 0;
             }
           }
@@ -261,7 +258,7 @@ struct RspBase {
 };
 
 // authentication
-// 认证入口直接核验基类所带的用户信息。
+// MetaOperator::authenticate 在认证开关关闭时原样返回请求中的用户。
 struct AuthReq : ReqBase {
   // 保留空请求体的位置，凭据随公共用户字段发送。
   SERDE_STRUCT_FIELD(dummy, Void{});
@@ -279,7 +276,7 @@ struct AuthReq : ReqBase {
 
 // 认证成功后返回服务端处理过的用户信息。
 struct AuthRsp : RspBase {
-  // 客户端从此处取回认证后的身份和权限信息。
+  // 启用认证时，客户端从这里取回用户库核验后的身份和权限信息。
   SERDE_STRUCT_FIELD(user, UserInfo{});
 
  public:
@@ -287,7 +284,6 @@ struct AuthRsp : RspBase {
   AuthRsp() = default;
   // 由认证入口把核验后的用户封装进响应。
   AuthRsp(UserInfo user)
-      // 移入处理后的用户，避免重新从原始凭据推导权限。
       : user(std::move(user)) {}
 };
 
@@ -299,14 +295,14 @@ struct StatFsReq : ReqBase {
   StatFsReq() = default;
   // 发起查询时只需要调用者身份。
   StatFsReq(UserInfo user)
-      // FileHelper 查询空间时使用公共头中的用户。
+      // 用户身份供入口认证，FileHelper 返回各用户共用的空间汇总。
       : ReqBase(std::move(user)) {}
-  // 无额外参数约束，服务入口仍执行用户认证。
+  // 请求无需额外校验，FileHelper 正常运行但汇总缓存缺失或过期时返回 kResourceBusy。
   Result<Void> valid() const { return VALID; }
 };
 // FileHelper 汇总存储空间后按字节返回三项统计。
 struct StatFsRsp : RspBase {
-  // 纳入统计的磁盘容量之和。
+  // 只累加本轮查询成功的非备份盘容量，部分节点查询失败时汇总可能不完整。
   SERDE_STRUCT_FIELD(capacity, uint64_t(0));
   // 用总容量减去汇总可用空间得到已用字节数。
   SERDE_STRUCT_FIELD(used, uint64_t(0));
@@ -415,7 +411,7 @@ struct BatchStatRsp : RspBase {
   // inodes, labeling each returned inode (0 = none). An empty inodes[i] whose
   // version echoes the request's nonzero cachedVersions[i] means the client's
   // copy is current: one key has one value per version.
-  // 空槽仅在回显同下标的非零请求版本时才允许复用缓存。
+  // 客户端先核对结果和版本数组都与请求等长，再用空槽回显的非零版本确认副本。
   SERDE_STRUCT_FIELD(versions, std::vector<uint64_t>());
 
  public:
@@ -467,7 +463,7 @@ struct BatchStatByPathRsp : RspBase {
 // create
 // 按名称创建普通文件，已有同名项时由打开标志和重放判断决定结果。
 struct CreateReq : ReqBase {
-  // 多级路径先解析父目录，单名创建按父 inode 分发到批处理队列。
+  // 多级路径先尝试打开已有项，末级缺失时改写为父目录号和单名，再按父目录分批创建。
   // 创建事务对父节点和新目录项登记读冲突，防止并发删除父目录或抢建同名文件。
   SERDE_STRUCT_FIELD(path, PathAt());
   // 可写打开提供会话时在事务内登记，省略时受无会话写策略限制。
@@ -505,7 +501,7 @@ struct CreateReq : ReqBase {
       : ReqBase(std::move(user), Uuid::random()),
         // 持有原始路径，多级解析后服务端可改写为父节点和末级名称。
         path(std::move(path)),
-        // 保留调用者分配的会话，重放时据此恢复写打开状态。
+        // 重放可写创建时，prepareCreateReplay 用会话号判断能否保留写凭据，不重新登记会话。
         session(session),
         // 同名打开沿用创建方指定的访问模式。
         flags(flags),
@@ -541,10 +537,10 @@ struct CreateReq : ReqBase {
 struct CreateRsp : RspBase {
   // 新文件或已有文件的属性供客户端建立打开状态。
   SERDE_STRUCT_FIELD(stat, Inode());
-  // 新建空文件和创建重放无需再截断，命中已有文件时可能置位。
+  // 新建或命中同一非零创建 UUID 时返回假，避免重试 O_TRUNC 清掉创建后写入的数据。
   SERDE_STRUCT_FIELD(needTruncate, false);
   // The writer credential granted to this O_TRUNC open, echoed to complete its truncate.
-  // 客户端将获授的写凭据带回截断后的同步请求。
+  // 批量创建路径仅在本批只有一项创建时才尝试为已有文件的 O_TRUNC 签发凭据。
   SERDE_STRUCT_FIELD(exclusiveWriteToken, std::optional<Uuid>());
   // Versions labeling `stat` and, for a single-name request whose entry names
   // it directly, that directory entry; 0 = none. See StatRsp.
@@ -764,7 +760,7 @@ struct RemoveReq : ReqBase {
   SERDE_STRUCT_FIELD(path, PathAt());
   // 开启类型检查后，AT_REMOVEDIR 用于区分 rmdir 与 unlink。
   SERDE_STRUCT_FIELD(atFlags, AtFlags());
-  // 递归删除允许处理非空目录，同时启用强制幂等校验。
+  // 递归删除必须提供两项 UUID，普通删除是否使用幂等记录还取决于 idempotent_remove。
   SERDE_STRUCT_FIELD(recursive, false);
   // 通用删除可关闭类型限制，专用 unlink 和 rmdir 会打开它。
   SERDE_STRUCT_FIELD(checkType, false);
@@ -815,7 +811,8 @@ struct RemoveRsp : RspBase {
 struct OpenReq : ReqBase {
   // 可直接按 ID 打开，也可让服务端沿路径跟随符号链接。
   SERDE_STRUCT_FIELD(path, PathAt());
-  // 有会话的写打开登记 FileSession，无会话写需通过服务端策略。
+  // openV2 复用会话号时仍发送打开请求，服务端重新检查权限并按文件号和会话号登记。
+  // 写打开省略会话时，OpenOp 要求开启 allow_sessionless_write_open，并登记 inode 读冲突、撤销旧写凭据。
   SERDE_STRUCT_FIELD(session, std::optional<SessionInfo>());
   // 访问模式决定权限检查，截断标志还决定客户端是否继续操作数据。
   SERDE_STRUCT_FIELD(flags, OpenFlags());
@@ -864,14 +861,15 @@ struct OpenRsp : RspBase {
   SERDE_STRUCT_FIELD(_unused, (uint32_t)0);
   // 客户端据此建立句柄并取得存储寻址布局。
   SERDE_STRUCT_FIELD(stat, Inode());
-  // 置位时客户端立即截断到零，或将任务交给延迟打开的调用方。
-  // 立即截断失败时，持有会话所有权的打开流程尝试关闭句柄，再向上返回截断错误。
+  // 置位表示仍需清零，openCreate 可直接截断，openV2 则交给 FUSE 在交付句柄前完成。
+  // FUSE 截断失败时先用 closeUngated 归还租约，再向内核报告截断错误。
   SERDE_STRUCT_FIELD(needTruncate, false);
   // See CreateRsp::exclusiveWriteToken.
-  // 回传本次截断可用的写凭据，供后续 SyncReq 核验。
+  // 开启 otrunc_completion_hint 且登记前没有写会话时，O_TRUNC 写打开才获授新凭据。
+  // 复用已有会话也会撤销旧凭据，截断后的同步不能仅凭会话号证明独占。
   SERDE_STRUCT_FIELD(exclusiveWriteToken, std::optional<Uuid>());
   // See CreateRsp::version.
-  // 节点版本可用于更新客户端属性副本。
+  // OpenOp 本轮写过 inode 就不标版本，仅登记会话而未改 inode 时仍可标记读取的副本。
   SERDE_STRUCT_FIELD(version, uint64_t(0));
   // 名称映射可验证时另带目录项版本。
   SERDE_STRUCT_FIELD(entryVersion, uint64_t(0));
@@ -893,7 +891,7 @@ struct OpenRsp : RspBase {
 // 将写入或截断后的长度和时间交给 inode 所属 Meta 合并处理。
 struct SyncReq : ReqBase {
   // 路由和批处理都按此节点号分组，避免按可能已改变的路径同步。
-  // MetaOperator 在分片锁内把同节点的新请求加入下一批，达到配置上限时以 kBusy 唤醒等待者。
+  // MetaOperator 在分片锁内把后来请求排入同一 inode 的后继批次，达到非零上限后只向新请求返回 kBusy。
   // 入队后释放锁再等待，批次发起者被唤醒后执行批处理，跟随者等各自结果就绪。
   SERDE_STRUCT_FIELD(inode, InodeId());
   // 置位要求本批确定长度，未置位时可只提交时间。
@@ -915,7 +913,8 @@ struct SyncReq : ReqBase {
   // need every Meta server to be upgraded. The zero UUID, allowed only on a truncate,
   // is the caller's own claim to be the only writer (Meta's `trust_zero_write_token`);
   // older servers reject it.
-  // 非零凭据要与当前令牌和唯一写会话所属客户端匹配，零值另受信任配置约束。
+  // 截断同步采信非零凭据时要匹配当前令牌及唯一写会话的客户端，失配时仍可查询存储确定长度。
+  // 零值声明需开启 trust_zero_write_token，且文件未设不可变标志、用户有写权限。
   SERDE_STRUCT_FIELD(exclusiveWriteToken, std::optional<Uuid>());
   // Appended for compatibility: utimens already accounts for these writes' mtime. Preserve it;
   // update ctime only if the committed length changes. No mtime sample or truncate may accompany
@@ -972,7 +971,7 @@ struct SyncReq : ReqBase {
     if (dataSync && (!updateLength || truncated)) return INVALID("dataSync requires length without truncate");
     // 只有允许省略时间提交的数据同步才可请求延迟 EOF。
     if (allowLazyEof && !dataSync) return INVALID("allowLazyEof requires dataSync");
-    // 即便服务端开启延迟发布，也要确认调用者能读取长度锚点。
+    // 旧客户端只能看到长度锚点，主动请求延迟 EOF 必须能从尾块还原精确长度。
     if (allowLazyEof && !(clientFeatures & uint8_t(ClientFeature::LazyEof))) {
       // 调用者未声明解析尾块的能力时明确返回不支持。
       return makeError(StatusCode::kNotSupported, "client lacks LazyEof feature");
@@ -986,7 +985,7 @@ struct SyncReq : ReqBase {
       // 拒绝在普通写同步中使用这种声明。
       return INVALID("zero exclusiveWriteToken without truncate");
     }
-    // 通过后仍须在批处理里核实节点、版本及实际写会话。
+    // 普通同步无需写会话，开启 otrunc_completion_hint 且有截断请求匹配当前非空凭据时才查询唯一写者。
     return VALID;
   }
 };
@@ -994,7 +993,7 @@ struct SyncReq : ReqBase {
 struct SyncRsp : RspBase {
   // 兼容此前的报文字段排列，客户端不从此处取同步状态。
   SERDE_STRUCT_FIELD(_unused, (uint32_t)0);
-  // 将本批确认的节点信息返回给写端更新本地状态。
+  // 延迟 EOF 时，响应中的确认长度可以超过 inode 中持久化的锚点，两者仍在同一尾块。
   SERDE_STRUCT_FIELD(stat, Inode());
   // Old servers always process supplied times; missing fields retain that behavior.
   // 为假时 FUSE 保留待提交的时间，旧端缺字段时按已处理解释。
@@ -1020,7 +1019,8 @@ struct SyncRsp : RspBase {
 struct CloseReq : ReqBase {
   // 文件号决定关闭请求转发和会话清理的目标。
   SERDE_STRUCT_FIELD(inode, InodeId());
-  // 提供会话时按其标识删除记录，关闭任一写会话也会撤销写凭据。
+  // closeV2 仅在释放最后一个共享引用时带回会话号，服务端删除会话记录并撤销写凭据。
+  // 中间释放若需提交长度或 mtime 就改发 sync，否则发不带会话号的 close，可附带 atime。
   // 最后一个写者关闭且无需更新长度时，若尾块查询失败仍可清理会话并保留延迟 EOF。
   SERDE_STRUCT_FIELD(session, std::optional<SessionInfo>());
   // 需要时将最后一次长度更新并入同节点的同步批次。
@@ -1055,7 +1055,7 @@ struct CloseReq : ReqBase {
            bool updateLength,
            std::optional<UtcTime> atime,
            std::optional<UtcTime> mtime)
-      // 关闭重试可按请求标识查结果，后台降级改变语义时客户端会换新标识。
+      // 带会话的关闭遇到可重试错误才转后台，若由调用方补交写入，closeImpl 会清除相应字段并换 UUID。
       : ReqBase(std::move(user), Uuid::random()),
         // 按原文件号关闭，名称变化不影响会话定位。
         inode(inode),
@@ -1114,7 +1114,8 @@ struct RenameReq : ReqBase {
   SERDE_STRUCT_FIELD(src, PathAt());
   // 目标名称决定新目录项位置，交换时目标必须存在。
   SERDE_STRUCT_FIELD(dest, PathAt());
-  // 回收站路径会触发额外的递归删除权限检查。
+  // 移入回收站由此标志指定，MetaClientImpl 会先查源名称本身并填入 inodeId。
+  // 移动目录时，RenameOp 确认目标位于回收站下且此标志为真，才按递归删除检查源目录权限。
   SERDE_STRUCT_FIELD(moveToTrash, false);
   // 将预查的源节点号与事务内解析结果比较，名称易主时返回未找到。
   SERDE_STRUCT_FIELD(inodeId, std::optional<InodeId>());
@@ -1158,7 +1159,7 @@ struct RenameReq : ReqBase {
     return VALID;
   }
 };
-// 改名应答可附带原源节点的属性。
+// 改名应答可附带移动前源名称所指节点的属性。
 struct RenameRsp : RspBase {
   // 保留早期空响应的字段位置。
   SERDE_STRUCT_FIELD(dummy, Void{});
@@ -1185,7 +1186,7 @@ struct ListReq : ReqBase {
   // Nonpositive values use the server default; EOF and filtering may return less.
   // 非正值采用服务端默认值，最终页长还受上限、缓存对齐及过滤影响。
   SERDE_STRUCT_FIELD(limit, (int32_t)-1);
-  // 置位才附带节点数组，旧客户端不支持的特殊节点会连同名称一起过滤。
+  // 仅列名称时保留特殊节点，要求属性且客户端缺少 SpecialInode 能力时才连同名称一起过滤。
   SERDE_STRUCT_FIELD(status, false);
 
  public:
@@ -1342,7 +1343,7 @@ struct SetAttrReq : ReqBase {
   SERDE_STRUCT_FIELD(layout, std::optional<Layout>());
   // 变更 inode 标志位，请求中不能出现支持掩码之外的位。
   SERDE_STRUCT_FIELD(iflags, std::optional<IFlags>());
-  // 非零表示请求扩展到的条带宽度，服务端按增长规则向上取整且不缩小。
+  // 已启用动态条带且当前宽度小于请求值时才扩展，宽度为零的文件不会因此启用动态条带。
   SERDE_STRUCT_FIELD(dynStripe, uint32_t(0));
   // 外层空表示不修改，内层空表示清除物理大小，有值则写入该字节数。
   // FUSE 按 512 字节向上折算占用块数，清除记录后改用逻辑长度估算。
@@ -1579,7 +1580,7 @@ struct CompleteMigrationReq : ReqBase {
  public:
   // 解码时先保留默认节点号。
   CompleteMigrationReq() = default;
-  // 切换只需文件号，目标布局取自此前持久化的迁移状态。
+  // 目标布局取自 inode，重发时若已是 STALE，服务端返回 kMigrationFailed，避免再次交换。
   CompleteMigrationReq(UserInfo user, InodeId inode)
       // 切换前仍按请求用户核对文件写权限。
       : ReqBase(user),
@@ -1656,7 +1657,8 @@ struct BatchUpdateAtimeRsp : RspBase {};
 struct ReportReadSessionsReq : ReqBase {
   // 客户端按批取样，未列出的节点不会因此被立即解除保护。
   SERDE_STRUCT_FIELD(inodes, std::vector<InodeId>());
-  // 采样时钟用于拒绝过旧或超前超过五秒的报告，保护期从目录收到报告起算。
+  // 同批重试沿用采样时间，Meta 拒绝早于允许窗口或超前超过五秒的报告。
+  // 目录分片按向上取整到秒的接收时间续期，不用客户端时钟计算到期时间。
   SERDE_STRUCT_FIELD(observedAt, UtcTime());
 
  public:
@@ -1687,12 +1689,12 @@ struct QueryReadSessionsReq : ReqBase {
   // 与上报使用同一编号范围，避免向目录查询虚拟节点。
   Result<Void> valid() const { return ReportReadSessionsReq::validInodes(inodes); }
 };
-// 查询存在分片错误时整次失败，调用者不能把未知状态当成空闲。
+// 兼容查询遇到任一分片错误就整次失败，例如新实例收集未满一个保护期时返回 kReadSessionNotReady。
 struct QueryReadSessionsRsp : RspBase {
   // Same order as the request; zero when idle, the full ttlSeconds when held.
-  // 按输入顺序输出秒数，空闲为零，受保护时给出完整保护期上界。
+  // 按输入顺序编码状态，空闲为零，受保护时固定返回完整 TTL，不能据此推算精确到期时刻。
   SERDE_STRUCT_FIELD(remainingSeconds, std::vector<uint32_t>());
-  // 配置的保护时长向上取整到秒，供旧端安排下次检查。
+  // Meta 将配置的保护期向上取整到秒，目录分片返回的 TTL 必须与之相同。
   SERDE_STRUCT_FIELD(ttlSeconds, uint32_t(0));
 };
 
@@ -1851,7 +1853,7 @@ SERDE_SERVICE(MetaSerde, 4) {
         // write mode.
         // 使用客户端传入的打开标志决定入口级别，合法性由 OpenReq 另行校验。
         auto &flags = static_cast<const OpenReq *>(req)->flags;
-        // 即使访问模式为只读，创建或截断意图也要求写级别。
+        // O_RDONLY 加 O_TRUNC 在此要求写准入，随后仍会被 OpenReq::valid 判为参数无效。
         return flags.contains(O_CREAT) || flags.contains(O_TRUNC) || flags.accessType() != AccessType::READ
                    // 可能改变文件内容或建立写打开状态时要求写准入。
                    ? serde::MethodAccess::Write
