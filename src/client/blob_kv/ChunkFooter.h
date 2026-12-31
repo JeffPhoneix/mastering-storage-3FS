@@ -180,7 +180,7 @@ struct ChunkFooter {
   std::string tablePrefix;         // Raw table UUID16 bytes; v1 retains the length prefix.
   // 物化时间以微秒计，不能据此断定该键当前仍指向本块。
   uint64_t createTimestampUs = 0;  // Pack materialization time; foreground PUT uses its LWW time.
-  // 顺序沿用打包计划，分配结果中的条目位图按同一顺序编号。
+  // 打包器按物理偏移写入条目，footerDirectory 按偏移排序，只有从零连续排列才保留位图所需的边界。
   std::vector<FooterEntry> entries;
 
   /// Total wire size (body + trailer) when serialized.
@@ -189,7 +189,7 @@ struct ChunkFooter {
 
   /// Serialize body + trailer into dst. Returns total bytes written (== wireSize()).
   /// Returns error if it does not fit in capacity or an entry exceeds a wire-format limit.
-  // 从 dst 开始写入，capacity 仅覆盖可用尾部空间，失败时不能提交部分内容。
+  // 打包器传入精确尾长，字段校验失败时 dst 可能已被部分改写，整块不能提交。
   Result<size_t> serializeInto(uint8_t *dst, size_t capacity) const;
 
   /// Parse a TailRecord whose trailer ends exactly at data+len (i.e. the buffer
@@ -203,7 +203,7 @@ struct ChunkFooter {
   ///                     larger buffer (at least body_len + TRAILER_SIZE bytes).
   ///   kDataCorruption — magic mismatch, CRC failure, unknown flags/version,
   ///                     or body parse failure. Data is genuinely corrupt.
-  // 输入必须止于已提交末端，正文窗口不足可扩大读取，格式或校验失败则报告损坏。
+  // 窗口须止于已提交末端，不足 26 字节报损坏，尾段合法但声明的正文放不下才返回 kInvalidArg。
   static Result<ChunkFooter> deserializeFromTail(const uint8_t *data, size_t len);
 };
 

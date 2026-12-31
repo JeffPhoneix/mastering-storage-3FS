@@ -71,7 +71,7 @@ struct ResolvedEcGroups {
     const uint32_t ecGroupSize = ecMapping->getEcGroupSize();
     // 先定位映射所依据的 CR 链顺序。
     const flat::ChainTable *crTable =
-        // 零版本通常表示最新表，这里要求固定版本以免组号漂移。
+        // getChainTable 会把零版本解析为最新表，此处直接跳过，避免按新顺序划分旧组。
         ecMapping->crChainTableVersion != flat::ChainTableVersion(0)
             // 按映射记录的表号和版本取得完整 CR 表。
             ? routing.getChainTable(ecMapping->crChainTableId, ecMapping->crChainTableVersion)
@@ -176,7 +176,7 @@ std::vector<storage::NodeId> relevantStorageNodes(const flat::RoutingInfo &routi
     }
     // 遍历链上所有目标，任一副本所在磁盘都可能成为瓶颈。
     for (const flat::ChainTargetInfo &target : chainInfo->targets) {
-      // 从目标详情解析节点归属，链成员只提供目标标识。
+      // 链成员给出目标 ID，宿主节点须另查本轮路由中的目标详情。
       const flat::TargetInfo *targetInfo = routing.getTarget(target.targetId);
       // 目标仍存在且已绑定节点才有可供查询的地址归属。
       if (targetInfo != nullptr && targetInfo->nodeId.has_value()) {
@@ -281,13 +281,13 @@ ChainPressure buildChainPressure(const flat::RoutingInfo &routing,
       // 缺少副本数据时不再用 EC 使用率替代。
       continue;
     }
-    // 以最满的已测 CR 副本为整个关联组的下界。
+    // 每条 CR 链只取自身副本的最大值作起点，同组其他 CR 链的使用率不参与比较。
     double groupFullestUsage = crIt->second;
     // 展开对应的 EC 分片链，逐条检查是否也有磁盘样本。
     ecGroups.forEachEcChain(crChainId, [&](flat::ChainId ecChainId) {
       // 只合入确实测到的 EC 链，缺失的 EC 样本不改变 CR 覆盖数。
       if (const auto ecUsageIt = maxUsageByChain.find(ecChainId); ecUsageIt != maxUsageByChain.end()) {
-        // 任何更满的分片盘都会降低该 CR 链候选的可用权重。
+        // 更满的 EC 盘会抬高本链使用率，但若仍低于两道水位，候选权重就不变。
         groupFullestUsage = std::max(groupFullestUsage, ecUsageIt->second);
       }
     });
@@ -333,7 +333,7 @@ PlacementChoice chooseCandidate(std::span<const double> candidateUsages,
   const double sanitizedEmergency = std::isfinite(emergencyThreshold) ? std::clamp(emergencyThreshold, 0.0, 1.0) : 0.0;
   // Clamp lowThreshold to [0, sanitizedEmergency] so lowering emergency_threshold alone or concurrent reloads stay
   // well-defined (low >= emergency acts as a step threshold at emergency_threshold).
-  // 低水位不能超过紧急水位，无效时将两者设为相同以启用等权选择。
+  // 低水位非有限或不低于紧急水位时，仅对严格低于紧急水位的候选等权抽签。
   const double clampedLow =
       std::isfinite(lowThreshold) ? std::clamp(lowThreshold, 0.0, sanitizedEmergency) : sanitizedEmergency;
   // 限制遍历长度，防止越过固定权重数组。
@@ -420,7 +420,7 @@ ChunkPlacer::ChunkPlacer(const PlacementConfig &placementConfig,
 // 析构时再次确保采样已退出，成员销毁后回调不能继续使用 this。
 ChunkPlacer::~ChunkPlacer() { stop(); }
 
-// 调度器在锁内标记停止并请求取消，释放锁后等任务计数归零，调用线程同步等到结束。
+// stopAll 在锁内禁止新登记并请求取消，解锁后等采样循环释放两个捕获 this 的回调并将计数减至零。
 void ChunkPlacer::stop() { folly::coro::blockingWait(bgRunner_.stopAll()); }
 
 // 注册一次周期采样，调度器先运行首轮再计算下一轮等待时间。
@@ -464,7 +464,7 @@ CoTryTask<storage::SpaceInfoRsp> ChunkPlacer::querySpaceInfoAfter(Duration delay
     // 通过协程取消通道结束，让后台调度器识别取消。
     co_yield folly::coro::co_cancelled;
   }
-  // 等待存储客户端返回节点报告或错误，普通查询错误由汇总方逐项处理。
+  // 存储客户端按发起时的路由解析节点，查询出错由本轮汇总方计数，放置器不在本轮重试。
   co_return co_await storageClient_.querySpaceInfo(nodeId);
 }
 
@@ -486,7 +486,7 @@ CoTask<void> ChunkPlacer::refreshOnce() {
     co_return;
   }
 
-  // 随机化节点顺序，避免每轮都由相同节点最先或最后响应。
+  // 打乱节点与发起时隙的对应关系，实际响应顺序仍取决于各次查询耗时。
   std::shuffle(nodes.begin(), nodes.end(), folly::ThreadLocalPRNG{});
   // 将负的分散窗口收敛到零，零表示不做错峰。
   const Duration sampleSpread = std::max(Duration::zero(), placementConfig_.sample_spread());
@@ -571,7 +571,7 @@ void ChunkPlacer::allocateChunkUuids(const Uuid &tableId, std::span<Uuid> chunkU
     // 空批次不产生任何候选。
     return;
   }
-  // 每批只选择一次策略，避免批内部分块随热更新切换模式。
+  // 本批只读一次策略，其他热更新参数分别读取，可能来自不同配置时刻。
   switch (placementConfig_.strategy()) {
     // 随机模式不依赖压力快照。
     case PlacementStrategy::Random:
@@ -589,7 +589,7 @@ void ChunkPlacer::allocateChunkUuids(const Uuid &tableId, std::span<Uuid> chunkU
   // 并发调用只注册一个采样循环，注册返回时无需等待首轮查询完成。
   std::call_once(samplingOnce_, [this] { startSampling(); });
 
-  // 整批持有同一快照，后台替换指针不会改变本批候选的评分依据。
+  // 整批共用一次加载结果，切回余量模式时仍可复用切换前发布且尚未过期的快照。
   const std::shared_ptr<const ChainPressure> pressureSnapshot = chainPressure_.load();
   // 用当前刷新周期计算这批可接受的最大样本年龄。
   const Duration maxSampleAge = maxPlacementSampleAge(placementConfig_.refresh_interval());
@@ -625,7 +625,7 @@ void ChunkPlacer::allocateChunkUuids(const Uuid &tableId, std::span<Uuid> chunkU
 
   // 每个输出槽位独立完成一次候选生成和选择。
   for (Uuid &outUuid : chunkUuids) {
-    // 逐个生成候选，允许不同 UUID 碰巧映射到同一条链。
+    // 按 UUID 逐个取样，不按链去重，也不为本批先前选中的块预扣空间。
     for (size_t index = 0; index < candidateCount; ++index) {
       // 先生成标识再推导链，读取方可用胜出的 UUID、表标识和对应版本的路由重算落点。
       const Uuid candidateUuid = Uuid::random();

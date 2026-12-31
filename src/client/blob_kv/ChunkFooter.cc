@@ -43,14 +43,14 @@ Result<size_t> ChunkFooter::serializeInto(uint8_t *dst, size_t capacity) const {
   size_t pos = 0;
 
   // ── body ──
-  // 正常打包传入固定长度的 UUID，格式仍以小端两字节记录前缀长度。
+  // PackEngine 传入 16 字节表 UUID，此处直接缩窄前缀长度，不另查两字节上限。
   EncodeFixed16(out + pos, static_cast<uint16_t>(tablePrefix.size()));
   pos += 2;
   // 按长度复制原始表标识，保留内部零字节。
   std::memcpy(out + pos, tablePrefix.data(), tablePrefix.size());
   pos += tablePrefix.size();
 
-  // 记录本次物化的微秒时间，便于维护时关联分配信息。
+  // 前台 batchPut 在规划前已固定批次时间，等待缓冲和实际写盘都不会更新此值。
   EncodeFixed64(out + pos, createTimestampUs);
   pos += 8;
 
@@ -158,7 +158,7 @@ Result<size_t> ChunkFooter::serializeInto(uint8_t *dst, size_t capacity) const {
   // 写编码器支持的常量版本，避免沿用对象中其他版本值。
   EncodeFixed16(out + pos, VERSION);
   pos += 2;
-  // 最后写固定魔数，使它正好结束于计划块长。
+  // PackEngine::finalizeChunk 从计划块长减去精确尾长选定 dst，使魔数恰好落在块末端。
   std::memcpy(out + pos, MAGIC, sizeof(MAGIC));
   pos += sizeof(MAGIC);
 
@@ -218,7 +218,7 @@ Result<ChunkFooter> ChunkFooter::deserializeFromTail(const uint8_t *data, size_t
     // is smaller than the actual footer wire size. Use kInvalidArg so callers
     // can distinguish "buffer too short, need retry with larger read" from
     // genuine corruption (kDataCorruption).
-    // 返回需要的完整窗口长度，是否扩大读取由上层决定。
+    // batchReadFooters 只对采用布局提示且单项报错的块重新探长一次，重读仍受 footerReserved 限制。
     return makeError(
         StatusCode::kInvalidArg,
         fmt::format("TailRecord body_len {} exceeds bytes available before trailer {} (buffer too short, need {})",
@@ -263,7 +263,7 @@ Result<ChunkFooter> ChunkFooter::deserializeFromTail(const uint8_t *data, size_t
   footer.tablePrefix.assign(src + pos, prefixLen);
   pos += prefixLen;
 
-  // 恢复物化时间，供压实等维护逻辑判断块龄。
+  // 压实指定 retireUnreferencedAfter 时用此时间核对块龄，零值或晚于本轮开始时间都不达标。
   footer.createTimestampUs = DecodeFixed64(src + pos);
   pos += 8;
 
@@ -285,7 +285,7 @@ Result<ChunkFooter> ChunkFooter::deserializeFromTail(const uint8_t *data, size_t
   for (uint32_t i = 0; i < keyCount; i++) {
     // 每轮从两字节键长开始，不能沿用上个条目的长度。
     if (!need(2)) [[unlikely]] {
-      // 条目起点已截断，剩余计数无法兑现。
+      // 前面变长条目消耗的空间可能使剩余字节连键长都放不下。
       return makeError(StatusCode::kDataCorruption, "footer body truncated at entry");
     }
     // 默认片号为零、总片数为一，无扩展时直接保留。
@@ -393,7 +393,7 @@ Result<ChunkFooter> ChunkFooter::deserializeFromTail(const uint8_t *data, size_t
 
   // 最后核对同块键唯一性，错误直接传给尾部读取方。
   RETURN_ON_ERROR(footer.validateUniqueKeys());
-  // 返回自持有的物理目录，表归属和当前引用关系仍待调用方判断。
+  // 目录已脱离读缓冲，footerDirectory 还要核对表归属、非空成员和数据区间是否重叠。
   return footer;
 }
 

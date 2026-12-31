@@ -12,16 +12,16 @@ ChunkBufAllocator::ChunkBufAllocator(uint64_t bufSize, uint64_t totalBudget)
   if (bufSize == 0) [[unlikely]] {
     XLOGF(FATAL, "ChunkBufAllocator: bufSize must not be 0 (totalBudget={})", totalBudget);
   }
-  // 向下取整舍弃不足一块的余量，预算小于块长时容量为零。
+  // 按整块向下取整，预算不足一块时先建零容量池，随后 Client::start 会在配置校验时拒绝启动。
   size_t count = totalBudget / bufSize;
   // 先建立令牌和空闲链表，池在借出时才按需创建实际缓冲区。
   pool_ = net::RDMABufPool::create(bufSize, count);
 }
 
-// 池不等待令牌，取到令牌后在互斥锁下摘取空闲块，创建失败则退还令牌并返回空值。
+// 不排队等令牌，取得令牌后若锁内未找到空闲块，仍需在锁外同步分配并注册内存。
 std::optional<net::RDMABuf> ChunkBufAllocator::tryAlloc() { return pool_->tryAllocate(); }
 
-// 将请求共享的绝对截止点转换为本轮等待首块的剩余时间。
+// 分轮读写等首块、压实单独借块时，都只用各自操作期限内的剩余时间等令牌。
 CoTask<std::optional<net::RDMABuf>> ChunkBufAllocator::alloc(SteadyClock::time_point deadline) {
   // 默认不传超时，池耗尽时可挂起等待其他使用者归还。
   std::optional<folly::Duration> timeout;
@@ -31,7 +31,7 @@ CoTask<std::optional<net::RDMABuf>> ChunkBufAllocator::alloc(SteadyClock::time_p
     auto now = SteadyClock::now();
     // 到期即停止，即便此刻有可用令牌也不再尝试。
     if (now >= deadline) {
-      // 让分轮调度器停在已处理的前缀，剩余计划由上层判定超时。
+      // 分轮调度保留已处理前缀，压实读写则直接将空结果转成超时错误。
       co_return std::nullopt;
     }
     // 仅将剩余预算交给池的信号量等待。
@@ -41,10 +41,10 @@ CoTask<std::optional<net::RDMABuf>> ChunkBufAllocator::alloc(SteadyClock::time_p
   auto buf = co_await pool_->allocate(timeout);
   // 底层限时等待失败或新建缓冲区失败都可能得到无效句柄。
   if (!buf) {
-    // 对外统一表示未取得缓冲区，不把空句柄包装成成功结果。
+    // 新建失败时池已退还令牌，调用方从空结果无法区分创建失败和等待超时。
     co_return std::nullopt;
   }
-  // 交给本轮使用，最后一个引用释放时由仍存活的池回收并唤醒等待方。
+  // 最后一个共享视图释放时，仍存活的池先收回整块再归还令牌。
   co_return buf;
 }
 

@@ -30,7 +30,7 @@ namespace hf3fs::blob_kv {
 // compatibility (same as kvcache's policy).
 // ============================================================================
 
-// 将表和块标识映射为链表下标，调用方再从指定版本的有序链表取出链 ID。
+// 调用方传入目标版本的链数，映射器返回下标，调用方再按该版本的链顺序查出链 ID。
 class ChainMapper {
  public:
   // 工厂返回基类共享指针，允许按实际映射策略销毁对象。
@@ -61,7 +61,7 @@ class ChainMapper {
     assert(chunkIds.size() == outIndices.size());
     // 默认实现逐块调用单块策略，不要求派生类另写批处理。
     for (size_t i = 0; i < chunkIds.size(); i++) {
-      // 保持位置对应，方便读路径把分组后的结果还原到原请求。
+      // 输出仍按组内顺序排列，跨组还原分片位置由调用方负责。
       outIndices[i] = mapToIndex(table, chunkIds[i], numChains);
     }
   }
@@ -102,14 +102,13 @@ class HashV1ChainMapper : public ChainMapper {
     return hash % numChains;
   }
 
-  // 读请求按路由分组后可复用同一表的种子，省去逐块虚调用。
+  // Client::batchResolveChainIds 按链表编号和版本分组，每组用自己的链数和同一张业务表的种子。
   void mapToIndices(const Uuid &table,
                     std::span<const ChunkId> chunkIds,
                     size_t numChains,
                     std::span<size_t> outIndices) const override {
     // 调用方需为组内每个块预留一个下标。
     assert(chunkIds.size() == outIndices.size());
-    // 取本组共用的表标识，不能用某个块的标识替代。
     auto bytes = table.asStringView();
     // 每组只计算一次种子，保证与单块路径的初值一致。
     auto seed = folly::hash::SpookyHashV2::Hash64(bytes.data(), bytes.size(), 0);

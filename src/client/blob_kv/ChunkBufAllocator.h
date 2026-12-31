@@ -23,16 +23,16 @@ class ChunkBufAllocator {
   ChunkBufAllocator(uint64_t bufSize, uint64_t totalBudget);
 
   /// Non-blocking allocation attempt. Returns nullopt if pool is temporarily exhausted.
-  // 本轮已拿到首块时只尝试追加，拿不到就用现有缓冲区执行本轮。
+  // runBufferedRounds 拿到首块后只尝试追加，名额用尽或新建失败就用已借到的块执行本轮。
   std::optional<net::RDMABuf> tryAlloc();
 
   /// Blocking allocation (semaphore wait, woken on buffer release), bounded by
   /// `deadline`. Returns nullopt if no buffer is obtained.
-  // 首块可等到单调时钟截止点，最大时间点表示不给池设置超时。
+  // 单调时钟截止点限制等待令牌的时间，最大时间点表示不限时，取得令牌后的内存注册不受此限。
   CoTask<std::optional<net::RDMABuf>> alloc(SteadyClock::time_point deadline);
 
   /// Single buffer size (= chunk_size, typically 16MiB).
-  // 返回单个缓冲区的字节容量，实际写入长度由物理块计划决定。
+  // 写入按计划块长使用这段容量，读取可把多个区间装入同一个缓冲区。
   uint64_t bufSize() const { return bufSize_; }
 
   /// Number of currently free buffers in the pool.

@@ -32,7 +32,7 @@ namespace hf3fs::blob_kv {
 // unmeasured chains default to 1.0 (full / zero headroom, matching BalancedChainAllocator).
 // Readers and maintenance find the chunk from its UUID as before; nothing stored changes.
 
-// 没有任何 CR 样本的链按满盘参与选择，不能因缺少报告而获得额外权重。
+// 缺少 CR 样本的链按满盘计，若本块所有候选都缺测，仍会选中第一个候选。
 inline constexpr double kUnmeasuredChainUsage = 1.0;
 
 // 按刷新周期计算分配时还能接受的快照年龄。
@@ -47,7 +47,7 @@ inline constexpr double kUnmeasuredChainUsage = 1.0;
 struct ChainPressure {
   // 下标与固定版本链表一致，值为关联磁盘中最高的已采样使用率。
   std::vector<double> usageByChain;
-  // 统计无 CR 报告的链数，区分真正满盘和没有测量值。
+  // 统计没有有效 CR 样本的链表位置，只有 EC 样本也算缺测。
   size_t unmeasuredChains = 0;
   // 记录汇总时的单调时间，分配时据此判断是否过期。
   SteadyClock::time_point sampledAt{};
@@ -85,7 +85,7 @@ struct PlacementChoice {
 //   via `unitRandom` in [0, 1) (`kBalanced`). Candidates at or below `lowThreshold` are therefore chosen uniformly.
 // - Otherwise (every candidate at or above `emergencyThreshold`) picks the candidate with lowest usage
 //   (`kAllAboveEmergency`).
-// 用两道水位和一次单位区间随机数在本块的候选使用率中选出一个位置。
+// 每个候选 UUID 单独计权，同链候选也不合并，全部无权重时取最早的最低使用率项。
 [[nodiscard]] PlacementChoice chooseCandidate(std::span<const double> candidateUsages,
                                               double lowThreshold,
                                               double emergencyThreshold,
@@ -96,7 +96,7 @@ struct PlacementChoice {
 class ChunkPlacer {
  public:
   /// Immutable routing snapshot defining where this placer hashes candidate UUIDs and samples disk pressure.
-  // 固定写入路由的散列输入和链表次序，动态路由只用于查询宿主与关联组。
+  // 写入按启动时的链顺序取下标，每轮采样另查当前路由来找宿主、展开 EC 组并将报告归链。
   struct Target {
     // 数据子类型参与构造完整 Blob 标识，必须与实际写入一致。
     storage::DataChunkSubtype subtype;
@@ -136,7 +136,7 @@ class ChunkPlacer {
   void allocateChunkUuids(const Uuid &tableId, std::span<Uuid> chunkUuids);
 
   // Runs one disk-usage refresh cycle (set sample_spread = 0s in deterministic tests to skip pacing).
-  // 完成一轮节点查询与覆盖判断，返回时可能仍保留旧快照。
+  // 刷新失败或覆盖不足时保留旧快照，只有分配端检查它是否已经过期。
   CoTask<void> refreshOnce();
 
  private:
