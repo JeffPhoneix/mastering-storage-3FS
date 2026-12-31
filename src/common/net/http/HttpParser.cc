@@ -44,7 +44,7 @@ ParseResult HttpParser::feed(const uint8_t *data, size_t len) {
   while (state_ != State::kBody) {
     // 新连接或刚重置的连接需要先确定请求行边界。
     if (state_ == State::kRequestLine) {
-      // 用状态变化区分请求行已通过、尚未收齐和解析失败。
+      // 两个解析步骤在缺数据和出错时都返回假，循环只看它们写入的状态。
       parseRequestLine();
     }
     // 请求行可能在本轮刚通过，独立判断可直接处理同批到达的头字段。
@@ -74,9 +74,8 @@ ParseResult HttpParser::feed(const uint8_t *data, size_t len) {
     size_t appendSize = std::min(len, kMaxHeaderSize - buffer_.size());
     // 按字节数复制到连接私有缓冲区，不依赖接收数据以零结尾。
     buffer_.append(reinterpret_cast<const char *>(data), appendSize);
-    // 将输入指针移到尚未复制的首字节，防止下一阶段重复读取。
+    // 同步推进指针和剩余字节数，正文阶段只接手尚未缓存的输入。
     data += appendSize;
-    // 剩余长度只计本次调用中还未并入缓冲区的字节。
     len -= appendSize;
   }
 
@@ -90,9 +89,8 @@ ParseResult HttpParser::feed(const uint8_t *data, size_t len) {
   if (appendSize > 0) {
     // 把正文分片接到此前保存的字节之后，以便收齐后连续截取。
     buffer_.append(reinterpret_cast<const char *>(data), appendSize);
-    // 越过已归入本条正文的字节，余下输入从下一条请求开始。
+    // 只有补齐正文后 len 才可能仍为正，此时 data 指向下一条请求。
     data += appendSize;
-    // 扣除本次补入量，保留尚需缓存的后续字节数。
     len -= appendSize;
   }
   // 本次输入用尽仍未补齐声明长度时，不能把局部正文交给 JSON 解析器。
@@ -103,7 +101,7 @@ ParseResult HttpParser::feed(const uint8_t *data, size_t len) {
 
   // 以声明长度确定本条请求的结束偏移，供 reset 精确移除前缀。
   consumed_ = headerEndPos_ + request_.contentLength;
-  // 只复制本条正文到请求对象，避免后续追加或重置使正文失效。
+  // 缺少 Content-Length 时截取空正文，头部之后的所有字节都留给下一条请求。
   request_.body = buffer_.substr(headerEndPos_, request_.contentLength);
   // Preserve pipelined bytes from the same receive. They belong to subsequent
   // requests, so their size must not count against this request's limits.
@@ -112,7 +110,7 @@ ParseResult HttpParser::feed(const uint8_t *data, size_t len) {
     // 将尾部接在已缓冲的请求之后，恢复读取时无需对端再次发送。
     buffer_.append(reinterpret_cast<const char *>(data), len);
   }
-  // 通知读任务复制请求并重置解析器，此时尚未鉴权或执行 RPC。
+  // Transport 复制请求并重置解析器后才设置读暂停位，若置位时连接已失效就跳过派发。
   return ParseResult::kComplete;
 }
 
@@ -145,7 +143,7 @@ bool HttpParser::parseRequestLine() {
   auto methodEnd = line.find(' ');
   // 没有分隔符或以空格开头时无法提取非空方法。
   if (methodEnd == std::string_view::npos || methodEnd == 0) {
-    // 请求行结构错误直接终止解析，不进入方法权限判断。
+    // 请求行结构错误由读任务清理连接，不进入 Processor 的方法检查。
     return fail("malformed request line");
   }
   // 从方法分隔符之后查找目标与协议版本之间的空格。
@@ -213,7 +211,7 @@ bool HttpParser::parseHeaders() {
   // Parse headers between end of request line and the empty line.
   // 重新定位请求行末尾以跳过方法、目标和版本。
   auto firstLineEnd = buffer_.find("\r\n");
-  // 正常无字段时首行结束位置与双回车换行起点重合，找不到首行末尾也走此分支。
+  // 已找到双回车换行，首个回车换行最迟出现在 pos，恰好重合表示没有头字段。
   if (firstLineEnd == std::string::npos || firstLineEnd >= pos) {
     // 沿用新请求的零正文长度和默认复用设置。
     state_ = State::kBody;
@@ -230,7 +228,7 @@ bool HttpParser::parseHeaders() {
   // 单独记录长度字段是否出现，显式声明零也不能再次声明。
   bool hasContentLength = false;
 
-  // 从首个字段逐行前进，到达末尾空行前的分隔符时结束。
+  // pos 指向最后一个字段的行尾，处理完该字段后 offset 越过 pos 指向空行。
   while (offset < pos) {
     // 从当前字段起点定位行尾，最后一行的结束位置应等于 pos。
     auto lineEnd = buffer_.find("\r\n", offset);
@@ -259,14 +257,12 @@ bool HttpParser::parseHeaders() {
       return fail("malformed HTTP header");
     }
     // HTTP field values permit optional spaces and tabs around the value.
-    // 从左侧跳过任意数量的空格和制表符，空值不再取首字节。
+    // 只移动视图边界，裁剪空格和制表符不会改变头部占用的字节数。
     while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
-      // 只收缩视图起点，保持正文偏移和原始缓冲区不变。
       value.remove_prefix(1);
     }
     // 再从右侧裁掉空白，保留凭据等字段值内部的分隔字符。
     while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
-      // 逐字节缩短视图，使长度转换和整值比较都不含尾部空白。
       value.remove_suffix(1);
     }
 
@@ -287,7 +283,7 @@ bool HttpParser::parseHeaders() {
         return fail("invalid Content-Length");
       }
       // Match the binary protocol's request bound without overflowing addition.
-      // 从整包上限先扣除头部，头部加正文恰好达到上限也要拒绝。
+      // 请求行、头字段、终止空行和正文合计必须小于 2 GiB，先扣除头部可避免长度相加溢出。
       if (request_.contentLength >= kMessageMaxSize - headerEndPos_) {
         // 在继续缓存大正文之前丢弃超限请求。
         return fail("HTTP request too large");
@@ -296,11 +292,10 @@ bool HttpParser::parseHeaders() {
     } else if (equalsIgnoreCase(name, "transfer-encoding")) {
       // 拒绝采用其他分帧方式的输入，避免把分块数据误当作后续请求。
       return fail("unsupported Transfer-Encoding");
-    // 按字段名识别连接选项，未匹配的其他字段不会改变复用策略。
     } else if (equalsIgnoreCase(name, "connection")) {
-      // 仅整个值等于 close 时关闭复用，不拆分逗号分隔的选项列表。
+      // 忽略大小写比较整个值，像 keep-alive, close 这样的列表不会触发关闭。
       if (equalsIgnoreCase(value, "close")) {
-        // 后面的其他连接选项不会重新启用复用，响应写完后由 Transport 关闭连接。
+        // 后续 Connection 字段不能恢复复用，Transport 正常排空写队列后会使连接失效。
         request_.keepAlive = false;
       }
     // 只识别凭据字段名，令牌是否有效由 Processor 在方法检查前判定。
@@ -338,7 +333,7 @@ void HttpParser::reset() {
   // Keep any data beyond what was consumed.
   // 默认准备空缓冲区，错误或没有余留字节时直接用它替换旧输入。
   std::string remaining;
-  // 仅在未失败且已消费前缀之后还有字节时保留尾部。
+  // 若在 kNeedMore 时提前重置，consumed_ 仍为零，已收到的片段会从头重解析。
   if (state_ != State::kError && consumed_ < buffer_.size()) {
     // 从本条请求结束处复制所有余留字节，下一条请求可以尚未收齐。
     remaining = buffer_.substr(consumed_);
@@ -368,13 +363,13 @@ std::string HttpResponse::make(int statusCode, std::string_view statusText, std:
       "Connection: {}\r\n"
       "\r\n"
       "{}",
-      // 状态码由 Processor 选择，业务 Result 即使携带错误也可能对应 200。
+      // Processor 对 JSON 解码失败也返回 200，调用方须从 Result 正文识别参数错误。
       statusCode,
       // 状态短语与数字码一起写入首行，正文中的错误描述另行传递。
       statusText,
       // 按实际发送的 JSON 字节数声明长度，不计响应头和分隔空行。
       body.size(),
-      // 调用方将同一复用标志传给写队列，使响应声明与写完后的连接动作一致。
+      // Processor 同时把复用标志交给 Transport，写队列排空后才决定恢复读取或关闭连接。
       keepAlive ? "keep-alive" : "close",
       // 正文已由 serde 序列化，直接写在空行之后，不再添加引号或换行。
       body);

@@ -13,18 +13,18 @@ namespace hf3fs::net::http {
 // JSON envelope for framework-level error responses (401, 404, 405, 500, 503).
 // Business-level errors are returned as part of the Result<T> JSON envelope.
 // Serialized via serde::toJsonString() so all strings are properly escaped.
-// Processor 用此结构返回框架错误，静态权限检查拒绝请求时的 403 也走这条路径。
+// Processor 用此结构返回框架错误和静态权限拒绝的 403，动态权限拒绝的 403 则保留 RPC 的 Result 正文。
 struct HttpErrorBody {
   // 将原因作为 error 字符串交给 serde 转义，避免把路径等输入直接拼进 JSON。
   SERDE_STRUCT_FIELD(error, std::string{});
 };
 
 // A parsed HTTP request.
-// Transport 在重置解析器前复制整份请求，交给处理协程独立持有。
+// Transport 在重置解析器前复制整份请求，Processor 接纳后才将副本移入处理协程。
 struct HttpRequest {
   // 保留方法名的原始大小写，Processor 在鉴权后只接受大写 POST。
   std::string method;
-  // 请求目标原样作为路由键，查询串也会参与服务和方法的精确匹配。
+  // Services 用完整请求目标查表，给已注册路径附加查询串也会导致匹配失败。
   std::string path;  // e.g. "/ServiceName/MethodName"
   // 正文长度按字节计算，缺少 Content-Length 时按零字节划定请求边界。
   size_t contentLength = 0;
@@ -32,7 +32,7 @@ struct HttpRequest {
   std::string body;           // JSON body
   // 默认允许复用，Processor 仅在返回 HTTP 200 时沿用请求的选择。
   bool keepAlive = true;      // HTTP/1.1 defaults to keep-alive
-  // 保存去掉两端空白的完整凭据，由 Processor 按配置检查 Bearer 前缀和令牌。
+  // 保存最后一个 Authorization 值，配置令牌非空时 Processor 才精确比对 Bearer 前缀和令牌。
   std::string authorization;  // Value of the Authorization header (e.g. "Bearer <token>")
 };
 
@@ -41,7 +41,7 @@ struct HttpRequest {
 enum class ParseResult {
   // 解析器已留存本次输入，下次只需传入新收到的字节。
   kNeedMore,  // Incomplete, need more data.
-  // 本次只交付一条请求，同批收到的后续字节留待重置后解析。
+  // 只交付一条请求，调用方须先 reset 再调用 feed，否则仍会读到同一条请求。
   kComplete,  // A full request has been parsed.
   // 读任务记录失败原因并使连接失效，不再向 Processor 派发。
   kError,     // Parse error (malformed request).
@@ -59,7 +59,7 @@ enum class ParseResult {
 //       parser.reset();
 //     }
 //   }
-// 每条识别为 HTTP 的连接独占一个解析器，由 Transport 串行安排读任务，无内部锁。
+// Transport 在首字节小于 0x80 时为该连接创建解析器，后续由同一连接的读任务串行使用。
 class HttpParser {
  public:
   // Includes the request line and the terminating empty header line.
@@ -68,7 +68,7 @@ class HttpParser {
 
   // Append only newly received bytes and attempt to parse. A zero-length feed
   // attempts to parse any buffered bytes without appending data.
-  // 从 data 读取 len 个新字节，恢复读取时即使没有新数据也能从余留输入解析下一条请求。
+  // Transport 恢复读取时先调用 feed，即使 len 为零也能交付上次已缓存的下一条完整请求。
   ParseResult feed(const uint8_t *data, size_t len);
 
   // The parsed request (valid only after kComplete).
@@ -89,11 +89,11 @@ class HttpParser {
   void reset();
 
  private:
-  // 依次识别请求行、头字段和正文，完成由返回值报告，出错则停在 kError。
+  // kBody 既可表示等待正文，也可表示请求已收齐，调用方以 feed 的返回值区分。
   enum class State { kRequestLine, kHeaders, kBody, kError };
   // 跨多次接收保留当前阶段，正文分片到达时无需重新解析头部。
   State state_ = State::kRequestLine;
-  // 逐阶段填入已校验的字段，失败时连同部分解析出的凭据一起清空。
+  // 持有已解析的字段，凭据和正文尚待上层校验，fail 和 reset 都会清空它们。
   HttpRequest request_;
   // 持有从当前请求起点开始的字节，可能同时包含后续请求的前缀。
   std::string buffer_;       // Accumulated unparsed data.
