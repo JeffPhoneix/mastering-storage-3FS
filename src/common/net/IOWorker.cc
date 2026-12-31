@@ -23,7 +23,7 @@ void IOWorker::stopAndJoin() {
   // 高位非零表示仍有重试占用工作器，单独的停止位无需等待。
   while (flags > kStopFlag) {
     XLOGF(INFO, "Waiting for {} tasks to finish...", (flags >> 1));
-    // 每百毫秒复查一次，等待期间已调度协程可继续运行。
+    // 每 100 毫秒复查一次，停止位不取消已安排的休眠，醒来后仍会尝试发送。
     std::this_thread::sleep_for(100ms);
     // 重新读取任务退出守卫扣减后的计数。
     flags = flags_.load(std::memory_order_acquire);
@@ -32,7 +32,7 @@ void IOWorker::stopAndJoin() {
   // Stop the connection manager: signal stop and wait for all async tasks.
   // connectLoop checks stopped_ before each attempt and uses short timeouts
   // when stopped, so this should complete relatively quickly.
-  // 通知建连等待者失败，并等管理器自己的异步任务计数归零。
+  // 管理器以 kConnectFailed 唤醒尚未完成的建连等待者，再等建连和超时任务退出。
   connMgr_.stopAndJoin();
 
   // 建连方不再登记新描述符后，停止并等待每个事件线程。
@@ -57,7 +57,7 @@ Result<TransportPtr> IOWorker::addTcpSocket(folly::NetworkSocket sock, bool isDo
   // 仅域套接字读取对端凭据，读取失败时尚未向连接表发布。
   RETURN_AND_LOG_ON_ERROR(transport->getPeerCredentials());
 
-  // 先在入站分片按对象地址保留强引用，使立即到达的事件能找到连接。
+  // 事件循环只保存弱引用，先用对象地址作键把连接留在入站表中。
   connMgr_.addIncome(transport);
 
   // 用边沿触发监听可读和可写，流连接无需周期补查。
@@ -70,7 +70,7 @@ Result<TransportPtr> IOWorker::addTcpSocket(folly::NetworkSocket sock, bool isDo
     RETURN_AND_LOG_ON_ERROR(result);
   }
 
-  // 返回已登记的连接，局部结果释放后入站表仍持有它。
+  // 事件线程可能已因错误将连接移出入站表，返回值只确认本次登记成功。
   return Result<TransportPtr>(std::move(transport));
 }
 
@@ -97,17 +97,17 @@ Result<TransportPtr> IOWorker::addIBSocket(std::unique_ptr<IBSocket> sock) {
 
 // 延迟重试到期后按原地址组重新选择连接并尝试交付整批请求。
 void IOWorker::sendAsync(AddressList endpoint, WriteList list) {
-  // 优先复用健康路径，无连接时由管理器尝试启动共享建连。
+  // 优先复用健康路径，也可用仍有效的降级路径并尝试后台修复。
   auto transport = connMgr_.getReady(endpoint, *this);
   // 当前拿不到连接时不阻塞等待建连完成。
   if (!transport) {
     // No ready connection yet. Retry after a short delay.
-    // 保留整组地址，让下一轮仍可选择同一服务的其他路径。
+    // 查池未命中可触发后台建连，这一轮没有调用 extractForRetry，不消耗写项重试次数。
     retryAsync(std::move(endpoint), std::move(list));
     // 写链表已移交重试路径，本轮不能再次发送。
     return;
   }
-  // 发送先将写项交给连接队列，返回空可选值并不代表对端已应答。
+  // send 会先剔除休眠期间已结束的请求，即使整批被剔除也返回 nullopt。
   auto failList = transport->send(std::move(list));
   // 有返回链表表示遇到失效连接，即使其中已无可重试项也要退池。
   if (failList.has_value()) {
@@ -125,14 +125,14 @@ void IOWorker::sendAsync(AddressList endpoint, WriteList list) {
 void IOWorker::retryAsync(AddressList endpoint, WriteList list) {
   // 入站连接没有出站地址组，不能据此重新建连。
   if (endpoint.empty()) {
-    // 未移交的链表析构时会对剩余请求通知发送失败。
+    // WriteList 析构时逐个调用 sendFail，只有仍能从 Waiter 摘下的请求会被唤醒。
     return;
   }
   // Drop requests whose waiter is gone (already completed / timed out / failed).
   // This bounds the retry loop by the RPC timeout: without it, a list destined
   // to an unreachable address would circulate here every wait_to_retry_send
   // interval forever, leaking WriteItems and repeatedly triggering connects.
-  // 仅留下 UUID 仍在 Waiter 中的请求，已结束的请求和非请求项在此释放。
+  // 写侧清理已按次数筛过请求，这里只按 UUID 查 Waiter，过滤已结束的请求和非请求项。
   auto alive = list.extractAliveRequests();
   // 全部等待者已离开时停止循环，避免持续触发无用建连。
   if (alive.empty()) {
@@ -143,7 +143,7 @@ void IOWorker::retryAsync(AddressList endpoint, WriteList list) {
   auto flags = flags_ += kCountInc;
   // 若停机先置位，就不能让新任务再去等待执行器。
   if (flags & kStopFlag) {
-    // 撤回预占计数，剩余活跃请求随链表清理收到发送失败通知。
+    // 撤回预占计数，随后由 alive 析构时尝试通知发送失败。
     flags_ -= kCountInc;
   } else {
     // 将地址组和请求所有权一起交给协程，计数由协程退出守卫归还。
@@ -200,7 +200,7 @@ void IOWorker::markTransportPathFailure(Transport &tr) {
     // 不把无法识别的设备合并为同一个故障目标。
     return;
   }
-  // 本地端口已失活时重新选端口即可规避该本地故障。
+  // 本地端口失活时跳过远端归因和本次补连，后续建连选路会排除失活端口。
   if (!ibSocket->localPortActive()) {
     // The local port is down: don't blame the remote NIC. Reconnects already avoid
     // inactive local ports during device selection.
@@ -263,9 +263,9 @@ bool IOWorker::transportPathSuspect(Transport &tr) {
 CoTryTask<void> IOWorker::waitAndRetry(AddressList endpoint, WriteList list) {
   // 无论正常返回还是中途退出，都释放 retryAsync 预先登记的计数。
   auto flagsGuard = folly::makeGuard([this] { flags_ -= kCountInc; });
-  // 按本轮配置转换为毫秒后挂起，让连接线程继续执行其他建连任务。
+  // asMs 截去不足一毫秒的部分，本轮休眠期间不占用连接线程。
   co_await folly::coro::sleep(config_.wait_to_retry_send().asMs());
-  // 再次尝试查池发送，仍不可用时下一轮会独立检查等待者和停止位。
+  // 醒来后直接查池，若仍需重试，下一轮先检查等待者并登记计数，本轮随后才减计数。
   sendAsync(std::move(endpoint), std::move(list));
   // 当前轮次交付结束，无需在此等待 RPC 应答。
   co_return Void{};

@@ -33,7 +33,7 @@ class Listener {
     CONFIG_ITEM(rdma_listen_ethernet, true);            // support setup RDMA connection with Ethernet by default.
     // 域套接字把该值放入地址的 IP 字段，用于选择路径前缀。
     CONFIG_ITEM(domain_socket_index, 1u);
-    // 既供建连服务读取，也决定接入后等待首次消息的检查延迟。
+    // IBSocket::accept 据此设首包截止时间，checkRDMA 开始休眠时另读一次，两次取值可不同。
     CONFIG_HOT_UPDATED_ITEM(rdma_accept_timeout, 15_s);
   };
 
@@ -47,7 +47,7 @@ class Listener {
   ~Listener() { stopAndJoin(); }
 
   // setup listener.
-  // 为各地址绑定套接字并回填实际端口，失败时可能已创建部分套接字。
+  // 逐地址绑定并回填实际端口，中途绑定失败不会清空候选地址和已建套接字。
   Result<Void> setup();
 
   // start listening.
@@ -99,7 +99,7 @@ class Listener {
   std::vector<Address> addressList_;
   // 暂存已创建的监听套接字，启动或清理时逐一移交协程。
   std::vector<folly::coro::ServerSocket> serverSockets_;
-  // 跨线程统计接收、释放和握手检查任务，停机方轮询该值等待收尾。
+  // 只统计接收循环、释放协程和延时检查，不含处理器中尚未调用 acceptRDMA 的握手请求。
   std::atomic<size_t> running_{0};
 };
 

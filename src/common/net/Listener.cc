@@ -72,7 +72,7 @@ Listener::Listener(const Config &config,
 
 // 从本机接口生成候选地址，在各自的事件线程完成绑定。
 Result<Void> Listener::setup() {
-  // 读取进程内缓存的 IPv4 接口枚举结果，域套接字也先经过此步。
+  // IfAddrs 连首次枚举错误也会缓存，域套接字虽不用网卡地址，仍会受该错误影响。
   auto nics = IfAddrs::load();
   // 枚举失败与成功但筛选后无地址分开处理。
   if (!nics) {
@@ -105,7 +105,7 @@ Result<Void> Listener::setup() {
     auto port = config_.listen_port();
     // 未指定后缀时在用户态选择，不能靠读取 IP 端口回填。
     if (port == 0) {
-      // 随机数写入端口类型的局部变量，实际冲突由绑定阶段发现。
+      // 只保留随机数的低 16 位，绑定冲突时不会重新抽取后缀。
       port = folly::Random::rand32();
     }
     // 地址转换时按索引选择路径前缀，再拼接数字后缀。
@@ -148,7 +148,7 @@ Result<Void> Listener::setup() {
     }
     // 域地址的数字是路径后缀，不能用网络端口覆盖。
     if (networkType_ != Address::Type::UNIX) {
-      // 对端口零尤其重要，发布地址必须反映内核实际分配的端口。
+      // 配置为零时各地址独立分配端口，不能把首个套接字的端口复用于整组地址。
       address.port = socket->getAsyncServerSocket()->getAddress().getPort();
     }
     // 暂存所有权，待工作器启动后再把套接字移入接收循环。
@@ -192,7 +192,7 @@ Result<Void> Listener::start(ServiceGroup &group) {
 
   // 每个监听套接字独占一个可取消的长驻接收协程。
   for (auto &socket : serverSockets_) {
-    // 调度前先计数，避免任务先结束而停止方看不到它。
+    // 接收协程可能在 start 返回前退出，须先加计数再允许它执行末尾的扣减。
     ++running_;
     // 移交所有权前找回创建该套接字的事件线程。
     auto evb = socket.getAsyncServerSocket()->getEventBase();
@@ -227,7 +227,7 @@ void Listener::stopAndJoin() {
     // 每隔十毫秒复查，避免等待线程持续占用处理器。
     std::this_thread::sleep_for(10ms);
   }
-  // 任务计数归零后再遍历保留的地址处理文件系统入口。
+  // 计数归零后遍历全部候选地址，释放协程末尾的扣减早于套接字参数析构。
   for (auto &address : addressList_) {
     // 只有域套接字会留下需要移除的路径。
     if (address.isUNIX()) {
@@ -235,7 +235,7 @@ void Listener::stopAndJoin() {
       auto pathResult = address.domainSocketPath();
       // 路径索引无效时跳过删除。
       if (bool(pathResult)) {
-        // 移除地址对应的文件系统条目，供后续绑定使用。
+        // 只要能还原路径就尝试删除，未核对本监听器是否成功绑定过该路径。
         boost::filesystem::remove(*pathResult);
       }
     }
@@ -281,7 +281,7 @@ CoTask<void> Listener::acceptTCP(std::unique_ptr<folly::coro::Transport> tr) {
   if (UNLIKELY(!result)) {
     XLOGF(ERR, "IOWorker::addTcpSocket failed: {}", result.error());
   }
-  // 成功时连接管理器已持有连接，局部结果可释放。
+  // 正常连接由入站表持有，监听协程无需为后续读写保留返回的强引用。
   co_return;
 }
 
@@ -289,7 +289,7 @@ CoTask<void> Listener::acceptTCP(std::unique_ptr<folly::coro::Transport> tr) {
 void Listener::acceptRDMA(std::unique_ptr<IBSocket> socket) {
   // 将唯一所有权移入工作器，成功时返回可供检查的传输对象。
   auto result = ioWorker_.addIBSocket(std::move(socket));
-  // 登记失败没有可跟踪的连接，此回调也没有错误返回通道。
+  // 回调没有错误返回通道，登记失败后 IBConnectService::connect 仍会返回移交前保存的连接参数。
   if (result.hasError()) {
     // log CRITICAL here
     XLOGF(CRITICAL, "failed to add IBSocket {}", result.error());
@@ -307,7 +307,7 @@ void Listener::acceptRDMA(std::unique_ptr<IBSocket> socket) {
 CoTask<void> Listener::checkRDMA(std::weak_ptr<Transport> weak) {
   // 所有提前返回和正常结束都归还同一个检查任务计数。
   SCOPE_EXIT { --running_; };
-  // 启动休眠时读取本次等待时长，后续配置变化不会重排这次等待。
+  // 从本协程运行时另计一段等待，不读取 IBSocket::check 使用的首包截止时间。
   auto result = co_await co_awaitTry(folly::coro::sleep(config_.rdma_accept_timeout()));
   // 取消或其他休眠异常都跳过超时判定。
   if (result.hasException()) {
@@ -322,10 +322,10 @@ CoTask<void> Listener::checkRDMA(std::weak_ptr<Transport> weak) {
     // 由作用域守卫扣减任务数后结束。
     co_return;
   }
-  // 仅仍有 IB 套接字且状态停在 ACCEPTED 时判超时，其他状态不在此处理。
+  // 只在检查时仍为 ACCEPTED 才判超时，ERROR 和 CLOSE 也会通过此检查，不能据此认定 READY。
   if (auto ib = transport->ibSocket(); ib && !ib->checkConnectFinished()) {
     XLOGF(ERR, "IBSocket {} still in ACCEPTED state after wait {}", ib->describe(), config_.rdma_accept_timeout());
-    // 标记失效并从管理器移除，交由读写任务完成各自清理。
+    // 首次失效会退池并补齐读写清理任务，此处不再复查首包是否刚好到达。
     transport->invalidate();
     // 发起失效后无需等待底层队列对销毁。
     co_return;

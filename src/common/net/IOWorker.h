@@ -41,7 +41,7 @@ class IOWorker {
     // 指定独立 epoll 循环数，注册时按数量取模，需配置为正数。
     CONFIG_ITEM(num_event_loop, 1u);
     // Poll one of eight RDMA connection buckets per interval, even without notifications. Zero disables it.
-    // 动态调整每次补查一桶 RDMA 连接的间隔，默认五十毫秒。
+    // 默认每次补查一桶后再等 50 毫秒，同一连接要等八轮才再次轮到，另计回调和调度耗时。
     CONFIG_HOT_UPDATED_ITEM(rdma_poll_interval, 50_ms, [](Duration value) {
       // 允许零关闭轮询，开启时至少一毫秒以匹配等待接口的粒度。
       return value == Duration::zero() || value >= 1_ms;
@@ -104,11 +104,11 @@ class IOWorker {
   Result<TransportPtr> addTcpSocket(folly::NetworkSocket sock, bool isDomainSocket = false);
 
   // add IBSocket with ownership into this IO worker. [thread-safe]
-  // 接管已接受的 RDMA 套接字，登记成功仍需等待对端首条消息。
+  // 接管被动端 IBSocket，返回成功只确认事件登记，首个接收完成由 IBSocket::onRecved 处理。
   Result<TransportPtr> addIBSocket(std::unique_ptr<IBSocket> sock);
 
   // send a batch of items asynchronously to specified address group. [thread-safe]
-  // 尝试把整批写项交给池中连接，未能交付时可走延迟重试。
+  // 延迟重试唤醒后按非空地址组重新查池，首次 RPC 发送由 ClientContext 直接调用 Transport::send。
   void sendAsync(AddressList endpoint, WriteList list);
 
   // retry a batch of items asynchronously, retaining its address group. [thread-safe]
@@ -157,7 +157,7 @@ class IOWorker {
   void dropConnections(bool dropAll = true, bool dropIncome = false) { connMgr_.dropConnections(dropAll, dropIncome); }
 
   // Drop all connections in groups containing this address.
-  // 按单地址匹配所有包含它的出站组，移除各组持有的连接。
+  // IP 和端口全零时只移除同协议的入站连接，否则清空包含该地址的每个出站组。
   void dropConnections(Address addr) { connMgr_.dropConnections(addr); }
 
   // Drop or check an exact outgoing group without scanning address aliases.
@@ -170,7 +170,7 @@ class IOWorker {
   }
 
   // Check connections in groups containing this address, or incoming connections for an invalid address.
-  // IP 和端口全零时扫描入站表，否则检查所有含该地址的出站组。
+  // IP 和端口全零时跨协议巡检全部入站连接，否则检查所有含该地址的出站组。
   void checkConnections(Address addr, Duration expiredTime) { return connMgr_.checkConnections(addr, expiredTime); }
 
   // Snapshot only outgoing transports without keeping them alive. [thread-safe]
@@ -262,7 +262,7 @@ class IOWorker {
   constexpr static size_t kStopFlag = 1;
   // 每个重试任务加二，增减计数时保留最低停止位。
   constexpr static size_t kCountInc = 2;
-  // 高位仅统计延迟重试，建连任务由连接管理器另行计数。
+  // 高位统计已预占的重试任务，包含休眠后再次查池发送的阶段，建连由连接管理器另行计数。
   std::atomic<size_t> flags_{0};
 };
 

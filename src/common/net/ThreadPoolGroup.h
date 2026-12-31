@@ -43,7 +43,7 @@ class ThreadPoolGroup {
       // 未设置沿用默认值，显式设置允许零并拒绝负时长。
       return !value || value->count() >= 0;
     });
-    // 控制处理线程在阻塞前允许自旋等待的最长时间。
+    // 仅节流队列使用此自旋上限，默认 SHARED_QUEUE 不读取该等待选项。
     CONFIG_ITEM(proc_thread_pool_spin_max, std::optional<Duration>{}, [](const auto &value) {
       // 保留未配置与显式零的区别，负自旋时长无效。
       return !value || value->count() >= 0;
@@ -106,14 +106,14 @@ class ThreadPoolGroup {
                       // 每个后台分片内采用同一种策略，默认线程工厂按组名创建。
                       config.bg_thread_pool_stratetry(),
                       nullptr,
-                      // 按调用方指定的分片数拆分线程预算，保持等待组完整。
+                      // 按完整线程组分配，四线程策略下 12 个线程分两片时依次分到 8 个和 4 个。
                       bgExecutorShards,
                       // 开启时由底层尝试为各分片选择 NUMA 线程工厂。
                       bindBgNuma,
                       // 所有后台分片采用同一对等待参数。
                       config.bg_thread_pool_wake_up_interval(),
                       config.bg_thread_pool_spin_max()),
-        // 连接池采用带 EventBase 的 IO 执行器，供建连和监听使用。
+        // 连接线程池提供 Folly EventBase，IOWorker 另建 epoll 线程分派已登记连接的事件。
         connThreadPool_(config.num_connect_threads(),
                         // 最小线程数与上限取同一配置值。
                         config.num_connect_threads(),

@@ -107,7 +107,7 @@ void EventLoop::stopAndJoin() {
   if (thread_.joinable()) {
     // 先发布退出条件，使被唤醒的线程能在分派前退出。
     stop_ = true;
-    // 尝试打断内核等待，此处未对唤醒失败另作处理。
+    // 唤醒失败也直接进入 join，若线程正无限期等待，就得靠其他事件或中断使其返回。
     wakeUp();
     // 等待当前回调和循环真正结束后再交还控制权。
     thread_.join();
@@ -138,7 +138,7 @@ Result<Void> EventLoop::add(const std::shared_ptr<EventHandler> &handler, uint32
   event.events = interestEvents;
   // 事件返回时通过节点弱引用判断处理器是否仍然存活。
   event.data.ptr = wrapper;
-  // 此调用之后描述符可能立即就绪，所以此前已填好归属信息。
+  // 普通事件分派不取桶锁，内核接受注册后即可能回调，不能等 add 返回再填归属。
   int ret = ::epoll_ctl(epfd_, EPOLL_CTL_ADD, handler->fd(), &event);
   // 内核接受注册后才允许周期扫描选中该节点。
   if (ret == 0) {
@@ -183,7 +183,7 @@ Result<Void> EventLoop::remove(EventHandler *handler) {
   if (ret == -1) {
     auto msg = fmt::format("remove fd from epoll failed, epoll {}, fd {}, errno {}", epfd_, handler->fd(), errno);
     XLOG(ERR, msg);
-    // 将失败交给调用方，此路径没有安排延迟删除。
+    // Transport 析构时不重试此错误，未入队的节点可留到循环析构。
     return makeError(RPCCode::kEpollDelError, std::move(msg));
   }
 
@@ -222,14 +222,14 @@ void EventLoop::loop() {
     // 本轮只访问内核实际填充的前几个元素。
     struct epoll_event events[kMaxEvents];
     // While dynamically disabled, recheck at low frequency so idle loops can be enabled again.
-    // 动态禁用时最多等一秒再读配置，固定禁用时可无限等待。
+    // 动态禁用时将等待超时设为一秒以便空闲时重新启用，固定禁用时可无限等待。
     int timeout = periodicPollIntervalGetter_ ? 1000 : -1;
     // 正间隔用下一桶的截止时间限制本次等待。
     if (periodicPollInterval > Duration::zero()) {
       // 剩余时间向上取整到毫秒，避免不足一毫秒时连续空转。
       auto remaining =
           std::chrono::ceil<std::chrono::milliseconds>(nextPoll - std::chrono::steady_clock::now()).count();
-      // 已过期则立即返回，超长等待限制在接口允许的整数范围。
+      // 正间隔覆盖上面的一秒默认值，已到期时传零，超长等待截到 int 可表示的毫秒数。
       timeout = std::clamp<int64_t>(remaining, 0, std::numeric_limits<int>::max());
     }
     // 就绪数为零时跳过分派，仍要执行删除和期限检查。
@@ -255,7 +255,7 @@ void EventLoop::loop() {
         // waked up by event fd. read all.
         // 只需消费累计计数，通知原因另由共享状态表示。
         uint64_t val;
-        // 边沿触发下持续读到没有更多计数，覆盖读取期间到达的通知。
+        // 边沿触发下连续读取累计值，读到非正结果即停，未单独重试 EINTR。
         while (::read(eventfd_, &val, sizeof(val)) > 0) {
         }
         // 跳过业务回调，继续检查同批其他描述符。
@@ -264,7 +264,7 @@ void EventLoop::loop() {
 
       // 还原注册时交给内核的链表节点地址。
       auto wrapper = reinterpret_cast<HandlerWrapper *>(evt.data.ptr);
-      // 只在弱引用仍可提升时分派，局部强引用覆盖整个回调。
+      // 普通事件只检查弱引用，即使 remove 已清除周期标志，本批仍可回调存活的对象。
       if (auto handler = wrapper->handler.lock()) {
         // 在循环线程传递真实事件位，连接据此决定是否启动读写任务。
         handler->handleEvents(evt.events);
@@ -279,7 +279,7 @@ void EventLoop::loop() {
       // 每次出队取得待回收节点的原始位置。
       std::list<HandlerWrapper>::iterator it;
       // limit the number of deletions in a single iteration.
-      // 达到单轮上限或队列为空即停止，给其后的轮询留出执行机会。
+      // 每批最多摘除 128 个节点，剩余积压不会缩短下一次 epoll_wait 的等待时间。
       for (auto i = 0ul; i < kDeleteQueueWakeUpLoopThreshold && deleteQueue_.try_dequeue(it); ++i) {
         // 本批内核指针已用完，可按节点保存的桶号安全摘除。
         handlerBuckets_[it->bucketIndex].erase(it);
@@ -328,7 +328,7 @@ void EventLoop::pollNextBucket() {
     handlers.reserve(bucket.size());
     // 逐一筛掉已申请撤销或处理器已销毁的节点。
     for (auto &wrapper : bucket) {
-      // 获取注册方发布的启用状态，已排队删除的节点通常在此跳过。
+      // 撤销方在同一把锁内先清标志再入队，尚未摘除的待删节点在此跳过。
       if (wrapper.periodicPoll.load(std::memory_order_acquire)) {
         // 成功提升弱引用才能让回调目标存活至锁外分派。
         if (auto handler = wrapper.handler.lock()) {
@@ -345,7 +345,7 @@ void EventLoop::pollNextBucket() {
   for (auto &[wrapper, handler] : handlers) {
     // 再检查一次撤销标志，检查通过后仍可能与撤销并发。
     if (wrapper->periodicPoll.load(std::memory_order_acquire)) {
-      // 零掩码让 RDMA 套接字在没有通知时也主动检查完成队列。
+      // Transport 将零掩码传给 IBSocket::poll，未读到通道通知也会在重新订阅前后各查一次完成队列。
       handler->handleEvents(0);
     }
   }

@@ -34,7 +34,7 @@ class EventLoop : public hf3fs::enable_shared_from_this<EventLoop> {
   ~EventLoop() { stopAndJoin(); }
 
   // Each interval polls one of eight buckets; zero disables periodic polling.
-  // 固定间隔按桶计时，默认只等待内核通知。
+  // IBManager 沿用零间隔，只等内核通知，正间隔则用于相邻两桶之间的等待。
   Result<Void> start(const std::string &threadName = "EventLoop", Duration periodicPollInterval = Duration::zero());
   // Read updated intervals after epoll_wait returns. Captures must outlive stopAndJoin().
   // 首次取值用于启动校验，捕获的配置需保持到循环退出。
@@ -69,7 +69,7 @@ class EventLoop : public hf3fs::enable_shared_from_this<EventLoop> {
   Result<Void> add(const std::shared_ptr<EventHandler> &handler, uint32_t interestEvents, bool periodicPoll = false);
 
   // Remove a handler from the loop. Already-dispatched callbacks may still run.
-  // 返回成功时节点可能尚未回收，已分派的回调仍可运行。
+  // 即使撤销成功，已取回的普通事件仍可通过节点弱引用发起回调。
   Result<Void> remove(EventHandler *handler);
 
  private:
@@ -110,7 +110,7 @@ class EventLoop : public hf3fs::enable_shared_from_this<EventLoop> {
   // 动态模式即使暂停轮询也定期调用读取器。
   IntervalGetter periodicPollIntervalGetter_;
 
-  // 停止方先置位再唤醒，循环返回后据此决定是否分派本批事件。
+  // 每次 epoll_wait 返回后只检查一次，分派途中置位不会截断当前批次。
   std::atomic<bool> stop_{false};
   // 线程入口借用当前对象，须在成员释放前汇合。
   std::jthread thread_;

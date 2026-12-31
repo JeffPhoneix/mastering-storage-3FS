@@ -42,7 +42,6 @@ void ThreadPoolGroup::stopAndJoin() {
   // stop scheduled executor
   // 原子交换同时取得先前状态，只有读到未停止的调用者负责关闭。
   bool stopping = stopping_.exchange(true);
-  // 若已有关闭者，不能再次等待同一个采样结果或重复汇合。
   if (stopping) {
     // 重复调用立即返回，不等待先前调用者完成关闭。
     return;
@@ -51,7 +50,7 @@ void ThreadPoolGroup::stopAndJoin() {
   cancel_.requestCancellation();
   // 只有构造时实际启动了采样才有有效的完成结果。
   if (future_.valid()) {
-    // 等采样协程不再访问任何池后，才开始逐组汇合。
+    // 若取消时已开始报告，等本轮结束并退出协程后再汇合各池。
     future_.wait();
   }
   // join thread pools
@@ -59,7 +58,7 @@ void ThreadPoolGroup::stopAndJoin() {
   // 先等待处理组各执行器结束，收发和连接执行器此时仍在。
   procThreadPool_.join();
   XLOGF(INFO, "thread pool group {} join ioThreadPool", fullname_);
-  // 接着等待收发组完成，包括持有连接引用的读写任务。
+  // IOWorker 停止 epoll 线程后，已投递且持有连接强引用的读写任务在这里等到结束。
   ioThreadPool_.join();
   XLOGF(INFO, "thread pool group {} join bgThreadPool", fullname_);
   // 采样已退出，此时可汇合后台任务所在的执行器组。
