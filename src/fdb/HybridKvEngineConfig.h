@@ -7,7 +7,7 @@ namespace hf3fs::kv {
 struct HybridKvEngineConfig : public ConfigBase<HybridKvEngineConfig> {
   // 显式启用内存库时即使同时指定集群文件也不会连接 FDB。
   CONFIG_ITEM(use_memkv, false);
-  // 兼容旧配置的入口以此处的集群文件是否非空判断是否采用本组 FDB 参数。
+  // 兼容入口在本段未启用内存库且 clusterFile 为空时整组回退，连内存开关也取顶层值。
   CONFIG_OBJ(fdb, kv::fdb::FDBConfig);
 };
 }  // namespace hf3fs::kv

@@ -28,7 +28,7 @@ struct FDBConfig : public ConfigBase<FDBConfig> {
   // 真值只为业务库启用 CAUSAL_READ_RISKY，控制库始终跳过此项。
   CONFIG_ITEM(casual_read_risky, false);
   // Existing settings keep their legacy types and zero = no override semantics.
-  // 旧版整数退避值仅在新秒数缺省且本项非零时下发。
+  // 旧版按整秒设置默认退避，仅在 default_backoff_seconds 缺省且本项非零时下发。
   CONFIG_ITEM(default_backoff, 0);
 
   // Absent optional values do not override FDB defaults and are omitted from TOML dumps.
@@ -76,7 +76,7 @@ struct FDBConfig : public ConfigBase<FDBConfig> {
     return !v || (*v >= 32 && *v <= 10000000);
   });
   // A transaction-specific FDBRetryStrategy maxBackoff takes precedence over this DB default.
-  // 以毫秒设置库级重试延迟上限，显式零也生效。
+  // 以毫秒设置库级重试延迟上限，显式零也会下发，事务级 maxBackoff 优先。
   CONFIG_ITEM(transaction_max_retry_delay_ms, std::optional<int64_t>{}, checkNonnegativeInt32);
   // These change transaction semantics; absent or false does not enable the flag.
   // 仅显式为真时把风险写加入每次事务都要恢复的选项表。
@@ -90,9 +90,9 @@ struct FDBConfig : public ConfigBase<FDBConfig> {
     // 缺省和 default 都不加标志，另外两种取值对应不同的 FDB 优先级。
     return !v || *v == "default" || *v == "batch" || *v == "system_immediate";
   });
-  // 事务构造时复制此开关，开启后在提交入口拒绝写入生效。
+  // 开启后仍可创建读写事务并暂存变更，调用 commit 时一律在本地拒绝。
   CONFIG_ITEM(readonly, false);
-  // 非零时覆盖网络层的单值字节限制，零保留客户端默认值。
+  // 非零时设置进程级单值字节上限，零表示跳过设置。
   CONFIG_ITEM(value_size_limit, 0);
 };
 

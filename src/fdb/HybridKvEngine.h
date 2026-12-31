@@ -27,7 +27,7 @@ struct HybridKvEngineConfig;
 // 工厂在构造时选定后端，随后每个事务只绑定一个业务引擎。
 class HybridKvEngine : public kv::IKVEngine {
  public:
-  // 创建独立的内存库，同一实例上的控制读能看到业务写入。
+  // 控制和业务事务共用同一份多版本表，各自按事务快照读取。
   static std::shared_ptr<HybridKvEngine> fromMem();
   // 按客户端线程数创建业务库，名称只用于标识采样来源。
   static std::shared_ptr<HybridKvEngine> fromFdb(const kv::fdb::FDBConfig &config, std::string_view name = {});
@@ -49,7 +49,7 @@ class HybridKvEngine : public kv::IKVEngine {
   };
 
   // The returned FDB reference borrows from one of the input configurations.
-  // 只判定配置来源，MetaServer 可据此检查内存模式而无需再开库。
+  // MetaServer 还用返回的 useMemKV 决定是否向 MetaOperator::init 传入初始根布局。
   static SelectedConfig selectConfig(const HybridKvEngineConfig &config,
                                      bool useMemKV,
                                      const kv::fdb::FDBConfig &fdbConfig);
@@ -91,7 +91,7 @@ class HybridKvEngine : public kv::IKVEngine {
   // 由工厂填好业务池后再交给服务使用，避免对空池取模。
   HybridKvEngine();
 
-  // 只从业务池取引用，控制库不会承接普通请求。
+  // 只从业务池取引用，FDB 模式下额外创建的控制库不参与抽取。
   kv::IKVEngine &pick() const;
 
   // 空指针标识内存模式，非空时保留创建控制库所需的配置。

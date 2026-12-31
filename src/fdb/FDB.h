@@ -36,7 +36,7 @@ using KeyValue = IReadOnlyTransaction::KeyValue;
 struct KeyRange {
   // 区间包含的下界，按完整键字节保存。
   String beginKey;
-  // 区间不包含的上界，供下一段确定起点。
+  // 区间不包含的上界，同样从原生结果复制。
   String endKey;
 };
 
@@ -71,7 +71,7 @@ struct KeySelector {
 struct GetRangeLimits {
   // 通用事务的 limit 在这里成为行数限制。
   std::optional<uint32_t> rows;
-  // 未指定字节目标时由范围调用以缺省参数传给客户端。
+  // 字节目标独立于行数，FDBTransaction 的普通扫描和快照扫描都留空此项。
   std::optional<uint32_t> bytes;
 
   // 按行数、字节数的顺序接收限制，单参数构造只指定行数。
@@ -97,7 +97,7 @@ class Result {
   // 事务还可直接构造缓存命中或本地拒绝提交的结果。
   friend class Transaction;
 
-  // 接管传入的原生请求，通过回调唤醒等待协程后检查错误。
+  // 注册成功后即使请求取消也要等回调发出信号，避免协程帧先销毁回调借用的 Baton。
   static Task<T> toTask(FDBFuture *f);
   // 只在请求成功后按具体类型提取，提取自身仍可能返回错误码。
   void extractValue();
@@ -110,7 +110,7 @@ class Result {
     // 释放当前持有的请求引用，空句柄无需调用客户端。
     void operator()(FDBFuture *future) const { future ? fdb_future_destroy(future) : void(); }
   };
-  // 结果独占请求引用，协程提前返回时也由该成员负责清理。
+  // 经 toTask 返回的结果持有请求引用，读版本副本和本地拒绝提交的结果则不持有。
   std::unique_ptr<FDBFuture, FDBFutureDeleter> future_;
   // 保存回调注册、请求执行或取值阶段遇到的错误。
   fdb_error_t error_ = 0;
@@ -179,7 +179,7 @@ class DB {
 
   // 只报告创建状态，后续单项配置错误由 setOption 单独返回。
   fdb_error_t error() const { return error_; }
-  // 事务工厂以创建错误码是否为零决定是否发放包装事务。
+  // 仅检查创建码，移动会转走句柄却保留源对象的错误码，不能据此复用移出后的 DB。
   explicit operator bool() const { return error() == 0; }
   // 暴露借用的原生地址，传给建事务接口或采样回调时不转移所有权。
   operator FDBDatabase *() const { return db_.get(); }
@@ -266,11 +266,11 @@ class Transaction final {
   // request, so a later getReadVersion() finds it already resolved. Only for
   // callers that read the version after their reads; otherwise it only adds
   // FDB network-thread work. Must not race an operation.
-  // 开启后首次点读、定位键或范围读会顺带发起读版本请求。
+  // 跟踪事务预计缓存读取或提交屏障需要版本时开启，让首次数据读顺带发起版本请求。
   void setPrefetchReadVersionOnRead(bool enabled) { prefetchOnRead_ = enabled; }
   // Returns this attempt's cached snapshot-version result.
   // A cached version does not check for a subsequent native transaction timeout.
-  // 同一次尝试的并发读取共享结果，包括获取版本失败的错误码。
+  // 同一次尝试共享版本或错误，控制库的 SKIP_GRV_CACHE 也不会关闭这层共享。
   Task<Int64Result> getReadVersion();
 
   // 快照读跳过普通读的自动读冲突登记，缺失键以空可选值返回。
@@ -304,7 +304,7 @@ class Transaction final {
 
   // 标记本次尝试已取消，并通知原生事务终止操作。
   void cancel();
-  // 丢弃本次快照和未提交变更，重新应用事务默认标志。
+  // 丢弃本次快照和未提交变更，重放默认标志失败会触发致命日志。
   void reset();
 
   // Write transaction

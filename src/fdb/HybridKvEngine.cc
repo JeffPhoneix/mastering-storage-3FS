@@ -63,11 +63,10 @@ HybridKvEngine::~HybridKvEngine() = default;
 
 // 内存模式只创建一份键值空间，控制路径也复用它。
 std::shared_ptr<HybridKvEngine> HybridKvEngine::fromMem() {
-  // 先取得混合引擎的共享所有权，保留空的 FDB 上下文。
+  // 保持 fdbContext_ 为空，controlEngine() 据此返回同一个内存引擎。
   std::shared_ptr<HybridKvEngine> p(new HybridKvEngine);
   // 所有内存事务都从这个实例取得同一个 MemKV。
   p->kvEngines_.push_back(std::make_unique<kv::MemKVEngine>());
-  // 业务池已有唯一候选，调用方可开始创建事务。
   return p;
 }
 
@@ -75,15 +74,14 @@ std::shared_ptr<HybridKvEngine> HybridKvEngine::fromMem() {
 std::shared_ptr<HybridKvEngine> HybridKvEngine::fromFdb(const kv::fdb::FDBConfig &config, std::string_view name) {
   // 由新实例统一持有上下文和随后装入池中的各个库。
   std::shared_ptr<HybridKvEngine> p(new HybridKvEngine);
-  // 先完成进程网络初始化，再通过上下文打开数据库。
+  // 首个上下文启动网络线程，返回时尚未验证集群能否响应事务。
   p->fdbContext_ = kv::fdb::FDBContext::create(config);
   // 按单客户端或多客户端模式预留业务槽位，控制库另存。
   p->kvEngines_.reserve(p->fdbContext_->maxDbCount());
   // 这里仅收集供采样借用的原生地址，所有权随 DB 移动。
   std::vector<FDBDatabase *> dbs;
-  // 指针数组与业务池按同一容量和顺序填充。
   dbs.reserve(p->fdbContext_->maxDbCount());
-  // 每轮打开独立句柄，让 FDB 按创建顺序分配客户端线程。
+  // 按上下文给出的数量连续建库，每轮向业务池加入一个独立句柄。
   for (auto i = 0; i < p->fdbContext_->maxDbCount(); ++i) {
     // 业务句柄可按配置启用风险读，与控制句柄的读选项不同。
     auto db = p->fdbContext_->getDB();
@@ -94,7 +92,6 @@ std::shared_ptr<HybridKvEngine> HybridKvEngine::fromFdb(const kv::fdb::FDBConfig
   }
   // 池建完才注册采样，未提供名称或名称已占用时仍可正常建事务。
   p->busynessReporter_ = BusynessReporter::create(name, dbs);
-  // 把持有全部业务句柄的引擎交给服务。
   return p;
 }
 
@@ -108,9 +105,8 @@ std::shared_ptr<HybridKvEngine> HybridKvEngine::from(bool useMemKV,
   return fromFdb(config, name);
 }
 
-// 只有 kv_engine 配置的调用方无需做新旧来源判定。
+// EcWorkerOperatorImpl 只传入 kv_engine，直接使用其中的开关和参数。
 std::shared_ptr<HybridKvEngine> HybridKvEngine::from(const HybridKvEngineConfig &config, std::string_view name) {
-  // 开关和集群参数都取自同一配置对象。
   return from(config.use_memkv(), config.fdb(), name);
 }
 
@@ -123,7 +119,7 @@ HybridKvEngine::SelectedConfig HybridKvEngine::selectConfig(const HybridKvEngine
     // 即使顶层指定了其他选项，也完整采用新段并标记来源。
     return {config.use_memkv(), config.fdb(), true};
   }
-  // 单独填写新段的其他 FDB 选项不会覆盖旧段中的对应项。
+  // 例如仅设置 kv_engine.fdb.readonly 时，仍按顶层开关和顶层 fdb 建库。
   return {useMemKV, fdbConfig, false};
 }
 
@@ -143,15 +139,15 @@ std::shared_ptr<HybridKvEngine> HybridKvEngine::from(const HybridKvEngineConfig 
   return from(selected.useMemKV, selected.fdb, name);
 }
 
-// 管理员校验等控制读需要避开业务库可能启用的风险读。
+// MetaServer 装配缓存和管理服务校验管理员时都显式从这里取控制引擎。
 kv::IKVEngine &HybridKvEngine::controlEngine() {
   // 内存库没有独立集群可供重连，新建实例会读到另一份数据。
   if (!fdbContext_) return *kvEngines_.front();
-  // 同一引擎的并发调用等待首次初始化完成后再读取指针。
+  // 同一引擎只创建一个控制库，并发调用者等指针赋值完成后再取引用。
   std::call_once(controlInit_,
                  // 复用上下文创建带跳过读版本缓存选项的专用库，保持业务池不变。
                  [this] { controlEngine_ = std::make_unique<kv::FDBKVEngine>(fdbContext_->getControlDB()); });
-  // 引擎继续持有该对象，后续控制事务共享同一入口。
+  // MetaServer 用 baseKvEngine_ 保留原引擎，替换业务入口后仍可使用此引用。
   return *controlEngine_;
 }
 

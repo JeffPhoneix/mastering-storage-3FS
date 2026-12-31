@@ -185,7 +185,7 @@ Task<T> Result<T, V>::toTask(FDBFuture *f) {
   });
   // 正常完成和取消都等同一个信号，避免提前销毁回调借用的地址。
   co_await baton;
-  // 若恢复时已观察到取消，优先走协程取消路径。
+  // 此次检查若已看到取消，即使请求同时完成也不读取其结果，不能据此推断提交未生效。
   if (cancel.load()) {
     // 以已有的协程取消异常向上传播，跳过普通 FDB 错误转换。
     throw folly::OperationCancelled();
@@ -284,7 +284,7 @@ struct Transaction::ReadVersionState {
   Value result;
   // 发布标志保护上面的普通字段，读取端以获取语义配对。
   std::atomic_bool ready{false};
-  // 请求尚未就绪时，每个调用者从同一承诺取得自己的等待对象。
+  // 未看到 ready 的调用者各取一个 Future，由同一次 setValue 唤醒。
   folly::coro::SharedPromise<Value> promise;
 
   // 由完成回调或注册失败分支发布一次结果。
@@ -396,7 +396,7 @@ void Transaction::reset() {
   XLOGF_IF(FATAL, err != 0, "Failed to restore FDB transaction options: {}", DB::errorMsg(err));
 }
 
-// 同时阻止后续读取缓存版本并向原生事务发出取消请求。
+// 取消整个事务，已通过取消检查的版本读取不会在返回前再次检查此标志。
 void Transaction::cancel() {
   // 先记录本地取消，缓存命中路径无需再询问客户端。
   cancelled_.store(true, std::memory_order_relaxed);
@@ -433,7 +433,7 @@ Task<Int64Result> Transaction::getReadVersion() {
   prefetchReadVersion();
   // 一次性初始化已完成，此处引用本轮状态，等待期间不能重置事务。
   auto &state = *readVersion_;
-  // 观察到发布标志就直接取副本，否则等待共享承诺，避免错过并发完成。
+  // 读到 ready 即可取副本，即使回调在检查后、取得 Future 前发布结果，等待者也能收到。
   const auto value = state.ready.load(std::memory_order_acquire) ? state.result : co_await state.promise.getFuture();
   // 无论走缓存还是等待路径，都保留同一个原生错误码。
   result.error_ = value.error;
@@ -493,7 +493,7 @@ Task<KeyValueArrayResult> Transaction::getRange(const KeySelector &begin,
                                                                            SELECTOR(begin),
                                                                            // 终点选择器定位到不应纳入结果的第一个位置。
                                                                            SELECTOR(end),
-                                                                           // 行数缺省时以负一作为 value_or 的回退参数，显式零原样传入。
+                                                                           // 前缀扫描用零表示不限行数，只有未传行数时才走缺省分支。
                                                                            limits.rows.value_or(-1),
                                                                            // 字节限制独立取缺省值，不由行数推算。
                                                                            limits.bytes.value_or(-1),
@@ -537,7 +537,7 @@ Task<EmptyResult> Transaction::commit() {
     XLOGF(CRITICAL, "disallow call commit on a read-only FDBContext!!!");
     // 构造本地失败结果，无需申请原生异步句柄。
     EmptyResult result;
-    // 以通用操作失败码报告拒绝，外层转换为事务失败。
+    // 外层 convertError 将本地返回的 1000 映射为 TransactionCode::kFailed。
     result.error_ = 1000; /* operation failed */
     // 直接交还错误，跳过下面的原生提交。
     co_return result;
@@ -548,7 +548,7 @@ Task<EmptyResult> Transaction::commit() {
 
 // 用原始错误码请求客户端退避和恢复，业务重放由外层重试循环负责。
 Task<EmptyResult> Transaction::onError(fdb_error_t err) {
-  // 即使错误最终不可重试，也先放弃当前尝试的读版本。
+  // FDBRetryStrategy 已用客户端谓词检查原始码，进入恢复就丢弃旧版本，无需等退避成功。
   clearReadVersion();
   // 等待原生错误处理结束，保留客户端拒绝重试等失败结果。
   auto result = co_await EmptyResult::toTask(fdb_transaction_on_error(tr_.get(), err));
@@ -559,7 +559,7 @@ Task<EmptyResult> Transaction::onError(fdb_error_t err) {
     // 将默认标志恢复失败也记为本轮恢复失败，避免缺少控制读约束仍继续。
     result.error_ = applyDefaultOptions();
   }
-  // 外层 FDBTransaction 仅在错误码为零时重置变更保护并允许重试。
+  // 非零时 FDBTransaction::onError 返回 false，重试策略向业务层返回触发恢复的原始错误。
   co_return result;
 }
 

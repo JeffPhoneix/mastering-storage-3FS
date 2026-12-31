@@ -28,7 +28,7 @@ class FDBKVEngine : public IKVEngine {
   // The native FDB transaction is created lazily on first use.
   // 返回绑定本库的包装对象，首次操作由 FDBTransaction::prepare 创建原生事务。
   std::unique_ptr<IReadWriteTransaction> createReadWriteTransaction() override {
-    // 建库错误直接返回空指针，后续原生事务创建错误则由操作入口上报。
+    // DB 创建码非零才返回空指针，prepare 的失败会保存在已返回的事务中，reset 也不会重建。
     return *db_ ? std::make_unique<FDBTransaction>(db_) : nullptr;
   }
 
@@ -40,7 +40,7 @@ class FDBKVEngine : public IKVEngine {
 
   void setReadonly(bool rdonly) { db_->readonly_ = rdonly; }
 
-  // 每个包装事务都保留一份共享引用，独立于工厂本身的寿命。
+  // 包装事务共享 DB，但不持有 FDBContext，停网前仍须由调用方结束所有事务。
   std::shared_ptr<fdb::DB> db_;
 };
 }  // namespace kv

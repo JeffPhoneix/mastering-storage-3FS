@@ -29,7 +29,7 @@ class FDBNetworkGuard {
 
   // What the destructor does. exit() skips the guard, so a path that leaves
   // through exit() after using FDB calls this first.
-  // 显式退出路径可提前停网，重复调用不会再次等待线程。
+  // 显式退出前须先释放所有上下文，重复调用会等首次停网释放锁后直接返回。
   static void stop();
 };
 
@@ -48,7 +48,7 @@ class FDBContext {
   DB getDB() const;
   // Shares this context's database configuration and client threads. Only this
   // handle omits risky reads and requires uncached GRV for its transactions.
-  // 新建控制句柄，事务重试也要绕过 FDB 的读版本缓存。
+  // 控制库不设置风险读标志并绕过 FDB 读版本缓存，提交权限仍由 readonly 决定。
   DB getControlDB() const;
 
   // 业务池按客户端线程数建库，单客户端固定一个，额外控制库不占名额。

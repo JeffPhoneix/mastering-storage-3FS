@@ -28,7 +28,7 @@ namespace hf3fs::kv::fdb {
     CHECK_FDB_ERR(err, #__VA_ARGS__); \
   } while (false)
 
-// 进程从未登记转为有守卫，停网后进入不可重新启动的终态。
+// Guarded 只表示允许创建上下文，网络可能尚未启动，Stopped 则永久禁止再建上下文。
 enum class NetworkState { Unguarded, Guarded, Stopped };
 
 // 所有上下文只在首次初始化时选择一次客户端 API 版本。
@@ -81,7 +81,7 @@ void FDBNetworkGuard::stop() {
   std::lock_guard lock(gNetworkMutex);
   // 先写入终态，若此前已经关闭则直接返回并释放锁。
   if (std::exchange(gNetworkState, NetworkState::Stopped) == NetworkState::Stopped) return;
-  // 停网不等待业务释放上下文，仍有实例表明主函数清理顺序错误。
+  // 仍有上下文就报致命错误，计数归零也无法判断是否还有事务单独持有 DB。
   CHECK_FDB_COND(gNumContexts == 0, "Cannot stop the network with {} live FDBContext", gNumContexts);
   // 从未创建上下文时没有可等待的线程，跳过原生停网。
   if (gNetworkThread.joinable()) {
@@ -97,7 +97,6 @@ void FDBNetworkGuard::stop() {
 std::shared_ptr<FDBContext> FDBContext::create(const FDBConfig &config) {
   // 在类内调用私有构造，最后一个引用释放时才会扣减实例数。
   auto context = std::shared_ptr<FDBContext>(new FDBContext(config));
-  // 业务池可保留该引用，稍后再从同一上下文创建控制句柄。
   return context;
 }
 
@@ -110,7 +109,7 @@ FDBContext::FDBContext(const FDBConfig &config)
   // 守卫尚未构造或已停止时都不能再访问进程网络。
   CHECK_FDB_COND(gNetworkState == NetworkState::Guarded,
                  "FDBContext needs a live FDBNetworkGuard, declare one first in main.");
-  // 只有版本选择受此标记限制，下面的配置分支每次构造都会执行。
+  // 版本只选一次，后建的上下文仍会尝试设置进程级选项，客户端拒绝时同样触发致命检查。
   std::call_once(gSelectVersionOnce, selectAPIVersion);
 
   // 多客户端模式需要指定外部库来源并设置每版本线程数。
@@ -173,7 +172,7 @@ FDBContext::FDBContext(const FDBConfig &config)
         config_.default_backoff());
   }
 
-  // 旧字段的零表示沿用客户端默认单值限制。
+  // 零表示本次不设置单值上限，不会撤销其他上下文已下发的进程级参数。
   if (config_.value_size_limit()) {
     // 非零限制通过网络参数传递，作用范围超出单个数据库。
     CHECK_FDB_OP(
@@ -198,7 +197,6 @@ FDBContext::FDBContext(const FDBConfig &config)
   if (config_.grv_batch_timeout()) setKnob("grv_batch_timeout", *config_.grv_batch_timeout());
   // 第二次请求的预算增长量可以独立于上限设置。
   if (config_.second_request_budget_growth())
-    // 解引用已提供的增长量，零也会传给网络层。
     setKnob("second_request_budget_growth", *config_.second_request_budget_growth());
   // 单独限制第二次请求预算的最大值。
   if (config_.second_request_max_budget()) setKnob("second_request_max_budget", *config_.second_request_max_budget());
@@ -256,9 +254,8 @@ DB FDBContext::getDBImpl(bool control) const {
   if (config_.transaction_size_limit())
     // 将字节上限应用到此库创建的事务。
     setIntOption(FDB_DB_OPTION_TRANSACTION_SIZE_LIMIT, *config_.transaction_size_limit());
-  // 这里决定库级退避上限，重试策略还可以对单个事务覆盖。
+  // 这里只设置库级默认值，FDBRetryStrategy::init 会为单个 FDB 事务指定自己的上限。
   if (config_.transaction_max_retry_delay_ms())
-    // 用毫秒值设置最大重试延迟。
     setIntOption(FDB_DB_OPTION_TRANSACTION_MAX_RETRY_DELAY, *config_.transaction_max_retry_delay_ms());
   // 数据中心标识按是否提供来判断，未配置时不写空值。
   if (config_.datacenter_id())
@@ -280,7 +277,7 @@ DB FDBContext::getDBImpl(bool control) const {
   if (config_.transaction_priority() == "system_immediate") options.push_back(FDB_TR_OPTION_PRIORITY_SYSTEM_IMMEDIATE);
   // Control permits must not be renewed from a cached read version. Keeping
   // this on the control handle also preserves it across reset and onError.
-  // 控制事务每次尝试都跳过客户端读版本缓存，避免用旧快照续期。
+  // 控制读绕过 FDB 客户端的读版本缓存，同一次尝试内的 getReadVersion 仍共享结果。
   if (control) options.push_back(FDB_TR_OPTION_SKIP_GRV_CACHE);
   // 没有额外标志时省去共享表分配和探测事务。
   if (!options.empty()) {
@@ -288,7 +285,7 @@ DB FDBContext::getDBImpl(bool control) const {
     db.setTransactionOptions(std::move(options));
     // 临时创建原生事务以检查标志支持情况，离开分支即销毁且不提交。
     Transaction probe(db);
-    // 建事务或应用任一默认标志失败都在交付数据库前报错。
+    // 探测失败直接终止初始化，探测成功只说明能建事务并设置标志，尚未读写集群。
     CHECK_FDB_ERR(probe.error(), "Configured transaction options are not supported by this FDB client");
   }
   // 返回持有原生句柄和事务默认选项的数据库包装对象。
