@@ -29,6 +29,7 @@ namespace hf3fs::storage::client::blob {
 // each with its checksum. Only ISA_L_RS_* encodings are supported (kInvalidArg otherwise).
 // It calls ISA-L directly, bypassing IErasureCode and therefore its
 // erasure_code.encode_latency metric.
+// Blob 与 KvCache 共用此入口，调用方须允许原地补零并在写完前保持各片内容不变，返回值按数据片在前、校验片在后携带逐片校验和。
 Result<std::vector<std::pair<net::RDMABuf, ChecksumInfo>>> encodeFragments(const EncodingArgs &args,
                                                                            uint64_t length,
                                                                            net::RDMABuf &buffer,
@@ -38,6 +39,7 @@ Result<std::vector<std::pair<net::RDMABuf, ChecksumInfo>>> encodeFragments(const
 // The m parity buffers right after the k data fragments of `buffer`, i.e. the slices of
 // buffer[k * fragmentLength, (k + m) * fragmentLength), for encodeFragments() when `buffer`
 // also holds the parity. kInvalidArg if `buffer` cannot hold k + m fragments.
+// 从同一块内存的补齐数据区之后借出全部校验片视图，空间不足时由调用方决定是否另行分配。
 Result<std::vector<net::RDMABuf>> tailParityBufs(const EncodingArgs &args, uint64_t length, const net::RDMABuf &buffer);
 
 }  // namespace hf3fs::storage::client::blob
