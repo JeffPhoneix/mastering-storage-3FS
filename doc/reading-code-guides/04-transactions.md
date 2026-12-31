@@ -66,7 +66,7 @@ record.requestId = requestId;
 auto res = co_await txn.get(record.packKey());
 // 存储读取失败交给外层重试策略判断，不能据此重复执行业务。
 CO_RETURN_ON_ERROR(res);
-// 读成功且键不存在，才允许驱动执行本次修改。
+// 首次查重读空才执行业务，失败后重置事务再读空则只保存错误。
 if (!res->has_value()) {
   // 用空可选值与已记录的失败结果区分开。
   co_return std::nullopt;
@@ -103,7 +103,7 @@ if (result) {
 
 ```cpp
 txn.reset();
-// 在新事务视图复查同一键，若并发请求已提交则以其结果为准。
+// 复查命中时用并发请求的结果替代本轮错误，未命中也会重新登记该键的读冲突。
 IDEMPOTENT_CHECK();
 // 新视图仍未命中时只写入失败结果，避免重做已确定的失败操作。
 CO_RETURN_ON_ERROR(co_await Idempotent::store(txn, clientId, requestId, result));

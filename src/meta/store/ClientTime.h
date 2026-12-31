@@ -12,7 +12,7 @@ namespace hf3fs::meta::server {
 
 // Only for automatic client clock samples, never explicit utimens values. Older samples are
 // legitimate for delayed writes and retries, so only excessive clock lead triggers fallback.
-// 只校验自动采集的客户端时间，显式指定的文件时间由调用方另行处理。
+// 创建、同步、关闭和设时共用此检查，显式指定的文件时间由 SetAttr::setTime 单独取整。
 inline UtcTime checkedClientTime(UtcTime sample,
                                  UtcTime now,
                                  Duration maxAhead,
@@ -30,7 +30,7 @@ inline UtcTime checkedClientTime(UtcTime sample,
   // Unsigned subtraction also handles opposite-sign timestamps without signed overflow.
   // 已知客户端更晚，转为无符号数再相减可容纳跨越纪元的正差值。
   uint64_t skew = uint64_t(clientUs) - uint64_t(serverUs);
-  // 超前量恰好等于容限仍可接受，配置时应给出非负时长。
+  // 配置校验保证容限非负，按整微秒比较，恰好达到上限仍保留客户端样本。
   if (skew <= uint64_t(maxAhead.asUs().count())) {
     // 通过检查的样本原样返回，精度参数只作用于回退值。
     return sample;

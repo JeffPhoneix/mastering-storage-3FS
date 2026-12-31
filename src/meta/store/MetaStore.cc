@@ -21,7 +21,7 @@
 
 namespace hf3fs::meta::server {
 
-// 把用户目录树和回收目录树的初始化封装为可在同一事务内反复执行的操作。
+// 每次尝试都在同一事务中检查两棵树的根，冲突重试时重新判断还缺哪一个。
 class InitFsOp : public IOperation<Void> {
  public:
   // 借用调用方的链分配器，并保存一份独立的根布局供各次尝试使用。
@@ -50,7 +50,7 @@ class InitFsOp : public IOperation<Void> {
     auto root = (co_await Inode::load(txn, InodeId::root())).then(exists);
     // 在同一事务内独立检查回收根，允许只补齐缺失的一棵树。
     auto gcRoot = (co_await Inode::load(txn, InodeId::gcRoot())).then(exists);
-    // 两次读取都已发出并返回，优先报告用户根的读取错误。
+    // 两次读取依次等待，即使用户根读取失败也会查询回收根，返回时优先报告前者。
     CO_RETURN_ON_ERROR(root);
     // 回收根读取失败也要在任何建根写入之前退出。
     CO_RETURN_ON_ERROR(gcRoot);
@@ -66,7 +66,7 @@ class InitFsOp : public IOperation<Void> {
                                        Acl::root(),
                                        rootLayout_,
                                        UtcClock::now().castGranularity(1_ms));
-      // 写入前还会校验根目录类型和权限，失败时不再尝试创建回收根。
+      // Inode::store 先检查事务是否支持元数据写入，再校验根的目录类型、名称和访问属性。
       CO_RETURN_ON_ERROR(co_await root.store(txn));
     }
     // 回收根存在与否独立于用户根，不要求两者同时缺失。

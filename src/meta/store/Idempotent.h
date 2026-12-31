@@ -48,7 +48,7 @@ struct Idempotent {
     SERDE_STRUCT_FIELD(result, serde::Payload<T>());
 
    public:
-    // 查询和写入共用同一组键规则，响应类型不参与寻址。
+    // 键中没有操作名和路径，同一客户端不能把同一请求号分给不同操作。
     std::string packKey() const {
       // requestId + clientId to avoid hotspot
       // 组键前要求两个标识都已填充，任一仍为零都会触发致命检查。
@@ -71,7 +71,7 @@ struct Idempotent {
       co_return makeError(StatusCode::kInvalidArg, "Invalid uuid");
     }
 
-    // 先借助空载荷类型读取记录头，此时无需构造具体响应。
+    // 先用空载荷类型组键，读到记录后再按本次调用的响应类型解码。
     Record<Void> record;
     // 填入客户端标识以限定重放范围。
     record.clientId = clientId;
@@ -81,7 +81,7 @@ struct Idempotent {
     auto res = co_await txn.get(record.packKey());
     // 存储读取失败交给外层重试策略判断，不能据此重复执行业务。
     CO_RETURN_ON_ERROR(res);
-    // 读成功且键不存在，才允许驱动执行本次修改。
+    // 首次查重读空才执行业务，失败后重置事务再读空则只保存错误。
     if (!res->has_value()) {
       // 用空可选值与已记录的失败结果区分开。
       co_return std::nullopt;
@@ -112,7 +112,7 @@ struct Idempotent {
       co_return makeError(StatusCode::kDataCorruption, "IdempotentRecord deserialize result failed");
     }
     XLOGF(CRITICAL, "Duplicated request {}, result {}, prev {}, now {}", req, result, record.timestamp, UtcTime::now());
-    // 外层有值即代表重复请求，驱动直接返回其中的原始结果。
+    // 只要记录仍可读就重放其中的成功值或错误，读取路径不按时间戳判过期。
     co_return std::optional(result);
   }
 
@@ -131,7 +131,7 @@ struct Idempotent {
     // 清理期限从此处取得的服务端时间起算，未等待事务提交。
     record.timestamp = UtcClock::now();
 
-    // 先用完整身份生成幂等键。
+    // 沿用普通读查过的键，两个事务同时读空后，先提交的写入会使另一方在提交时检测到冲突。
     auto key = record.packKey();
     // 将借用的结果编码为独立字节串，再交给事务写入。
     auto value = serde::serialize(record);
@@ -146,7 +146,7 @@ struct Idempotent {
                                                        size_t limit,
                                                        size_t &total,
                                                        size_t &cleaned) {
-    // 固定本页的过期判断时刻，避免遍历耗时改变页内标准。
+    // 每次尝试重新取服务端时间，同一页重试时可能有更多记录过期。
     auto now = UtcClock::now();
     // 编码与写入相同的前缀以圈定扫描范围。
     auto prefix = Serializer::serRawArgs(keyPrefix);
@@ -192,7 +192,7 @@ struct Idempotent {
 
     // 空页保留原游标，否则以末条已扫描的键推进，与是否删除无关。
     auto nextPrev = res->kvs.empty() ? begin : res->kvs.back().key;
-    // 调用方按底层返回的剩余标志决定是否另开事务读取下一页。
+    // MetaOperator 只在本页提交成功后推进游标，重试耗尽则下次定时清理从前缀重扫。
     co_return std::pair<std::string, bool>{nextPrev, res->hasMore};
   }
 };

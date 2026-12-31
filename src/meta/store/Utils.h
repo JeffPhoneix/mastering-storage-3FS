@@ -46,7 +46,7 @@ inline InodeId getInodeId(T &&val) {
       [](const std::pair<InodeId, Acl> &cachedAcl) { return cachedAcl.first; });
 }
 
-// 从已确认的目录信息中复制访问权限，供路径遍历检查执行权限。
+// 取出目录权限供路径遍历检查，解析器会在缓存权限拒绝访问时绕过缓存复查。
 template <typename T>
 inline Acl getDirectoryAcl(T &&val) {
   // 分别读取节点、目录项或权限缓存携带的权限信息。
@@ -84,7 +84,7 @@ inline InodeType getInodeType(T &&val) {
       [](const std::pair<InodeId, Acl> &) { return InodeType::Directory; });
 }
 
-// 将成功读取但不存在的可选值转换为路径查找需要的业务错误。
+// 路径解析和布局迁移等操作要求节点存在，用此回调把缺键转成业务错误。
 template <typename T>
 inline Result<T> checkMetaFound(std::optional<T> val) {
   // 作为结果链的成功回调时，空值只表示缺键，底层读错误会绕过此处。
@@ -223,7 +223,7 @@ class TopK {
     if (table != nullptr) {
       // 逐桶遍历所有行和列，窗口切换并非全表原子快照。
       for (size_t i = 0, n = size_t(kCmsWidth) * kCmsDepth; i < n; ++i) {
-        // 单桶清零可与请求侧累加交错，边界附近的访问只作近似归属。
+        // 排名读取后、桶清零前的增量可能被直接抹去，同一次访问在四行中也可能跨越两轮。
         table[i].store(0, std::memory_order_relaxed);
       }
       // 清掉旧候选，新窗口需重新达到入选门槛。
@@ -251,7 +251,7 @@ class TopK {
 
   // 服务定时任务调用此入口，完成一次窗口轮换并输出达到条件的热点。
   void log(const Config &cfg) {
-    // 取本次输出使用的访问量门槛，比较对象是还原后的估值。
+    // 输出按当前门槛筛选，刚结束的窗口仍按上轮发布的采样率和名额计算排名。
     const auto threshold = cfg.threshold();
     // 即使没有候选值得输出，也要推进窗口并应用下一轮配置。
     auto top = collectAndReset(cfg);
@@ -281,11 +281,11 @@ class TopK {
     return inodes;
   }
 
-  // 目录项查询和分页按父目录编号统计访问权重。
+  // 按父目录统计，点查在名称校验前计一次，分页按实际取得的条目数加权。
   static TopK &entries() {
     // 单独建表，避免同一编号的节点读取与子项访问互相累加。
     static TopK entries("entries");
-    // 缓存读取与直接读取目录项共用这一统计入口。
+    // MetaCache 返回的目录页也计入这里，因此估值不能当作数据库读请求数。
     return entries;
   }
 
@@ -377,7 +377,7 @@ inline bool isFirstMeta(hf3fs::client::ICommonMgmtdClient &mgmtd, flat::NodeId n
     // 返回否，让调用方跳过本次清理。
     return false;
   }
-  // 只保留节点类型为元数据服务且满足活跃状态筛选的成员。
+  // 按路由快照中的节点类型和心跳状态筛选，本次选择不会再向节点探活。
   auto nodes = routing->getNodeBy(flat::selectNodeByType(flat::NodeType::META) && flat::selectActiveNode());
   // 以节点编号最小者为首，各节点在相同视图下可独立得到同一选择。
   auto first =

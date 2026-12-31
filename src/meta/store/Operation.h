@@ -29,7 +29,7 @@
 #include "meta/store/Idempotent.h"
 #include "meta/store/MetaStore.h"
 
-// 由请求类型和用户字段生成操作名与用户编号，驱动在执行前用它们登记在途请求。
+// 在途量按操作名统计，用户编号留给完成时的请求数和失败数统计。
 #define OPERATION_TAGS(reqName)                                                       \
   std::string_view name() const override { return MetaSerde<>::getRpcName(reqName); } \
   flat::Uid user() const override { return reqName.user.uid; }
@@ -71,7 +71,7 @@ class Operation : public IOperation<Rsp> {
   // 派生类在当前事务中执行一次业务尝试，提交由驱动统一安排。
   CoTryTask<Rsp> run(IReadWriteTransaction &) override = 0;
 
-  // 每次进入错误处理先清空普通事件，此处没有同步清空结构化追踪。
+  // 驱动即使最终放弃重试也会先调用此钩子，默认只丢弃普通事件。
   void retry(const Status &) override { clearEvents(); }
 
   // 驱动结束重试后调用，批量实现还会在调用基类前分别完成等待者。
@@ -85,7 +85,7 @@ class Operation : public IOperation<Rsp> {
         event.log();
       }
 
-      // 单独遍历结构化记录，集合可能保留了先前尝试加入的内容。
+      // 若此前提交失败后重试成功，这里也会追加先前尝试留在 traces_ 中的记录。
       for (const auto &trace : traces_) {
         // 日志对象属于服务，操作只在追加时借用它。
         auto &traceLog = meta_.getEventTraceLog();
@@ -121,7 +121,7 @@ class Operation : public IOperation<Rsp> {
 
   // 构造绑定当前事务和用户的解析器，可选路径指针用于回填解析轨迹。
   PathResolveOp resolve(IReadOnlyTransaction &txn, const UserInfo &user, Path *path = nullptr) {
-    // 返回的解析器借用事务，调用者须在事务及轨迹缓冲区有效期间完成解析。
+    // 解析器借用事务、权限缓存、用户信息和可选的轨迹缓冲区，挂起期间这些对象仍须有效。
     return PathResolveOp(txn,
                          // 权限缓存按目录编号分片，取值时仅在分片锁内复制条目，不跨事务等待持锁。
                          aclCache(),
@@ -237,12 +237,12 @@ class OperationDriver {
       recorder.setOutcome(operation_.outcome());
       // 先保存结果分类和重复标记，实际指标由守卫析构时上报。
       recorder.finish(result, duplicate);
-      // 将最终结果交给具体操作，批处理在这里填充应答并唤醒等待者。
+      // 批处理逐项填写应答并用各自的 baton 通知等待者，整批成功时才由基类输出暂存事件。
       operation_.finish(result);
-      // 把同一结果交还服务层，后续仍可能进行应答特性适配。
+      // 普通请求回到 MetaOperator::runOp 后还要适配成功应答，适配失败不会回滚已提交的写入。
       return result;
     };
-    // 由操作决定提交状态不明时能否重试，覆盖传入配置的同名选项。
+    // 此开关决定策略如何筛选提交状态未知的错误，不以本轮是否查重为条件。
     config.retryMaybeCommitted = operation_.retryMaybeCommitted();
     // 每次驱动执行独立维护重试次数和退避时长。
     kv::FDBRetryStrategy strategy(config);
@@ -313,7 +313,7 @@ class OperationDriver {
   }
 
  private:
-// 在当前事务查重，读取错误直接上抛，命中则连同已存的业务错误一起提前返回。
+// 查询失败或命中都提前结束 runAndCommit，外层循环仍按返回的状态码决定是否重试。
 #define IDEMPOTENT_CHECK()                                                           \
   do {                                                                               \
     auto idemCheck = co_await Idempotent::load<Rsp>(txn, clientId, requestId, req_); \
@@ -354,14 +354,14 @@ class OperationDriver {
         // this is final result, discard other modifications and save result
         // 重置事务丢弃本轮暂存的写入，同时也失去第一次查重的读冲突范围。
         txn.reset();
-        // 在新事务视图复查同一键，若并发请求已提交则以其结果为准。
+        // 复查命中时用并发请求的结果替代本轮错误，未命中也会重新登记该键的读冲突。
         IDEMPOTENT_CHECK();
         // 新视图仍未命中时只写入失败结果，避免重做已确定的失败操作。
         CO_RETURN_ON_ERROR(co_await Idempotent::store(txn, clientId, requestId, result));
         // 等待仅含结果记录的事务提交，提交失败优先交给外层策略处理。
         CO_RETURN_ON_ERROR(co_await txn.commit());
       }
-      // 其余可重试错误不写记录，能否在服务端重试仍取决于事务策略。
+      // 其余错误不写记录，例如 kBusy 允许客户端重发，但服务端事务策略会拒绝非事务错误。
       co_return result;
     } else {
       // 未启用持久化去重时直接执行，不额外读取请求键。

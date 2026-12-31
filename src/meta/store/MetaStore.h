@@ -59,10 +59,10 @@ class IOperation {
 
   // 驱动据此执行只读准入检查，并决定是否进入提交路径。
   virtual bool isReadOnly() = 0;
-  // 默认允许重试提交结果未知的事务，仍须通过底层错误分类与次数检查。
+  // 默认允许策略重试提交结果未知的事务，即使本操作未启用下方的幂等记录。
   virtual bool retryMaybeCommitted() { return true; }
 
-  // 返回真时实现方须同时填入客户端和请求标识，供驱动查找历史结果。
+  // 删除和重命名按请求决定是否查重，返回真时须填入两个非零 UUID。
   virtual bool needIdempotent(Uuid &clientId, Uuid &requestId) const {
     // 默认实现不读写这两个输出参数。
     boost::ignore_unused(clientId, requestId);
@@ -122,7 +122,7 @@ class MetaStore {
 
   // 供完成回调或直接记日志的操作追加结构化事件。
   auto &getEventTraceLog() { return metaEventTraceLog_; }
-  // 批量操作用此缓存重放同步和关闭结果，后台任务也通过它清理过期项。
+  // 符合缓存条件的同步和关闭请求在排队前查一次，轮到本批执行时再查前一批刚发布的结果。
   auto &getResultCache() { return resultCache_; }
   // The cache to read through, or null: no FDB-backed cache client in this
   // process, cached reads switched off, or waiting for the re-enable GRV.
@@ -154,7 +154,7 @@ class MetaStore {
   // 由外部提供链分配器构造建根操作，供服务实例之外的初始化流程使用。
   static OpPtr<Void> initFileSystem(IChainAllocator &chainAlloc, Layout rootLayout);
 
-  // 服务内复用已有链分配器构造相同的双根初始化操作。
+  // MetaOperator::init 收到布局才走此入口，布局参数不带请求期限，仍受服务只读限制。
   OpPtr<Void> initFs(Layout rootLayout) { return MetaStore::initFileSystem(*chainAlloc_, rootLayout); }
 
   // 通过文件辅助组件查询文件系统容量等统计信息。
@@ -172,7 +172,7 @@ class MetaStore {
   // 跟随符号链接解析实际路径，绝对路径还需向上追溯祖先。
   OpPtr<GetRealPathRsp> getRealPath(const GetRealPathReq &req);
 
-  // 按路径或节点打开已有对象，会话和打开标志决定是否需要写事务。
+  // 仅无会话、按只读方式打开且未指定 O_TRUNC 或 O_CREAT 时，驱动才跳过提交。
   OpPtr<OpenRsp> open(OpenReq &req);
 
   // 创建前先尝试打开已有目标，末项缺失时可将请求改写为父编号和文件名供批处理。
@@ -189,7 +189,7 @@ class MetaStore {
   // 删除目录项，按节点类型和目录内容选择直接移除或交给回收管理器。
   OpPtr<RemoveRsp> remove(const RemoveReq &req);
 
-  // 在同一事务内变更源和目标目录项，交换等场景可启用请求去重。
+  // 交换和移入回收站必须带有效 UUID 并查重，其他重命名还取决于 idempotent_rename。
   OpPtr<RenameRsp> rename(const RenameReq &req);
 
   // 分页列出目录项，按请求决定是否随页返回节点属性。
