@@ -8,7 +8,7 @@ namespace hf3fs::kvcache::lib {
 
 // 公开接口只暴露句柄，内部把注册内存的视图和批次调度所需的节点号放在一起。
 struct IoBufHandle {
-  // 各切片共享底层注册记录，最后一个视图释放时注销内存，原始字节区仍由用户管理。
+  // 切片和内部请求各持一份视图，最后一份释放时才尝试注销，底层字节区仍由用户管理。
   net::RDMABuf rdmaBuf;
   // 记录用户指定的 NUMA 节点，启用按节点调度时同批带缓冲区的请求须指向同一活跃节点。
   int numa_node;
@@ -22,7 +22,7 @@ struct IoBufHandle {
 
   // 只读访问从本视图首字节开始，切片已包含相对父区的偏移。
   const uint8_t *ptr() const { return rdmaBuf.ptr(); }
-  // 可写地址指向用户原有内存，对重叠切片的写入彼此可见。
+  // 重叠切片指向同一段用户内存，共享注册记录不会串行化对这些字节的读写。
   uint8_t *ptr() { return rdmaBuf.ptr(); }
   // 返回当前视图的字节容量，实际对象长度另由写请求或读响应提供。
   uint64_t size() const { return rdmaBuf.size(); }
@@ -40,15 +40,15 @@ inline Result<std::shared_ptr<IoBufHandle>> registerIoBuf(uint8_t *buf, uint64_t
     // 将失败归为参数错误，外层 register_io_buf 记录原因后向用户返回空指针。
     return Status{.code_ = static_cast<int32_t>(StatusCode::kInvalidArg), .message = "failed to register RDMA buffer"};
   }
-  // 注册成功后把视图交给共享句柄，后续请求可复用同一组注册信息。
+  // 非空视图表示取得了底层对象，设备列表为空时注册循环也会成功返回。
   return std::make_shared<IoBufHandle>(std::move(rdmaBuf), numa_node);
 }
 
 /// Slice a sub-region from a registered IO buffer (zero-cost, shared_ptr + pointer arithmetic).
 /// Inherits the parent handle's numa_node.
-// 以父视图首地址为基准按字节截取子区，沿用父节点号参与批次校验。
+// 按父视图内的字节偏移截取子区，调用方须确保 offset 与 length 相加不溢出且不超过父视图容量。
 inline std::shared_ptr<IoBufHandle> sliceIoBuf(const IoBufHandle &buf, uint64_t offset, uint64_t length) {
-  // 若 subrange 检出偏移与长度之和超过父区，仍会返回一个包装空视图的非空句柄。
+  // subrange 检出越界时空视图仍包装成非空句柄，启用 NUMA 调度后也要校验继承的节点号。
   return std::make_shared<IoBufHandle>(buf.rdmaBuf.subrange(offset, length), buf.numa_node);
 }
 

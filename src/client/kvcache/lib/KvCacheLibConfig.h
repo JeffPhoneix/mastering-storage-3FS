@@ -27,7 +27,7 @@ class KvCacheLibConfig : public ConfigBase<KvCacheLibConfig> {
   CONFIG_ITEM(cluster_id, std::string(""));
 
   /// Interval for checking config file changes. 0 means disabled.
-  // 默认每 60 秒检查文件，后台任务每轮执行后读取新间隔，读到零便结束轮询。
+  // 后台任务先检查一次文件，再读取间隔决定是否继续，默认周期为 60 秒，零值停止后续轮询。
   CONFIG_HOT_UPDATED_ITEM(check_config_interval, 60_s);
 
   // IBManager 据此启动设备，初始化失败会中止客户端创建。
@@ -107,7 +107,7 @@ class KvCacheRuntimeConfig : public ConfigBase<KvCacheRuntimeConfig> {
   // 供长期管理连接使用，存储读写走 storage 下的网络配置。
   CONFIG_OBJ(client, net::Client::Config);
 
-  // 长期管理客户端沿用引导值中未被覆盖的项，续租响应负责带回后续版本。
+  // 首版未指定的项沿用引导值，此后省略某项会保留上次生效值，直到重启。
   CONFIG_OBJ(mgmtd, client::MgmtdClientForClient::Config);
 
   // 首版生效后据此构造缓存客户端，后续版本只按热更新规则修改已有配置。
@@ -133,7 +133,7 @@ class KvCacheRuntimeConfig : public ConfigBase<KvCacheRuntimeConfig> {
 
 /// A rendered runtime config split into the KvCacheRuntimeConfig part and the top-level [app] table, which
 /// belongs to the application and is passed through without being interpreted.
-// 同一份渲染结果分给两个消费者，库负责校验运行参数，应用自行解释其余内容。
+// 只有顶层 app 表交给应用自行解析，其余内容都要通过库的运行配置校验。
 struct SplitRuntimeConfig {
   // 移除顶层 app 后交给 KvCacheRuntimeConfig 的 TOML 文本。
   std::string runtime;
@@ -151,7 +151,7 @@ hf3fs::Result<SplitRuntimeConfig> splitRuntimeConfig(std::string_view rendered);
 /// The first config is applied with cold semantics because its consumers do not exist yet; later ones are hot.
 /// apply() is not thread-safe: MgmtdClient runs it serially, and createFromMgmtd() calls config() and
 /// checkApplied() only before MgmtdClient's background renewals start. appConfig() is thread-safe.
-// 串行处理初次拉取和会话续租带回的配置，同时允许应用线程读取最近发布的应用表。
+// 引导线程先应用首版，再由管理客户端串行处理续租更新，应用线程可并发读取已生效的应用表。
 class RuntimeConfigUpdater {
  public:
   // 借用客户端的渲染上下文，并从本地引导配置复制两个共享段作为初值。
@@ -178,11 +178,11 @@ class RuntimeConfigUpdater {
  private:
   // 引用外层客户端的 appInfo，可读到构造更新器后才从 mgmtd 加载的主机标签。
   const flat::AppInfo &appInfo_;
-  // 只有远端配置首次应用成功才置位，决定后续更新是否受热更新限制。
+  // 首版应用成功即置位，首次续租若带回新版，即使 KvCacheClient 尚未创建也按热更新处理。
   bool applied_ = false;
   // 保存最近成功的未渲染文本，供首次续租和同内容重发时直接比较。
   std::string lastAppliedContent_;
-  // 只缓存最近一次失败的原文，与错误状态一起避免重复渲染相同内容。
+  // 下一次失败会覆盖这份原文，成功应用新内容会清空它，重复确认已生效内容则保留它。
   std::string lastFailedContent_;
   // 初始成功码表示没有缓存错误，是否已有可用版本另由 applied_ 判定。
   hf3fs::Status lastError_ = hf3fs::Status::OK;

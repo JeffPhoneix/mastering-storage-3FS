@@ -28,18 +28,18 @@ inline Status toLibStatus(const hf3fs::Status &s) {
 
 // 检查、读写和删除共用同一种树键转换，保留定位对象所需的根和深度。
 inline hf3fs::kvcache::KvBlobKey toInnerType(const BlobKey &k) {
-  // 分别复制对象键和根键并原样传递深度，未提供条件访问用的 ETag。
+  // 此处不补根键或 ETag，后续 KvBlobKey::validate 要求两键非空且深度为零时两键相同。
   return hf3fs::kvcache::KvBlobKey(toStdString(k.key), toStdString(k.root), k.depth);
 }
 
 // For check (metadata-only), no buffer needed.
 // 为 check 构造只含键的请求，调用方还会在整批 read 上设置 metaOnly。
 inline hf3fs::kvcache::KvBlobReadReq toCheckReq(const BlobKey &k) {
-  // 默认构造让数据缓冲区保持为空，检查只需读取元数据。
+  // 快速检查和普通读的 metaOnly 分支都不向用户区写正文，可保留默认空视图。
   hf3fs::kvcache::KvBlobReadReq req;
   // 沿用完整的树键，使检查和实际读取使用一致的定位参数。
   req.key = toInnerType(k);
-  // 调用方按输入顺序收集这些请求，等待整批检查结束后逐项转换结果。
+  // 整批返回后，check 将未命中转为 kChunkNotFound，只有命中项才交给 toLibType。
   return req;
 }
 
@@ -47,25 +47,25 @@ inline hf3fs::kvcache::KvBlobReadReq toCheckReq(const BlobKey &k) {
 inline hf3fs::kvcache::KvBlobReadReq toInnerType(ReadRequest &req) {
   // Note: the underlying gets the length from CR, so the request doesn't carry it.
   // buf may be absent — a zero-length blob has no data to read into.
-  // 有句柄时共享注册区，否则传空视图，由读取路径按元数据和存储方式检查容量。
+  // 无句柄时传空视图，readImpl 可直接返回零长度 CR 对象，非空 CR 则要求视图能容纳整个对象。
   return hf3fs::kvcache::KvBlobReadReq(toInnerType(req.key), req.buf ? req.buf->rdmaBuf : net::RDMABuf{});
 }
 
 // 在提交写事务前组装对象键、数据视图和随元数据保存的属性。
 inline hf3fs::kvcache::KvBlobUpdate toInnerType(WriteRequest &req) {
-  // 默认不指定父节点，避免用一个空键冒充父键。
+  // 即使深度大于零也允许省略父键，不能从根键推断直接父节点。
   std::optional<hf3fs::kvcache::KvBlobKey> parentKey;
-  // 仅在调用方提供父键时才构造完整的父节点定位信息。
+  // 显式提供父键时，KvBlobUpdate::validate 会拒绝给深度为零的根节点指定父节点。
   if (req.parentKey) {
-    // 保留父键的根和深度，供写入校验同根且父节点浅一层。
+    // 校验要求父节点同根且浅一层，元数据的 parentKey 只保存父节点的 key 字节。
     parentKey = toInnerType(*req.parentKey);
   }
   // buf may be absent — a zero-length blob is stored as MetaChunk only and needs no data buffer.
-  // 写入目标与父键分别转换，后续由 KvBlobUpdate 校验树关系。
+  // 内部更新持有键和属性副本，写事务重试时仍与调用方共用同一块数据区。
   return hf3fs::kvcache::KvBlobUpdate(toInnerType(req.key),
-                                      // 复制视图以共享注册信息，非零长度写入缺少缓冲区会在校验时失败。
+                                      // 非空写先检查视图能否容纳原文，writeEC 在登记在途写入后才检查校验片空间。
                                       req.buf ? req.buf->rdmaBuf : net::RDMABuf{},
-                                      // 从视图起点计入实际数据字节数，预留的纠删码空间不计入对象长度。
+                                      // 只计视图开头的原文字节，EC 编码还会在其后补零并写入校验片。
                                       req.dataLength,
                                       // 将可选父键移入本次更新，原请求中的父键仍归调用方。
                                       std::move(parentKey),
@@ -95,7 +95,7 @@ inline ReadResponse toLibType(hf3fs::kvcache::KvBlobReadRsp &&rsp) {
   return ReadResponse{
       // 移交元数据中的可变长内容，之后不再读取原元数据。
       .meta = toLibType(std::move(rsp.meta)),
-      // 向调用方报告对象字节数，便于检查后为实际读取准备空间。
+      // 此长度只计原文，readEC 要求视图至少容纳 ceil(dataLength / k) × (k + m) 字节。
       .dataLength = dataLength,
   };
 }

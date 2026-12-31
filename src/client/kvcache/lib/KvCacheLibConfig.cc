@@ -8,16 +8,16 @@
 namespace hf3fs::kvcache::lib {
 
 namespace {
-// 引导配置和运行配置共用这组约束，确保客户端能通过续租持续接收版本。
+// createFromMgmtd 的引导配置和运行配置都要保留周期续租，后续版本随续租响应下发。
 hf3fs::Result<hf3fs::Void> validateSessionClient(const client::MgmtdClientForClient::Config &mgmtd) {
   // 自动续租关闭或间隔非正都会使周期续租失去必要条件。
   if (!mgmtd.enable_auto_extend_client_session() || mgmtd.auto_extend_client_session_interval() <= 0_s) {
     // 拒绝这一版，避免客户端启动后无法再从续租响应取得新配置。
     return makeError(StatusCode::kConfigValidateFailed, "Mgmtd config requires periodic client session renewal");
   }
-  // 客户端只发会话续租，自动心跳和按无心跳时长触发的看门狗都须关闭。
+  // 客户端用会话续租维持在线状态，须关闭服务端自动心跳并把心跳超时设为零。
   if (mgmtd.enable_auto_heartbeat() || mgmtd.longest_heartbeat_free_interval() != 0_s) {
-    // 任一服务端心跳设置仍生效就返回配置校验错误。
+    // 超时间隔即使为负也不满足此处的零值要求。
     return makeError(StatusCode::kConfigValidateFailed, "KvCacheLib uses client sessions, not server heartbeats");
   }
   // 两组条件都满足后，允许配置框架继续应用候选值。
@@ -52,7 +52,7 @@ hf3fs::Result<SplitRuntimeConfig> splitRuntimeConfig(std::string_view rendered) 
   try {
     // 先解析完整文档，应用自定义部分也必须符合 TOML 语法。
     table = toml::parse(rendered);
-  // 在解析库边界捕获语法错误，使更新器能按失败内容缓存这次结果。
+  // 将 TOML 语法异常转成更新器可缓存的解析错误。
   } catch (const toml::parse_error &e) {
     std::stringstream ss;
     // 保留解析器给出的位置和原因，供调用方定位发布内容中的错误。
@@ -98,13 +98,13 @@ RuntimeConfigUpdater::RuntimeConfigUpdater(const flat::AppInfo &appInfo, const K
   XLOGF_IF(FATAL, !res, "KvCacheLib: copy launcher sections into the runtime config failed: {}", res.error());
 }
 
-// 首次查询未返回版本时向引导流程说明当前是否已具备可用配置。
+// fetchRuntimeConfig 收到空结果时走这里，引导文件复制来的初值不能代替远端发布。
 hf3fs::Result<hf3fs::Void> RuntimeConfigUpdater::checkApplied() const {
   // 曾经成功应用就有可用配置，之后的失败不会撤销这一事实。
   if (applied_) return hf3fs::Void{};
   // 尚无成功版本且已有失败记录时，优先报告具体错误。
   if (!lastError_.isOK()) return makeError(lastError_);
-  // 既未成功也无失败记录，向创建方报告管理服务尚未发布运行配置。
+  // 首次查询就没有发布内容时返回 kInvalidArg，工厂不会创建常驻客户端。
   return makeError(StatusCode::kInvalidArg, "No runtime config published in mgmtd");
 }
 
@@ -113,10 +113,10 @@ hf3fs::Result<hf3fs::Void> RuntimeConfigUpdater::apply(const String &content, co
   // E.g. republished with only a new description: nothing to render, update or call back.
   // 先检查成功标记，避免把首次收到的空文本误判为已应用。
   if (applied_ && content == lastAppliedContent_) {
-    // 相同原文直接返回成功，续租可推进版本号且不会重复触发配置回调。
+    // 同一原文直接返回成功，管理客户端可确认新版本号，更新器保留此前对其他原文的失败记录。
     return hf3fs::Void{};
   }
-  // 失败状态有效且原文未变时跳过重试，版本描述的变化不影响判断。
+  // 只记最近一次失败，换版本号或描述重发同一原文也不会重新渲染。
   if (!lastError_.isOK() && content == lastFailedContent_) {
     // 复用上次错误，让管理客户端继续保留此前确认的版本号。
     return makeError(lastError_);
@@ -131,9 +131,9 @@ hf3fs::Result<hf3fs::Void> RuntimeConfigUpdater::apply(const String &content, co
     auto split = splitRuntimeConfig(*rendered);
     // 文档语法或应用表类型有误时，两部分都不发布。
     RETURN_ON_ERROR(split);
-    // 先在副本上试更新，通过后再写入原对象，首次成功前允许设置冷参数。
+    // 首次允许设置冷参数，之后若改动冷参数会在副本上失败，连同本版 app 一起拒绝。
     RETURN_ON_ERROR(config_.atomicallyUpdate(std::string_view(split->runtime), /*isHotUpdate=*/applied_));
-    // 库参数生效后才持写锁替换应用文本，读者不会看到半个字符串，锁不覆盖前一步。
+    // 库配置更新及其同步回调先完成，再加锁替换应用文本，两步之间 app_config 仍可读到旧表。
     *appConfig_.wlock() = std::move(split->app);
     // 两部分都已交付，外层可以记录这次成功的原文。
     return hf3fs::Void{};
@@ -149,7 +149,7 @@ hf3fs::Result<hf3fs::Void> RuntimeConfigUpdater::apply(const String &content, co
           "{}. {}",
           result.error(),
           desc);
-    // 引导阶段将失败传给创建方，续租阶段则不确认该配置版本。
+    // 引导失败会中止创建，续租回调失败只保留旧配置版本号，已成功的会话续租仍返回成功。
     return result;
   }
   // 首版成功后即使再遇失败，下一版也只能按热更新规则应用。

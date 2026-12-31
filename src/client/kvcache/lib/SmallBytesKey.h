@@ -22,7 +22,7 @@ class HF3FS_KVCACHE_API SmallBytesKey {
   uint8_t *heap_ = nullptr;
 
  public:
-  // 允许先构造空的 BlobKey，再分别填入键和根键。
+  // 默认空值便于分步组装 BlobKey，提交时 KvBlobKey::validate 要求对象键和根键都非空。
   SmallBytesKey() = default;
   // 复制从 src 开始的 len 个字节，长度须能用 uint32_t 表示，零长度允许空指针。
   SmallBytesKey(const uint8_t *src, size_t len);
@@ -41,7 +41,7 @@ class HF3FS_KVCACHE_API SmallBytesKey {
   // 移动赋值先处置旧内容，自身移动时保留原值。
   SmallBytesKey &operator=(SmallBytesKey &&o) noexcept;
 
-  // 返回当前存储的只读起点，调用方须结合长度读取且不能跨赋值依赖旧地址。
+  // 按 size() 借读键字节，移动后长键的地址归目标持有，短键的旧地址仍指向源对象。
   const uint8_t *data() const { return heap_ ? heap_ : inline_; }
   // 转换为内部字符串时用此字节数保留键中的零字节。
   size_t size() const { return size_; }

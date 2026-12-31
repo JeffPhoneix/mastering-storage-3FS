@@ -7,12 +7,11 @@ namespace hf3fs::kvcache::lib {
 
 // 从调用方的连续字节构造独立的键，按原始长度选择存储位置。
 SmallBytesKey::SmallBytesKey(const uint8_t *src, size_t len)
-    // 长度直接收窄为 32 位，超出表示范围时这里没有拒绝或报错。
+    // 分配和首次复制用原始 len，后续比较和转成字符串却只用 32 位长度，超出范围会截断长度。
     : size_(static_cast<uint32_t>(len)) {
-  // 空输入无需访问 src，此时成员默认值已表示空键。
+  // 零长度允许传入空指针，须在调用 memcpy 前返回。
   if (len == 0) {
     // Defensive: allow (nullptr, 0); memcpy from nullptr is UB even with n == 0.
-    // 在进入任一复制路径前返回，允许以空指针表示零字节输入。
     return;
   }
   // 能放入对象的键直接使用内联数组，省去单独分配。
@@ -69,7 +68,6 @@ SmallBytesKey &SmallBytesKey::operator=(const SmallBytesKey &o) {
     // 从长键换为短键时，旧堆空间已释放，只需填入新前缀。
     std::memcpy(inline_, o.inline_, size_);
   }
-  // 返回更新后的目标对象供连续赋值使用。
   return *this;
 }
 
@@ -102,14 +100,13 @@ SmallBytesKey &SmallBytesKey::operator=(SmallBytesKey &&o) noexcept {
   heap_ = o.heap_;
   // 内联数组属于各自对象，无法通过指针转移。
   if (!o.heap_) {
-    // 将源对象内的短键复制到目标自身的数组。
+    // 只覆盖有效前缀，旧键留在尾部的字节不参与比较。
     std::memcpy(inline_, o.inline_, size_);
   }
   // 清空源指针后只有目标负责释放移入的数组。
   o.heap_ = nullptr;
   // 让移出后的 size() 和 empty() 都反映空键状态。
   o.size_ = 0;
-  // 返回接收内容的对象，源对象仍可重新赋值。
   return *this;
 }
 
