@@ -7,7 +7,7 @@
 #include "fbs/core/service/CoreServiceBase.h"
 
 namespace hf3fs::core {
-// 服务端有应用实例时注册此 Core 服务，让管理 RPC 和配置监听器共用该实例的配置状态。
+// 将 Core RPC 绑定到一个应用实例，服务端注册的配置回调也通过同一服务访问运行配置。
 class NewCoreService : public serde::ServiceWrapper<NewCoreService, CoreServiceBase> {
  public:
   // 调用方须保持应用及其配置有效，热更新所需的身份校验由各服务端注入。
@@ -22,15 +22,15 @@ class NewCoreService : public serde::ServiceWrapper<NewCoreService, CoreServiceB
     XLOGF_IF(FATAL, app->getConfig() == nullptr, "invalid app config ptr");
   }
 
-  // 接收下发的模板和更新说明，已注册的心跳监听器据此结果决定是否推进配置版本。
+  // 心跳监听器和管理节点的本机更新回调据此返回值决定是否推进各自的配置版本。
   Result<Void> updateConfig(const String &configContent, const String &configDesc);
 
   // 按当前应用的热更新规则预检模板，说明仅用于日志，成功也不会应用配置。
   Result<Void> validateConfig(const String &configContent, const String &configDesc);
 
-  // 供心跳等调用方读取配置与预期值的比对状态，最近一次推送的结果需另查记录。
+  // 心跳上报最近一次比对状态，推送失败时该状态可能仍为 NORMAL。
   ConfigStatus getConfigStatus() {
-    // 与推送和管理热更新共用实例锁，等状态重算和应用回调结束后再取值。
+    // 与推送和直接热改共用实例锁，更新成功时要等应用回调返回后才能读到新状态。
     auto lock = std::unique_lock(appMutex_);
     // 按值返回，离开作用域后调用方无需继续持锁。
     return cm_.configStatus;
@@ -46,11 +46,11 @@ class NewCoreService : public serde::ServiceWrapper<NewCoreService, CoreServiceB
  private:
   // 应用由外部持有，服务只借用它来获取配置、渲染参数和更新回调。
   ApplicationBase *app_ = nullptr;
-  // 同一服务的热更新请求共用鉴权回调和 16 个并发校验名额。
+  // 仅 hotUpdateConfig 走此鉴权，每个实例最多同时校验 16 个请求，名额用尽则立即拒绝。
   ConfigAdminAuth configAdminAuth_;
   // 串行化本实例经由服务进行的配置读写和记录访问，鉴权等待留在锁外。
   std::mutex appMutex_;
-  // 保存最近的推送记录、用于比对的模板和初始为 NORMAL 的状态，实际配置由应用持有。
+  // 本实例初始状态为 NORMAL，推送记录和比对模板均为空，不从应用的启动配置填充。
   app::ConfigManager cm_;
 };
 }  // namespace hf3fs::core

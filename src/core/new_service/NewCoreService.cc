@@ -6,26 +6,26 @@
 
 namespace hf3fs::core {
 
-// 处理管理端下发的配置，返回本节点的应用结果，由上游决定是否确认新版本。
+// 同步应用推送，管理节点通过 SetConfig 更新自身时，本机应用失败也不会撤销已提交的新版本。
 Result<Void> NewCoreService::updateConfig(const String &configContent, const String &configDesc) {
   // 从检查推送开关到通知应用一直持锁，避免管理热更新插入配置写入和状态记录之间。
   auto lock = std::unique_lock(appMutex_);
-  // 两阶段应用指定了配置文件或启用本地配置时会拒绝推送。
+  // 两阶段应用仅在 cfg 为空且未启用 use_local_cfg 时接受推送。
   if (!app_->configPushable()) {
     XLOGF(WARN,
           "Update config ignored: this app declares that its config is not hotupdatable. desc: {}\nConfig content:\n{}",
           configDesc,
           configContent);
-    // 用专门的错误码向监听器区分主动拒收与模板解析失败。
+    // 用 kCannotPushConfig 标明节点拒收，查询记录时可与模板解析错误区分。
     Result<Void> error = makeError(StatusCode::kCannotPushConfig);
     // 此分支绕过配置管理器的更新流程，需主动记下拒收时间、错误和本次说明。
     cm_.updateConfigRecord(error.error(), configDesc);
-    // 保留当前配置和比对状态，心跳监听器返回失败后旧版本仍可收到后续下发。
+    // 心跳路径保留旧配置版本，后续心跳仍可收到当时的最新版，本次不就地重试。
     return error;
   }
   // 管理器按节点信息渲染模板，热更新后再应用环境覆盖，记录结果并在成功时重算状态。
   auto res = cm_.updateConfig(configContent, configDesc, *app_->getConfig(), app_->info());
-  // 环境覆盖失败时前一步可能已改动配置，此处不回滚，只有整体成功才通知应用。
+  // 环境覆盖失败不会撤销已写入的模板值，管理器保留原比对状态，此处跳过应用回调。
   if (res) {
     // 两阶段应用会按配置选择是否导出快照，导出失败只记日志。
     app_->onConfigUpdated();
@@ -36,7 +36,7 @@ Result<Void> NewCoreService::updateConfig(const String &configContent, const Str
 
 // 供管理服务注册的校验回调预演一次更新，不改动推送记录或配置状态。
 Result<Void> NewCoreService::validateConfig(const String &configContent, const String &configDesc) {
-  // 让模板渲染和副本校验处在同一临界区，防止其他更新中途改变校验基准。
+  // 锁只覆盖本次预检，返回后若再推送，运行配置可能已被其他请求改动。
   auto lock = std::unique_lock(appMutex_);
   // 以当前运行配置为基准，保留模板未指定的配置项。
   auto *cfg = app_->getConfig();
@@ -62,7 +62,7 @@ Result<Void> NewCoreService::validateConfig(const String &configContent, const S
           configDesc,
           configContent,
           *renderRes);
-    // 返回配置层的具体错误，丢弃试用副本。
+    // 副本已随 validateUpdate 返回而销毁，向调用方传回配置层错误。
     RETURN_ERROR(validateRes);
   }
   XLOGF(INFO,
@@ -74,9 +74,8 @@ Result<Void> NewCoreService::validateConfig(const String &configContent, const S
   return Void{};
 }
 
-// 为 Core 调用方提供不依赖应用配置的回显入口。
+// 回显不读取配置，无需等待正在执行的配置更新释放实例锁。
 CoTryTask<EchoRsp> NewCoreService::echo(serde::CallContext &ctx, const EchoReq &req) {
-  // 请求与响应均为 EchoMessage，直接回传请求中的字符串。
   co_return req;  //
 }
 
@@ -88,19 +87,18 @@ CoTryTask<GetConfigRsp> NewCoreService::getConfig(serde::CallContext &ctx, const
   auto cfg = app_->getConfig();
   // 空键导出全表，非空键按点号逐层查找子段和末级配置项。
   auto toml = cfg->toToml(req.configKey);
-  // 路径缺失时返回 kConfigKeyNotFound，避免把查找失败表示成空配置。
+  // 路径缺失返回 kConfigKeyNotFound，已登记但未赋值的可选项则可能成功导出空表。
   CO_RETURN_ON_ERROR(toml);
-  // 用请求内的临时流收集选中部分的 TOML 文本。
   std::stringstream ss;
   // 只关闭缩进，保留 TOML 格式化器的其余默认选项。
   ss << toml::toml_formatter(*toml, toml::toml_formatter::default_flags & ~toml::format_flags::indentation);
-  // 将生成的字符串装入响应，调用方无需持有应用配置或临时流。
+  // 响应只含选中范围的 TOML 文本，查询子段时不再包裹外层段名。
   co_return GetConfigRsp::create(ss.str());
 }
 
 // 为管理端预览模板，分别报告模板渲染结果和可选的更新试验结果。
 CoTryTask<RenderConfigRsp> NewCoreService::renderConfig(serde::CallContext &ctx, const RenderConfigReq &req) {
-  // 渲染、克隆和试更新期间保持实例锁，保证预览基于一次连续的配置读取。
+  // 持锁期间本服务的推送和直接热改都不能插入，后续热改仍会从届时的运行配置开始。
   auto lock = std::unique_lock(appMutex_);
   // 捕获当前应用并立即执行，外层结果表示能否生成文本，内层结果表示试更新是否通过。
   auto res = [globalApp = app_](const String &configContent,
@@ -126,7 +124,6 @@ CoTryTask<RenderConfigRsp> NewCoreService::renderConfig(serde::CallContext &ctx,
     auto newCfg = cfg->clonePtr();
     // 热更新时改动不支持热改的普通项会失败，冷更新时仍须通过类型和值校验。
     auto updateRes = newCfg->atomicallyUpdate(std::string_view(*renderRes), isHotUpdate);
-    // 试写失败时渲染文本仍然有效，调用方可据此定位配置错误。
     if (updateRes.hasError()) {
       // 把错误放进内层结果，保留已渲染的文本供响应使用。
       return std::make_pair(std::move(*renderRes), Result<String>(makeError(updateRes.error())));
@@ -140,9 +137,8 @@ CoTryTask<RenderConfigRsp> NewCoreService::renderConfig(serde::CallContext &ctx,
   // 仅将应用缺失或渲染失败作为整个 RPC 的错误返回。
   CO_RETURN_ON_ERROR(res);
 
-  // 拆开模板文本和试写结果，分别填入协议的渲染字段与更新字段。
+  // 调用方还需检查 updateStatus 才能判断所请求的试写是否通过。
   auto &[content, updateRes] = *res;
-  // 未要求试写和试写通过都会进入成功分支。
   if (updateRes) {
     // 返回成功状态和更新后文本，未试写时该文本为空。
     co_return RenderConfigRsp::create(std::move(content), Status(StatusCode::kOK), std::move(*updateRes));
@@ -154,11 +150,11 @@ CoTryTask<RenderConfigRsp> NewCoreService::renderConfig(serde::CallContext &ctx,
 
 // 直接热改本节点的运行配置，此入口不检查管理端推送开关，也不推进心跳版本。
 CoTryTask<HotUpdateConfigRsp> NewCoreService::hotUpdateConfig(serde::CallContext &ctx, const HotUpdateConfigReq &req) {
-  // 在锁外等待身份校验，鉴权使用请求中的用户信息和上下文中的对端及剩余时间，失败即返回。
+  // 锁外按对端地址或管理员令牌鉴权，预算取请求剩余时间与 5 秒的较小值，未设时限时用 5 秒。
   CO_RETURN_ON_ERROR(co_await configAdminAuth_.authorize(req, ctx));
-  // 鉴权通过后才与推送和读取互斥，等待鉴权期间已完成的更新会成为本次修改的基准。
+  // 鉴权名额已归还，等待实例锁不占该名额，取得锁后按当时的运行值更新，不再复查请求时限。
   auto lock = std::unique_lock(appMutex_);
-  // 按 render 决定是否先展开模板，热改成功后沿用原推送模板重算状态，不覆盖推送记录。
+  // render 只决定是否先展开输入，环境覆盖仅用于重建比对基准，不会再次写入运行配置。
   auto res = cm_.hotUpdateConfig(req.update, req.render, *app_->getConfig(), app_->info());
   // 渲染或配置更新失败时跳过应用回调。
   if (res) {
@@ -177,7 +173,7 @@ CoTryTask<GetLastConfigUpdateRecordRsp> NewCoreService::getLastConfigUpdateRecor
     const GetLastConfigUpdateRecordReq &req) {
   // 与写入记录的推送路径互斥，确保时间、说明和结果来自同一次尝试。
   auto lock = std::unique_lock(appMutex_);
-  // 复制可选记录给调用方，从未收到推送时返回空值，管理命令将其显示为 N/A。
+  // 从未尝试推送时 record 为空，否则需查看 record.result 才能判断那次推送是否成功。
   co_return GetLastConfigUpdateRecordRsp::create(cm_.lastConfigUpdateRecord);
 }
 
