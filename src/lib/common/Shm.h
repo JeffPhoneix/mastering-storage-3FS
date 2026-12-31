@@ -15,17 +15,17 @@ namespace hf3fs::lib {
 
 // FUSE 从注册名解析环的可选参数，建环时把它们传给 IoRing。
 struct IorAttrs {
-  // 注册名的 t 后缀以毫秒计，负深度模式下凑不满一批时按此等待，零表示不等。
+  // t 后缀以毫秒计，普通分批且深度为负时从首次发现不足一批起计时，零表示不等。
   Duration timeout{Duration::zero()};
-  // f 后缀按二进制解析，置位可选择严格分批、禁止读空洞等行为。
+  // f 后缀按二进制解析，严格批次按提交标记划分，禁止读空洞的标志还会关闭读补零。
   uint64_t flags = 0;
 };
 
 // 封装本进程的一段共享映射，数据缓冲区还按块保存供存储客户端使用的 RDMA 句柄。
 struct ShmBuf {
-  // 客户端独占创建具名对象，记录创建者身份并按指定 NUMA 节点放置映射。
+  // 客户端独占创建具名对象并记录创建者身份，节点号非负时请求 NUMA 放置。
   ShmBuf(const Path &p, size_t sz, size_t bsz, int numa, meta::Uid u, int pid, int ppid, bool useShmOpen = true);
-  // 按已有对象的标识映射从字节偏移 o 开始的 sz 字节，不取得删除名称的权限。
+  // 从已有文件的字节偏移 o 映射 sz 字节，沿用 UUID，析构时不删名。
   ShmBuf(const Path &p, off_t o, size_t sz, size_t bsz, Uuid u, bool useShmOpen = true);
   // adopts `buf`, a shared mapping of `sz` bytes made by the caller, and `fd`,
   // its memory file kept open until destruction (-1 for none); has no shm file
@@ -44,15 +44,15 @@ struct ShmBuf {
   // 仅比较缓冲区的 UUID，访问者身份另由环处理逻辑核对。
   bool checkId(const Uuid &uid) const { return id == uid; }
 
-  // 等待尚未发布末块的注册任务结束，再释放各槽持有的句柄引用。
+  // 注销时仅在已启动注册且末槽为空时等待整轮信号，清空各槽并不保证后台任务已退出。
   CoTask<void> deregisterForIO();
   // 解除本进程的映射，调用方应先结束对映射的访问并撤销注册。
   void unmapBuf();
-  // 允许创建者在映射仍有效时提前删除名称，已打开的映射仍可使用。
+  // 具名环登记成功后即可尝试删名，普通数据区保留名称供其他进程按名打开。
   bool maybeUnlinkShm() {
     // 附加映射和接管的映射都不负责删除原对象的名称。
     if (owner_) {
-      // 依据对象保存的打开方式选择删除接口。
+      // 创建者的 useShmOpen 固定为真，即使用普通路径创建也会走 shm_unlink。
       if (useShmOpen) {
         // 按 POSIX 共享内存名称删除目录项。
         shm_unlink(path.c_str());
@@ -83,12 +83,12 @@ struct ShmBuf {
   // FUSE 登记注册者的用户号，查询条目和环内访问检查都用它比对身份。
   meta::Uid user{0};
   // for global shm to be freed after owning process is gone
-  // FUSE 记录注册进程号，最后一个目录句柄释放时据此筛选待回收条目。
+  // FUSE 保存注册者的线程组号，在该进程最后一次关闭 iovs 目录时与启动时间一起匹配。
   int pid{0};
   // 具名创建时记录父进程号，FUSE 回收匹配使用的是注册进程本身。
   int ppid{0};
   // start time of the owning process, to tell apart reused pids; 0 if unknown
-  // 与进程号一起区分复用同一编号的进程，无法取得启动时间时为零。
+  // 取 /proc 中进程启动时距开机的时钟滴答数，同一进程号在登记和打开目录时均取到零也会匹配。
   uint64_t pidStartTime{0};
   // 客户端把该标识写入请求的 bufId，FUSE 用它从 shmsById 找到表槽。
   Uuid id;
@@ -108,7 +108,7 @@ struct ShmBuf {
   bool forRead = true;
   // 普通分批时正值要求凑齐指定条数，负值以绝对值为上限，零按可用条目取批。
   int ioDepth = 0;
-  // 解析到环属性后才有值，建环时读取其中的超时和标志位。
+  // t、f 或兼容的 p 后缀才会初始化此项，建环时直接解引用，客户端即使超时为零也写入 t 后缀。
   std::optional<IorAttrs> iora;
   // 供删名和拼接共享路径使用，创建构造函数固定存真，实际打开方式另由入参决定。
   bool useShmOpen = false;
@@ -134,7 +134,7 @@ struct ShmBuf {
   // RDMA registration shared by FUSE and the client library
   // 按块号原子发布句柄，注册任务写入，环请求读取，注销逐槽清空。
   std::vector<folly::atomic_shared_ptr<storage::client::IOBuffer>> memhs_;
-  // 每块独立通知等待该块的协程，其他块注册完毕不会唤醒它。
+  // 仅注册成功的块发出通知，重新注册时这些逐块信号不会重置。
   std::vector<folly::coro::Baton> memhBatons_;
   // 整轮遍历结束时通知注销或下一轮注册，不能据此断定每块都成功。
   folly::coro::Baton memhBaton_;
@@ -157,19 +157,19 @@ class ShmBufForIO {
     // 用本地基址还原地址，无需客户端与守护进程把同一内存映射到相同地址。
     return buf_->bufStart + off_;
   }
-  // 为长度为 len 字节的请求借出一个注册句柄，使用期间须保持映射和注册有效。
+  // 只检查请求是否跨注册块，映射范围须由上游核实，返回空指针时 IoRing 记为 kIovShmFail。
   CoTryTask<storage::client::IOBuffer *> memh(size_t len) const {
     XLOGF(DBG, "shm buf for io off {} buf ptr {}", off_, (void *)buf_.get());
     XLOGF(DBG, "shm block size {}", buf_->blockSize);
     // 非空区间按首尾字节判断是否同块，减一使恰好结束在块边界的请求仍归前一块。
     if (len && off_ / buf_->blockSize != (off_ + len - 1) / buf_->blockSize) {
-      // 单个句柄无法覆盖跨块区间，交由 IoRing 记录该条请求的参数错误。
+      // 在按文件布局拆分前就拒绝跨注册块的请求，IoRing 将错误记入该项结果。
       co_return makeError(StatusCode::kInvalidArg);
     }
-    // 等待起点所在块并借用槽中对象，返回空指针时由环处理逻辑报告共享内存错误。
+    // 即使 len 为零也按起点取槽，返回的裸指针依赖槽中引用，使用期间不能注销。
     co_return (co_await buf_->memh(off_)).get();
   }
-  // 提供缓冲区注册者的用户号，供 IoRing 与环注册者的用户号比对。
+  // IoRing 比对缓冲区与环的注册用户，只有开启 usrbio_enforce_access 才因不匹配而拒绝请求。
   meta::Uid user() const { return buf_->user; }
 
  private:

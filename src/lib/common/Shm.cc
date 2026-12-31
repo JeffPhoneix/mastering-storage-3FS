@@ -13,7 +13,7 @@ ShmBuf::ShmBuf(const Path &p, size_t sz, size_t bsz, int numa, meta::Uid u, int 
     : path(p),
       // 按请求的总字节数设置文件和映射长度。
       size(sz),
-      // 未指定块大小时整段只注册一次，调用方须保证总长度非零。
+      // 块长为零时按整段分配一个槽，若总长度也为零，下面计算槽数就会除以零。
       blockSize(bsz ? bsz : sz),
       // 新建对象从文件首字节开始映射。
       off(0),
@@ -37,7 +37,7 @@ ShmBuf::ShmBuf(const Path &p, size_t sz, size_t bsz, int numa, meta::Uid u, int 
       memhBatons_((size + blockSize - 1) / blockSize) {
   // 块长是无符号数，实际能触发此检查的是块长超过总长度，检查发生在槽数计算之后。
   if (bsz < 0 || bsz > sz) {
-    // 拒绝不合法的分块参数，此时还未打开文件。
+    // hf3fs_iovcreate_general 的路径分支只捕获 runtime_error，无法把此异常转换成 -EIO。
     throw std::invalid_argument(fmt::format("invalid block size {} total bytes {}", bsz, sz));
   }
 
@@ -46,7 +46,7 @@ ShmBuf::ShmBuf(const Path &p, size_t sz, size_t bsz, int numa, meta::Uid u, int 
 
   // 负节点号表示沿用默认内存策略。
   if (numaNode_ >= 0) {
-    // 对整段映射请求指定节点的内存放置策略。
+    // 对整段映射请求节点放置，构造函数不检查页面最终落在哪个节点。
     numa_tonode_memory(bufStart, size, numaNode_);
   }
 }
@@ -76,7 +76,7 @@ ShmBuf::ShmBuf(const Path &p, off_t o, size_t sz, size_t bsz, Uuid u, bool useSh
       memhBatons_((size + blockSize - 1) / blockSize) {
   // 在打开已有对象前拒绝超过映射长度的块长，无符号块长不会小于零。
   if (bsz < 0 || bsz > sz) {
-    // 把分块参数错误交给调用方，尚未取得文件描述符。
+    // IovTable::addIov 已按文件大小预检块长，hf3fs_iovopen 则直接传入调用者给出的长度和块长。
     throw std::invalid_argument(fmt::format("invalid block size {} total bytes {}", bsz, sz));
   }
 
@@ -102,7 +102,7 @@ ShmBuf::ShmBuf(uint8_t *buf, size_t sz, size_t bsz, Uuid u, int fd)
       id(u),
       // 这条路径没有需要用 shm_open 打开的名称。
       useShmOpen(false),
-      // 接管可选描述符，传入负一时仅接管映射。
+      // 两端构造时都省略 fd，只有客户端数据区在链接登记成功后才接管 memfd。
       memfd(fd),
       // 拥有映射的清理责任，但没有需要删除的具名对象。
       owner_(false),
@@ -155,7 +155,7 @@ CoTask<void> ShmBuf::deregisterForIO() {
 
   // 遍历所有槽，包括本轮注册失败而保持为空的槽。
   for (auto &memh : memhs_) {
-    // 释放槽内引用，底层 RDMA 区域随最后一个持有者释放，映射本身仍由 ShmBuf 管理。
+    // 最后一个底层注册引用释放时尝试逐设备注销，用户映射仍由 ShmBuf 单独管理。
     memh.store(std::shared_ptr<storage::client::IOBuffer>());
   }
 
@@ -163,7 +163,7 @@ CoTask<void> ShmBuf::deregisterForIO() {
   co_return;
 }
 
-// 为数据映射启动一轮逐块注册，FUSE 的环队列映射不走此路径。
+// IovTable 只为数据区启动注册，投递后即可发布 UUID 索引，请求按需等待各自的块。
 CoTask<void> ShmBuf::registerForIO(folly::Executor::KeepAlive<> exec,
                                    storage::client::StorageClient &sc,
                                    std::function<void()> &&recordMetrics) {
@@ -175,7 +175,7 @@ CoTask<void> ShmBuf::registerForIO(folly::Executor::KeepAlive<> exec,
 
   // 标记注册已启动，让遇到空槽的请求转入按块等待。
   regging_ = true;
-  // 只重置整轮信号，此处没有重置各块此前发出的通知。
+  // 只重置整轮信号，曾成功的块若再次注册，读者可能因旧通知直接读到本轮的空槽。
   memhBaton_.reset();
 
   // 重新注册前遍历旧槽，防止把旧句柄当作本轮结果。
@@ -201,9 +201,9 @@ CoTask<void> ShmBuf::registerForIO(folly::Executor::KeepAlive<> exec,
               res.error().code(),
               res.error().message());
       } else {
-        // 先原子发布持有 RDMA 注册的对象，让读者能在收到通知后取到句柄。
+        // 先发布句柄，新到的请求此时就能取用，已经挂起的请求还要等下面的逐块通知。
         memhs_[i].store(std::make_shared<storage::client::IOBuffer>(std::move(*res)));
-        // 每成功一块调用一次登记方提供的统计回调。
+        // IovTable 按固定块长记一次成功样本，短尾块也按整块计，耗时从整轮投递前算起。
         recordMetrics();
         // 仅唤醒等待当前块的请求，无需等后面的块注册完成。
         memhBatons_[i].post();
@@ -247,7 +247,7 @@ CoTask<std::shared_ptr<storage::client::IOBuffer>> ShmBuf::memh(size_t off) {
   auto idx = off / blockSize;
   // 仅在已启动注册且该块尚无句柄时等待，已发布的块可立即使用。
   if (regging_ && !memhs_[idx].load()) {
-    // 等待该块成功发布，整轮遍历结束不能代替这次通知。
+    // 首次注册失败的块没有通知，整轮结束也不会让这里返回空指针或错误码。
     co_await memhBatons_[idx];
   }
 
@@ -286,7 +286,7 @@ void ShmBuf::mapBuf(bool useShmOpen) {
 
   // 只有创建者设置文件大小，附加方不得截断其他进程正在使用的对象。
   if (owner_) {
-    // 先把文件扩展到映射长度，使共享页有对应的后端空间。
+    // 将新文件的逻辑长度设为映射字节数，这一步不保证已为每页分配空间。
     auto res = ftruncate(fd, size);
     // 设置长度失败时不再建立映射，退出作用域会关闭描述符。
     if (res < 0) {
