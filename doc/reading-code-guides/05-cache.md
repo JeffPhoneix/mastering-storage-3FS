@@ -63,13 +63,13 @@ return word.raw <= readVersion ? Verdict::Valid : Verdict::Stale;
 
 ```cpp
 for (size_t position = 0; position < probed.size(); ++position) {
-  // 恢复各并行数组中对应的原始下标。
+  // 探针跳过了本地缺失项，先找回该键在原批次中的位置。
   const auto index = probed[position];
   // 记录命中类型或失败原因，并按对象身份移除不合格副本。
   outcomes[index] = settle(keys[index], entries[index], verdicts[position]);
-  // 有效候选继续由原句柄提供数据，无需回源。
+  // 有效候选保留原句柄，后续仍可能抽样读库复核。
   if (verdicts[position] == Verdict::Valid) continue;
-  // 失败项只有普通过旧值得刷新，写锁定或分片不可用时不宜回填。
+  // 校验失败都要回源，只有 Stale 允许再尝试缓存这次读到的值。
   admit[index] = verdicts[position] == Verdict::Stale;
   // 释放本批对失败候选的引用，让加载阶段将其列为缺失。
   entries[index].reset();

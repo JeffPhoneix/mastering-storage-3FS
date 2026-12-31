@@ -292,7 +292,7 @@ void MetaCache::checkCacheUsable(IReadOnlyTransaction &txn) {
 
 // 发现可复现的副本差异时先熔断，再向操作层返回重试信号。
 Status MetaCache::auditMismatch(std::string_view message) {
-  // 发布熔断状态，使后续读取和事务回填都无法通过就绪检查。
+  // 本实例此后不再通过就绪检查，重新切换读开关也不会解除熔断。
   auditFused_.store(true, std::memory_order_release);
   // Tests that provoke a mismatch must not abort; production logs DFATAL.
   if (expectedMismatches_.load(std::memory_order_relaxed) > 0) {
@@ -301,7 +301,7 @@ Status MetaCache::auditMismatch(std::string_view message) {
     XLOG(DFATAL, message);
   }
   // The retried operation reads FDB: the fuse now bypasses the cache.
-  // 返回可重试事务错误，重试读取将绕过已熔断的缓存。
+  // 向上传递此错误时由操作驱动决定能否重试，tryInode 则直接放弃快速应答。
   return Status(TransactionCode::kRetryable, "meta cache audit mismatch");
 }
 
@@ -309,7 +309,7 @@ Status MetaCache::auditMismatch(std::string_view message) {
 void MetaKeyPolicy::committedValues(CommittedValues values, int64_t version) const noexcept {
   // At the largest encodable version a collision cannot raise the bound; do
   // not admit direct mutation values there. Real snapshots remain admissible.
-  // 最大可编码版本无法再提高冲突下限，跳过直接从写集合回填。
+  // 达到最大可编码版本后，桶的写入上界无法再抬高以排除同版本冲突，故跳过直接回填。
   if (version == std::numeric_limits<int64_t>::max()) return;
   // 逐键按提交来源复核策略，允许目录项删除形成负缓存。
   for (const auto &[key, value] : values) cache_.fill(MetaCache::FillSource::Commit, key, value, version);
@@ -358,7 +358,7 @@ CoTryTask<void> MetaCache::refreshReadVersion() {
   // Never use a business transaction: it may have fixed an old snapshot or
   // inherited risky/cached GRV options, and this floor must follow every
   // commit acknowledged before the enable.
-  // 独立控制事务避免沿用业务事务早已固定的旧快照。
+  // 控制事务须取得覆盖重新开启前所有已确认提交的读版本，不能沿用业务事务的旧快照。
   auto txn = refreshEngine_->createReadonlyTransaction();
   // 不持状态锁等待新鲜读版本，期间允许再次切换开关。
   auto version = co_await txn->getReadVersion();
@@ -376,7 +376,7 @@ CoTryTask<void> MetaCache::refreshReadVersion() {
     if (!readEnabled_ || readGeneration_ != generation) co_return Void{};
     // 保留历次最大读版本，防止同代刷新乱序完成时下限回退。
     lastReadVersion_ = std::max(lastReadVersion_, uint64_t(*version));
-    // 发布下限后读者才可重新尝试使用满足门槛的副本。
+    // 发布下限只解除等待刷新状态，若审计已熔断，readFloor 仍返回空。
     minReadVersion_.store(lastReadVersion_, std::memory_order_release);
     // 保存本轮实际发布值，解锁后不再读取受保护成员。
     published = lastReadVersion_;
@@ -589,7 +589,7 @@ CoTryTask<void> MetaCache::auditList(IReadOnlyTransaction &txn,
   // a cached EOF claim, by contrast, must always be proved by the fresh read.
   // 条数和内容须一致，缓存声明结束或确定还有后继时还须符合真实尾部状态。
   if (difference.empty() && count == actual->kvs.size() && (!actualMore || more) && (!definiteMore || actualMore))
-    // 尚未扫到块尾之外而保守报告可能续读的情况允许通过。
+    // 恰好在非 EOF 块末读满一页时，缓存虽提示续读，数据库没有后继也可通过。
     co_return Void{};
   // 目录戳未变却无法满足上述条件，熔断本机缓存并让操作重试。
   co_return makeError(auditMismatch(
@@ -640,7 +640,7 @@ CoTask<std::vector<bool>> MetaCache::clientCopies(std::span<const String> keys, 
     // 零版本没有复用依据，非零版本还必须达到进程下限且通过桶校验。
     current[index] = version && version >= *floor && Validator::verdictOf(observed[index], version) == Verdict::Valid;
   }
-  // 调用方依据逐键标记决定返回未修改还是重新加载。
+  // 按名查询若只有目录项有效，可沿用目标编号再查属性，反过来则必须重新查名。
   co_return current;
 }
 
@@ -703,13 +703,13 @@ CoTask<void> MetaCache::validate(std::span<const String> keys,
   validateLatency.addSample(SteadyClock::now() - begin);
   // 按探针位置逐一处理结论，避免把缺失项与命中项混淆。
   for (size_t position = 0; position < probed.size(); ++position) {
-    // 恢复各并行数组中对应的原始下标。
+    // 探针跳过了本地缺失项，先找回该键在原批次中的位置。
     const auto index = probed[position];
     // 记录命中类型或失败原因，并按对象身份移除不合格副本。
     outcomes[index] = settle(keys[index], entries[index], verdicts[position]);
-    // 有效候选继续由原句柄提供数据，无需回源。
+    // 有效候选保留原句柄，后续仍可能抽样读库复核。
     if (verdicts[position] == Verdict::Valid) continue;
-    // 失败项只有普通过旧值得刷新，写锁定或分片不可用时不宜回填。
+    // 校验失败都要回源，只有 Stale 允许再尝试缓存这次读到的值。
     admit[index] = verdicts[position] == Verdict::Stale;
     // 释放本批对失败候选的引用，让加载阶段将其列为缺失。
     entries[index].reset();
@@ -768,7 +768,7 @@ Result<ValueCache::Handle> MetaCache::store(std::string_view key,
                                             const std::optional<String> &value,
                                             bool admit) {
   // An uncached entry too: decoding reads the bytes from one owner.
-  // 逐键回填许可、可缓存的值和当前可读分片缺一不可。
+  // 显式点查按逐键许可、值和分片状态决定驻留，后续查找还会用当时的刷新下限筛选。
   const bool cached = admit && cacheable(key, value, version) && readable(bucket);
   // 尝试发布前启用提交失效路径，避免后续跳过点查清理。
   if (cached) populated_.store(true, std::memory_order_relaxed);
@@ -808,7 +808,7 @@ CoTask<std::vector<Result<ValueCache::Handle>>> MetaCache::load(IReadOnlyTransac
     co_await validate(keys, buckets, entries, outcomes, admit);
     // The reloads of refused keys stay uncached below; this transaction's
     // ordinary reads do not readmit them either.
-    // 有键被拒绝回填时关闭跟踪事务的普通读钩子，避免绕过逐键决定。
+    // 任一键被拒就关闭本次事务尝试的普通读回填，其余键仍可由下方 store 单独回填。
     if (std::find(admit.begin(), admit.end(), false) != admit.end()) txn.disableCacheFill();
   }
 
@@ -882,7 +882,7 @@ CoTask<std::vector<Result<ValueCache::Handle>>> MetaCache::load(IReadOnlyTransac
       auto readVersion = co_await txn.getReadVersion();
       // 无法获得版本时整批缺失项都不能构造带版本的答复。
       if (!readVersion) {
-        // 将同一版本错误传播给尚未发起的缺失项，保留已命中的结果。
+        // 版本错误覆盖首轮已读和后续未读的全部缺失项，命中槽中的值或审计错误保持不变。
         for (auto index : missed) results[index] = makeError(readVersion.error());
         // 停止发起后续读取，避免产生无版本可标记的值。
         break;
@@ -1033,7 +1033,7 @@ CoTask<MetaCache::TryInode> MetaCache::tryInode(folly::FunctionRef<IReadOnlyTran
   if (!inode || !co_await predicate(*inode)) {
     // 候选不适用与目录判定过旧分开计数。
     outcome = Outcome::Unusable;
-    // 返回空候选，由正常事务路径报告真实业务错误。
+    // 保留原缓存项，交给事务路径重新判断请求能否成功。
     co_return TryInode{};
   }
 
@@ -1049,7 +1049,7 @@ CoTask<MetaCache::TryInode> MetaCache::tryInode(folly::FunctionRef<IReadOnlyTran
     // 无效时交回空属性，仅普通过旧允许批处理回源后继续回填。
     if (verdict != Verdict::Valid) co_return TryInode{.inode = std::nullopt, .admit = verdict == Verdict::Stale};
   }
-  // 仅抽中才向调用方索取事务，复核失败时放弃快速应答。
+  // 抽查确认差异时已熔断，这里返回空候选让批次走事务路径，不向上传递审计错误。
   if (sampleAudit() && !co_await auditValue(txn(), key, bucket, entry)) co_return TryInode{};
   // 返回独立解码的属性，调用方修改延迟长度应答不会改写缓存。
   co_return TryInode{.inode = std::move(*inode)};
@@ -1160,7 +1160,7 @@ CoTryTask<MetaCache::ListPage> MetaCache::listFromFdb(IReadOnlyTransaction &txn,
     range.ends.reserve(2 * loaded->kvs.size());
     // 逐项复制名称后缀和原始值，建立独立于事务结果的连续存储。
     for (const auto &kv : loaded->kvs) range.add(std::string_view(kv.key).substr(prefix.size()), kv.value);
-    // 移交区间并按记录的刷新下限筛选，拆块时还会复查目录戳。
+    // 按回源前记录的下限筛选，每个子块发布时再与同目录驻留块比戳，无需再次读取远端桶。
     ranges_.put(parent, std::move(range), floor);
   }
   // 即使因预算或版本放弃缓存，仍返回本次事务解码出的完整页。
@@ -1175,7 +1175,7 @@ CoTryTask<MetaCache::ListPage> MetaCache::list(IReadOnlyTransaction &txn,
                                                std::optional<Access> access) {
   // 目录缓存不反映本事务未提交的变更，先检查事务使用条件。
   checkCacheUsable(txn);
-  // 规范请求上限并向上对齐到页大小，让回源结果可按固定条数拆块。
+  // 非正条数按 128 处理，先截到 4096 再向上对齐到整页，对齐后可能超过请求条数。
   limit = DirEntryList::alignLimit(limit, listPageSize_);
   // 若读开关关闭，退出时沿用绕过分类。
   auto outcome = Outcome::Bypass;
@@ -1279,7 +1279,7 @@ CoTryTask<MetaCache::ListPage> MetaCache::list(IReadOnlyTransaction &txn,
       // fragments outside this request. No persistent per-parent watermark.
       // 清理该父目录所有较旧的区间，包括当前页以外的块。
       ranges_.discardOlder(parent, *cacheStamp);
-      // 逐片复核已持有的对象，不能仅凭索引清理结果判断旧句柄有效。
+      // 查找各块之间可能插入新回填，已持有的切片即使被移出索引也须逐一比戳。
       for (const auto &slice : slices) {
         // 任一块版本戳与本次观察不同就不能拼成同一页。
         if (slice.range->cacheStamp != *cacheStamp) {

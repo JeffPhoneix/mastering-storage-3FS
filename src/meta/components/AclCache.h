@@ -26,7 +26,7 @@ class AclCache {
     }
   }
 
-  // 调用方逐次指定可接受的缓存时长，空结果交给路径解析重新加载。
+  // 未命中时，路径解析从事务快照读父节点，启用父权限检查的 CachedStatOp 则先查 MetaCache。
   std::optional<Acl> get(InodeId inode, Duration ttl) {
     // 只统计找到且通过本次时效检查的权限副本。
     static monitor::CountRecorder hit("meta_server.aclcache_hit");
@@ -59,14 +59,14 @@ class AclCache {
     }
     // 每次查询重新在给定时长的八成到全长之间抽取有效期，分散集中回源。
     auto deadline = cached->timestamp + ttl * folly::Random::randDouble(0.8, 1.0);
-    // 超过本次截止点只报告未命中，保留原记录供后续覆盖或淘汰。
+    // 超过本次截止点不删记录，下次抽到更长的有效期时同一副本仍可能命中。
     if (deadline < SteadyClock::now()) {
       miss.addSample(1);
       return std::nullopt;
     }
     // 通过时效检查才计入命中，权限是否允许由调用方判断。
     hit.addSample(1);
-    // 路径解析若用此副本检查执行权限被拒，会绕过缓存再查一次。
+    // pathComponent 仅在缓存拒绝搜索时绕过缓存复查一次，缓存允许时直接继续解析。
     return cached->acl;
   }
 
@@ -78,7 +78,7 @@ class AclCache {
     shard.lock()->set(inode, {SteadyClock::now(), acl});
   }
 
-  // 修改属主、组、权限或标志后在片锁内删除本机副本，其他服务实例不受影响。
+  // SetAttr 成功且请求指定了属主、组、权限或标志时删除本机记录，无法撤回读者已复制的 ACL。
   void invalid(InodeId inode) { getShard(inode).lock()->erase(inode); }
 
  private:

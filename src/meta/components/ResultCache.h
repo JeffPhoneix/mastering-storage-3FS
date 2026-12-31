@@ -16,7 +16,7 @@
 namespace hf3fs::meta::server {
 
 // Best-effort replay of committed sync/close results; eviction or restart permits reexecution.
-// 批处理重试时按请求身份重放已提交的结果，淘汰或进程重启后仍可能重新执行。
+// 同步和关闭重试可重放本机保存的成功应答，过期、淘汰或进程重启后仍可能重新执行。
 class ResultCache {
  public:
   // 按请求编号散列到 64 个独立加锁的分片。
@@ -61,7 +61,7 @@ class ResultCache {
     }
   }
 
-  // 命中时返回独立的 inode 副本，并可向同步请求带回原时间提交状态。
+  // 入队前和批次取得执行权后都可查重，后一次可命中排队期间前批发布的应答。
   std::optional<meta::Inode> get(const Key &key,
                                  std::optional<SteadyTime> now = std::nullopt,
                                  bool *timesCommitted = nullptr) {
@@ -86,7 +86,7 @@ class ResultCache {
           }
           // 仅命中且调用方需要时写回时间状态，失败不改输出参数。
           if (timesCommitted) *timesCommitted = iter->second.timesCommitted;
-          // 在释放片锁前复制结果，随后淘汰不影响等待者构造应答。
+          // 锁内复制原应答的属性，调用方据此重建响应，原响应的版本标签未保存在这里。
           return iter->second.inode;
         },
         // 分片只取请求编号，同片内再区分其他身份字段。
@@ -94,7 +94,7 @@ class ResultCache {
   }
 
   // Publish only after commit. Hits promote recency, never replace the result or renew expiry.
-  // 批处理在提交成功后尝试发布，返回值表示本次是否新存入结果。
+  // 等待项在唤醒调用者前尝试保存成功应答，返回假不影响本次应答。
   bool put(const Key &key,
            const meta::Inode &inode,
            std::optional<SteadyTime> now = std::nullopt,
@@ -117,7 +117,7 @@ class ResultCache {
             // 移除过期副本后才允许同键开启新的重放窗口。
             cache->erase(iter);
           }
-          // 同时保存截止时刻、提交后的属性和时间状态，供后续重试还原。
+          // DataSync 快速路径也会走到这里，重放的长度可能是延迟确认值，不能据此回填持久化属性。
           cache->set(key, Entry{timestamp + ttl_, inode, timesCommitted});
           // 仅实际写入新记录才报告成功。
           return true;
@@ -125,7 +125,7 @@ class ResultCache {
         key.requestId);
   }
 
-  // 按同一时间界限清理全部分片，返回本轮删除条数。
+  // MetaOperator 每分钟发起一次清理，各片按同一时刻判断过期，返回本轮删除总数。
   size_t pruneExpired(SteadyTime now = SteadyClock::now()) {
     // 跨片累计实际删除的记录数。
     size_t removed = 0;
@@ -140,10 +140,8 @@ class ResultCache {
         if (iter->second.expiresAt <= now) {
           // 删除后用返回的后继继续，避免递增失效迭代器。
           iter = cache->erase(iter);
-          // 每移除一条才增加清理计数。
           ++removed;
         } else {
-          // 保留未到期记录并前进一项。
           ++iter;
         }
       }
@@ -169,7 +167,7 @@ class ResultCache {
     SteadyTime expiresAt;
     // 保留原请求完成时的属性，即使文件随后变化也重放当时结果。
     meta::Inode inode;
-    // 同步应答用此位区分时间更新是否已提交。
+    // 同步重放时恢复原确认位，无时间事件也可为真，关闭应答忽略此位。
     bool timesCommitted;
   };
 

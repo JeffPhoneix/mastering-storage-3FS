@@ -22,7 +22,7 @@ size_t stringBytes(const String &value) { return value.capacity() + 1 + kAllocat
 
 // 判断块能否回答游标之后的读取，而非仅判断游标是否落在名称区间内。
 bool covers(const ListRangeCache::Range &range, std::string_view cursor) {
-  // 游标不得早于起点，有限块还须有更大的名字，尾块则允许返回空页。
+  // 游标等于起点时可从首项读起，等于末名时只有带 EOF 的块能证明后面已无条目。
   return range.prev <= cursor && (range.eof || (range.size() && cursor < range.last()));
 }
 
@@ -32,7 +32,7 @@ bool covers(const ListRangeCache::Range &range, std::string_view cursor) {
 size_t ListRangeCache::Range::upperBound(std::string_view cursor) const {
   // 对连续下标二分查找分界点，全部跳过时得到条数作为结束下标。
   return *std::ranges::partition_point(std::views::iota(size_t(0), size()),
-                                       // 等于游标的名称也已在上一页返回，必须一并跳过。
+                                       // 游标是排他边界，即使块中没有同名项也要跳过所有更小的名字。
                                        [&](size_t index) { return name(index) <= cursor; });
 }
 
@@ -240,7 +240,7 @@ void ListRangeCache::putBlock(InodeId parent, Range range, uint64_t minReadVersi
   std::lock_guard lock(shard.mutex);
   // Recheck for every block: another fill may publish a newer stamp while a
   // large result is being split. Even an oversized fill retires older blocks.
-  // 先清除低戳旧块，再拒绝落后或过大的输入，避免旧数据因超限而留存。
+  // 驻留戳更高就拒绝迟到的块，传入戳更高则先清空该目录的旧块，即使新块放不下。
   if (!discardOlder(shard, parent, cacheStamp, change) || !handle) return;
   // 后续比较借用共享句柄中的不可变区间。
   const auto &incoming = *handle;
@@ -269,7 +269,7 @@ void ListRangeCache::putBlock(InodeId parent, Range range, uint64_t minReadVersi
         (old.eof || (!incoming.eof && old.last() >= incoming.last()))) {
       // 已有完整覆盖时只提升该块的最近使用顺序。
       shard.slots.splice(shard.slots.begin(), shard.slots, current->second);
-      // 保留原有更大区间，放弃新块。
+      // 同戳且满足下限时，即使新块来自更新的快照也不替换完整覆盖它的旧块。
       return;
     }
   }
@@ -304,7 +304,7 @@ bool ListRangeCache::discardOlder(Shard &shard, InodeId parent, uint64_t cacheSt
   if (current == shard.index.end() || current->first.parent != parent) return true;
   // 同目录所有块共享一个戳，读取首块即可比较。
   const auto retainedStamp = current->second->range->cacheStamp;
-  // 同戳可以继续合并，驻留戳更高则拒绝迟到的旧回填。
+  // 同戳时留给调用方判断区间是否重叠，驻留戳更高则拒绝迟到的旧回填。
   if (retainedStamp >= cacheStamp) return retainedStamp == cacheStamp;
   // 传入戳更高时连续移除本目录所有旧块，不能与新块拼页。
   while (current != shard.index.end() && current->first.parent == parent) {

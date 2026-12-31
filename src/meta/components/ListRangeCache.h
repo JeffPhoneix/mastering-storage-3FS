@@ -26,7 +26,7 @@ class ListRangeCache {
     String prev;
     // 为真时覆盖到目录末尾，即使没有条目也可结束分页。
     bool eof = false;
-    // 父目录依赖桶的版本戳，同一目录驻留的块共用一个戳。
+    // 父前缀桶的发布版本与分片版本下限取较大值，同一目录的驻留块共用此戳。
     uint64_t cacheStamp = 0;
     // The snapshot that supplied the bytes; production fills must supply it.
     // cacheStamp is only a lower bound of it.
@@ -34,14 +34,14 @@ class ListRangeCache {
     uint64_t readVersion = 0;
     // The names and raw values, back to back: entry i's name ends at
     // ends[2i] and its value at ends[2i + 1].
-    // 连续拥有各项的名称与原始值，省去每项单独分配字符串。
+    // 名称和原始值交替拼入同一缓冲区，每项省去相同的父目录键前缀。
     String bytes;
     // 按字节记录每段的排他结束偏移，名称和值各占一个位置。
     std::vector<uint32_t> ends;
 
     // 每两个偏移对应一条目录项，空尾块的条数为零。
     size_t size() const { return ends.size() / 2; }
-    // 偶数位置指向名称段，返回视图借用当前块的存储。
+    // 偶数下标记录名称的结束偏移，返回视图借用当前块的存储。
     std::string_view name(size_t index) const { return piece(2 * index); }
     // 奇数位置对应同一项的序列化值，解码时再与父目录和名字组合。
     std::string_view value(size_t index) const { return piece(2 * index + 1); }
@@ -91,13 +91,13 @@ class ListRangeCache {
   // 销毁时从共享指标中扣回本实例的预算与剩余用量。
   ~ListRangeCache();
 
-  // 查找能继续读取指定游标的单块，空句柄表示需要回源。
+  // 每次只取一个候选块，MetaCache 固定整页切片后再统一校验父前缀桶。
   Handle lookup(InodeId parent, std::string_view cursor);
   // Ignored if `parent` holds a newer stamp or `range` predates a nonzero
   // `minReadVersion`. Drops the blocks of older stamps.
   // 校验输入次序后按条数拆块，非零下限约束实际快照版本。
   void put(InodeId parent, Range range, uint64_t minReadVersion = 0);
-  // 按父目录清除低于观察戳的全部块，不保存空目录的历史戳。
+  // 清除该目录下低于观察戳的块，最后一块移除后不再保留戳，空尾块仍算驻留块。
   void discardOlder(InodeId parent, uint64_t cacheStamp);
   // Only while `range` is still cached.
   // 仅删除仍指向原对象的索引项，避免晚到的失效操作误删新块。
@@ -177,7 +177,7 @@ class ListRangeCache {
 
   // 估算单块连同索引、链表与动态缓冲区的占用。
   static size_t slotBytes(const Range &range);
-  // 仅按父目录选片，保证同目录的各页相遇在同一索引中。
+  // 仅按父目录选片，使跨页的重叠检查和失效操作只需锁一片。
   Shard &shardFor(InodeId parent);
   // 单块发布前重新核对目录戳、已有覆盖范围及分片预算。
   void putBlock(InodeId parent, Range range, uint64_t minReadVersion);

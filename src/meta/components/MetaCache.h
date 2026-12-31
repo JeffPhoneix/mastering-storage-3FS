@@ -51,14 +51,14 @@ class MetaCache final {
   struct Cached {
     // 可选值为空表示键不存在，读取失败由外层结果表达。
     T value;
-    // 标记本次答复所用副本的版本，供后续客户端校验。
+    // 保留快照读版本或直接回填的提交版本，是否向客户端提供标签还由 MetaStore::labelOf 判断。
     uint64_t version = 0;
     // 仅由本地缓存直接回答时置位，包括确认目录项不存在的命中。
     bool hit = false;
   };
   // 目录页将解码后的条目与是否需要续读一起返回。
   struct ListPage {
-    // 按名称顺序保存本页目录项，状态查询据此批量加载 inode。
+    // 请求携带状态时，CachedListOp 按目录项顺序另查属性，目标缺失或类型不符就从同一快照重读整页及属性。
     std::vector<DirEntry> entries;
     // 为真表示应继续尝试读取，并不保证下一页非空。
     bool more = false;
@@ -70,7 +70,7 @@ class MetaCache final {
   struct TryInode {
     // 只有满足调用方条件且通过校验的属性才会交给批处理。
     std::optional<Inode> inode;
-    // 默认为允许回填，桶被锁或不可用时提示事务路径禁用回填。
+    // 桶被锁或不可用时为假，BatchedOp::run 据此在每次事务尝试开始时关闭普通读回填。
     bool admit = true;
   };
 
@@ -83,7 +83,7 @@ class MetaCache final {
             kv::IKVEngine *refreshEngine = nullptr);
 
   // Whether the client's copies of `keys` at `versions` are current.
-  // 批量核验客户端持有的版本，按输入键顺序返回可复用标记。
+  // 按键序返回客户端副本的校验结果，按名查询须目录项和目标属性都有效才能回答未修改。
   CoTask<std::vector<bool>> clientCopies(std::span<const String> keys, std::span<const uint64_t> versions);
   // Call only for the current copies that answer the request.
   // 只为最终参与应答的客户端副本记账，避免把试探性校验算作命中。
@@ -122,7 +122,7 @@ class MetaCache final {
   // EOF acknowledgements.
   // 区分事务读取所得的快照值和写入已提交的确定值。
   enum class FillSource { Read, Commit };
-  // 分别调整普通读回填与提交回填，两个开关独立生效。
+  // 分别控制跟踪事务的普通读和提交回填，显式点查回源与目录页回填另行判断。
   void setFillOptions(bool onRead, bool onCommit);
   // 供事务钩子提前判断是否值得为该键保留版本或写入值。
   bool fills(FillSource source, std::string_view key) const;
@@ -149,13 +149,13 @@ class MetaCache final {
     ~ExpectAuditMismatch() { expectedMismatches_.fetch_sub(1, std::memory_order_relaxed); }
   };
 
-  // 开关变化时立即禁止命中，重新开启需等待新版本下限发布。
+  // 切换开关使后续 readFloor 返回空，已取得下限的查询仍可能按原下限完成。
   void setReadEnabled(bool enabled);
   // 后台从独立引擎取得读版本，仅为仍有效的开启代次发布下限。
   CoTryTask<void> refreshReadVersion();
   // 只有版本下限可用且审计未熔断时才允许走缓存读路径。
   bool readReady() const { return readFloor().has_value(); }
-  // 读取进程内的版本门槛，最大无符号值表示当前禁止读取。
+  // 返回本实例的刷新下限，最大无符号值表示禁读或等待刷新，审计熔断另行检查。
   uint64_t readVersionFloor() const { return minReadVersion_.load(std::memory_order_acquire); }
   bool skipsValidation() const { return unsafeSkipValidationForBenchmark_; }
 
@@ -233,7 +233,7 @@ class MetaCache final {
                             bool more,
                             bool definiteMore);
 
-  // 通过事务读取完整目录页，只有提供可信目录戳时才尝试回填。
+  // 按原游标重读整页，未提供目录戳时不取回填所需的快照版本。
   CoTryTask<ListPage> listFromFdb(IReadOnlyTransaction &txn,
                                   InodeId parent,
                                   std::string_view prev,
@@ -347,7 +347,7 @@ class MetaKeyPolicy final : public meta_cache_directory::client::KeyPolicy {
     // 按读来源提交候选，交由缓存复查当前准入条件。
     cache_.fill(MetaCache::FillSource::Read, key, value, version);
   }
-  // 请求写跟踪层判断是否需要保留此键的提交值。
+  // 写跟踪层据此决定是否为该键保留提交回填所需的值。
   bool cacheCommits(std::string_view key) const noexcept override {
     // 写回填独立于普通读取开关，仍须满足提交来源的策略。
     return cache_.fills(MetaCache::FillSource::Commit, key);
