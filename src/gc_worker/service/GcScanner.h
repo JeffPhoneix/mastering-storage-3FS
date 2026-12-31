@@ -20,7 +20,7 @@ namespace hf3fs::gc_worker::server {
  * @brief Executes a single GC scan cycle: discovers local chains, computes capacity
  * limits, and dispatches per-chain processing concurrently via a DynamicCoroutinesPool.
  */
-// runScanCycle 通过配置检查后创建本轮扫描器，把本机负责的链分派到跨轮复用的协程池。
+// runScanCycle 在启用 GC 且取得生效表配置后创建本轮扫描器，各轮共用操作器的协程池。
 class GcScanner {
  public:
   // 操作器按轮组装客户端、已生效的表配置和上次统计，供发现链和清理旧指标共用。
@@ -29,7 +29,7 @@ class GcScanner {
     std::shared_ptr<::hf3fs::client::MgmtdClient> mgmtdClient;
     // 按本机存储节点查询磁盘容量及目标列表，供定位器分配链额度。
     std::shared_ptr<storage::client::StorageClient> storageClient;  // for spaceInfo queries
-    // 扫描器持有客户端，链处理器借用它列举对象并按版本和访问时间发起条件删除。
+    // 链处理器借用客户端列举对象、清理遗留的 GcChunk，再按规则发起条件删除。
     std::shared_ptr<kvcache::KvCacheClient> kvCacheClient;          // for listing and removing blobs
     // 保留生效配置中的全部表名，未关联非零 CR 链表的表也要初始化用量。
     std::vector<String> tables;                                     // from the KvCacheClient effective snapshot
@@ -45,14 +45,14 @@ class GcScanner {
     // 借用操作器定期刷新的同步盘集合，未提供跟踪器时定位器返回未命中。
     const SyncingDiskTracker *syncingDiskTracker = nullptr;
     /// Tables reported by previous scans, including chains no longer in routing.
-    // 从各链共享摘要的表统计提取旧表名，供本轮清除已消失的标签值。
+    // 即使上次摘要没有表统计也保留链号，归属变化时仍需清零该链的用量比例。
     robin_hood::unordered_map<flat::ChainId, std::vector<String>> previousTablesByChain;
   };
 
   /// Grouped callbacks passed from GcWorkerOperator into the scanner.
   // 回调把跨轮状态留在操作器中，扫描器只持有本轮需要的访问入口。
   struct Callbacks {
-    // 条件删除逐项成功后回传事件，处理器直接调用此回调。
+    // 处理器为每个条件删除成功的对象回传 GC_DELETE，EC 对象此时仍可能留有待清理的分片。
     std::function<void(const GcWorkerEventTrace &)> traceLogCb;
     // 按链编号在映射写锁下取得或新建摘要，摘要内容另有逐链读写锁。
     std::function<ChainStatusPtr(flat::ChainId)> getChainStatus;
@@ -62,7 +62,7 @@ class GcScanner {
     std::function<void(flat::ChainId)> clearInProgress;
     // 可选回调按值接收整批磁盘快照，查询时再合入逐链实时状态。
     std::function<void(std::vector<GcDiskStatus>)> diskStatusCb;
-    // 可选回调接收各链的变更记录，操作器按条数或时间决定何时异步写文件。
+    // 操作器缓冲各链的新增和淘汰候选记录，累计条数达到阈值或距上次转储超过间隔时安排异步写入。
     std::function<void(std::vector<std::shared_ptr<std::vector<BlobChangeLog>>>)> processBlobChangeLog;
   };
 
@@ -82,7 +82,7 @@ class GcScanner {
         pool_(pool),
         // 与操作器共享停机信号，分派前和链处理期间都可检查退出请求。
         stopping_(std::move(stopping)),
-        // 上次记录的轮次时间是筛选新增对象时包含的左端点。
+        // 只在淘汰规则遍历中筛选新增日志，创建时间等于上次轮次起点的对象也入选。
         lastWorkerGcTime_(lastWorkerGcTime),
         // 本轮调度时间是排除的右端点，各链不以各自开工时间划分新增窗口。
         currentWorkerGcTime_(currentWorkerGcTime),
@@ -94,7 +94,7 @@ class GcScanner {
    * Discovers local chains, dispatches per-chain GC work into the coroutine
    * pool for concurrent processing, and waits for all tasks to complete.
    */
-  // 调用方等待本轮扫描返回，停机或路由缺失可提前结束，链错误通过状态或日志反映。
+  // 有任务时只等一次待完成数归零的通知，调用方不能据此断定最后提交的链也已完成。
   CoTask<void> scan();
 
  private:
@@ -108,7 +108,7 @@ class GcScanner {
   std::shared_ptr<std::atomic<bool>> stopping_;
   // 首轮起点取操作器构造时间，后续取上次更新的轮次时间。
   UtcTime lastWorkerGcTime_;
-  // 操作器在调用扫描前就推进此时间，提前返回也不会回滚窗口。
+  // 操作器在调用扫描前就将此值保存为下轮起点，本轮缺少路由时也不会补扫这段新增日志。
   UtcTime currentWorkerGcTime_;
   // 其中的回调捕获操作器指针，复制回调不延长操作器寿命。
   Callbacks cb_;

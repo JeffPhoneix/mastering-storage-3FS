@@ -34,12 +34,12 @@ CoTask<void> processChainTask(kvcache::KvCacheClient *kvCacheClient,
     GcChainProcessor processor(*kvCacheClient, *tables, *locator, config, std::move(ctx));
     // 以链编号限定列举范围，按传入的字节额度评估淘汰，等待处理器完成或提前退出。
     co_await processor.processChain(chainId, capacityLimit);
-    // 列举失败也可在发布空闲状态后正常返回，因此此数只统计未抛出异常的调用。
+    // 列举失败或触发 abort_on_merge_failure 时，处理器也会发布 IDLE 并正常返回，计入 processed。
     (*processedChains)++;
   // 这里只捕获构造和处理期间的标准异常，后面的清理回调在捕获范围外。
   } catch (const std::exception &e) {
     XLOGF(ERR, "GcWorker: unexpected error processing chain {}: {}", chainId, e.what());
-    // 异常单独计数，本轮不重新分派该链。
+    // 此处只计异常，不把链摘要改回 IDLE，也不在本轮重新分派。
     (*failedChains)++;
   }
 
@@ -74,11 +74,11 @@ CoTask<void> GcScanner::scan() {
     co_return;
   }
 
-  // 各任务共享定位器，分页列举时可从管理客户端重新读取路由检查归属。
+  // 基准列举每次取页前都用定位器重查负责节点的主机名，不再检查初选时的心跳状态。
   auto locator = std::make_shared<const GcChainLocator>(deps_.mgmtdClient,
                                                         // 定位器以主机名筛选本机存储节点，不能直接用工作节点编号代替。
                                                         deps_.hostname,
-                                                        // 链表重叠时用已配置的链表覆盖历史版本建立的映射。
+                                                        // 用已配置链表的最新版本覆盖遍历全部版本得到的链归属映射。
                                                         deps_.chainTableToTables,
                                                         // 传入同步盘缓存，供启用跳过策略的处理器检查目标所在磁盘。
                                                         deps_.syncingDiskTracker);
@@ -87,9 +87,9 @@ CoTask<void> GcScanner::scan() {
   // 反查包含历史链表版本，后续分配磁盘比例和选择物理表都使用这份映射。
   auto chainToTableMap = locator->buildChainToTableMap(*routingInfo);
 
-  // 排除路由映射中的 EC 链后，按 UPTODATE 目标与节点编号的组合哈希最大值选出 GC 负责节点。
+  // 先剔除映射能解析出的 EC 链，再按目标号和节点号的组合哈希选出每条链的 GC 负责节点。
   auto localChains = locator->getLocalHeadChains(*routingInfo);
-  // 以本机负责的链集标记磁盘摘要并判断旧链是否迁出，负责节点未必持有首副本。
+  // 有节点号的 UPTODATE 目标中哈希最大者决定归属，只有其节点在本机且心跳连通时才入选。
   robin_hood::unordered_set<flat::ChainId> localHeadChainSet(localChains.begin(), localChains.end());
   // 此处统计空间查询前的候选链，包含没有配置表的链。
   gcScanChainCount.set(localChains.size());
@@ -97,7 +97,7 @@ CoTask<void> GcScanner::scan() {
 
   // computeCapacityLimits now returns fully-populated GcDiskStatus objects
   // with skeleton GcChainSummary entries (chainId, isLocalHead, capacityLimit).
-  // 逐个查询同机存储节点，单个节点查询失败时跳过该节点，其他磁盘仍可生成任务。
+  // 逐个查询同机存储节点，失败的节点不贡献磁盘摘要，全部失败时返回空列表。
   auto diskStatuses = co_await locator->computeCapacityLimits(*routingInfo,
                                                               // 存储客户端的空间查询返回各盘容量和目标编号，供定位器按盘分摊。
                                                               *deps_.storageClient,
@@ -105,9 +105,9 @@ CoTask<void> GcScanner::scan() {
                                                               localHeadChainSet,
                                                               // 定位器通过链编号反查链表，把同盘目标分到相应的容量配额组。
                                                               chainToTableMap,
-                                                              // 指定比例的链表按各自份额分摊，未指定的目标共享剩余比例。
+                                                              // 未指定比例的目标均分剩余份额，扣除时也计入本盘没有目标的已配置比例。
                                                               config_.chain_table_capacity_ratio(),
-                                                              // 覆盖值以字节计，零表示按各盘报告的总容量计算。
+                                                              // 仅用不超过盘容量的正字节数覆盖分摊基数，磁盘快照仍显示上报容量。
                                                               config_.disk_capacity_override());
 
   // 等待空间查询期间操作器可能已请求停止，发布快照前再次检查。
@@ -120,7 +120,7 @@ CoTask<void> GcScanner::scan() {
   // returns meaningful data while chain tasks are still running.
   // 只有提供快照接收方时才需要复制磁盘列表。
   if (cb_.diskStatusCb) {
-    // 操作器在写锁下替换整份快照，查询端可立即看到链归属和额度并叠加已有的处理进度。
+    // 操作器在写锁下整批替换快照，即便空间查询全部失败也会用空列表覆盖旧快照。
     cb_.diskStatusCb(diskStatuses);
   }
 
@@ -135,7 +135,7 @@ CoTask<void> GcScanner::scan() {
   struct ChainTask {
     // 同一条链跨盘出现时以链编号判重，后续也按此编号认领。
     flat::ChainId chainId;
-    // 额度取自首次入选的摘要，单位为字节，不累加其他磁盘上的副本额度。
+    // 只取首次入选的摘要额度（字节），定位器已在分摊时处理 EC 折算，跨盘副本的额度不相加。
     uint64_t capacityLimit;
   };
   // 外层按有任务的磁盘分组，内层保留各盘摘要中的链顺序。
@@ -165,11 +165,10 @@ CoTask<void> GcScanner::scan() {
   // 先生成跨盘交错的提交序列，避免某一块盘的长队列排在其他盘所有任务之前。
   std::vector<ChainTask> interleavedChains;
   {
-    // 从零开始计算轮数，空磁盘列表不会进入取链循环。
+    // 无盘入选时轮数保持为零，仍会执行后面的指标清理。
     size_t maxChainsPerDisk = 0;
     // 每轮每盘至多贡献一条链，因此需要找出最长的一组。
     for (const auto &dc : chainsByDisk) {
-      // 更新轮数上界，确保短组耗尽后长组剩余的链仍能入选。
       maxChainsPerDisk = std::max(maxChainsPerDisk, dc.size());
     }
     // 用路由候选数预留空间，实际长度由成功取得的磁盘摘要决定。
@@ -206,7 +205,7 @@ CoTask<void> GcScanner::scan() {
 
   // Pre-build shared_ptr<vector<String>> per chain table ID so the hot loop
   // below reuses the same allocation for all chains in the same table.
-  // 没有配置表的链共用空列表，处理器仍会分页扫描未知物理表。
+  // 空列表只跳过配置表，基准列举成功后还会独立查找未知表的 GcChunk，即使没列出任何对象。
   auto noConfiguredTables = std::make_shared<std::vector<String>>();
   // 以链表编号索引共享表名列表，避免为每条链各复制一次。
   robin_hood::unordered_map<flat::ChainTableId, std::shared_ptr<std::vector<String>>> tablesPtrCache;
@@ -246,19 +245,17 @@ CoTask<void> GcScanner::scan() {
 
     // Determine which tables to scan for this chain based on its chain table ID.
     // Unconfigured chains still run the processor's unknown-table scan.
-    // 两次反查都命中才替换空列表，未命中仍可列举未知表。
+    // 这里按轮次快照选择配置表，未知表的键范围由客户端在每次补集查询时另取生效配置确定。
     std::shared_ptr<std::vector<String>> chainTables = noConfiguredTables;
     // 整轮没有配置链表时省去路由反查。
     if (!tablesPtrCache.empty()) {
-      // 根据当前链编号查找所属的链表编号。
       auto ctIt = chainToTableMap.find(ct.chainId);
       // 路由未把该链归入任何链表时保留空列表。
       if (ctIt != chainToTableMap.end()) {
-        // 再查生效配置，路由中存在的链表未必有对应物理表。
+        // 路由中存在的链表未必有对应的物理表配置。
         auto cacheIt = tablesPtrCache.find(ctIt->second);
         // 只有本轮配置覆盖该链表时才启用逐表列举。
         if (cacheIt != tablesPtrCache.end()) {
-          // 复制共享指针，后续移动局部引用不会取走同组其他任务的表列表。
           chainTables = cacheIt->second;
         }
       }
@@ -274,7 +271,7 @@ CoTask<void> GcScanner::scan() {
     // retain a second copy of every newly added or evicted blob's key.
     // 默认留空，处理器据此跳过新增对象和淘汰候选的键复制。
     std::shared_ptr<std::vector<BlobChangeLog>> blobChangeLog;
-    // 配置了输出目录才为本链准备变更记录。
+    // 输出目录非空才分配向量，若处理器在进入淘汰阶段前返回，新增记录也不会生成。
     if (!config_.blob_change_log_dir_path().empty()) {
       // 每条链独占一个写入向量，链间无需争用同一把追加锁。
       blobChangeLog = std::make_shared<std::vector<BlobChangeLog>>();
@@ -282,13 +279,13 @@ CoTask<void> GcScanner::scan() {
       blobChangeLogs.push_back(blobChangeLog);
     }
 
-    // 协程只借用客户端裸指针，扫描器的依赖仍持有客户端。
+    // 任务只借用裸指针，服务端在操作器停池后才停止并释放自己持有的客户端。
     auto task = processChainTask(deps_.kvCacheClient.get(),
                                  // 把表列表的共享引用移入协程，保证处理器借用期间列表有效。
                                  std::move(chainTables),
                                  // 用认领时的链编号限定列举和最终释放占用的范围。
                                  ct.chainId,
-                                 // 按分组时确定的链额度评估淘汰，不能把整盘容量给单链使用。
+                                 // 处理器按规则比例从链额度计算保留预算，每轮每链的删除字节上限另行配置。
                                  ct.capacityLimit,
                                  // 任务保留定位器引用，便于处理期间复查路由和同步盘状态。
                                  locator,
@@ -296,15 +293,15 @@ CoTask<void> GcScanner::scan() {
                                  config_,
                                  // 每个任务有独立上下文，删除事件带上执行扫描的工作节点编号。
                                  GcContext{.nodeId = deps_.nodeId,
-                                           // 条件删除成功后通过此回调逐个记录事件。
+                                           // 仅为 remove 返回成功的条目发事件，跳过删除失败的候选。
                                            .traceLogCb = cb_.traceLogCb,
                                            // 处理器在阶段切换时持本链写锁发布摘要，其他链可独立更新。
                                            .chainStatus = std::move(chainStatus),
                                            // 停机标志供处理器在分页或批次之间提前退出。
                                            .stopping = stopping_,
-                                           // 新增记录包含创建时间等于上次轮次起点的对象。
+                                           // 各链共用新增日志窗口，排队时间不会推迟起点。
                                            .lastWorkerGcTime = lastWorkerGcTime_,
-                                           // 排除在本轮起点及以后创建的对象，避免相邻窗口重复计入边界。
+                                           // 新增日志排除本轮起点及以后创建的对象，条件删除另用每条链开工时的秒级时间戳。
                                            .currentWorkerGcTime = currentWorkerGcTime_,
                                            // 淘汰候选在条件删除结果返回前就能写入日志，不能据此认定已删除。
                                            .blobChangeLog = blobChangeLog},
@@ -328,7 +325,7 @@ CoTask<void> GcScanner::scan() {
   // Wait for all enqueued tasks to complete.
   // 没有认领任何链时无人发送通知，直接进入统计和旧指标清理。
   if (enqueuedCount > 0) {
-    // 这里只等待一次通知，若分派期间计数曾归零，后入队任务可能还在执行。
+    // 若首条链在第二条登记前已发信号，此处不会再等第二条，汇总时可能读到它的旧摘要。
     co_await *doneBaton;
   }
 
@@ -363,7 +360,7 @@ CoTask<void> GcScanner::scan() {
         tableUsedSize[tableMapping.virtual_table_name()] = 0;
       }
     }
-    // 只汇总本轮认领的链，处理器提前返回时其摘要可能仍保留上轮表统计。
+    // 只汇总本轮认领的链，缺少磁盘摘要或认领冲突的链不贡献用量，列举失败的链却可能沿用上轮统计。
     for (const auto &chainStatus : enqueuedChainStatuses) {
       // 回调未提供共享摘要时没有可读取的逐表数据。
       if (!chainStatus) {
@@ -374,7 +371,7 @@ CoTask<void> GcScanner::scan() {
       chainStatus->withRLock([&](const auto &summary) {
         // 按处理器发布的有效表名遍历，虚拟表和未知表都可独立贡献用量。
         for (const auto &ts : summary.tableStats) {
-          // 累加摘要中保留对象的字节数，删除失败的对象仍计入保留量。
+          // 按对象元数据中的长度累加逻辑字节，淘汰后只扣除确认删除的对象，不反映 EC 分片实际释放量。
           tableUsedSize[ts.table] += static_cast<int64_t>(ts.totalSize);
         }
       });
@@ -407,7 +404,7 @@ CoTask<void> GcScanner::scan() {
       auto chainTablesToClear = tablesToClear;
       // 补入配置已删除的表名以及此前扫描发现的未知表名。
       chainTablesToClear.insert(chainTablesToClear.end(), previousTables.begin(), previousTables.end());
-      // 清零该链用量比例和各表最老对象年龄，操作器中的共享摘要仍保留。
+      // 清零链用量千分比和各表距最早访问的秒数，操作器中的共享摘要仍保留。
       GcChainProcessor::clearMetrics(chainId, chainTablesToClear);
     }
   }
@@ -421,7 +418,7 @@ CoTask<void> GcScanner::scan() {
 
   // 即使本轮日志列表为空，操作器仍可检查之前缓冲的记录是否到期。
   if (cb_.processBlobChangeLog) {
-    // 回调按条数或时间触发后台写入，返回时不保证文件已落盘。
+    // 操作器会读取各向量的长度，若完成信号提前到达，这里没有再等后续任务写完向量。
     cb_.processBlobChangeLog(blobChangeLogs);
   }
 
