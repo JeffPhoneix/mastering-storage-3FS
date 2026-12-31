@@ -5,14 +5,19 @@
 #include "mgmtd/service/MgmtdState.h"
 
 namespace hf3fs::mgmtd {
+// 对单个成员执行整组替换、按键更新或删除标签。
 struct SetNodeTagsOperation : core::ServiceOperationWithMetric<"MgmtdService", "SetNodeTags", "op"> {
+  // 请求中的模式决定如何把标签列表与已有标签合并。
   SetNodeTagsReq req;
 
+  // 接管包含标签字符串的请求，合并时可直接引用其中的键值。
   explicit SetNodeTagsOperation(SetNodeTagsReq r)
       : req(std::move(r)) {}
 
+  // 以目标节点号关联标签变更前后的日志。
   String toStringImpl() const final { return fmt::format("SetNodeTags {}", req.nodeId); }
 
+  // 返回合并后的节点信息，其中禁用状态也会随保留键变动。
   CoTryTask<SetNodeTagsRsp> handle(MgmtdState &state);
 };
 }  // namespace hf3fs::mgmtd
