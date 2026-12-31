@@ -44,7 +44,7 @@ struct BlobKey {
 struct BlobMeta {
   // 真实客户端将内部创建时间转为微秒，默认构造时尚未填入时间。
   uint64_t createTime = 0;
-  // 有父节点时只返回其键字节，不包含写入时提供的整套定位信息。
+  // 真实客户端直接把父键字符串装入可选值，无父节点时得到空串，不能只看 has_value()。
   std::optional<std::string> parentKey;
   /// User-defined attributes as a flat list of (key, value) pairs with UNIQUE keys (guaranteed by
   /// the writer — kvcache stores them as-is, it never deduplicates). Kept as a plain vector so the
@@ -56,7 +56,6 @@ struct BlobMeta {
 
   // 需要保留创建时间和父子关系时可省去属性数组的复制。
   BlobMeta copyWithoutAttrs() const {
-    // 只初始化这两个成员，源对象保持不变，副本的 userAttrs 为空。
     return BlobMeta{
         .createTime = createTime,
         .parentKey = parentKey,
@@ -96,7 +95,7 @@ enum class RuntimeConfigType : uint8_t {
 
 // ---- Read Mode & Options ----
 /// Cache access-tracking mode for read().
-// 控制整批读取是否请求更新访问记录，不影响数据读取本身。
+// 访问更新标志也参与选择元数据读取路径，关闭更新后不会为刷新时间戳而读所有副本。
 enum class ReadMode : uint8_t {
   /// Normal online cache read: updates blob access timestamp and access count.
   // 正常读在元数据读取时请求更新主访问时间。
@@ -109,7 +108,7 @@ enum class ReadMode : uint8_t {
 // 一次 read 调用中的各项共享超时和访问记录策略。
 struct ReadOptions {
   /// Timeout in microseconds. 0 means no timeout (use default).
-  // 以微秒传入，零表示不额外限制底层默认重试预算。
+  // 正值以微秒限制底层重试时间，零沿用配置，调用线程仍会等到整批返回。
   uint64_t timeout_us = 0;
   /// Cache access-tracking mode for this read batch.
   // 省略模式时按在线访问处理。
@@ -117,7 +116,6 @@ struct ReadOptions {
 
   // 仅设置时间预算时显式保留正常访问语义。
   static constexpr ReadOptions withTimeout(uint64_t timeout_us) {
-    // 把微秒值原样交给读接口，零值在提交前转换。
     return ReadOptions{.timeout_us = timeout_us, .mode = ReadMode::NORMAL};
   }
   // 为无需更新访问记录的批次同时指定时间预算。
@@ -143,7 +141,7 @@ struct ReadRequest {
   /// should still set it to the number of bytes they expect to read.
   /// For EC blobs with RS(k,m), buf size must be at least dataLength * (k+m) / k
   /// to hold both data and parity fragments.
-  // 内存实现以此限制复制字节数，真实路径按元数据长度检查可用空间。
+  // RDMA 读忽略此字段，按元数据中的原文字节数 L 为 EC 读取预留至少 ceil(L / k) × (k + m) 字节。
   uint64_t dataLength = 0;
 };
 
@@ -151,7 +149,7 @@ struct ReadRequest {
 struct ReadResponse {
   // 保留创建时间、可选父键以及用户属性，供调用方检查。
   BlobMeta meta;
-  // 真实路径返回元数据中的逻辑字节数，仅读元数据时也可据此准备空间。
+  // check 和 read 均返回元数据中的原文字节数，不含 EC 补齐字节和校验片。
   uint64_t dataLength = 0;
 };
 
@@ -164,12 +162,12 @@ struct WriteRequest {
   /// only (no data chunk); required otherwise (a null buf with dataLength > 0 gets kInvalidArg).
   /// NUMA mode: a request without a buffer carries no NUMA affinity — it is exempt from the batch
   /// NUMA validation, and a batch consisting only of such requests runs on a round-robin executor.
-  // 提供已注册的源区域，非零长度写入必须有足够的可用空间。
+  // EC 编码会在原文之后补零并写入校验片，注册区须可写且至少有 ceil(dataLength / k) × (k + m) 字节。
   std::shared_ptr<IoBufHandle> buf;
   /// Actual data length in bytes. 0 writes a zero-length blob (metadata only, no data chunk).
   /// For EC blobs with RS(k,m), buf size must be at least dataLength * (k+m) / k
   /// to hold both data and parity fragments.
-  // 只把指定字节数作为有效负载，零长度对象无需写数据块。
+  // 只计原文字节，即使 EC 阈值设为零，空对象也走 CR，只存元数据。
   uint64_t dataLength = 0;
   // 提供父键时真实客户端要求同根且父深度小一，根节点不得指定父键。
   std::optional<BlobKey> parentKey;
@@ -275,9 +273,9 @@ class HF3FS_KVCACHE_API KvCacheLibClient {
   /// Note: this requires the IBManager to be initialized before this function is called.
   /// NOTE: Takes raw pointer + size instead of std::span for ABI stability (see IO operations note).
   /// @param numa_node  NUMA node the buffer is allocated on (-1 if unspecified).
-  // 注册 data 起始的 size 字节并记录节点号，失败返回空指针，原内存仍由调用者管理。
+  // 注册 data 起始的 size 字节，失败返回空指针，调用方须在所有视图和切片释放后才能释放原内存。
   std::shared_ptr<IoBufHandle> register_io_buf(uint8_t *data, size_t size, int numa_node) const;
-  // 按字节偏移和长度共享注册区并继承节点号，调用者应先核对切片范围。
+  // 按字节切片并继承父视图的节点号，须先检查范围，越界时非空句柄也可能只包装了空视图。
   std::shared_ptr<IoBufHandle> sub_slice(const IoBufHandle &handle, uint64_t offset, uint64_t length) const;
 
   // ---- Factory methods ----
@@ -350,7 +348,7 @@ class HF3FS_KVCACHE_API KvCacheLibClient {
   /// Shutdown and release all resources (also called by destructor). Must not run concurrently with IO of its
   /// tables; IO started afterwards fails with kNotInitialized.
   /// Tears down in reverse order: KvCacheClient -> MgmtdClient -> net::Client -> IBManager -> Monitor.
-  // 调用者须先等在途操作结束，关闭后真实表句柄仍在但新操作会失败。
+  // 关闭前须停止开表并等在途操作结束，关闭时先停管理端回调，再由缓存客户端注销路由监听器。
   virtual void shutdown() = 0;
 };
 
@@ -373,7 +371,7 @@ class HF3FS_KVCACHE_API KvCacheLibTable {
   /// @param timeout_us  Timeout in microseconds. 0 means no timeout (use default).
   ///
   /// Note: not found will return ChunkNotFound status.
-  // 按输入顺序返回 count 个查询结果，超时以微秒指定，未命中对应 kChunkNotFound。
+  // 仅读元数据也会请求更新辅助访问时间，未命中按输入位置返回 kChunkNotFound。
   virtual std::vector<Result<ReadResponse>> check(const BlobKey *keys, size_t count, uint64_t timeout_us) = 0;
 
   /// Batch read (blocking). ReadRequest::buf must be set unless the blob is zero-length;
@@ -382,17 +380,17 @@ class HF3FS_KVCACHE_API KvCacheLibTable {
   /// @param options  Per-call execution options (timeout and ReadMode).
   ///
   /// Note: not found will return ChunkNotFound status.
-  // 阻塞到整批读结果可用，逐项判断成功后再使用对应缓冲区中的数据。
+  // 返回后只取成功项缓冲区的前 ReadResponse::dataLength 个字节，失败项也可能已写入探读数据。
   virtual std::vector<Result<ReadResponse>> read(ReadRequest *reqs, size_t count, const ReadOptions &options) = 0;
 
   /// Batch write (blocking).
   /// @param timeout_us  Timeout in microseconds. 0 means no timeout (use default).
-  // 每个写请求独立返回状态，调用期间须保持请求数组与源数据有效。
+  // 调用期间须保持请求和原文有效，返回后逐项检查状态，同批写入不保证一起成功或回滚。
   virtual std::vector<Status> write(WriteRequest *reqs, size_t count, uint64_t timeout_us) = 0;
 
   /// Batch remove (blocking).
   /// @param timeout_us  Timeout in microseconds. 0 means no timeout (use default).
-  // 按键执行强制删除，真实客户端将原本缺失的项报告为 kChunkNotFound。
+  // 按键强删仍受访问时间保护，成功表示删掉了可见版本，残留的 EC 分片可能还需后续回收。
   virtual std::vector<Status> remove(const BlobKey *keys, size_t count, uint64_t timeout_us) = 0;
 
   // 让连续键区间复用同一查询入口，保持区间顺序。

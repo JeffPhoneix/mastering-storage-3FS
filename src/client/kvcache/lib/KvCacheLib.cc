@@ -43,7 +43,7 @@ namespace {
 std::optional<uint64_t> toTimeoutUs(uint64_t timeout_us) {
   // 零值不覆盖表操作默认的重试时限，避免被解释为立即超时。
   if (timeout_us == 0) return std::nullopt;
-  // 正值沿用微秒单位，底层构建事务选项时用它限制重试时间。
+  // 事务路径和快速检查分别用它限制重试时间，外层 get() 没有单独的等待期限。
   return timeout_us;
 }
 
@@ -148,7 +148,7 @@ class FileConfigReloader {
     }
     // 接管原文以便后续移入成功或失败缓存。
     std::string content = std::move(*contentRes);
-    // 按内容比较而非修改时间，两个基准任一命中都无需继续。
+    // 原文与生效或失败记录相同就跳过，失败记录初始为空串，因此此时也会跳过空文件。
     if (content == lastContent_ || content == lastFailedContent_) {
       // 跳过本轮渲染和回调，重复的坏配置也不会反复告警。
       return;
@@ -426,7 +426,7 @@ class KvCacheLibImplClient final : public KvCacheLibClient, public std::enable_s
                                          const ReadOptions &options);
   // 将指定表的写请求交给事务客户端，逐项返回状态。
   std::vector<Status> write(const std::string &table, WriteRequest *reqs, size_t count, uint64_t timeout_us);
-  // 按表名和键数组执行强制删除，保留原本缺失与删除成功的区别。
+  // 按键强删，依据返回的旧元数据判断本次是否删到了可见版本。
   std::vector<Status> remove(const std::string &table, const BlobKey *keys, size_t count, uint64_t timeout_us);
 
   // Internal state.
@@ -576,7 +576,7 @@ class KvCacheLibImplTable final : public KvCacheLibTable {
  public:
   // 接管共享引用和表名副本，调用方释放原始参数后句柄仍可用。
   KvCacheLibImplTable(std::shared_ptr<KvCacheLibImplClient> client, std::string name)
-      // 表持有客户端，直到自身释放或调用方显式关闭底层资源。
+      // 显式关闭只拆除客户端资源，表仍持有客户端，后续调用可据此检查关闭标志。
       : client_(std::move(client)),
         // 保存独立名称，后续调用无需重新传入表名。
         name_(std::move(name)) {}
@@ -601,7 +601,6 @@ class KvCacheLibImplTable final : public KvCacheLibTable {
   }
   // 删除操作只需要表名和键，无需持有数据区。
   std::vector<Status> remove(const BlobKey *keys, size_t count, uint64_t timeout_us) override {
-    // 透传键数与预算，保留客户端对缺失项的区分。
     return client_->remove(name_, keys, count, timeout_us);
   }
 
@@ -654,7 +653,7 @@ hf3fs::Result<hf3fs::Void> KvCacheLibImplClient::startGlobals(const Config &conf
   // 解析文件后补入集群标识，引导和常驻连接都使用它。
   appInfo.clusterId = config.cluster_id();
 
-  // 用库专用名称生成日志配置并初始化，失败由 initOrDie 自行处理。
+  // 日志初始化走 Folly 的 initLoggingOrDie，工厂没有将这一步的失败转换为 Status。
   logging::initOrDie(logging::generateLogConfig(config.log(), "kvcache_lib"));
 
   // 按设备配置启动 IB 管理器，为后续注册用户内存准备设备。
@@ -952,12 +951,12 @@ hf3fs::Result<hf3fs::Void> KvCacheLibImplClient::initFromMgmtd(const std::string
   RETURN_ON_ERROR(refreshRoutingInfo());
   // 在首次续期前安装监听器，管理客户端串行调用它，更新器在管理客户端之后销毁。
   mgmtdClient->setConfigListener([updater = runtimeUpdater_.get()](const String &content, const String &desc) {
-    // 返回应用结果供续期决定是否推进配置版本，失败保留旧版本并允许再下发。
+    // 应用失败只阻止确认配置版本，若再次收到同一份失败原文，更新器直接返回缓存的错误。
     return updater->apply(content, desc);
   });
   // The first renewal reports config version 0, so mgmtd returns its latest config: the fetched one is acknowledged
   // without being applied again, and a newer one is applied hot.
-  // 首次以版本零续期，相同内容直接确认，若已更新则尝试热应用。
+  // 常驻会话从版本零续期，若新配置被拒绝但续期成功，仍按引导阶段已接受的配置启动。
   RETURN_ON_ERROR(establishSession());
 
   // 在后台续期开始前用当前配置建立事务层并装好配置回调。
@@ -1135,7 +1134,7 @@ Status KvCacheLibImplClient::addNumaExecutors(const NumaConfig &numaConfig) {
 Result<std::shared_ptr<KvCacheLibTable>> KvCacheLibImplClient::open_table(const std::string &name) {
   // 关闭后优先返回未初始化错误，避免访问已释放的缓存客户端。
   if (stopped_.load()) return shutDownStatus();
-  // 从当前有效快照查表，缺少快照和未知表名分别由底层报告。
+  // 缺少有效快照返回 kNotInitialized，快照中查不到该表则返回 kInvalidArg。
   if (auto tableConfig = kvClient->getTableConfig(name); !tableConfig) {
     XLOGF(ERR, "KvCacheLib: cannot open table '{}': {}", name, tableConfig.error());
     // 保留具体错误码，不创建指向无效表的句柄。
@@ -1188,7 +1187,7 @@ std::vector<Result<ReadResponse>> KvCacheLibImplClient::check(const std::string 
     if (!r) {
       // 复制错误码和消息，保留查询失败与对象缺失的区别。
       out.push_back(toLibStatus(r.error()));
-    // 成功但没有元数据表示本次查询未命中。
+    // 快速检查和事务检查都会把回滚期间隐藏的显式 EC 组报告为未命中。
     } else if (!r->has_value()) {
       // 将空命中转换成调用方能按状态码识别的 kChunkNotFound。
       out.push_back(
@@ -1226,13 +1225,11 @@ std::vector<Result<ReadResponse>> KvCacheLibImplClient::read(const std::string &
     case ReadMode::NORMAL:
       // 允许底层为元数据读取附加主访问时间更新标志。
       skipUpdateAccessTs = false;
-      // 完成正常模式转换，避免进入跳过更新的分支。
       break;
     // 离线读需要数据但不希望改变访问记录。
     case ReadMode::WITHOUT_TOUCH:
       // 让底层省去元数据的访问更新标志。
       skipUpdateAccessTs = true;
-      // 保留跳过更新的选择，继续检查请求缓冲区。
       break;
   }
 
@@ -1284,7 +1281,7 @@ std::vector<Result<ReadResponse>> KvCacheLibImplClient::read(const std::string &
                      .scheduleOn(&exec)
                      // 启动协程后仍须等到底层给出每项终态。
                      .start()
-                     // 阻塞等待整批返回，随后才可按成功项使用对应目标区。
+                     // 等整批返回后逐项检查，元数据判定未命中前可能已经探读了数据块前缀。
                      .get();
 
   // 数据留在请求缓冲区，另建向量交付元数据、长度和错误。
@@ -1358,7 +1355,7 @@ std::vector<Status> KvCacheLibImplClient::write(const std::string &table,
 
   // 优先选择源区域所在节点，无节点约束时复用通用选择逻辑。
   auto &exec = (batchNuma >= 0) ? pickExecForNuma(batchNuma) : pickExec();
-  // 提交内部更新区间，底层为每项保留跨事务重试稳定的写入标识。
+  // 底层按下标分配 ETag，同一次调用内的事务重试复用它，调用方重新提交会生成新 ETag。
   auto innerResults = kvClient->write(table, {kvUpdates.data(), kvUpdates.size()}, toTimeoutUs(timeout_us))
                           // 写协程在选定执行器上运行，局部更新数组由调用线程持有。
                           .scheduleOn(&exec)
@@ -1371,9 +1368,9 @@ std::vector<Status> KvCacheLibImplClient::write(const std::string &table,
   std::vector<Status> out;
   // 按返回的更新项数预留状态槽位。
   out.reserve(innerResults.size());
-  // 逐项转译写入结果，单项失败不改变其他项状态。
+  // 按下标转换各事务的最终结果，保留同批中已经成功的写入。
   for (auto &r : innerResults) {
-    // 底层写入失败时保留可供调用方判断的具体原因。
+    // EC 编码失败前可能已登记在途写并撤下旧元数据，错误状态不保证旧版本仍可读。
     if (r.hasError()) {
       // 将内部错误码和文本复制到当前位置。
       out.push_back(toLibStatus(r.error()));
@@ -1391,7 +1388,7 @@ std::vector<Status> KvCacheLibImplClient::write(const std::string &table,
 // remove
 // ============================================================================
 
-// 以键数组触发强制删除，将已删除、原本缺失和操作失败分别报告。
+// 按键强删，分别报告操作失败、未删到可见版本和已删除三种结果。
 std::vector<Status> KvCacheLibImplClient::remove(const std::string &table,
                                                  const BlobKey *keys,
                                                  size_t count,
@@ -1425,25 +1422,24 @@ std::vector<Status> KvCacheLibImplClient::remove(const std::string &table,
   for (auto &r : innerResults) {
     // 删除失败时没有可供判断的旧元数据。
     if (r.hasError()) {
-      // 返回该键的底层错误，保留与未命中不同的错误码。
+      // 即使是强删，访问时间超过保护上限也会返回 kChunkAccessTimestampMismatch。
       out.push_back(toLibStatus(r.error()));
       // 跳过旧元数据检查，继续下一项。
       continue;
     }
     // removedMeta is std::nullopt when the blob didn't exist (force remove is idempotent).
     // Report kChunkNotFound so callers can distinguish "removed" from "was already absent".
-    // 强制删除可在对象已缺失时成功返回，此时没有被删除的元数据。
+    // 即使初读时对象存在，并发删除抢先移除元数据也会让本次强删返回空的 removedMeta。
     if (!r->removedMeta.has_value()) {
-      // 对外用 kChunkNotFound 表示本次未删到对象。
+      // 未删到可见版本统一报 kChunkNotFound，此前仍可能已协助清理残留的 GcChunk。
       out.push_back(
           Status{.code_ = static_cast<int32_t>(StorageClientCode::kChunkNotFound), .message = "blob not found"});
       // 该项已有未命中状态，不能再追加成功项。
       continue;
     }
-    // 只有实际返回旧元数据时才报告删除成功。
+    // 返回旧元数据表示逻辑删除成功，尽力清理 EC 分片失败也不会改写此状态。
     out.push_back(Status::ok());
   }
-  // 按输入位置交回状态，调用方可区分重复删除与首次删除。
   return out;
 }
 
@@ -1468,7 +1464,7 @@ void KvCacheLibImplClient::shutdown() {
   // 4. net::Client / IBManager / Monitor: infrastructure layers, torn down last.
   //
   // Like before tables existed, the caller must not shut down while IO is in flight; IO started later fails.
-  // 首次调用原子置位并负责清理，重复调用直接返回，此标志不等待在途操作。
+  // 置位只表示开始关闭，重复调用不会等待首次清理结束，也不会等已通过入口检查的请求。
   if (stopped_.exchange(true)) return;
 
   // 只有本地模式启动了文件轮询，初始化中途失败时该成员也可能为空。
