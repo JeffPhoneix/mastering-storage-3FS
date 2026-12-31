@@ -10,7 +10,7 @@ class Client {
  public:
   // 连接池直接读取子配置，其余默认值由客户端汇总成每次调用可复制的快照。
   struct Config : public ConfigBase<Config> {
-    // 默认收发时限为一秒，callSync 从序列化前开始计时，发送和两次接收共用起点。
+    // 收发共用的一秒默认预算从序列化前算起，每次试读或试写后仍有字节待传才检查超时。
     CONFIG_HOT_UPDATED_ITEM(default_timeout, kClientRequestDefaultTimeout);
     // 配置要求重试次数为正，默认值为一，但 callSync 本身没有按此值重发请求的循环。
     CONFIG_HOT_UPDATED_ITEM(default_send_retry_times, kDefaultMaxRetryTimes, ConfigCheckers::checkPositive);
@@ -20,7 +20,7 @@ class Client {
     CONFIG_HOT_UPDATED_ITEM(default_compression_threshold, 128_KB);
     // 按地址缓存的空闲连接数和新建连接的等待时限由这组子配置控制。
     CONFIG_OBJ(connection_pool, ConnectionPool::Config);
-    // 开启后即使调用者未提供时间戳，callSync 也会准备本地时间戳并在请求中携带计时信息。
+    // 开启后 callSync 即使没有时间戳输出参数也会携带计时信息，同步路径本身不调用 reportMetrics 上报。
     CONFIG_HOT_UPDATED_ITEM(report_metrics, true);
   };
 
@@ -36,7 +36,7 @@ class Client {
     updateDefaultOptions();
   }
 
-  // 为同步服务方法创建上下文，调用时只取地址列表的规范首项，空列表会得到无效地址。
+  // callSync 只向排序后的首地址借连接，失败时不切换地址，空列表则把全零地址传给连接池。
   auto serdeCtx(AddressList serverAddrs) {
     // 上下文接管地址列表，但借用连接池和原子指针，使用上下文时客户端必须仍然存活。
     return serde::ClientContext(connectionPool_, std::move(serverAddrs), options_);
@@ -47,13 +47,13 @@ class Client {
   void updateDefaultOptions() {
     // 先在独立对象中填写配置，避免读者看见只更新了部分字段的快照。
     auto options = std::make_shared<CoreRequestOptions>();
-    // 收发等待使用请求时限，连接池另按自己的配置计算建连截止时间。
+    // 建连另有时限，但建连耗时也会占用这次请求的收发预算。
     options->timeout = config_.default_timeout();
-    // 把重试参数写入通用选项，单次调用还可通过自定义选项覆盖它。
+    // 单次调用可覆盖此值，但同步路径直接调用 sendSync，不经过按次数重发的异步写队列。
     options->sendRetryTimes = config_.default_send_retry_times();
     // 成对设置压缩级别和容量阈值，供请求序列化后判断是否尝试整包压缩。
     options->compression = {config_.default_compression_level(), config_.default_compression_threshold()};
-    // 同步调用据此决定是否需要额外采集时间戳，实际还会检查超时等条件。
+    // 即使关闭上报，显式传入时间戳、慢请求阈值非零或请求类型支持用户信息且超时为正，都会让请求携带时间戳。
     options->reportMetrics = config_.report_metrics();
     // 一次原子替换发布完整快照，已有上下文下次调用时也能加载新值。
     options_ = std::move(options);
@@ -64,7 +64,7 @@ class Client {
   const Config &config_;
   // 客户端拥有按服务地址共享的空闲队列，上下文只保存池指针。
   ConnectionPool connectionPool_;
-  // 守卫析构时从配置对象注销回调，回调本身不会延长客户端寿命。
+  // 守卫在 options_ 销毁后才注销回调，调用方需避免配置回调与客户端析构并发。
   std::unique_ptr<ConfigCallbackGuard> clientConfigGuard_;
   // 上下文引用这个原子指针，每次 callSync 先载入并复制快照，再合并本次覆盖项。
   folly::atomic_shared_ptr<const CoreRequestOptions> options_{std::make_shared<CoreRequestOptions>()};

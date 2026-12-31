@@ -15,22 +15,20 @@ Result<std::unique_ptr<TcpSocket>> ConnectionPool::acquire(Address addr) {
   auto connections = getConnections(addr);
 
   // acquire from existing connections.
-  // 先用空指针接收出队的所有权，未命中时再用它管理新建套接字。
   std::unique_ptr<TcpSocket> socket;
   // 只尝试出队一次，取到后仅检查本地描述符有效性，无法据此排除对端已断开。
   if (LIKELY(connections->try_dequeue(socket) && socket->valid())) {
-    // 命中就直接交给调用方收发，跳过建连和可写等待。
+    // 命中后不检查建连期限，若随后收发失败，callSync 直接返回错误，不换连接重发。
     return std::move(socket);
   }
 
   // establish a new connection.
-  // 队列为空或取出的描述符无效时立即新建流套接字，按地址类型选择 Unix 域或 IPv4。
+  // 未取到可用连接就新建，不等其他调用归还，因此并发建连数可超过空闲队列容量。
   socket = std::make_unique<TcpSocket>(::socket(addr.isUNIX() ? AF_UNIX : AF_INET, SOCK_STREAM, 0));
   // 系统调用未取得有效描述符时，后续非阻塞设置和连接都无法进行。
   if (UNLIKELY(!socket->valid())) {
     auto msg = fmt::format("Create socket failed, addr {}, errno {}", addr, errno);
     XLOG(ERR, msg);
-    // 把目标地址和创建时的系统错误随套接字错误一起返回。
     return makeError(RPCCode::kSocketError, std::move(msg));
   }
   // 用 Folly 的句柄视图设置同一描述符，关闭责任仍在 TcpSocket。
@@ -50,39 +48,31 @@ Result<std::unique_ptr<TcpSocket>> ConnectionPool::acquire(Address addr) {
   if (UNLIKELY(ret == -1)) {
     auto msg = fmt::format("EpollWorker set_socket_close_on_exec({}) failed: errno {}", sock.toFd(), errno);
     XLOG(ERR, msg);
-    // 将标志设置失败归为套接字错误，退出时同样由 TcpSocket 关闭描述符。
     return makeError(RPCCode::kSocketError, std::move(msg));
   }
 
   // Unix 域地址用文件系统路径定位监听端，不能直接按 IPv4 地址和端口连接。
   if (addr.isUNIX()) {
-    // 为内核准备含路径的 Unix 域地址结构。
     struct sockaddr_un destAddr;
     // 预先清零路径数组，让限长复制后保留的最后一个字节为零。
     memset(&destAddr, 0, sizeof(destAddr));
-    // 地址族与创建流套接字时选择的 AF_UNIX 对应。
     destAddr.sun_family = AF_UNIX;
-    // 这里直接解引用路径结果，要求 ip 是有效的路径前缀索引，端口用作路径后缀。
+    // ip 必须是非零且未越界的路径前缀下标，端口拼作后缀，下面直接解引用结果而未检查错误。
     auto path = addr.domainSocketPath();
     // 最多复制路径数组长度减一的字节，超长路径会被截断。
     ::strncpy(destAddr.sun_path, path->c_str(), sizeof(destAddr.sun_path) - 1);
-    // 向内核传递整个 Unix 域地址结构的长度。
     socklen_t destAddrLen = sizeof(destAddr);
     // 向该路径发起非阻塞连接，返回值留到两个地址分支汇合后判断。
     ret = ::connect(socket->fd(), (struct sockaddr *)&destAddr, destAddrLen);
-  // 所有非 Unix 域地址都走 IPv4 流套接字分支。
+  // 非 Unix 域地址一律走 IPv4 流套接字，即使地址标记为 RDMA 也不会建立 RDMA 连接。
   } else {
-    // IPv4 目标由地址和端口共同标识。
     struct sockaddr_in destAddr;
-    // 清零结构中未显式填写的填充字节。
     memset(&destAddr, 0, sizeof(destAddr));
-    // 让内核按 IPv4 布局解释后面的地址和端口。
     destAddr.sin_family = AF_INET;
     // 直接沿用 Address 中保存的 IPv4 地址字节。
     destAddr.sin_addr.s_addr = addr.ip;
     // 端口以主机序保存，交给内核前转为网络字节序。
     destAddr.sin_port = htons(addr.port);
-    // 本分支按 IPv4 地址结构的大小传参。
     socklen_t destAddrLen = sizeof(destAddr);
     // 向指定 IP 和端口发起连接，未立即完成时由下方轮询接续。
     ret = ::connect(socket->fd(), (struct sockaddr *)&destAddr, destAddrLen);
@@ -95,9 +85,8 @@ Result<std::unique_ptr<TcpSocket>> ConnectionPool::acquire(Address addr) {
     return makeError(RPCCode::kConnectFailed, std::move(msg));
   }
 
-  // 即使 connect 立即成功也走此循环，每轮只等待同一个套接字，不重新建连。
+  // 每轮只等待同一个套接字，空事件不会触发第二次 connect。
   while (true) {
-    // 每轮重新读取当前时间，避免空事件或信号中断重置等待预算。
     auto now = RelativeTime::now();
     // 到达截止时间就停止等待，包括首次轮询前预算已用尽的情形。
     if (now >= deadlineTime) {
@@ -106,17 +95,16 @@ Result<std::unique_ptr<TcpSocket>> ConnectionPool::acquire(Address addr) {
       // 池内以超时错误记录本次失败，未交给调用方的套接字在退出时关闭。
       return makeError(RPCCode::kTimeout, std::move(msg));
     }
-    // 只用剩余时间等待可写、错误或挂断，轮询超时以及 EINTR、EAGAIN 都可能返回空事件。
+    // poll 按剩余毫秒数等待，轮询超时、EINTR 和 EAGAIN 都返回空事件，下一轮再检查期限。
     auto result = socket->pollWithTimeout(POLLOUT | POLLERR | POLLHUP, deadlineTime - now);
-    // 轮询失败或检测到错误、挂断时直接传播错误，避免将这些连接交给收发逻辑。
+    // 即使同时可写，pollWithTimeout 也优先把错误或挂断作为建连失败返回。
     RETURN_AND_LOG_ON_ERROR(result);
-    // 以可写标志作为结束等待的条件，空事件则回到循环顶部复查截止时间。
+    // 收到可写事件即结束等待，返回前不再检查截止时间或查询 SO_ERROR。
     if (result.value() & Socket::kEventWritableFlag) {
-      // 跳出轮询后才转移套接字，实际请求仍需由 callSync 发送。
       break;
     }
   }
-  // 返回独占连接，后续收发或解码失败时由调用方释放它。
+  // callSync 独占连接直到解出响应结果，收发、解压或解码失败时直接关闭，避免下一次调用读到残帧。
   return std::move(socket);
 }
 
