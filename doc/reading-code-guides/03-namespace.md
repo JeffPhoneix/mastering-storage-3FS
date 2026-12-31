@@ -141,7 +141,7 @@ if (!rdonly) {
 if (!state->session) {
   // 每一代新会话使用独立随机编号。
   session = SessionId::random();
-  // 持组锁等待首开完成，失败时由本次请求清理可能残留的会话。
+  // 持组锁等待首开及其重试，最终失败且曾触发清理标志时由 openCreate 登记会话号。
   auto result = co_await requestOpen(session, true);
   // 失败退出不发布会话，后续等待者仍可发起首开。
   CO_RETURN_ON_ERROR(result);

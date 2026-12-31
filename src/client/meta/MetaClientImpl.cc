@@ -233,7 +233,7 @@ MetaClientImpl::MetaClientImpl(ClientId clientId,
   statVersionCache_.setS3Fifo(config_.stat_version_cache_eviction().s3fifo());
   // 获取容器所见的主机名作为客户端位置的一部分。
   auto podName = SysResource::hostname(false);
-  // 再查询宿主机名，用于区分同一主机上的实例。
+  // 优先取 NODE_NAME，未设置时沿用与容器名相同的查询顺序。
   auto hostName = SysResource::hostname(true);
   XLOGF_IF(ERR, podName.hasError(), "Failed to get pod name, error {}", podName.error());
   XLOGF_IF(ERR, hostName.hasError(), "Failed to get host name, error {}", hostName.error());
@@ -343,7 +343,7 @@ void MetaClientImpl::stop() {
   }
   // 没有启动关闭池的实例跳过消费者停机。
   if (bgCloser_) {
-    // 请求取消并等待工作协程退出，未到期的定时任务不会在此强制发送。
+    // 等待工作协程退出，停机不会强制发送尚未成批的会话号或仍在定时表中的任务。
     bgCloser_->stopAndJoin();
     // 工作协程结束后再释放任务池。
     bgCloser_.reset();
@@ -483,13 +483,13 @@ CoTryTask<JsonRsp> MetaClientImpl::jsonRequest(const UserInfo &user,
   req.maxResponseSize = maxResponseSize;
   // 可选编号同时供请求处理和客户端选点使用。
   req.inode = inode;
-  // 走通用重试，遇到旧节点缺少扩展时会映射为不支持。
+  // 可重试错误会沿用同一请求重发，旧节点不认识方法号时则直接返回不支持。
   auto result = co_await retry(&IMetaServiceStub::jsonRequest, req);
   // 失败时没有可检查的响应负载。
   CO_RETURN_ON_ERROR(result);
   // 即使对端未实施限制也不向调用者交付超大内容。
   if (result->payload.size() > maxResponseSize) {
-    // 用文件过大错误表示响应超出通道容量。
+    // 此时对端已返回成功，响应超限不能说明扩展操作没有生效。
     co_return makeError(MetaCode::kFileTooLarge, "JSON response exceeds channel limit");
   }
   // 通过大小检查后移交完整应答。
@@ -623,7 +623,7 @@ CoTryTask<Void> MetaClientImpl::waitRoutingInfo(const Rsp &rsp, const RetryConfi
   while (true) {
     // 取原始路由供协议检查器查找指定版本的链表。
     auto routingInfo = mgmtd_->getRoutingInfo()->raw();
-    // 递归检查应答里的文件布局，无相关字段时直接通过。
+    // 检查应答中实际携带的文件布局，条件读稍后从本地副本恢复的属性不在本轮检查内。
     if (RoutingInfoChecker::checkRoutingInfo(rsp, *routingInfo)) {
       // 所需路由已可见，允许向上层交付应答。
       co_return Void{};
@@ -632,7 +632,7 @@ CoTryTask<Void> MetaClientImpl::waitRoutingInfo(const Rsp &rsp, const RetryConfi
     // 只有本轮仍缺路由时才判断是否超时。
     if (begin + waitTime < SteadyClock::now()) {
       XLOGF(ERR, "routing info not ready, rsp {}", rsp);
-      // 返回本地路由未就绪，已成功的远端操作不会在这里重发。
+      // 远端已成功，本地超时直接返回，不重发请求，也不触发 openCreate 的错误回调。
       co_return makeError(MgmtdClientCode::kRoutingInfoNotReady);
     }
 
@@ -705,7 +705,7 @@ auto MetaClientImpl::retryImpl(Func &func,
       // 继续使用该代理和累计失败次数。
       co_return Void{};
     }
-    // 默认不预测归属，只有能确定缓存键的请求才赋值。
+    // 仅下列请求提供归属提示，按编号打开的 OpenReq 也走无提示选点。
     std::optional<InodeId> inode;
     // 同步、关闭及 JSON 请求直接提供目标编号字段。
     if constexpr (std::is_same_v<Req, SyncReq> || std::is_same_v<Req, CloseReq> || std::is_same_v<Req, JsonReq>) {
@@ -733,7 +733,7 @@ auto MetaClientImpl::retryImpl(Func &func,
       // 通知外层此次已有节点可用。
       co_return Void{};
     }
-    // 选点失败也消耗同一个退避序列。
+    // 选点失败与 RPC 共用退避序列，但不增加下方的 RPC 重试计数。
     auto waitTime = backoff.getWaitTime();
     XLOGF(ERR,
           "Op {} get server failed, req {}, error {}, retried {}, wait {}",
@@ -764,7 +764,7 @@ auto MetaClientImpl::retryImpl(Func &func,
 
   // 每轮要么等待重选，要么完成一次受限的远端尝试。
   while (true) {
-    // 选点耗尽退避预算时直接结束整个请求。
+    // 换点时若耗尽选点重试预算，返回最后的选点错误，先前的 RPC 错误不再向上传递。
     CO_RETURN_ON_ERROR(co_await getServer());
     // 已退避但仍未选到节点时不能访问代理。
     if (!server.has_value()) {
@@ -905,7 +905,7 @@ auto MetaClientImpl::retryImpl(Func &func,
       // 将原始状态移交调用者，保留具体错误码。
       co_return makeError(std::move(error));
     }
-    // 快速等待可能覆盖零间隔，因此还需检查实际累计耗时。
+    // 快速等待可覆盖零间隔，另查累计耗时，预算不会中断已开始的许可等待或 RPC。
     if (waitTime.count() == 0 || backoff.getElapsedTime() > retryConfig.retry_total_time().asMs()) {
       XLOGF(CRITICAL, "Op {}{} failed {}, retry timeout", opName, req, error);
       // 预算耗尽时记录最后一次远端错误。
@@ -1082,7 +1082,7 @@ CoTryTask<Inode> MetaClientImpl::stat(const flat::UserInfo &userInfo,
                      PathAt(inodeId, path),
                      // 明确区分查询链接自身和跟随末级链接查询目标。
                      followLastSymlink ? AtFlags(AT_SYMLINK_FOLLOW) : AtFlags(AT_SYMLINK_NOFOLLOW));
-  // 开启合并时，同键的后来者只能加入尚未开始的批次。
+  // 在途查询已封批，第二个同键调用要另发查询，等待期间再到的调用才可与它合并。
   if (config_.coalesce_stat()) {
     // Ordinary callback, not a coroutine lambda: the member coroutine owns its request.
     // 转交请求所有权，批次执行者在写好结果并解锁后唤醒等待者。
@@ -1184,7 +1184,7 @@ CoTryTask<Inode> MetaClientImpl::statUncoalesced(StatReq request) {
   // 其他失败不改变缓存，直接向调用者返回。
   CO_RETURN_ON_ERROR(rsp);
   // A copy is used only when the reply echoes every version the request sent.
-  // 特殊编号表示 Meta 省略了已确认未变的属性。
+  // 单项查询用特殊编号表示属性未变，批量按编号查询则用空位配合版本回显。
   const bool unchanged = rsp->stat.id == InodeId::unchanged();
   // 缺少本地副本或任一回显版本不符时无法重建可信结果。
   if (unchanged && (!copy || rsp->version != request.cachedVersion || rsp->entryVersion != request.cachedEntryVersion))
@@ -1484,11 +1484,11 @@ CoTryTask<Inode> MetaClientImpl::openCreate(auto func,
   if (sessionNeedsPrune) *sessionNeedsPrune = false;
   // 每次非预期 RPC 失败都可能影响最终的会话清理责任。
   auto onError = [&](const Status &error) {
-    // 事务可能已提交、部分通信失败或清零失败等情况需要防范会话遗留。
+    // 例如 kMaybeCommitted 可能已写入会话，单独的 kSendFailed 则不会触发清理。
     if (ErrorHandling::needPruneSession(error)) {
       // 即使后续尝试返回不同错误，也保留先前的不确定性。
       needPrune = true;
-      // 将不确定性同步传给共享组，避免成功重试掩盖早先失败。
+      // 先写入本次调用的局部标志，openV2 在组锁内合并，createV2 在发布新组前保存。
       if (sessionNeedsPrune) *sessionNeedsPrune = true;
     }
   };
@@ -1496,7 +1496,7 @@ CoTryTask<Inode> MetaClientImpl::openCreate(auto func,
   auto retryConfig = config_.retry_default().clone();
   // 按调用者指定的打开或创建方法发包，逐次通知错误回调。
   auto result = co_await retry(func, req, retryConfig, onError);
-  // 最终失败且可能留下自有会话时才能独立安排清理。
+  // 最终失败时只为自有会话排清理，单独的路由等待超时不会置位 needPrune。
   if (result.hasError() && needPrune && ownsSession && req.session.has_value()) {
     // 将会话号加入延迟清理批次，复用会话由最后一个引用处理。
     co_await pruneSession(req.session->session);
@@ -1605,7 +1605,7 @@ struct SharedWriteLeaseState {
   folly::coro::Mutex mutex;
   // 空值表示组内还没有可复用的远端会话。
   std::optional<SessionId> session{};
-  // 任一打开结果曾不确定就保留标志，直到该会话最后释放。
+  // 任一尝试命中清理条件就保留标志，末次释放时除正常关闭外还要登记清理。
   bool needPrune = false;  // protected by mutex; retained across successful retries
   // 包括已交付的租约和复用打开在发包前预留的引用。
   size_t references = 0;   // protected by mutex, includes in-flight reused opens
@@ -1710,7 +1710,7 @@ CoTryTask<OpenResult> MetaClientImpl::openV2(const UserInfo &userInfo, InodeId i
     if (!state->session) {
       // 每一代新会话使用独立随机编号。
       session = SessionId::random();
-      // 持组锁等待首开完成，失败时由本次请求清理可能残留的会话。
+      // 持组锁等待首开及其重试，最终失败且曾触发清理标志时由 openCreate 登记会话号。
       auto result = co_await requestOpen(session, true);
       // 失败退出不发布会话，后续等待者仍可发起首开。
       CO_RETURN_ON_ERROR(result);
@@ -1730,7 +1730,7 @@ CoTryTask<OpenResult> MetaClientImpl::openV2(const UserInfo &userInfo, InodeId i
     ++state->references;
   }
 
-  // 组锁外重用会话发起打开，本次不能独立清理共享会话。
+  // 此时已归还 operations，靠预留的 references 保住会话，多个复用请求可并发发包。
   auto result = co_await requestOpen(session, false);
   // 即使最终打开成功，也要合并曾经出现的不确定结果。
   if (needPrune) {
@@ -1746,7 +1746,7 @@ CoTryTask<OpenResult> MetaClientImpl::openV2(const UserInfo &userInfo, InodeId i
     lease.reset();
     // 归还预留引用并检查是否已成为最后一个持有者。
     auto closing = co_await releaseSharedLeaseReference(state);
-    // 其他句柄都已释放时，失败路径负责结束会话。
+    // 若其他句柄和在途预留都已释放，这次失败回滚就要代替最后一个句柄关闭会话。
     if (closing) {
       // All other handles have closed. Preserve the open error while releasing
       // the last reservation, using the normal close/background-retry path.
@@ -1882,7 +1882,7 @@ CoTask<std::optional<SessionId>> MetaClientImpl::releaseSharedLeaseReference(
     // 同时取走并清空该代会话的清理标志。
     needPrune = std::exchange(state->needPrune, false);
   }
-  // 在锁外排入延迟清理，避免影响下一代会话建立。
+  // 锁外为旧会话登记延迟清理，新一代首开无需等待旧会话的关闭应答。
   if (needPrune) co_await pruneSession(*session);
   // 将正常关闭旧会话的责任交给最后释放者。
   co_return session;
@@ -1906,7 +1906,7 @@ CoTryTask<Inode> MetaClientImpl::closeV2(const UserInfo &userInfo,
   auto session = state->sessionless ? std::nullopt : co_await releaseSharedLeaseReference(state);
   // 最后引用或独立无会话写均走完整关闭请求。
   if (session || state->sessionless) {
-    // 通知关闭逻辑本调用方会重提脏属性，同时声明是否为无会话写。
+    // 由 FUSE 接管需补交的写属性，免会话写没有可交给后台关闭的会话号。
     co_return co_await closeImpl(userInfo,
                                  state->inode,
                                  session,
@@ -1920,7 +1920,7 @@ CoTryTask<Inode> MetaClientImpl::closeV2(const UserInfo &userInfo,
   }
   // A cleanup-only intermediate close needs the raw metadata acknowledgement;
   // do not turn it into an attribute read that can fail on unavailable storage.
-  // 共享组仍在使用且无需提交长度或修改时间时，只取元数据确认。
+  // 中间释放只需确认或上报访问时间时，发不带会话号的 close，避免为取得精确长度探测尾块。
   if (!updateLength && !mtime) {
     // 省去会话号以保留整个组，可同时带上访问时间。
     co_return co_await closeImpl(userInfo, state->inode, std::nullopt, false, atime, {}, {}, false, true);
@@ -2076,7 +2076,7 @@ CoTryTask<Inode> MetaClientImpl::closeImpl(const UserInfo &userInfo,
     if (callerRecommits && (req.updateLength || req.mtime || req.lengthHint || req.timeNeutral)) {
       // The caller's later sync commits the length and write time; a background close carrying them
       // could apply after that sync or after a utimens, and advance the time once more.
-      // 后台只需结束会话，不再次提交长度。
+      // 后台关闭仍保留访问时间，长度和写时间留给挂载端后续同步。
       req.updateLength = false;
       // 避免延迟关闭覆盖后续显式修改时间。
       req.mtime.reset();
@@ -2166,7 +2166,7 @@ CoTryTask<void> MetaClientImpl::tryPrune(const PruneSessionReq &req, bool &needR
   assert(!req.sessions.empty());
   // 批次可跨文件，选点不带单个文件的归属提示。
   auto server = co_await getServerNode();
-  // 未选到节点时提前返回，保留调用方初始的重试标志。
+  // 选点失败时 needRetry 仍为假，runCloseTask 不会重新排入这批会话。
   CO_RETURN_ON_ERROR(server);
   // 为本批直接调用建立独立网络参数。
   auto options = net::UserRequestOptions();
@@ -2183,7 +2183,7 @@ CoTryTask<void> MetaClientImpl::tryPrune(const PruneSessionReq &req, bool &needR
     needRetry = true;
     XLOGF(WARN, "MetaClient failed to prune session {}, error {}, needRetry {}", req, result.error(), needRetry);
   } else {
-    // 批次成功后逐个记录已获确认的会话号。
+    // 成功只确认清理标记已登记，实际会话由服务端 SessionManager 后续扫描处理。
     for (auto session : req.sessions) {
       XLOGF(INFO, "MetaClient prune session {} success.", session);
     }
@@ -2514,7 +2514,7 @@ CoTryTask<Inode> MetaClientImpl::truncateImpl(const UserInfo &userInfo,
   size_t iter = 0;
   // 提前取消或部分失败也会记录已执行轮数。
   SCOPE_EXIT { truncateIters.addSample(iter); };
-  // 至少发起一次范围删除以确认目标之后是否还有块。
+  // 即使目标不小于快照长度也进入删除循环，存储上可能还有未上报的写入。
   bool more = true;
   // 跨轮累计各链成功应答的删除块数。
   uint64_t removed = 0;
@@ -2543,11 +2543,11 @@ CoTryTask<Inode> MetaClientImpl::truncateImpl(const UserInfo &userInfo,
 
     // A batch can partly succeed before returning even a deterministic error.
     // Keep this flag set through all later iterations and metadata operations.
-    // 发包前就置位，因为某条链失败时其他链可能已完成删除。
+    // 部分链可能已删除成功，因此调用前就置位，即便随后定位链失败、尚未发包也不清零。
     if (dataMayHaveChanged) *dataMayHaveChanged = true;
     // 从目标长度向上取整后的首个多余块开始，按布局向各链提交范围删除。
     auto remove = co_await fop.removeChunks(targetLength,
-                                            // 每条链使用本轮读取的批量上限。
+                                            // 每个条带槽的删除操作各自使用这个块数上限。
                                             config_.remove_chunks_batch_size(),
                                             // 仅在调用方支持且开关开启时按动态条带限制链范围。
                                             dynStripe_ && config_.dynamic_stripe(),
@@ -2594,7 +2594,7 @@ CoTryTask<Inode> MetaClientImpl::truncateImpl(const UserInfo &userInfo,
   req.exclusiveWriteToken = exclusiveWriteToken;
   // Holding the open's credential, the caller has no write in flight on this inode
   // and no other writer opened since, so Meta trusts the target without a query.
-  // 缺少显式值时尝试自动补入，服务端还会核验凭据和版本。
+  // 自动补入的凭据也可用于非零目标，Meta 还要核对唯一写者、截断版本和同批写入范围。
   attachExclusiveWrite(req.inode, req.exclusiveWriteToken);
   // 用同步专用重试配置提交，失败时先前存储修改仍可能可见。
   co_return (co_await retry(&IMetaServiceStub::sync, req, config_.retry_sync().resolve(config_.retry_default())))
@@ -2667,7 +2667,7 @@ CoTryTask<SyncRsp> MetaClientImpl::sync(const UserInfo &userInfo,
   auto req = SyncReq(userInfo, inode, !!(flags & SyncFlags::kUpdateLength), atime, mtime, false, hint);
   // 保留修改时间的标志要求更新长度且不附加修改时间。
   req.timeNeutral = !!(flags & SyncFlags::kTimeNeutral);
-  // 数据同步以长度确认为主，时间可随必要的写入一并提交。
+  // 数据同步必须同时请求更新长度，否则 SyncReq::valid 会在选点前拒绝。
   req.dataSync = !!(flags & SyncFlags::kDataOnly);
   // 允许数据同步保留尾块锚点，实际是否采用由 Meta 决定。
   req.allowLazyEof = !!(flags & SyncFlags::kAllowLazyEof);
@@ -2743,7 +2743,7 @@ CoTryTask<void> MetaClientImpl::lockDirectory(const UserInfo &userInfo,
 CoTryTask<void> MetaClientImpl::startMigration(const UserInfo &userInfo, InodeId inode, Layout layout) {
   // 只读客户端不能开启布局迁移。
   CHECK_READONLY();
-  // 服务端核对写会话等条件后记录迁移中的次布局。
+  // 应答只含状态，CopyTask 即使收到错误也会再查 inode，按副布局状态判断能否续拷。
   co_return (co_await retry(&IMetaServiceStub::startMigration, StartMigrationReq{userInfo, inode, layout}))
       .then(RETURN_VOID);
 }
@@ -2789,13 +2789,13 @@ CoTryTask<void> MetaClientImpl::reportReadSessions(std::vector<InodeId> inodes, 
   CO_RETURN_ON_ERROR(ReportReadSessionsReq::validInodes(inodes));
   // 缺少回调就无法确定观察时刻，直接返回参数错误。
   if (!sampler) co_return makeError(StatusCode::kInvalidArg, "missing read-session sampler");
-  // 保存外层取消令牌，仅在批次之间主动检查。
+  // 只在每批开始前检查取消，最后一批重试期间收到取消也会按实际调用结果收尾。
   const auto cancellation = co_await folly::coro::co_current_cancellation_token;
   // 记录第一个 RPC 失败，后续批次仍可上报。
   std::optional<Status> firstError;
   // 按原始快照的偏移推进，采样过滤不会改变下一批起点。
   for (size_t offset = 0; offset < inodes.size();) {
-    // 已请求取消时不再开始下一批，返回取消状态。
+    // 取消优先于先前暂存的批次错误，尚未采样的编号不再发送。
     if (cancellation.isCancellationRequested()) co_return makeError(MetaCode::kRequestCanceled);
     // 按当前配置和剩余数量截取本批长度。
     const auto count = std::min<size_t>(config_.read_session_report_batch_size(), inodes.size() - offset);
@@ -3008,7 +3008,7 @@ CoTask<void> MetaClientImpl::flushAtime() {
   atimeFlushTotal.addSample(1);
   atimeFlushedInodes.addSample(inodes.size());
   XLOGF(INFO, "MetaClient flushing {} atime inodes", inodes.size());
-  // 在网络等待前标记去重，即使随后发送失败也不会立即重入队。
+  // 发送失败不撤销已登记的去重记录，但清空分片到登记之间的并发读取仍可把同一编号再次入队。
   atimeMarkDeduped(inodes);
   // 用单调时钟统计整批发送耗时。
   auto begin = SteadyClock::now();

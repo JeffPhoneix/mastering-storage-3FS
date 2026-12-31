@@ -69,11 +69,11 @@ class MetaClientImpl final : public MetaClient {
     CONFIG_HOT_UPDATED_ITEM(retry_fast, 1_s);
     // 选点失败和普通 RPC 失败共用的首轮退避间隔。
     CONFIG_HOT_UPDATED_ITEM(retry_init_wait, 500_ms);
-    // 限制指数增长的相邻两次尝试间隔。
+    // 普通退避的上限至少取初始间隔，不含选点、等待许可和 RPC 的耗时。
     CONFIG_HOT_UPDATED_ITEM(retry_max_wait, 5_s);
     // 控制重试时间预算，成功应答后的路由等待另取其一半。
     CONFIG_HOT_UPDATED_ITEM(retry_total_time, 1_min);
-    // 当前请求在同一节点累计到此次数的服务端错误才触发切换。
+    // 同一代理累计的 RPC 错误和事务网络错误达到阈值后，后续尝试重新选点。
     CONFIG_HOT_UPDATED_ITEM(max_failures_before_failover, 1u, ConfigCheckers::checkPositive);
   };
 
@@ -83,7 +83,7 @@ class MetaClientImpl final : public MetaClient {
   class RetryOverrides : public ConfigBase<RetryOverrides> {
     // 空值沿用默认单次超时，显式零时长仍参与覆盖。
     CONFIG_HOT_UPDATED_ITEM(rpc_timeout, std::optional<Duration>());
-    // 指定发送重试次数时要求为正数。
+    // 覆盖值须为正数，当前同步和读会话上报均未将此项传给网络层。
     CONFIG_HOT_UPDATED_ITEM(retry_send, std::optional<uint32_t>(), [](auto v) { return !v || *v > 0; });
     // 可单独缩短繁忙等错误的快速等待。
     CONFIG_HOT_UPDATED_ITEM(retry_fast, std::optional<Duration>());
@@ -101,25 +101,17 @@ class MetaClientImpl final : public MetaClient {
    public:
     // 在发起请求时合并两份配置，避免后续重试逐项重读热配置。
     RetryConfig resolve(const RetryConfig &defaults) const {
-      // 先固定本操作显式指定的项目。
+      // 两份配置分别取快照，只有未指定的项才继承默认值。
       auto overrides = clone();
-      // 以当时的默认值为底稿，修改副本不会影响其他请求。
       auto result = defaults.clone();
-      // 显式设置超时时才替换单次调用期限。
       if (auto v = overrides.rpc_timeout()) result.set_rpc_timeout(*v);
-      // 保留未覆盖的默认发送次数。
       if (auto v = overrides.retry_send()) result.set_retry_send(*v);
-      // 快速等待可独立于常规退避调整。
       if (auto v = overrides.retry_fast()) result.set_retry_fast(*v);
-      // 从覆盖后的起始间隔开始倍增。
       if (auto v = overrides.retry_init_wait()) result.set_retry_init_wait(*v);
-      // 应用该操作的最长退避间隔。
       if (auto v = overrides.retry_max_wait()) result.set_retry_max_wait(*v);
       // 覆盖总预算也会改变路由检查的等待时间。
       if (auto v = overrides.retry_total_time()) result.set_retry_total_time(*v);
-      // 单独决定连续使用当前节点的失败阈值。
       if (auto v = overrides.max_failures_before_failover()) result.set_max_failures_before_failover(*v);
-      // 返回完整配置供本轮请求按值持有。
       return result;
     }
   };
@@ -185,9 +177,9 @@ class MetaClientImpl final : public MetaClient {
     CONFIG_HOT_UPDATED_ITEM(network_type, net::Address::Type::RDMA);
     // 定期探测失败集合中的节点以恢复候选资格。
     CONFIG_HOT_UPDATED_ITEM(check_server_interval, 5_s);
-    // 限制前台同时持有许可的请求数，等待路由时也占用许可。
+    // retryImpl 的并发目标最多为 4096，已持有许可的请求可在缩容后继续等待路由。
     CONFIG_HOT_UPDATED_ITEM(max_concurrent_requests, 128u, ConfigCheckers::checkPositive);
-    // 截断每轮向存储链提交的删除批量参数。
+    // 截断每轮为每个条带槽生成一条删除操作，此值限制单条操作的块数。
     CONFIG_HOT_UPDATED_ITEM(remove_chunks_batch_size, uint32_t(32), ConfigCheckers::checkPositive);
     // Reserved for the currently disabled chunk-removal limit; not enforced.
     // 当前删除循环未启用这个轮数上限。
@@ -317,7 +309,7 @@ class MetaClientImpl final : public MetaClient {
   // 将用户凭据交给 Meta 验证，成功时返回服务端给出的用户信息。
   CoTryTask<UserInfo> authenticate(const UserInfo &userInfo) final;
 
-  // 路径为空时直接查编号，末级链接是否解引用由调用者指定。
+  // 省略路径时直接查编号，显式传入空路径仍与按编号查询使用不同的合并键。
   CoTryTask<Inode> stat(const UserInfo &userInfo,
                         InodeId inodeId,
                         const std::optional<Path> &path,
@@ -355,9 +347,9 @@ class MetaClientImpl final : public MetaClient {
                         int flags,
                         bool *dataMayHaveChanged = nullptr) final;
 
-  // 写打开返回须交给 closeV2 的租约，清零由调用者协调执行。
+  // 写打开不解析延迟长度，调用方按 needTruncate 完成清零，失败也须将租约交回本实例的 closeV2。
   CoTryTask<OpenResult> openV2(const UserInfo &userInfo, InodeId inodeId, int flags, bool sessionless = false) final;
-  // 按名称创建或打开，是否生成会话取决于访问模式和无会话选项。
+  // 只读创建不发租约，免会话写创建仍发独立租约，其余写创建成功后才尝试登记共享组。
   CoTryTask<OpenResult> createV2(const UserInfo &userInfo,
                                  InodeId parent,
                                  const Path &path,
@@ -372,7 +364,7 @@ class MetaClientImpl final : public MetaClient {
                             std::optional<Uuid> exclusiveWriteToken = std::nullopt,
                             bool *dataMayHaveChanged = nullptr,
                             std::optional<UtcTime> mtime = std::nullopt) final;
-  // 消费一次本地写租约，仅最后一个共享引用负责关闭远端会话。
+  // 消费租约，非末次释放若要更新长度或修改时间则改发 sync，保留共享会话。
   CoTryTask<Inode> closeV2(const UserInfo &userInfo,
                            std::unique_ptr<WriteLease> lease,
                            bool updateLength,
@@ -555,7 +547,7 @@ class MetaClientImpl final : public MetaClient {
   CoTryTask<Void> batchUpdateAtime(const UserInfo &userInfo, std::vector<InodeId> inodes) final;
   // 以同一观察时间报告所有分批中的读会话。
   CoTryTask<void> reportReadSessions(std::vector<InodeId> inodes, UtcTime observedAt) final;
-  // 允许每批发送前过滤已关闭文件并重新采样时间。
+  // 每批仅采样一次，批内重试沿用原时间，全部批次走完后返回首个调用错误。
   CoTryTask<void> reportReadSessions(std::vector<InodeId> inodes, ReadSessionSampler sampler) final;
 
   // 返回真表示已接收或近期已去重，不能据此推断 Meta 已更新。
@@ -637,7 +629,7 @@ class MetaClientImpl final : public MetaClient {
   AtimeDedupBucket &atimeGetCurrentBucket(int64_t curBucketId);
   // 检查编号是否已在近期时间桶内登记。
   bool atimeIsDedupRecent(InodeId id);
-  // 将本轮取出的整批编号记入当前去重桶。
+  // 尝试在发送前登记本批编号，满桶后未登记的编号仍会发送。
   void atimeMarkDeduped(const std::vector<InodeId> &ids);
 
   // 读线程写入、刷新协程逐片取走的待发编号集合。
@@ -669,7 +661,7 @@ class MetaClientImpl final : public MetaClient {
   // 放弃一个句柄或打开预留，只有最后一份引用返回待关闭的会话号。
   CoTask<std::optional<SessionId>> releaseSharedLeaseReference(const std::shared_ptr<SharedWriteLeaseState> &state);
 
-  // 保护共享表和组的操作计数，等待协程锁前释放。
+  // 保护共享表和操作计数，查表后先解锁再等组锁，退出时可持组锁回到表内摘除空组。
   std::mutex sharedLeasesMutex_;
   // 每个编号至多登记一个可复用组，独立创建的租约仍可持有表外组。
   std::map<InodeId, std::shared_ptr<SharedWriteLeaseState>> sharedLeases_;
@@ -781,7 +773,7 @@ class MetaClientImpl final : public MetaClient {
                              bool sessionlessWrite = false);
   // 后台只尝试一次关闭，由输出标志通知执行池是否重排。
   CoTryTask<Inode> tryClose(CloseReq req, bool &needRetry);
-  // 对非空会话批次发一次清理请求，RPC 失败时要求重排。
+  // 选点失败直接结束任务，选到节点后只要清理 RPC 失败就重排整批。
   CoTryTask<void> tryPrune(const PruneSessionReq &req, bool &needRetry);
   // 为指定了表号但缺版本的链列表补入路由版本。
   CoTryTask<void> updateLayout(Layout &layout);
@@ -855,7 +847,7 @@ class MetaClientImpl final : public MetaClient {
     // 将默认参数交给按值接收配置的重载。
     co_return co_await retry(func, req, config_.retry_default());
   }
-  // 允许调用者覆盖重试策略并跟踪每次非预期调用错误。
+  // onError 仅接收代理返回的非预期错误，参数校验、选点和应答后的路由等待失败均绕过它。
   template <typename Func, typename Req>
   auto retry(Func &&func, Req &&req, RetryConfig retryConfig, std::function<void(const Status &)> onError = {})
       -> std::invoke_result_t<Func, Stub::IStub, Req &&, const net::UserRequestOptions &, serde::Timestamp *>;
