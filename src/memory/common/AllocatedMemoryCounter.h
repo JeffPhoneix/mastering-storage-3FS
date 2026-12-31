@@ -45,11 +45,11 @@ class AllocatedMemoryCounter {
  private:
   // 按非零字节数的二进制位宽选桶，保留索引零给总量。
   static size_t calcBucket(size_t size) {
-    // 前导零计数要求 size 非零，这里没有单独处理零长度请求。
+    // 无头模式下若后端对零字节申请返回非空地址，这里会以零调用 __builtin_clzll，行为未定义。
     size_t sizeWidth = SIZE_WIDTH - __builtin_clzll(size);
     // 位宽不超过九位的申请都进首桶，从 512 字节起每翻倍进入下一桶。
     size_t bucket = sizeWidth > kMinBucketSizeWidth ? sizeWidth - kMinBucketSizeWidth + 1 : 1;
-    // 超过末桶范围的申请并入末桶，避免下标越过固定数组。
+    // 从 64 MiB 起都归入第 19 号桶，更大的申请也沿用该桶标签。
     return std::min(bucket, kMaxNumBuckets - 1);
   }
 

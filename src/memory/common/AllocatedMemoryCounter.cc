@@ -12,13 +12,13 @@ namespace hf3fs::memory {
 // 内存指标使用独立的线程局部标签类型，其采集特化保留不活跃的子记录器。
 using AllocatedMemoryCountRecorder = monitor::CountRecorderWithTLSTag<monitor::AllocatedMemoryCounterTag>;
 
-// 每个桶跨采集周期累计已上报的分配与释放之差，无头模式缺少释放样本。
+// 各桶只累计已提交的分配与释放之差，无头模式下 used_bytes 只累加分配量。
 static AllocatedMemoryCountRecorder *used_bytes[AllocatedMemoryCounter::kMaxNumBuckets];
 // 汇总各线程提交的分配字节数，采集时清零。
 static AllocatedMemoryCountRecorder *allocated_bytes[AllocatedMemoryCounter::kMaxNumBuckets];
 // 单独统计各桶的释放流量，避免分配与释放抵消后看不出活动量。
 static AllocatedMemoryCountRecorder *deallocated_bytes[AllocatedMemoryCounter::kMaxNumBuckets];
-// 以桶和线程名细分本采集周期的分配量。
+// 按桶和线程名统计本周期提交的分配量，可能包含此前周期积攒的字节。
 static AllocatedMemoryCountRecorder *thread_allocated_bytes[AllocatedMemoryCounter::kMaxNumBuckets];
 // 按执行释放的线程名统计本周期释放量。
 static AllocatedMemoryCountRecorder *thread_deallocated_bytes[AllocatedMemoryCounter::kMaxNumBuckets];
@@ -33,7 +33,7 @@ static std::atomic<bool> gInitializing = false;
 static std::atomic<bool> gInitialzed = false;
 // 应用退出时置位，使之后的上报检查避开监控对象。
 static std::atomic<bool> gShutdown = false;
-// 每个线程按分配量与释放量之和判断是否提交，默认阈值为 100_MB。
+// 每个线程独立累计分配与释放字节数之和，默认满 100 MiB 提交一次。
 static ssize_t gMemoryMetricReportInterval = 100_MB;
 // 默认只报各桶的汇总值，开启后额外按线程名拆分。
 static bool gThreadCounterEnabled = false;
@@ -138,7 +138,7 @@ void AllocatedMemoryCounter::initialize() {
   // 交换取回旧值，只有首次调用能看到此前尚未开始初始化。
   bool initializing = gInitializing.exchange(true);
 
-  // 旧值为真时直接结束，当前调用不会复查共享数组是否已填满。
+  // 其他线程可在建桶期间返回并完成本地构造，若此时触发上报，可能访问尚未填好的桶。
   if (!initializing) {
     // 由取得资格的线程确定全局阈值与线程明细策略。
     initFromEnvVars();
@@ -149,7 +149,7 @@ void AllocatedMemoryCounter::initialize() {
   }
 }
 
-// 停止后续样本提交，不清空各线程的待报数组也不销毁记录器。
+// 让后续检查跳过上报，不等待已通过检查的线程，也不补交各线程余量。
 void AllocatedMemoryCounter::shutdown() { gShutdown = true; }
 
 // 线程首次使用计数器时先禁止上报，避免构造标签期间的分配触发递归提交。
@@ -187,7 +187,7 @@ void AllocatedMemoryCounter::tryReport(bool force) {
 
   // 析构时即使流量不足也提交普通指标，正常调用则继续积攒。
   if (force || reportMemUsage) {
-    // 依次取走总量和各大小桶的当前数据，每轮只清理正在处理的桶。
+    // 写总量样本时若又发生分配，新字节可随本批大小桶提交，却要留到下次才有机会提交总量。
     for (size_t bucketIndex = 0; bucketIndex < kMaxNumBuckets; bucketIndex++) {
       // 暂存本桶分配量，清零后仍需同时写入多个指标。
       ssize_t allocated = allocatedMemory_[bucketIndex];
@@ -198,12 +198,12 @@ void AllocatedMemoryCounter::tryReport(bool force) {
       // first clear the (de)allocated memory
       // 写样本前先清空本桶，重入产生的新分配不会被本轮事后抹掉。
       allocatedMemory_[bucketIndex] = 0;
-      // 释放计数也先腾空，让回调期间发生的释放有地方继续累计。
+      // 同样保留写样本期间新记入本桶的释放量。
       deallocatedMemory_[bucketIndex] = 0;
       // then report metrics
       // 净变化为零时跳过占用指标，两个方向的流量仍分别处理。
       if (changed) {
-        // 把有符号差值加入跨采集周期保留的占用计数。
+        // 先累加到记录器的线程局部计数，collect 汇总各线程后只为非零结果生成样本。
         used_bytes[bucketIndex]->addSample(changed);
       }
       // 本桶有分配才需要写分配流量及可选明细。

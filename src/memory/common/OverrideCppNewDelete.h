@@ -5,11 +5,11 @@
 
 #include "GlobalMemoryAllocator.h"
 
-// 只有启用全局替换的程序才在引入此头的入口文件中定义以下四个重载。
+// 启用替换时由程序入口引入这四个全局定义，这里没有定义带 std::align_val_t 的对齐重载。
 #ifdef OVERRIDE_CXX_NEW_DELETE
 
 // Override global new/delete with custom memory allocator.
-// 单对象分配直接透传字节数和返回指针，此处没有额外的失败转换。
+// 关闭断言后若 allocate 返回空指针，此重载直接返回，不调用 new_handler 或抛出 bad_alloc。
 void *operator new(size_t size) { return hf3fs::memory::allocate(size); }
 
 // 对象析构后将存储地址交还全局分配器，由它决定是否回退到块头。

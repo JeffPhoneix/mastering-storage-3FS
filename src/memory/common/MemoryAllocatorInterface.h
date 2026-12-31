@@ -6,7 +6,7 @@
 
 namespace hf3fs::memory {
 
-// 进程通过同一个插件对象分配和归还内存，接口调用传递的是后端看到的块大小与基址。
+// 多个线程共用工厂返回的实例，分配和释放调用没有全局锁，同一块也可能由其他线程归还。
 class MemoryAllocatorInterface {
  public:
   // 接口支持多态析构，全局分配器的 shutdown 路径没有删除插件对象。
@@ -23,7 +23,7 @@ class MemoryAllocatorInterface {
   virtual bool profiling(bool active, const char *prefix) = 0;
 };
 
-// 加载器按无参工厂调用查到的符号，返回空指针时放弃插件。
+// 工厂返回空指针时加载器关闭库句柄，后续分配沿用系统后端，不再调用工厂。
 using GetMemoryAllocatorFunc = MemoryAllocatorInterface *(*)();
 
 }  // namespace hf3fs::memory

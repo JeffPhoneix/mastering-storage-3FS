@@ -16,7 +16,7 @@ namespace hf3fs::memory {
 
 // 普通分配与对齐分配共用一次加载机会，加载函数正常返回后即使用系统后端也不重试。
 static std::once_flag gInitOnce;
-// 此普通布尔值只表示已走过初始化流程，绕过 call_once 的读写没有原子同步。
+// 并发首次分配时，对这个普通布尔值的读写可能竞争，跳过 call_once 的线程也得不到它的同步保证。
 static bool gAllocatorInited = false;
 // 工厂返回的对象供后续分配与释放共用，空值选择系统后端。
 static MemoryAllocatorInterface *gAllocator = nullptr;
@@ -99,7 +99,7 @@ exit:
   }
 }
 
-// 为普通对象或容器申请连续空间，按编译选项在用户区前保存释放信息。
+// 全局 new、new[] 和 RobinHood 容器都从这里申请普通块。
 void *allocate(size_t size) {
   // 首次普通分配也可能与对齐分配同时进入初始化路径。
   if (!gAllocatorInited) {
@@ -131,7 +131,7 @@ void *allocate(size_t size) {
 
   // 启用断言时分配失败会在此中止。
   assert(mem != nullptr);
-  // 断言关闭时空结果直接返回，避免给失败请求记账或写头。
+  // 关闭断言后直接返回空指针，插件分配失败也不会改用 malloc 重试。
   if (mem == nullptr) return nullptr;
 
   // 只累计成功交给后端分配的字节数，不查询后端内部取整后的容量。
@@ -174,11 +174,11 @@ void deallocate(void *mem) {
   assert(mem <= header);
   // 归还存储前取出包含头部和填充的原申请长度。
   size_t allocateSize = *sizePtr;
-  // 只有保存了长度才累计释放量，无头模式没有对应的扣减。
+  // 在调用后端前就记入释放量，样本不能证明后端已回收这块内存。
   gMemCounter.sub(allocateSize);
 #endif
 
-  // 分配时未采用插件的块由系统回收。
+  // 块内没有后端标识，释放依赖进程沿用分配时选定的后端。
   if (gAllocator == nullptr) {
     // 系统普通分配与对齐分配都以原始地址调用 free。
     return free(mem);
@@ -188,7 +188,7 @@ void deallocate(void *mem) {
   return gAllocator->deallocate(mem);
 }
 
-// 为网络缓冲区等调用者返回对齐的用户地址，并兼容统一释放入口。
+// 为 IBSocket 和 RDMABuf 分配对齐存储，调用方另用用户地址和原请求长度注册设备内存。
 void *memalign(size_t alignment, size_t size) {
   // 首个请求可能直接来自按页对齐的缓冲区分配。
   if (!gAllocatorInited) {
@@ -210,7 +210,7 @@ void *memalign(size_t alignment, size_t size) {
   const size_t allocateSize = size + alignedHeaderSize;
   void *mem;
 
-  // 未加载插件时走系统对齐接口，调用方需满足该接口的尺寸要求。
+  // 系统 aligned_alloc 要求加上前缀后的总字节数是 alignment 的整数倍。
   if (gAllocator == nullptr)
     // 系统返回的块基址已经按 alignment 对齐。
     mem = std::aligned_alloc(alignment, allocateSize);
@@ -220,7 +220,7 @@ void *memalign(size_t alignment, size_t size) {
 
   // 断言启用时后端返回空指针会触发断言。
   assert(mem != nullptr);
-  // 断言关闭时让上游通过空指针识别失败，不再操作块头。
+  // 关闭断言后直接返回空指针，IBSocket 和 RDMABuf 都会跳过设备注册。
   if (mem == nullptr) return nullptr;
 
   // 对齐填充也占用申请空间，按总长度选桶并累计。
@@ -267,11 +267,11 @@ bool profiling(bool active, const char *prefix) {
     return false;
 }
 
-// 应用主循环退出后停止采样和计数上报，保留后端供后续析构释放内存。
+// ApplicationBase::run 在 stop 前请求停采并关闭上报，服务收尾时仍可使用原后端。
 void shutdown() {
   // 只有加载成功的实例需要接收停止采样请求。
   if (gAllocator) {
-    // 为停采后的状态快照提供独立缓冲区。
+    // 为插件返回的状态文本预留空间。
     char logBuf[512] = {0};
     // 以空前缀请求关闭采样，返回失败也会继续执行收尾。
     gAllocator->profiling(false /*active*/, nullptr /*prefix*/);

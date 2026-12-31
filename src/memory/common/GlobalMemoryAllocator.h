@@ -8,16 +8,16 @@
 
 namespace hf3fs::memory {
 
-// 非默认分配模式把普通分配与显式对齐分配集中到同一套进程级后端。
+// OVERRIDE 和 OVERRIDE_WITH_SIZE 共用进程级后端，只有后者保存块长并统计释放量。
 #ifdef OVERRIDE_CXX_NEW_DELETE
 
 // 申请 size 字节可用空间，返回的地址可能已经越过内部块头。
 void *allocate(size_t size);
 
-// 接受本接口普通或对齐分配返回的地址，空指针可直接传入。
+// 只接受 allocate 或 memalign 返回的原指针或空指针，不能用偏移后的切片地址释放整块。
 void deallocate(void *mem);
 
-// 按 alignment 字节对齐申请 size 字节，RDMA 调用方还需自行注册这段内存。
+// 按 alignment 字节对齐申请 size 字节，使用系统 aligned_alloc 时须计入前缀后再核对长度要求。
 void *memalign(size_t alignment, size_t size);
 
 // 把已加载插件的状态或未加载提示写入容量为 size 的缓冲区。
