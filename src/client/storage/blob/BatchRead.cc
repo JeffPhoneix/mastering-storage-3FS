@@ -44,7 +44,7 @@ CoTask<IOResult> StorageClientBlobImpl::readImplInner(ExecutionContextWrapper &c
   net::RDMABuf rdmabuf;
   // Zero-length reads only probe CR/EC metadata, including when reached through
   // fast-read fallback. Do not inspect or construct a destination buffer for them.
-  // 零字节探测不访问调用者的数据指针，仍需确定对象是否存在。
+  // 零字节探测仍要区分对象存在和缺块，两个缓冲区参数都不传给子读。
   if (read.length != 0) {
     // 有注册缓冲区时，目标地址可以指向其中一段。
     if (read.buffer != nullptr) {
@@ -103,7 +103,7 @@ CoTask<IOResult> StorageClientBlobImpl::readImplInner(ExecutionContextWrapper &c
   // probe is skipped and the hint is used in place (no copy; metaHints outlives the
   // transactions). If the hint is stale, the fragment etag checks in readEC catch it and
   // the retry round runs without a hint (ExecutionContextWrapper::iteration != 0).
-  // 提示由外层批次持有，否则借用当前协程保存的探测结果。
+  // 回退首轮可借用批次的提示，重试时改用本轮 readCR 取得的元数据。
   const auto &blobMeta = metaHint ? *metaHint : *crReadResult.blobMeta;
   // 从对象末尾或更远处开始读时先返回，避免后面无符号减法下溢。
   if (read.offset >= blobMeta.length) {
@@ -122,7 +122,7 @@ CoTask<IOResult> StorageClientBlobImpl::readImplInner(ExecutionContextWrapper &c
   // need read EC
   // 将跨越对象末尾的请求裁到实际可读字节数。
   auto newLength = std::min(blobMeta.length - read.offset, read.length);
-  // 普通读没有覆盖区，两个零参数让全部有效字节参与第一段校验。
+  // 覆盖偏移和长度都传零，readEC 将裁剪后整个区间的 CRC32C 放在 checksum1。
   auto ecReadResult =
       co_await readEC(context, read.chainId(), read.chunkId, blobMeta, read.offset, newLength, 0, 0, rdmabuf);
   // 读片或校验出错时不发布成功长度，即使目标区已被部分写入。
@@ -144,7 +144,7 @@ CoTask<IOResult> StorageClientBlobImpl::readImplInner(ExecutionContextWrapper &c
     // 趁返回结果还持有池内存，将完整有效区复制给调用者。
     std::memcpy(read.data, rdmabuf.ptr(), newLength);
   }
-  // 使用逻辑对象的版本和全长，配上本次实际返回区间的校验值。
+  // 提交版本取自元数据块，chunkTotalLen 是对象全长，lengthInfo 只计本次交付的字节。
   co_return blobMeta.createBlobIOResult(newLength, ecReadResult->checksum1);
 }
 
@@ -158,7 +158,7 @@ CoTryTask<void> StorageClientBlobImpl::batchRead(std::span<ReadIO> readIOs,
     // 快速入口自行处理回退和失败汇总，外层无需再次发起事务。
     co_return co_await batchReadFastPath(readIOs, userInfo, options, failedIOs);
   }
-  // 常规入口先检查目标区间，再为每个有效请求建立可重试事务。
+  // 任一非空目标缺地址、越出注册区或与另一项重叠，validateDataRange 都会拒绝整批。
   co_await startTransactions(MethodType::batchRead,
                              readIOs,
                              &StorageClientBlobImpl::readImpl,
@@ -174,7 +174,7 @@ CoTryTask<void> StorageClientBlobImpl::batchRead(std::span<ReadIO> readIOs,
 CoTryTask<void> StorageClientBlobImpl::read(ReadIO &readIO,
                                             const flat::UserInfo &userInfo,
                                             const ReadOptions &options) {
-  // 单元素视图借用调用者的请求，等待任务完成前须保持其有效。
+  // 单元素视图借用原请求，等待结束后仍须从 readIO.result.lengthInfo 取得读长或错误。
   return batchRead({&readIO, 1}, userInfo, options);
 }
 

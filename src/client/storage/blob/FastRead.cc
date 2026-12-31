@@ -145,7 +145,7 @@ struct FastReadState {
   size_t fragBegin = 0;
   // 首轮确认可直接读片后置位，控制第二轮构造和验收。
   bool needEC = false;
-  // 原请求已有最终结果时置位，包括已确认的对象缺失。
+  // 只供本协程筛除已有结果的项，缺块也算完成，调用者仍要等待批次返回。
   bool done = false;
   // 未完成项必须在移交事务前给出具体原因。
   std::optional<FallbackReason> fallbackReason;
@@ -204,7 +204,7 @@ size_t classifyCrReadResult(FastReadState &st,
     return 0;
   }
 
-  // 已排除其他错误，因此此处元数据失败只可能表示缺块。
+  // 元数据缺块时直接采用同组数据块的结果，两块都缺失也无需重试。
   if (!metaStatus) {
     // No blob meta: the blob is stored as CR, or absent. Both outcomes are final — the
     // single-RPC snapshot cannot observe a CR<->EC transition halfway, and the
@@ -224,7 +224,7 @@ size_t classifyCrReadResult(FastReadState &st,
       // 按一次副本命中及实际读回字节数记账。
       num_data_exists.addSample(1, requestTagSet);
       read_cr_bytes.addSample(*dataRead.result.lengthInfo, requestTagSet);
-      // 底层通常已将内联数据复制到目标，仅非空载荷另有地址时需要补拷贝。
+      // sendReadBatch 对有目的地址的内联读调用 setData，只有子读另指别处时才需补拷贝。
       if (dataRead.data != read.data && dataRead.data != nullptr && *dataRead.result.lengthInfo > 0) {
         // inline transmission repointed the sub-read at its allocated buffer
         // 只复制实际返回字节，允许副本在对象末尾短读。
@@ -289,7 +289,7 @@ size_t classifyCrReadResult(FastReadState &st,
     return 0;
   }
 
-  // 起点越过末尾或只探测元数据时无需解析分片链。
+  // 请求长度为零或起点已到达或越过对象末尾时，凭元数据即可完成。
   if (read.offset >= blobMeta.length || read.length == 0) {
     // 构造空载荷的校验值，保持与普通读一致。
     auto checksum = ChecksumInfo::create(ChecksumType::CRC32C, (uint8_t *)nullptr, 0);
@@ -373,7 +373,7 @@ void finishEcRead(FastReadState &st, std::span<ReadIO> fragReads, const monitor:
   size_t idx = st.fragBegin;
   // Same loop shape as the round-2 build in fastReadAttempt, so idx walks exactly this
   // IO's reads.
-  // 每轮对应一个物理子读，遇到首个回退原因即停止采用后续结果。
+  // 整批已返回，按片号遇到的首个错误决定能否复用提示，后续分片不再参与判断。
   for (auto fragmentIdx = st.firstFrag; !reason && fragmentIdx <= st.lastFrag; fragmentIdx++) {
     // 重新计算片内交集，省去跨轮保存每片偏移的空间。
     auto range = fragmentRange(fragmentIdx, read.offset, readEnd, fragmentLength);
@@ -395,7 +395,7 @@ void finishEcRead(FastReadState &st, std::span<ReadIO> fragReads, const monitor:
       } else if (status.code() == StorageClientCode::kChainUnavailable) {
         // Chain went down between the pre-check and the read (fail-fast, see the round-2
         // build loop). The meta is not suspect: the fallback reconstructs.
-        // 允许事务复用元数据并依据更新后的路由尝试重建。
+        // 事务首轮可复用元数据，重新取到的路由若仍判该链不可用才安排解码。
         reason = FallbackReason::frag_chain_unavailable;
       } else {
         // 其他读错误也交回事务处理，未直接证实布局过期。
@@ -489,7 +489,7 @@ void finishEcRead(FastReadState &st, std::span<ReadIO> fragReads, const monitor:
   if (reason) {
     // 一并交给移交阶段保存首个原因及元数据能否复用的判定。
     st.failOver(*reason, metaHintUsable);
-    // 不更新完成标志，后续事务将重写原请求结果。
+    // 保持未完成，回退后只能按原请求最终的 lengthInfo 消费目标区，失败时不能使用已写字节。
     return;
   }
 
@@ -497,7 +497,7 @@ void finishEcRead(FastReadState &st, std::span<ReadIO> fragReads, const monitor:
   read_ec_bytes.addSample(bytes, requestTagSet);
   // 用元数据携带的版本和本次合并的区间校验构造最终结果。
   setResultOfOp(st.io, blobMeta.createBlobIOResult(st.newLength, checksum));
-  // 发布完成标志，使移交循环跳过该请求。
+  // 移交循环据此跳过本项，其他请求仍可能需要事务重试。
   st.done = true;
 }
 
@@ -567,10 +567,10 @@ CoTask<void> StorageClientBlobImpl::fastReadAttempt(const std::vector<ReadIO *> 
     // Fail fast on an unavailable chain: kChainUnavailable is not a permanent error, so
     // without this a single bad chain would hold the whole batch hostage for the full
     // retry budget before the fallback (the only path that can read around it) runs.
-    // 同组共享一次读取快照，链不可用时尽快交回事务路径处理。
+    // 每对数据和元数据由同一目标成组读取，快照范围限于这一对。
     multiReads.push_back(txnClient_->createMultiReadIO({&crReads[2 * i], 2}, /*failFastIfChainUnavailable=*/true));
   }
-  // 等待底层按组完成和回填，随后逐项查看结果，不能只看批次返回值。
+  // 仅一块缺失时组合状态也可能报错，须等批读结束后分别检查两个子读。
   co_await txnClient_->batchMultiRead({multiReads.data(), multiReads.size()}, userInfo, *readOptions);
   // 分类前先记下真实块级流量，后续回退的项也已发生这次探测。
   recordChunkReadMetrics({crReads.data(), crReads.size()}, chunkTags, requestTagSet);
@@ -623,7 +623,7 @@ CoTask<void> StorageClientBlobImpl::fastReadAttempt(const std::vector<ReadIO *> 
       // changes; if a chain goes down in between, give up after one real attempt instead
       // of burning the whole retry budget — only the transaction path can reconstruct
       // around a dead chain.
-      // 预检无法锁定链状态，实际不可用时让事务接管重建。
+      // 预检后链仍可能下线，默认让 kChainUnavailable 退出子读重试，等整批返回再回退。
       fragReads.back().failFastIfChainUnavailable = true;
     }
     // 不论覆盖多少分片，每个逻辑请求只计一次纠删读。
@@ -701,7 +701,7 @@ CoTryTask<void> StorageClientBlobImpl::batchReadFastPath(std::span<ReadIO> readI
   // 保证统一收尾逻辑始终有可写的失败集合。
   if (failedIOs == nullptr) failedIOs = &failedIOVec;
 
-  // 按目标地址检查非空区间是否有效且互不重叠，区间错误会标记整批。
+  // 按地址排序检查非空目标区，任一区间非法会拒绝整批，零长度探测不参与重叠判断。
   auto validOps = validateDataRange<ReadIO>(ioPtrs);
   // 没有有效项时记录诊断，仍继续走统一的失败收集。
   XLOGF_IF(ERR,
@@ -736,7 +736,7 @@ CoTryTask<void> StorageClientBlobImpl::batchReadFastPath(std::span<ReadIO> readI
 
   // 全部请求已有结果时无需创建事务及其上下文。
   if (!fallbackIOs.empty()) {
-    // 从原始选项创建事务配置，恢复常规重试策略。
+    // 用原始选项另起事务重试预算，快速读两轮的耗时不从该预算中扣除。
     auto txnOptions = createOptions(options);
     // metaHints is only read (never mutated) by the concurrently running transactions.
     // 每个回退项运行一笔事务，整批等待结束前提示表和请求均保持有效。
@@ -747,7 +747,7 @@ CoTryTask<void> StorageClientBlobImpl::batchReadFastPath(std::span<ReadIO> readI
         [this, &metaHints](ExecutionContextWrapper &context, const ReadIO &read) -> CoTask<IOResult> {
           // 缺省从副本链重新探测，只有满足首轮条件才借用提示。
           const BlobMeta *hint = nullptr;
-          // 重试轮必须重新确认对象形态，不能重复使用触发重试的旧布局。
+          // iteration 按原请求独立递增，只有该项第零轮能跳过 readCR。
           if (context.iteration == 0) {
             // 按原请求地址查找，避免同一对象的不同读请求互相套用提示。
             if (auto it = metaHints.find(&read); it != metaHints.end()) hint = &it->second;

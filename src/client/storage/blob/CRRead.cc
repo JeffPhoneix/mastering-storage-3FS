@@ -41,7 +41,7 @@ CoTryTask<CRReadResult> StorageClientBlobImpl::readCR(ExecutionContextWrapper &c
 
   // 将注册视图包装成子读借用的缓冲区，跨等待保持地址有效。
   auto buffer = IOBuffer(rdmabuf);
-  // 请求副本数据时才使用调用者给出的偏移和长度。
+  // 仅数据块使用对象内的字节偏移和请求长度，长度为零仍可探测块是否存在。
   if (mask & READ_DATA) {
     // 数据块排在首位，无注册地址时传空缓冲区让结果持有载荷。
     reads.push_back(context.createReadIO(chainId,
@@ -52,19 +52,19 @@ CoTryTask<CRReadResult> StorageClientBlobImpl::readCR(ExecutionContextWrapper &c
                                          buffer.data(),
                                          buffer.data() ? &buffer : nullptr));
   }
-  // 读和恢复流程通过元数据块判断是否已转为纠删编码。
+  // 普通读靠 MetaChunk 识别纠删布局，显式修复遇到缺片时也会单独复查它。
   if (mask & READ_META) {
     // 从块首内联读取最多四千零九十六字节，避免占用用户数据区。
     reads.push_back(context.createReadIO(chainId, blobId, ChunkType::MetaChunk, 0, 4096, nullptr, nullptr));
   }
-  // 回收等流程才需要额外探测待清理的分片信息。
+  // encodeImpl 只选数据块和回收块，允许读到原副本的同时发现上次转换遗留的记录。
   if (mask & READ_GC) {
     // 回收记录独立内联返回，位置排在所有已选子读之后。
     reads.push_back(context.createReadIO(chainId, blobId, ChunkType::GcChunk, 0, 4096, nullptr, nullptr));
   }
   // 空掩码无需向事务调度器提交工作。
   if (!reads.empty()) {
-    // 等待同组子读完成并检查成功结果的版本标记，再解释各块的组合。
+    // 同链子读成组派发和重试，避免分两次读到转换前的数据和转换后的元数据。
     co_await context.multiRead({reads.begin(), reads.end()});
   }
 
@@ -113,7 +113,7 @@ CoTryTask<CRReadResult> StorageClientBlobImpl::readCR(ExecutionContextWrapper &c
     } else {
       // 这里统计块存在，后续仍可能发现内容损坏。
       num_meta_exists.addSample(1, context.requestTagSet);
-      // 校验内联字节并反序列化，同时保存响应版本供逻辑读复用。
+      // deserialize 从内联字节解析布局，从块响应取得供后续逐片比对的 ETag。
       CO_RETURN_ON_ERROR(crResult.blobMeta.emplace().deserialize(chainId, blobId, std::move(metaResult)));
 
       // 用元数据中的编码参数查找编码器并计算分片长度。
@@ -129,7 +129,7 @@ CoTryTask<CRReadResult> StorageClientBlobImpl::readCR(ExecutionContextWrapper &c
         co_return makeError(StorageClientCode::kFoundBug, "failed to get ErasureCode");
       }
 
-      // 同一次探测若也读到副本数据，便无法唯一确定有效形态。
+      // 同组读到两种形态违反互斥约定，即使数据块只返回零字节也算冲突。
       if (crResult.dataResult) {
         XLOGF(DFATAL,
               "Blob {} meta chunk found and data chunk found, meta {}, data {}",
@@ -157,7 +157,7 @@ CoTryTask<CRReadResult> StorageClientBlobImpl::readCR(ExecutionContextWrapper &c
       num_gc_exists.addSample(1, context.requestTagSet);
       // CR<->EC transitions flip meta/gc in a single multiUpdate batch, which the server
       // applies atomically w.r.t. readers, so meta and gc can never be observed together.
-      // 同组读到元数据和回收记录意味着状态切换的互斥约定被破坏。
+      // 同组命中 MetaChunk 和 GcChunk 会触发致命检查，不能按普通缺块或解析失败处理。
       XLOGF_IF(FATAL, crResult.blobMeta, "blob meta and gc exist");
       // 从回收块自身的内联结果恢复清理信息，解析错误向上传递。
       CO_RETURN_ON_ERROR(crResult.gcInfo.emplace().deserialize(chainId, blobId, std::move(gcResult)));

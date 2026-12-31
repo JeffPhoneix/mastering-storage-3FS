@@ -13,7 +13,7 @@ namespace hf3fs::storage::client::blob {
 // path (which owns the full retry semantics) instead of retrying here for long.
 // 从调用者选项的副本生成两轮快速读共用的配置，保留原配置供事务回退。
 inline ReadOptions fastPathReadOptions(ReadOptions options, Duration retryCap, const RetryOptions &clientRetry) {
-  // 开启传输校验，使后续能复用通过校验的分片结果。
+  // 两轮都请求传输校验，分片响应带 CRC32C 时 finishEcRead 直接合并它。
   options.set_enableChecksum(true);
   // 上限为零表示不额外限制重试，仍保留已开启的校验。
   if (retryCap == Duration::zero()) return options;
@@ -24,7 +24,7 @@ inline ReadOptions fastPathReadOptions(ReadOptions options, Duration retryCap, c
   auto retry = clientRetry.mergeWith(options.retry());
   // 仅在合并后仍未设置或超过快速读上限时调整，保留更短的预算。
   if (retry.max_retry_time() == Duration::zero() || retry.max_retry_time() > retryCap) {
-    // 将单轮底层读取的最大重试时长限制在快速读预算内。
+    // 两轮底层批读各自用这个值初始化退避计时，首次建连超时仍可能按配置放大预算。
     retry.set_max_retry_time(retryCap);
   }
   // ExponentialBackoffRetry lifts the effective retry time back up to max_wait_time
@@ -35,19 +35,18 @@ inline ReadOptions fastPathReadOptions(ReadOptions options, Duration retryCap, c
     // 把缺省或过长的等待上限收紧到有效重试时长。
     retry.set_max_wait_time(retry.max_retry_time());
   }
-  // 初次退避也要受单次等待上限约束。
+  // 初始等待过长也会抬高单轮上限，进而抬高总预算。
   if (retry.init_wait_time() == Duration::zero() || retry.init_wait_time() > retry.max_wait_time()) {
     // 用调整后的最大等待值补齐或截短初始等待。
     retry.set_init_wait_time(retry.max_wait_time());
   }
-  // 将合并后的整组重试参数写回副本，保留其他重试策略。
+  // 三个时长交给 sendOpsWithRetry 时按毫秒计，建连超时倍率等策略沿用合并结果。
   options.retry() = retry;
-  // 返回独立配置，调用者可将它缓存为只读对象。
   return options;
 }
 
 // One entry per worker; in-flight reads keep their immutable options across replacement.
-// 每个调用线程维护一个缓存项，跨协程挂起靠共享所有权保留旧配置。
+// fastReadAttempt 在线程本地缓存最近一组配置，挂起前取走共享引用，恢复时无需再查缓存。
 class FastReadOptionsCache {
  public:
   // 根据请求选项、快速读时限和客户端重试默认值查找可复用配置。

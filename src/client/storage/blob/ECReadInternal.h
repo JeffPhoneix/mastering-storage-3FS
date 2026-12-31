@@ -21,7 +21,7 @@
 
 namespace hf3fs::storage::client::blob {
 
-// 统一识别客户端缺块和存储端缺少块元数据两种状态。
+// 快速读兼认客户端缺块和存储端缺少块元数据，readCR 的整组检查只放行前者。
 inline bool isChunkNotFound(const Status &status) {
   // 只匹配这两个错误码，链暂不可用等故障不能据此判为对象消失。
   return status.code() == StorageClientCode::kChunkNotFound || status.code() == StorageCode::kChunkMetadataNotFound;
@@ -69,7 +69,7 @@ struct IORange {
   IORange merge(const IORange &other) const {
     // 当前区间为空时不让默认零起点扩大另一段。
     if (!*this) return other;
-    // 没有覆盖写时保持原读范围。
+    // 合并直接读和辅助读时，空段也不改变已有范围。
     if (!other) return *this;
     // 合并缓冲区从最早需要容纳的字节开始。
     auto offset = std::min(this->offset, other.offset);
@@ -118,7 +118,7 @@ struct IORange {
     return *this && other && offset <= other.offset && (offset + length) >= (other.offset + other.length);
   }
 
-  // 向外对齐两端，使解码覆盖原始请求所需的全部字节。
+  // 按字节粒度向外对齐，BlobMeta::getErasureCode 当前要求粒度为 1，区间保持原样。
   IORange align(uint32_t align) const {
     // 起点向下取整，可能额外读入请求之前的字节。
     auto alignedStart = ALIGN_LOWER(offset, align);
@@ -133,7 +133,7 @@ struct IORange {
   std::string describe() const { return fmt::format("IORange({}, {})", offset, length); }
 };
 
-// 根据路由快照和本次模拟故障集合预判某条链能否作为读源。
+// 快速读据此决定是否回退，事务读据此排除无法直读的片并选择解码来源。
 inline bool checkChainAvailable(const flat::RoutingInfo &routingInfo,
                                 ChainId chainId,
                                 const std::set<flat::ChainId> &injectErrorChain) {
@@ -158,7 +158,7 @@ struct ECRead {
   const BlobMeta &blobMeta;
   // 待读的全局区间，显式修复时也可定位到校验分片。
   IORange readRange;
-  // 即将被新数据替换的全局区间，无需读取其中旧字节。
+  // 覆盖区不计入要保留的旧数据，但其中的字节仍可能参与其他缺片的解码。
   IORange overwriteRange;
   // 读区和覆盖区的连续包围范围，其起点对应输出缓冲区首字节。
   IORange dataRange;
@@ -215,7 +215,7 @@ inline Result<Void> getECRanges(const ECRead &ecRead, std::map<uint32_t, std::ve
       // 减去前面所有分片占用的字节数。
       range.offset -= fragmentIdx * ec.fragmentLength;
     }
-    // 被完全覆盖的分片无需加入路由和重建计划。
+    // 完全被覆盖的片不产生直接读，选源时仍可用它恢复其他片。
     if (!ranges.empty()) {
       // 移交片内有序区间，映射按片号排序供后续顺序合并校验值。
       ecRanges[fragmentIdx] = std::move(ranges);

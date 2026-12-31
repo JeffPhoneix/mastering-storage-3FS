@@ -74,7 +74,7 @@ static Result<Void> getECReconstructReadRanges(const ECRead &ecRead,
                                                std::set<uint32_t> &unavailable) {
   // 编码器决定需要多少输入，片内对齐粒度决定补读边界。
   const auto &ec = ecRead.ec;
-  // 分片号通过本轮固定的链表映射到目标链。
+  // 按编码时的片序查链号，数据片在前，校验片在后。
   const auto &ecChains = ecRead.ecChains;
 
   // 单独记录用户需要但无法直接读取的分片号。
@@ -120,7 +120,7 @@ static Result<Void> getECReconstructReadRanges(const ECRead &ecRead,
     }
   }
 
-  // 编码器先纳入可复用片，再从剩余可用片抽取到数据片数。
+  // 优先选已有直接读的片，再从其余可用片中无放回抽样，凑足 k 个不同片号。
   auto fragmentsNeeded = ec.instance->fragmentsNeeded(reconstructFragments, includeFragments, unavailableFragments);
   // 可用来源不足时不能通过减少输入来完成本次解码。
   if (!fragmentsNeeded) {
@@ -220,7 +220,7 @@ static Result<Void> createReads(ExecutionContextWrapper &context,
   return Void{};
 }
 
-// 将一个逻辑区间从已读数据或解码结果放回输出区，并计算该段校验值。
+// 对每个逻辑区间先找直读结果，找不到时才解码，返回值只校验交付的字节。
 static Result<ChecksumInfo> finishRead(const ECRead &ecRead,
                                        uint32_t fragmentIdx,
                                        const IORange &range,
@@ -303,7 +303,7 @@ static Result<ChecksumInfo> finishRead(const ECRead &ecRead,
     }
   }
 
-  // 使用收集到的来源恢复外层指定的目标片区间。
+  // 各来源提供相同片内偏移和长度的字节，目标片号取自外层参数。
   auto result = ec.instance->reconstruct(fragmentIdx, {availableFragments.begin(), availableFragments.end()});
   // 已完成选源和响应检查却解码失败时按内部异常记录致命日志。
   if (!result) {
@@ -313,7 +313,7 @@ static Result<ChecksumInfo> finishRead(const ECRead &ecRead,
           ecRead.blobId,
           ecRead.chainId,
           result.error());
-    // 此处给出的错误码表示重建实现异常，前面已有致命日志。
+    // 上面的 FATAL 会终止进程，事务层不能依靠这里的错误码重试解码。
     return makeError(StorageClientCode::kFoundBug, "Failed to reconstruct fragment");
   }
 
@@ -468,7 +468,7 @@ static Result<Void> verifyBlobChecksumForReconstruct(const ECRead &ecRead,
     // 校验不一致时阻止修复流程把该结果继续写入目标链。
     return makeError(StorageClientCode::kChecksumMismatch, "blob checksum mismatch on reconstruct");
   }
-  // 所有参与比较的数据片与元数据校验值相符。
+  // 比对的是按序拼接的数据片总校验值，未单独比对校验片内容。
   return Void{};
 }
 
@@ -486,10 +486,10 @@ CoTryTask<ECReadResult> StorageClientBlobImpl::readEC(ExecutionContextWrapper &c
   // 按调用计入纠删读取次数，包括随后提前返回的尝试。
   num_read_ec.addSample(1, context.requestTagSet);
 
-  // 普通事务重试若再次遇到先前已与分片矛盾的标记，说明重探仍未解决冲突。
+  // 同一事务跨轮保留缺片或版本冲突时的元数据 ETag，显式修复另按请求快照处理。
   if (!reconstruct && context.unexpectedEtags.contains(blobMeta.etag)) {
     XLOGF(DFATAL, "blob {}@{} etag is still {} after retry, {}", blobId, chainId, blobMeta.etag, blobMeta);
-    // 对重复的异常标记报告内部错误，避免再次按相同布局读取。
+    // 重探仍命中已记录的 ETag 时不再读片，kFoundBug 默认退出事务重试。
     co_return makeError(StorageClientCode::kFoundBug);
   }
   // Reconstruct reads the on-disk fragment as-is; an overwrite hole makes no sense here
@@ -631,7 +631,7 @@ CoTryTask<ECReadResult> StorageClientBlobImpl::readEC(ExecutionContextWrapper &c
   std::map<uint32_t, std::vector<IORange>> reconstructReadRanges;
   // 保存无法直读的目标片号，合并计划时去掉其物理请求。
   std::set<uint32_t> unavailable;
-  // 根据当前路由选源，普通读遇到故障也可进入降级重建。
+  // 是否解码取决于所需链的可用性，即使显式修复也可从已恢复服务的原链直读。
   auto getReconstructRes = getECReconstructReadRanges(ecRead, routing, ecRanges, reconstructReadRanges, unavailable);
   // 无法凑足解码来源时不再分配或提交部分请求。
   if (!getReconstructRes) {
@@ -775,7 +775,7 @@ CoTryTask<ECReadResult> StorageClientBlobImpl::readEC(ExecutionContextWrapper &c
 
   // Single span submission for all fragments (one suspend/resume of this transaction
   // instead of one per fragment); fault injection and delay are applied inside batchRead.
-  // 等待整组结果，链不可用时要求快速返回，让事务有机会重新选源。
+  // 等待整批子读回填，链不可用时请求快速失败，本轮不会根据失败响应临时换源。
   co_await context.batchRead({flatReads.begin(), flatReads.end()}, true);
 
   // 先核验所有来源的状态、版本标记和长度，再用它们回填或解码。
@@ -801,10 +801,10 @@ CoTryTask<ECReadResult> StorageClientBlobImpl::readEC(ExecutionContextWrapper &c
                 read.chainId());
           // 显式修复需要由上层重查元数据，区分已删除和仍应存在的分片。
           if (reconstruct) {
-            // 保留缺块码供修复调用者决定是否结束本次修复。
+            // reconstructImpl 复查不到元数据就以零字节成功收尾，仍有元数据则触发致命检查。
             co_return makeError(StorageClientCode::kChunkNotFound);
           }
-          // 普通读记下与缺片矛盾的元数据标记，下一轮会检查它是否变化。
+          // 记录本轮元数据的 ETag，若事务获准重试且重探仍为纠删布局，入口会复查它。
           context.unexpectedEtags.insert(blobMeta.etag);
           // 请求事务等待后重试，重新探测当前存储形态。
           co_return makeError(StorageClientCode::kTxnWaitAndRetry);
@@ -842,7 +842,7 @@ CoTryTask<ECReadResult> StorageClientBlobImpl::readEC(ExecutionContextWrapper &c
                 read.result.etag,
                 blobMeta.etag,
                 blobMeta);
-          // 向修复流程返回专门的标记冲突错误。
+          // 修复调用方保留此错误码，toTransactionError 再把它转成等待重试信号。
           co_return makeError(StorageClientCode::kChunkETagMismatch);
         }
         // 普通事务跨轮保留这份已失配的元数据标记。
@@ -900,7 +900,7 @@ CoTryTask<ECReadResult> StorageClientBlobImpl::readEC(ExecutionContextWrapper &c
 
   // 统计回填字节，后续整对象校验仍可能失败。
   read_ec_bytes.addSample(bytes, context.requestTagSet);
-  // 只有完整且无覆盖的读才能直接与元数据中的整对象校验值比较。
+  // 从零读满且无覆盖时直接比较整对象 CRC，普通局部读只返回所读区间的 CRC。
   if (fullRead && checksum1 != blobMeta.checksum) {
     XLOGF(DFATAL, "Blob {}@{} checksum {} != {}", ecRead.blobId, ecRead.chainId, checksum1, blobMeta.checksum);
     // 即使各子读都已成功，整对象不一致仍使本轮失败。
@@ -921,7 +921,7 @@ CoTryTask<ECReadResult> StorageClientBlobImpl::readEC(ExecutionContextWrapper &c
     // 此时辅助数据已消费完，可在返回前归还临时池内存。
     allocHolder.reset();
   }
-  // 交出前后两段校验值，内部申请输出区时一并移交其所有权。
+  // 内联读持有分配对象直到复制结束，覆盖写和截断则将它移出结果并持有到写回结束。
   co_return ECReadResult{checksum1, checksum2, std::move(allocHolder)};
 }
 
