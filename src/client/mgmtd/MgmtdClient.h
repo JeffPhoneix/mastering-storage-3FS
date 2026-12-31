@@ -23,7 +23,7 @@ class MgmtdClientHeartbeatMonitor {
   // 服务方同步接收已经过的时长和触发阈值。
   using Callback = IMgmtdClientForServer::HeartbeatFailureCallback;
 
-  // 一次检查同时给出是否超时和业务方是否已经上报故障。
+  // 分别记录采样时是否超时、是否首次超时以及故障回调是否正常返回。
   struct CheckResult {
     // 从最近一次重置到采样时刻的相对时长。
     Duration elapsed;
@@ -31,7 +31,7 @@ class MgmtdClientHeartbeatMonitor {
     bool overdue{false};
     // 同一周期只有首次观察到超时的检查者能领取回调。
     bool firstFailure{false};
-    // 回调正常返回后可抑制重复的致命事件上报，退出流程仍会执行。
+    // 只控制是否抑制通用致命事件，不能撤销本次超时判定。
     bool failureHandled{false};
   };
 
@@ -66,7 +66,7 @@ class MgmtdClient {
  public:
   // 各角色的包装类按需改写心跳和会话续期的默认开关。
   struct Config : public ConfigBase<Config> {
-    // 首次找主时必须提供至少一个有效入口，鉴权也用这些地址兜底。
+    // 每次重新连接都要求列表非空且所有入口合法，独立鉴权则逐个过滤后用作备选。
     CONFIG_ITEM(mgmtd_server_addresses, std::vector<net::Address>{});
     // 限制等待主循环消费的工作项数，普通提交遇满立即报错。
     CONFIG_ITEM(work_queue_size, 100, ConfigCheckers::checkPositive);
@@ -75,7 +75,7 @@ class MgmtdClient {
 
     // 创建后台任务时决定是否注册刷新，已注册任务每轮还会复查。
     CONFIG_HOT_UPDATED_ITEM(enable_auto_refresh, true);
-    // 自动刷新的基础周期也用于计算从节点失败后的短暂等待。
+    // 从本轮开始计时，排队和请求耗时计入周期，该值也用作中继短冷却的基准。
     CONFIG_HOT_UPDATED_ITEM(auto_refresh_interval, 10_s);
     // When > auto_refresh_interval, consecutive RoutingInfo refresh failures double the
     // refresh interval (exponential backoff) up to this cap; a successful refresh resets
@@ -86,7 +86,7 @@ class MgmtdClient {
     CONFIG_HOT_UPDATED_ITEM(enable_auto_heartbeat, true);
     // 心跳按此周期调度，不叠加刷新和续期使用的随机延迟。
     CONFIG_HOT_UPDATED_ITEM(auto_heartbeat_interval, 10_s);
-    // 连续无成功心跳达到该时长会触发退出，零表示不检查。
+    // 后台检查从启动或最近一次成功心跳算起，达到非零阈值即请求退出，关闭自动心跳不会关闭检查。
     CONFIG_HOT_UPDATED_ITEM(longest_heartbeat_free_interval, 0_s);  // disabled in default.
     // 普通客户端默认通过续期维持会话，服务端包装类默认关闭。
     CONFIG_HOT_UPDATED_ITEM(enable_auto_extend_client_session, true);
@@ -100,7 +100,7 @@ class MgmtdClient {
     // is always accepted so a freshly started client is not blocked.
     // 打开后允许引导期仍有节点连接中的快照替换已有路由。
     CONFIG_HOT_UPDATED_ITEM(accept_incomplete_routing_info_during_mgmtd_bootstrapping, false);
-    // 用于换算每百毫秒一次的轮询次数，实现还设有一千轮下限。
+    // 每 100 毫秒折算一轮，至少给 1000 轮，默认 30 秒配置下仅睡眠就可能累计 100 秒。
     CONFIG_HOT_UPDATED_ITEM(disable_target_timeout, 30_s);
     // Whether an mgmtd RPC timeout closes the underlying transport (IB QP). All mgmtd RPCs are
     // pure two-sided message RPCs, so the default (false) is safe: a late response is simply
@@ -118,7 +118,7 @@ class MgmtdClient {
     // Forced and error-driven refreshes always ask the primary. A follower only answers what the
     // primary has just confirmed (mgmtd::RoutingInfoRelay), so its answer is as fresh as the
     // primary's; it needs routing_info_relay_upstream_timeout > 0 on the mgmtd side.
-    // 正值允许周期刷新先向从节点查询，零值让请求直接走主节点。
+    // 正值允许周期刷新先问从节点，取连接和等应答分别使用这段时长，回退主节点另计。
     CONFIG_HOT_UPDATED_ITEM(routing_info_relay_timeout, 0_s, [](Duration value) { return value >= 0_s; });
     // 保留旧路由配置名的弃用声明，当前刷新路径由上述配置控制。
     CONFIG_DEPRECATED(use_serialized_routing_info, enable_routing_info_load_balance);
@@ -153,7 +153,7 @@ class MgmtdClient {
   // 在主循环已启动且尚未创建后台任务时补启动周期工作。
   CoTask<void> startBackgroundTasks();
 
-  // 首个停止调用负责等待在途鉴权、异步刷新、退出应答和后台任务收尾。
+  // 销毁网络资源前须等发起停机的那次调用返回，停机中的重复调用会直接返回。
   CoTask<void> stop();
 
   // 读取最近发布的共享快照，首次发布前可能为空。
@@ -164,7 +164,7 @@ class MgmtdClient {
 
   // `reason` is recorded to the MgmtdClient.RefreshRoutingInfoCount metric (as the "instance"
   // tag) so operators can attribute GetRoutingInfo traffic to its trigger.
-  // 强制刷新向主节点请求全量，异步模式仅报告触发结果且可能合并。
+  // 显式刷新走主节点，强制时传版本零，默认等处理结束，异步成功也可能没有新任务入队。
   CoTryTask<void> refreshRoutingInfo(bool force, std::string_view reason = "manual", bool async = false);
   // 尝试调度一次非强制刷新，重叠触发不等待也不追加请求。
   Result<Void> triggerRoutingInfoRefresh(std::string_view reason);
@@ -183,7 +183,7 @@ class MgmtdClient {
   // 等待主循环执行心跳，返回管理端应答或排队、发送错误。
   CoTryTask<mgmtd::HeartbeatRsp> heartbeat();
 
-  // 在同一超时预算内独立校验管理员身份，成功应答携带令牌所属用户编号。
+  // 各管理副本均可校验可写管理员令牌，换址共用总预算，逾期的成功应答也会被拒绝。
   CoTryTask<mgmtd::ValidateStorageAdminRsp> validateStorageAdmin(flat::UserInfo userInfo, Duration timeout);
 
   // 仅尝试将心跳排入队列，调用者不接收远端结果。
@@ -192,7 +192,7 @@ class MgmtdClient {
   // 首次构造心跳前设置节点身份和服务地址，之后沿用已缓存身份。
   void setAppInfoForHeartbeat(flat::AppInfo info);
 
-  // 按名称注册后续快照通知，重名返回假且保留原回调。
+  // 注册时不回放缓存，重名保留原回调，只有发布非空应答中的快照才通知。
   bool addRoutingInfoListener(String name, RoutingInfoListener listener);
 
   // 按名称移除监听，名称不存在时返回假。
@@ -223,7 +223,7 @@ class MgmtdClient {
                                                    const std::vector<flat::ChainId> &chains,
                                                    const String &desc);
 
-  // 提供后续续期使用的会话身份与数据，调用本身不发送请求。
+  // 发布会话载荷，若只改用户或节点类型，后续续期仍沿用缓存请求中的旧值。
   void setClientSessionPayload(ClientSessionPayload payload);
 
   // 等待一次会话续期，版本过旧时修正下次请求并返回本次错误。
@@ -279,10 +279,10 @@ class MgmtdClient {
   // 查询一个客户端的可选会话及其关联标签和引导状态。
   CoTryTask<mgmtd::GetClientSessionRsp> getClientSession(const String &clientId);
 
-  // 由管理端按默认规则轮转指定链的服务目标。
+  // 管理端校验通过后，只有链首为 LASTSRV 且有后继时才将其移到链尾。
   CoTryTask<flat::ChainInfo> rotateLastSrv(const flat::UserInfo &userInfo, flat::ChainId chainId);
 
-  // 可显式指定链首目标，未指定时沿用默认轮转规则。
+  // 显式指定链内成员时将其置于链首并标为 LASTSRV，其余成员的公开状态改为 OFFLINE。
   CoTryTask<flat::ChainInfo> rotateLastSrv(const flat::UserInfo &userInfo,
                                            flat::ChainId chainId,
                                            const std::optional<flat::TargetId> &first);
@@ -319,7 +319,7 @@ class MgmtdClient {
                                     flat::ChainTableVersion crChainTableVersion,
                                     flat::ChainTableVersion ecChainTableVersion);
 
-  // 等待目标禁用时间已持久化且本地状态离线，轮询耗尽返回超时。
+  // 轮询依赖已有路由，直到目标已禁用、持久化时间与禁用时间一致且不早于请求、本地状态为 OFFLINE。
   CoTryTask<void> disableTarget(const flat::UserInfo &userInfo, const flat::TargetId targetId);
 
   // 实现类型供工作项回调引用，内部维护连接、队列与周期任务。

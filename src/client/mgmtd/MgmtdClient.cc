@@ -73,7 +73,7 @@ MgmtdClientHeartbeatMonitor::CheckResult MgmtdClientHeartbeatMonitor::check(Rela
     result.elapsed = now - lastSuccess_;
     // 零阈值关闭检测，恰好达到非零阈值也算超时。
     result.overdue = threshold != Duration::zero() && result.elapsed >= threshold;
-    // 持续超时只在尚未报告时产生一次首次故障标志。
+    // 认领标志只由 reset 清除，调高阈值使检查暂时通过也不会开启新周期。
     result.firstFailure = result.overdue && !failureReported_;
     // 后续检查只有仍超时才沿用已完成的回调结果。
     result.failureHandled = result.overdue && failureHandled_;
@@ -412,7 +412,7 @@ struct MgmtdClient::Impl {
   void setPrimaryMgmtdId(flat::NodeId id) {
     // 即使传入零也要覆盖当前选择，使下次请求重新找主。
     primaryMgmtdId_ = id;
-    // 暂时未知或重新找到同一节点时保留上次确认的身份和代次。
+    // 清零再选回同一编号不换代，非主错误提示的不同编号即使尚未验证也会换代。
     if (id == flat::NodeId(0) || id == knownPrimaryMgmtdId_) return;
     // 保存最近一次非零选择，跨越探测失败进行比较。
     knownPrimaryMgmtdId_ = id;
@@ -437,7 +437,7 @@ struct MgmtdClient::Impl {
       // 将提示的其他节点设为优先探测对象，随后验证它是否为主。
       setPrimaryMgmtdId(*switchRes);
     }
-    // 候选不可用时继续搜索已知节点和引导地址。
+    // 跨节点提示和跳过当前节点都要重新找主，前者优先验证提示中的编号。
     auto primaryRes = co_await probePrimary(probeContext);
     // 探测正常结束也可能没有主节点，必须同时检查可选值。
     if (!primaryRes.hasError() && primaryRes->has_value()) {
@@ -526,7 +526,7 @@ struct MgmtdClient::Impl {
       LOG_RESULT(DBG, res, "MgmtdClient: {}", methodName);
       // 成功或已耗尽一次重试时直接结束本次操作。
       if (!res.hasError() || retried) {
-        // 重发仍遇传输错误时不能继续信赖当前连接。
+        // 重发后仅 RPC 类错误清空主节点，第二次收到非主提示也直接返回，不再跟随提示。
         if (retried && res.hasError() && isNetworkError(res.error().code())) {
           // 清空主节点选择，把重新探测留给下次调用。
           setPrimaryMgmtdId(flat::NodeId(0));  // force fresh probe next time
@@ -630,7 +630,7 @@ struct MgmtdClient::Impl {
 
     // 包装基础周期读取函数，让不同客户端的刷新和续期错开。
     auto makeJitteredGetter = [this](auto baseGetter) -> BackgroundRunner::IntervalGetter {
-      // 按值保存周期计算函数，在每轮结束后重新求值。
+      // 每轮结束后重新计算间隔，运行器换算到微秒后若为零就结束该任务。
       return [this, baseGetter]() -> Duration {
         // 先取得含退避在内的本轮基础间隔。
         auto base = baseGetter();
@@ -721,7 +721,7 @@ struct MgmtdClient::Impl {
       {
         // 与鉴权入口的检查和计数互斥，使关闭时不会漏掉已获准的调用。
         auto authLock = std::lock_guard(authMu_);
-        // 先关闭独立入口，普通队列暂时仍允许已调度的刷新提交。
+        // 先拒绝新鉴权和异步触发，普通提交只检查 backgroundRunning，此时心跳等工作仍能入队。
         stopping_ = true;
         // 取得当前批次的信号，最后退出的鉴权协程负责唤醒停止方。
         authDrained = authDrained_;
@@ -731,7 +731,7 @@ struct MgmtdClient::Impl {
     }
     // Private authorization stubs still reference the underlying network client.
     // Drain them before stop permits the owner to destroy that client.
-    // 从未有鉴权时没有信号可等，已结束批次的信号则已发出。
+    // 没有登记过鉴权才缺少信号，计数归零到锁外发信号之间仍需等待。
     if (authDrained) {
       // 屏蔽外层取消，等私有调用桩用完底层网络客户端。
       co_await folly::coro::co_withCancellation(CancellationToken{}, *authDrained);
@@ -785,13 +785,13 @@ struct MgmtdClient::Impl {
       co_return;
     }
 
-    // 除退出外的失败都会拉长启用退避后的刷新间隔。
+    // 队列满也计入连续失败，实际间隔是否增长还取决于退避开关和上限。
     if (res.hasError()) {
       // 原子递增并取得包含本轮在内的连续失败数。
       auto failures = autoRefreshFailures_.fetch_add(1, std::memory_order_relaxed) + 1;
       XLOGF(WARN, "MgmtdClient: AutoRefresh failed {} time(s) in a row: {}", failures, res.error());
     } else {
-      // 成功应答即清零，即便服务端没有返回更新的路由。
+      // 空应答和引导期保留旧图都算成功，即使本地版本未变也清零。
       autoRefreshFailures_.store(0, std::memory_order_relaxed);
     }
   }
@@ -846,7 +846,7 @@ struct MgmtdClient::Impl {
 
     // 在相对时钟上判断超时并同步完成本轮首次通知。
     auto result = heartbeatMonitor_.check(RelativeTime::now(), interval);
-    // 持续超时即走退出分支，首次标志只限制业务通知次数。
+    // 按采样结果决定退出，即使回调期间已有心跳成功，这里也不会复查。
     if (result.overdue) {
       // 回调已正常处理时抑制重复的致命事件报告，仍保留后续退出动作。
       logging::ScopedFatalEventSuppression suppressFatalEvent(result.failureHandled);
@@ -860,7 +860,7 @@ struct MgmtdClient::Impl {
 
   // 手动和周期续期共用同一操作，在主循环内维护下一次请求版本。
   struct ExtendClientSessionOp : core::ServiceOperationWithMetric<"MgmtdClient", "ExtendClientSession", "op"> {
-    // 配置由本操作内部消费，调用者只接收成功或错误。
+    // 本操作只处理应答中的配置，不转交关联标签，调用者只接收成功或错误。
     using ResType = Void;
 
     // 供通用队列项记录本次执行的操作名。
@@ -881,7 +881,7 @@ struct MgmtdClient::Impl {
       // 仅在首次使用、客户端标识或会话数据变化时重建，单独改变类型或用户不会触发重建。
       if (!impl.clientSessionReq_ || impl.clientSessionReq_->clientId != payload->clientId ||
           impl.clientSessionReq_->data != payload->data) {
-        // 新请求从协议默认版本开始，不继承旧对象的续期进度。
+        // 重建后会话序号从 1、配置版本从 0 起报，同一标识在管理端仍可能对应旧会话。
         auto req = std::make_unique<mgmtd::ExtendClientSessionReq>();
         // 绑定客户端所属集群，供管理端校验。
         req->clusterId = impl.clusterId_;
@@ -926,10 +926,10 @@ struct MgmtdClient::Impl {
             ++impl.clientSessionReq_->clientSessionVersion;
           }
         }
-        // 修正只对后续续期生效，本次仍向调用者返回原错误。
+        // 本次不按修正值重发，只有后续续期复用该请求时才会用到新序号。
         CO_RETURN_ERROR(res);
       } else {
-        // 管理端已接受此版本，先为下一轮续期递增。
+        // 首次建会话和已有会话续期成功后都递增本地序号，服务端首次建档时另存的序号仍为零。
         ++impl.clientSessionReq_->clientSessionVersion;
 
         // 只有随应答下发配置时才需要通知客户端。
@@ -1317,7 +1317,7 @@ struct MgmtdClient::Impl {
   // probe primary in DFS from an address
   // 为只有地址而没有节点编号的入口创建临时连接。
   CoTryTask<std::optional<flat::NodeId>> probePrimary(net::Address addr) {
-    // 每个独立引导地址从空排除集合出发。
+    // 每个未知入口独立探测，沿主节点提示递归时可能再次访问先前路径排除的地址。
     ProbeContext probeContext;
     // 临时连接沿用零编号，待管理端应答建立正式映射。
     Conn conn;
@@ -1475,7 +1475,7 @@ struct MgmtdClient::Impl {
       auto result = res->info ? "snapshot" : "null";
       record(result);
       legLatency.addSample(took, monitor::instanceTagSet(std::string(result)));
-      // 只有携带快照的应答才有新版本可记录。
+      // 此处记录的是从节点返回的版本，后面的引导期检查仍可能拒绝发布。
       if (res->info) {
         XLOGF(INFO,
               "MgmtdClient: get new routing info version {} from follower {}",
@@ -1510,7 +1510,7 @@ struct MgmtdClient::Impl {
       // 将耗时的三十倍限制到短周期和上限之间，再施加双向随机抖动。
       cooldownCost = detail::relayCostCooldown(took, relayShortBase(), relayCap(), relayJitterRatio_);
     }
-    // 实际发送失败也纳入中继结果统计。
+    // 版本异常与调用错误都计为中继失败，即使随后向主节点刷新成功。
     record(result);
     legLatency.addSample(took, monitor::instanceTagSet(std::string(result)));
     // The next attempt picks another follower: a sticky choice sends it to this one again.
@@ -1570,7 +1570,7 @@ struct MgmtdClient::Impl {
           mgmtd::GetRoutingInfoReq::create(clusterId_, force ? flat::RoutingInfoVersion{0} : currentVersion),
           config_.close_transport_on_timeout());
     });
-    // 只有实际发往从节点且失败才重新计算冷却，跳过时保持原值。
+    // 只有中继失败才设置新冷却，跳过中继时找主过程仍可能清除旧冷却。
     if (outcome.kind == RelayAttempt::Failed) {
       // Decide the cooldown once, with the outcome of the fallback in hand: a broken world (the
       // primary failed too) waits one auto refresh interval; a world that moved on waits nothing;
@@ -1660,7 +1660,7 @@ struct MgmtdClient::Impl {
         // 先尝试登记管理端点，即使随后丢弃快照也不会撤销地址发现。
         tryAddMgmtd(node.app.nodeId, node.app.serviceGroups);
       }
-      // 默认仅在引导期仍有连接中节点且已有旧快照时拒绝替换，首份快照放行。
+      // 默认在引导期仍有节点连接中时保留已有原始路由，不检查旧图是否完整，首份快照放行。
       if (!config_.accept_incomplete_routing_info_during_mgmtd_bootstrapping() && newRoutingInfo->bootstrapping &&
           !connectingNodes.empty() && curRoutingInfo != nullptr) {
         // discard incomplete RoutingInfo and keep the previous snapshot; always accept the
@@ -1673,7 +1673,7 @@ struct MgmtdClient::Impl {
         return;
       }
     }
-    // 即使版本未变也用原始数据重新包装，记录本次确认的单调时间。
+    // 空应答复用旧图并更新确认时间，强制刷新收到同版实体时则用返回的图重新包装。
     auto ri = std::make_shared<RoutingInfo>(newRoutingInfo ? newRoutingInfo : curRoutingInfo, SteadyClock::now());
     // 先以释放语义发布完整对象，回调中重新读取也能看到已发布路由。
     routingInfo_.store(ri, std::memory_order_release);
@@ -1686,13 +1686,13 @@ struct MgmtdClient::Impl {
       versionDist.addSample(static_cast<double>(ri->raw()->routingInfoVersion.toUnderType()));
     }
 
-    // 空应答仅更新时间，不要求下游重建链和目标索引。
+    // 是否通知取决于应答是否带图，强制取回同版图也会通知，空应答不会。
     if (newRoutingInfo) {
       // 持读锁遍历监听表，注册和删除必须等本轮通知结束。
       auto listenersPtr = routingInfoListeners_.rlock();
       // 按名称表顺序逐个同步通知，慢回调会推迟后续队列工作。
       for (const auto &[_, listener] : *listenersPtr) {
-        // 回调收到刚发布的共享对象，持锁期间不宜重入增删监听接口。
+        // 存储端监听者会重新读取已发布的路由，回调若同步增删监听则会等待自己持有的读锁。
         listener(ri);
       }
     }
@@ -1809,7 +1809,7 @@ struct MgmtdClient::Impl {
           // 无法解析对端版本时从本地序号前进一步。
           heartbeatInfo_->hbVersion = flat::HeartbeatVersion(heartbeatInfo_->hbVersion + 1);
         }
-        // 版本修复重发有单独的一次额度，区别于普通连接重试。
+        // 版本纠正只允许递归一次，两次组包各有一次连接重试机会，合计最多发送四次心跳。
         if (retryable) {
           // 重新组包并关闭递归重发，若仍过旧只修正版本后返回错误。
           co_return co_await heartbeatImpl(/*retryable=*/false);
@@ -1871,7 +1871,7 @@ struct MgmtdClient::Impl {
   robin_hood::unordered_map<flat::NodeId, Conn> mgmtds_;
   // 当前业务发送的主节点选择，零触发重新探测。
   flat::NodeId primaryMgmtdId_{0};
-  // 跨探测失败保留最近一次非零选择，用于辨别真正的换主。
+  // 保留最近一次非零选择，与当前推定主节点一起判断是否需要清除中继冷却。
   flat::NodeId knownPrimaryMgmtdId_{0};  // the last primaryMgmtdId_ that was not 0
 
   // Follower routing info, see refreshViaFollower(). Only touched by the actor.
@@ -1964,7 +1964,7 @@ CoTask<void> MgmtdClient::start(folly::Executor *backgroundExecutor, bool startB
 // 复用已选执行器补启周期任务，未启动主循环时不创建任务。
 CoTask<void> MgmtdClient::startBackgroundTasks() { co_await impl_->startBackgroundTasks(); }
 
-// 等待实现层停止流程返回，持有网络客户端的一方可据此安排销毁顺序。
+// 发起停机的调用负责等在途工作收尾，并发调用不会加入这次等待。
 CoTask<void> MgmtdClient::stop() { co_await impl_->stop(); }
 
 // 直接读取原子发布的共享路由，无需排队向管理端查询。
@@ -1981,7 +1981,7 @@ CoTryTask<void> MgmtdClient::refreshRoutingInfo(bool force, std::string_view rea
 
 // 供存储侧发现链版本落后时快速发起条件刷新。
 Result<Void> MgmtdClient::triggerRoutingInfoRefresh(std::string_view reason) {
-  // 固定保留已有版本，重叠触发由实现层合并。
+  // 此处不固定请求版本，主循环执行条件刷新时才读取当时的缓存。
   return impl_->triggerRoutingInfoRefresh(/*force=*/false, reason);
 }
 
@@ -2041,7 +2041,7 @@ CoTryTask<mgmtd::ValidateStorageAdminRsp> MgmtdClient::validateStorageAdmin(flat
   // authorization must not delay heartbeats or routing refreshes.
   // 固定本次鉴权使用的路由，后续刷新不会改变这批候选。
   auto routing = impl_->getRoutingInfo();
-  // 优先使用快照中的主节点，再试其他管理节点和去重后的配置入口。
+  // 优先尝试快照中的主节点，其他副本也能直接读控制存储校验令牌，无需先找主。
   auto candidates = mgmtdCandidates(impl_->config_, routing && routing->raw() ? routing->raw().get() : nullptr);
   // 无有效端点时直接报告找不到管理节点，守卫仍会撤销在途登记。
   if (candidates.empty()) co_return makeError(MgmtdClientCode::kPrimaryMgmtdNotFound, "No mgmtd validation endpoint");
@@ -2056,7 +2056,7 @@ CoTryTask<mgmtd::ValidateStorageAdminRsp> MgmtdClient::validateStorageAdmin(flat
     if (cancellation.isCancellationRequested()) co_return makeError(StatusCode::kInterrupted);
     // 已有停止方等待本批鉴权时不再开启下一次尝试。
     if (impl_->stopping_.load()) co_return makeError(MgmtdClientCode::kExit);
-    // 从统一截止点扣除排队、选址和此前尝试的耗时。
+    // 从总预算扣除准入、选址和此前尝试的耗时，鉴权不排入主循环队列。
     auto remaining = deadline - RelativeTime::now();
     // 剩余时间非正时不再进入工厂。
     if (remaining <= Duration::zero()) {
@@ -2075,7 +2075,7 @@ CoTryTask<mgmtd::ValidateStorageAdminRsp> MgmtdClient::validateStorageAdmin(flat
     // Cancellation still prevents a successful reply from authorizing anything.
     // 把网络等待产生的异常收进结果，随后统一检查取消和停机。
     auto called = co_await folly::coro::co_awaitTry(
-        // 屏蔽外层取消并传入剩余预算，真实桩将预算分给连接获取和响应等待。
+        // 屏蔽外层取消直至调用收尾，网络桩将剩余纳秒数除以二，分别限制取连接和等应答。
         folly::coro::co_withCancellation(CancellationToken{}, stub->validateStorageAdmin(request, remaining)));
     // 原调用已取消或内层报告取消时，都不得将应答用作授权。
     if (cancellation.isCancellationRequested() || called.hasException<OperationCancelled>()) {
@@ -2185,15 +2185,15 @@ CoTryTask<mgmtd::SetChainTableRsp> MgmtdClient::setChainTable(const flat::UserIn
                                                               const String &desc) {
   // 表编号指定待更新对象，链编号顺序和描述按调用者提供的内容发送。
   SetChainTableOp op(impl_->clusterId_, tableId, chains, desc, userInfo);
-  // 返回管理端确认的表版本，相同内容可能沿用已有版本。
+  // 更新已有表时空描述沿用原值，链序列和最终描述均未变化就返回原版本。
   co_return co_await impl_->invoke(op);
 }
 
 // 获取当前集群的会话列表，可选择只读续期时间。
 CoTryTask<mgmtd::ListClientSessionsRsp> MgmtdClient::listClientSessions(bool onlyHeartbeats) {
-  // 以默认用户信息发起查询，轻量模式由管理端在遍历分片时裁剪字段。
+  // 元数据服务检查会话存活时只取客户端标识和最近续期时间，管理端逐片复制这两个字段。
   ListClientSessionsOp op(impl_->clusterId_, flat::UserInfo{}, onlyHeartbeats);
-  // 保留完整应答结构，完整模式还携带引导状态和关联标签。
+  // 仅完整模式计算引导状态并收集标签，轻量模式的 bootstrapping 保留默认假值，不能据此确认引导结束。
   co_return co_await impl_->invoke(op);
 }
 
@@ -2287,7 +2287,7 @@ CoTryTask<void> MgmtdClient::registerNode(const flat::UserInfo &userInfo, flat::
 CoTryTask<void> MgmtdClient::unregisterNode(const flat::UserInfo &userInfo, flat::NodeId nodeId) {
   // 用集群和节点编号定位登记，附带执行注销的用户身份。
   UnregisterNodeOp op(impl_->clusterId_, nodeId, userInfo);
-  // 等待注销校验与变更完成，失败不改本地连接表。
+  // 管理端只允许注销已禁用或心跳失败的节点，存储节点还须没有目标引用。
   CO_RETURN_ON_ERROR(co_await impl_->invoke(op));
   // 成功只确认注销操作，本地路由由独立刷新路径更新。
   co_return Void{};
@@ -2357,7 +2357,7 @@ CoTryTask<mgmtd::GetClientSessionRsp> MgmtdClient::getClientSession(const String
 
 // 提供不指定链首目标的默认轮转入口。
 CoTryTask<flat::ChainInfo> MgmtdClient::rotateLastSrv(const flat::UserInfo &userInfo, flat::ChainId chainId) {
-  // 传空可选值，让管理端执行默认的末端服务目标轮转。
+  // 不指定新链首时，管理端只在原链首为 LASTSRV 且有后继时把第二个成员提为恢复来源。
   co_return co_await rotateLastSrv(userInfo, chainId, std::nullopt);
 }
 
@@ -2470,12 +2470,12 @@ CoTryTask<void> MgmtdClient::updateCrEcMapping(const flat::UserInfo &userInfo,
 
 // 禁用指定目标后继续观察路由，直到持久化进度和离线状态均满足要求。
 CoTryTask<void> MgmtdClient::disableTarget(const flat::UserInfo &userInfo, const flat::TargetId targetId) {
-  // 请求前记录协调世界时间，防止把先前的禁用记录当作本次完成。
+  // 以请求前的 UTC 时间为下界，排除旧记录，也允许更晚的禁用记录满足条件。
   auto timestamp = UtcTime::now();
 
   // 管理端使用请求时间标记内存中的禁用状态，重发仍携带同一时间。
   DisableTargetOp op(impl_->clusterId_, userInfo, targetId, timestamp);
-  // 请求被拒绝时立即结束，成功应答后还需等待后台持久化。
+  // 应答只确认管理端内存处理成功，持久化进度要等 MgmtdTargetInfoPersister 回填后从路由读取。
   CO_RETURN_ON_ERROR(co_await impl_->invoke(op));
 
   // 按百毫秒折算轮数并取至少一千轮，默认三十秒配置仍会给出一千轮。
@@ -2490,7 +2490,7 @@ CoTryTask<void> MgmtdClient::disableTarget(const flat::UserInfo &userInfo, const
       co_await refreshRoutingInfo(false, "disable_target_wait");
     }
 
-    // 重新取得最新包装对象，后续解引用依赖此前已发布路由。
+    // 这里直接解引用缓存，若首轮刷新失败且此前从未发布路由，就没有可供查询的包装对象。
     auto routingInfo = getRoutingInfo();
     // 在同一快照中查找目标，统一比较状态和两项时间戳。
     auto target = routingInfo->getTarget(targetId);
