@@ -9,15 +9,20 @@
 
 namespace hf3fs::migration {
 
+// 等待过渡期结束，核对新旧布局后请求解除旧布局引用。
 class CleanupTask : public Task {
  public:
+  // 复用基类注入的客户端、路由和作业记录。
   using Task::Task;
 
+  // 轮询文件库，在复制和清理计数均满足条件时写入作业终态。
   CoTryTask<Void> run() override;
 
  private:
+  // 借用批次中的文件记录按 inode 清理，返回值交给批次汇总。
   CoTryTask<Void> clean(FileInSync &fileInSync);
 
+  // 等待本批单文件操作结束后逐项更新清理统计和文件状态。
   CoTryTask<Void> clean(std::vector<FileInSync> &filesInSync);
 };
 
