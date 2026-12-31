@@ -49,26 +49,41 @@
 extern "C" {
 #endif
 
+// 打开并登记目标目录的隐藏控制文件，守护进程用其 inode 确定记录所属目录。
 #define HF3FS_BLOB_USRBIO_NAME ".hf3fs_usrbio"
+// 名称按字节计长，与 BlobDirectory 的名称上限一致，超限记录在访问存储前失败。
 #define HF3FS_BLOB_IO_NAME_MAX 255
+// 固定头占用的字节数也是默认数据起点，短于此值的记录无法解析。
 #define HF3FS_BLOB_IO_HDR_SIZE 272
 
+// 每条记录选择一种操作，解析时还要与环方向和文件偏移一起校验。
 enum hf3fs_blob_io_op {
+  // 只允许读环，文件偏移定位到对象内部，成功后从头部取得该版本的总长度。
   HF3FS_BLOB_IO_READ = 1,
+  // 写环以零文件偏移提交完整对象，数据写入后还须通过时限和目录存活检查才能发布。
   HF3FS_BLOB_IO_PUT = 2,       // create or replace
+  // 只允许新建，提交时发现同名对象则该项返回负 EEXIST。
   HF3FS_BLOB_IO_PUT_EXCL = 3,  // create only
+  // 删除也要求写环和零文件偏移，名称校验后跳过数据区解析，目标不存在时报错。
   HF3FS_BLOB_IO_DELETE = 4,
 };
 
+// 记录起点存放固定头，守护进程一次复制头部做校验，原数据区须保留到取回完成项。
 struct hf3fs_blob_io {
+  // 用固定宽度存放操作码，未知值或读写方向不符都会使该项失败。
   uint32_t op;                            // enum hf3fs_blob_io_op
+  // 只提取指定字节数的名称，零长度和超过上限分别触发参数错误和名称过长错误。
   uint32_t name_len;                      // 1..HF3FS_BLOB_IO_NAME_MAX bytes of name
+  // 相对记录起点的字节偏移，零取默认头长，非删除操作以记录余长作为写入量或读取容量。
   uint32_t data_off;                      // data area offset from the record start; 0 = HF3FS_BLOB_IO_HDR_SIZE
+  // 仅读成功才回填所读版本的对象总字节数，完成项另报本次实际读取量。
   uint32_t blob_len;                      // READ output: length of the blob generation read
+  // 名称无需终止符，校验会拒绝斜杠、内嵌零字节和保留的内部名称等非法输入。
   char name[HF3FS_BLOB_IO_NAME_MAX + 1];  // the first name_len bytes; no terminator needed
 };
 
 #ifdef __cplusplus
 }
+// 在 C++ 侧核对结构体总长，防止布局变化悄然移动默认数据起点。
 static_assert(sizeof(hf3fs_blob_io) == HF3FS_BLOB_IO_HDR_SIZE, "hf3fs_blob_io is a fixed wire layout");
 #endif
