@@ -190,7 +190,7 @@
 | 019 | storage/chunk_engine/src/alloc · 槽位分配器 | 2 | [allocators.rs](../../src/storage/chunk_engine/src/alloc/allocators.rs#L24) |
 | 020 | storage/chunk_engine/src/meta · 批次落库 | 3 | [rocksdb.rs](../../src/storage/chunk_engine/src/meta/rocksdb.rs#L227) |
 | 021 | storage/chunk_engine/src/types · 位置与同步类型 | 6 | [merge_state.rs](../../src/storage/chunk_engine/src/types/merge_state.rs#L80) |
-| 022 | storage/chunk_engine/src/file | 4 | [cluster.rs](../../src/storage/chunk_engine/src/file/cluster.rs#L219) |
+| 022 | storage/chunk_engine/src/file | 4 | [cluster.rs](../../src/storage/chunk_engine/src/file/cluster.rs#L216) |
 | 023 | storage/chunk_engine/src/meta · 键布局与合并 | 2 | [meta_key.rs](../../src/storage/chunk_engine/src/meta/meta_key.rs#L8) |
 | 025 | storage/chunk_engine/src/core · 后台回填与写入 | 3 | [backfill.rs](../../src/storage/chunk_engine/src/core/backfill.rs#L127) |
 | 026 | storage/chunk_engine/src/alloc · 组分配与计数 | 3 | [group_allocator.rs](../../src/storage/chunk_engine/src/alloc/group_allocator.rs#L47) |

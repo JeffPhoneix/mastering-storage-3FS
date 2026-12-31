@@ -18,7 +18,7 @@ pub struct ClustersConfig {
 
 // 一个分配器持有一套固定编号的簇文件，块通过共享分配器维持句柄生命周期。
 pub struct Clusters {
-    // 保留该容量对应的目录，创建分配器时用它标识打开的是哪套文件。
+    // 调试输出用目录标识这套文件，读写时直接按簇号查表。
     pub path: PathBuf,
     // 分配器用这个容量加载组状态，实际读写偏移由传入的位置编码计算。
     pub chunk_size: Size,
@@ -65,16 +65,17 @@ impl Clusters {
         })
     }
 
-    // 按组预留连续空间，前台按需扩容和后台补充空闲组都经过这里。
+    // 为整组预留一段连续的文件偏移，底层设备上的物理区间未必连续。
     pub fn allocate(&self, group_id: GroupId) -> Result<()> {
-        // 前台扩容时先标记正在分配再释放互斥锁，让其他请求能检查空槽，缺槽时等待通知。
-        // 预留结束后调用方重新加锁登记成败并唤醒等待者，成功时在解锁前取走自己的槽位。
+        // 前台缺槽且允许扩容时，Allocator 在锁内认领扩组任务，解锁后才来这里预留空间。
+        // 返回后前台重新持锁登记成败并通知等待者，成功时先取槽再解锁，等待者拿锁后重新查找空槽。
+        // 后台预分配还需写入空位图，写库失败时组号退回未分配集合，已预留的区间不会自动打洞。
         self.files[group_id.cluster() as usize].fallocate(group_id, false)
     }
 
     // 后台回收先移除组元数据，再请求释放对应簇中的文件区间。
     pub fn deallocate(&self, group_id: GroupId) -> Result<()> {
-        // 传入真值执行打洞，失败时上层把组放回已分配集合，此处不恢复元数据。
+        // 打洞失败时分配器把组放回内存中的空组池，先前删除的位图记录不会在这里重建。
         self.files[group_id.cluster() as usize].fallocate(group_id, true)
     }
 
@@ -98,7 +99,7 @@ impl Clusters {
         offset: u32,
         use_normal_fd: bool,
     ) -> Result<()> {
-        // 偏移仍相对槽位起点，单文件层再加基址并按需切换普通写句柄。
+        // Chunk 已按槽位容量裁剪切片，这里只选文件，不再检查槽内字节偏移和长度是否越界。
         self.files[pos.cluster() as usize].pwrite(pos, buf, offset, use_normal_fd)
     }
 
@@ -117,23 +118,22 @@ impl Clusters {
     // 向异步读路径提供槽位的两个描述符编号和基址，返回值本身不延长文件寿命。
     pub fn fd_and_offset(&self, pos: Position) -> FdAndOffset {
         // 通过槽位中的簇号借用文件，异步读任务靠持有块及其分配器维持句柄有效。
-        // 服务端等各读段都完成才结算该任务，最后一个任务通知整批完成后批对象即可释放。
         let cluster = &self.files[pos.cluster() as usize];
-        // 上层为每个物理块补上容量并导出读区间，供服务端拆分请求。
+        // Chunk::read_extents 为每个槽补上容量，服务端按读区间与各槽的交集生成读段。
         FdAndOffset {
             // 缓冲读选用这个编号，取原始值不会复制或转移文件所有权。
             normal_fd: cluster.normal_fd.as_raw_fd(),
-            // 非缓冲读选用第二个编号，实际打开标志仍取决于文件系统探测结果。
+            // 服务端关闭缓冲读时直接选这个编号，不经过 Cluster::pread 的对齐判断。
             direct_fd: cluster.direct_fd.as_raw_fd(),
             // 导出槽位在文件中的字节基址，服务端再加本次读段相对槽位的偏移。
             offset: pos.offset().into(),
         }
     }
 
-    // 同一文件系统内只需选一个簇发起同步，覆盖本套文件及同挂载点的其他容量目录。
+    // Allocators 只同步首个容量档的零号簇所在的文件系统，前提是所有档位都在该文件系统上。
     /// Call syncfs to sync all filesystem metadata (all files share same filesystem).
     pub fn syncfs(&self) -> Result<()> {
-        // 完整打开保证零号簇存在，同步失败沿分配器返回并阻止本轮清理脏标记。
+        // 完整打开保证零号簇存在，这里不会逐目录检查挂载关系。
         self.files[0].syncfs()
     }
 
@@ -157,7 +157,7 @@ impl Clusters {
         // 位置决定要查询映射的簇文件，逻辑块标识只用于错误定位。
         let cluster = &self.files[pos.cluster() as usize];
 
-        // 为当前物理块单独构造读取选项，探测和实读取用同一套区间策略。
+        // 首轮探测和第二轮读取按相同的槽位边界分段，仅切换 dry_run。
         let options = Options::new()
             // 允许复用全局块设备缓存，减少逐块恢复时重复打开设备的开销。
             .with_cache(true) // Enable global block device cache
@@ -167,10 +167,11 @@ impl Clusters {
             .with_zero_unwritten(false) // Don't zero unwritten extents - read raw data
             // 实际读取要求填满传入的分段缓冲区，避免用残缺数据做整块校验。
             .with_read_exact(true) // Ensure full buffer is read
-            // 首轮将 dry_run 设为真以探测区间，需要恢复或强制校验时再设为假读取内容。
+            // 首轮若所有分段都回退且未强制校验，Chunk::verify_data 直接返回，跳过第二轮。
             .with_dry_run(dry_run); // Dry run mode if specified
 
-        // 上层逐块汇总未走回退路径的状态，校验通过且探测到未写入区间时才回写。
+        // 首轮任一段满足 !state.used_fallback，整块校验通过后就从块头回写到对齐后的长度。
+        // 单独强制校验只要求实读并核对有效字节的 CRC32C，第二轮的回退状态不改变回写决定。
         cluster
             // 借用第二个文件句柄作为查询文件映射的入口，底层块设备由读取库解析。
             .direct_fd

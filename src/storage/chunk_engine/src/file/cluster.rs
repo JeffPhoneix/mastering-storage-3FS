@@ -14,7 +14,7 @@ use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
 // 从块引擎取得位置编码、对齐判定和统一错误类型。
 use super::super::*;
 
-// 打洞时保留文件长度，使回收中间或尾部的组都不会改变其他槽位的寻址方式。
+// 即使回收文件末尾的组也保留文件长度，不能用文件长度推算仍占用的组数。
 const PUNCH_HOLE_FLAGS: i32 = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
 
 // 一个簇对应一个数据文件，多个组按固定跨度共用其中的不同区间。
@@ -47,7 +47,7 @@ impl Cluster {
             .write(true)
             // 目录探测结果决定打开标志，具体请求的对齐检查留到读写时进行。
             .custom_flags(if support_direct_io {
-                // 允许直接读写时绕过页缓存，该标志本身不提供同步持久化保证。
+                // 请求绕过页缓存，这个句柄没有同时设置普通句柄上的 O_SYNC。
                 libc::O_DIRECT
             } else {
                 // 对识别出的 ZFS 使用同步普通读写，调用方仍可按原接口选择句柄。
@@ -84,16 +84,15 @@ impl Cluster {
                 group_id.size().into(),
             )
         };
-        // 系统调用以负一报告失败，此处没有读写循环对中断的重试。
+        // fallocate 返回负一就上报错误，即使被中断也不在这里重试。
         if res == -1 {
-            // 保留失败的描述符和系统错误，分配器据此收到失败结果。
             Err(Error::IoError(format!(
                 "fallocate {} error: {:?}",
                 self.normal_fd.as_raw_fd(),
                 std::io::Error::last_os_error()
             )))
         } else {
-            // 空间操作成功后返回上层，后台预分配还需要登记组元数据。
+            // 这里只确认文件区间操作成功，组位图和空组池由上层维护。
             Ok(())
         }
     }
@@ -114,7 +113,7 @@ impl Cluster {
         while !buf.is_empty() {
             // 仅在未强制普通读、初始条件满足且剩余长度仍对齐时选第二个句柄。
             let fd = if !use_normal_fd && aligned && is_aligned_len(buf.len() as u32) {
-                // 借用簇中为对齐请求准备的句柄，读完后仍可供其他请求使用。
+                // 初始长度与剩余长度都对齐，已读字节数也必然对齐，地址和偏移可同步推进。
                 &self.direct_fd
             } else {
                 // 短读若留下不对齐的尾段，改用普通句柄继续填充。
@@ -147,7 +146,7 @@ impl Cluster {
         offset: u32,
         use_normal_fd: bool,
     ) -> Result<()> {
-        // 记录源地址、总长度和槽内起点是否全部满足直接写的对齐要求。
+        // 初始地址、长度或槽内偏移有一项未按 4096 字节对齐，整段写入都用普通句柄。
         let aligned = is_aligned_io(buf, offset);
         // 将相对槽位的写入起点换算为簇文件内的字节位置。
         let mut offset = pos.offset() + offset;
@@ -155,10 +154,9 @@ impl Cluster {
         while !buf.is_empty() {
             // 调用方可强制普通写，否则初始对齐且本轮剩余长度对齐才走第二个句柄。
             let fd = if !use_normal_fd && aligned && is_aligned_len(buf.len() as u32) {
-                // 对齐写复用打开时选定的直接或同步句柄。
                 &self.direct_fd
             } else {
-                // 初始未对齐或短写打破对齐时，通过普通句柄写剩余数据。
+                // 初始对齐的请求若因短写改用普通句柄，剩余长度恢复对齐后仍可切回。
                 &self.normal_fd
             };
 
@@ -189,12 +187,11 @@ impl Cluster {
         offset: u32,
         use_normal_fd: bool,
     ) -> Result<()> {
-        // 把一次同步系统调用交给循环驱动，闭包只借用当前批次和选中的文件。
+        // 闭包只提交一批，短写续传和中断重试统一由 pwritev_with 处理。
         self.pwritev_with(pos, bufs, offset, use_normal_fd, |fd, bufs, offset| {
             // SAFETY: IoSlice is ABI-compatible with libc::iovec on Unix. Its
             // borrowed buffers remain live for the duration of this call, and
             // pwritev only reads them. The write loop bounds the vector count.
-            // 借用的切片在系统调用返回前保持有效，内核按描述符顺序读取数据。
             let written = unsafe {
                 // 按本批向量数和文件绝对偏移提交，返回量按字节计而非向量个数。
                 libc::pwritev(
@@ -227,7 +224,7 @@ impl Cluster {
     ) -> Result<()> {
         // POSIX guarantees at least 16 vectors per call. Current callers use at
         // most three, so they fit in one call without any temporary allocation.
-        // 每批最多提交 16 段，超出的部分在前面的字节写完后继续提交。
+        // 每轮只取剩余段的前 16 段，短写后重新截取，下一批可以包含本轮未提交的段。
         const MAX_VECTORS: usize = 16;
         // Empty slices need not have aligned pointers. Some Direct I/O paths
         // check even zero-length vectors, so remove all empty segments while
@@ -279,7 +276,7 @@ impl Cluster {
                 Err(e) => Self::handle_error(e)?,
             }
         }
-        // 所有有效段均已消耗，安全追加路径此后才更新长度和校验信息。
+        // 这里只写完一个槽，Chunk::safe_write_impl 等所有槽都写完才更新逻辑长度和校验值。
         Ok(())
     }
 
@@ -304,12 +301,12 @@ impl Cluster {
     pub fn syncfs(&self) -> Result<()> {
         // 普通句柄只用于定位所在文件系统，同步范围也覆盖其他簇文件。
         let res = unsafe { libc::syncfs(self.normal_fd.as_raw_fd()) };
-        // 同步失败时向元数据层返回错误，本轮不会进入脏标记删除阶段。
+        // MetaStore 在同步前已推进脏标记代号，失败时不回退代号，也不执行本轮删除。
         if res == -1 {
-            // 读取本次同步的系统错误并封装为引擎输入输出错误。
+            // 与 fallocate 一样，中断也直接转为 IoError。
             Err(Error::with_errno("syncfs error"))
         } else {
-            // 同步成功后，元数据层还需按此前划定的代次范围清理脏标记。
+            // 元数据层随后才扫描旧式标记和截至上一代的记录，删除批次仍可能失败。
             Ok(())
         }
     }
