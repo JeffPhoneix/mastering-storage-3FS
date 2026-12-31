@@ -72,7 +72,7 @@ class Writer {
     // WRITE_ONLY: an unregistered BYPASS writer may still commit at the version
     // of the activation that follows, the shard's floor, which validation
     // accepts. A permit that was ACTIVE at prepare puts this commit above it.
-    // 只有全部相关分片可读且支持同版本碰撞保护才允许直接缓存写值。
+    // 按准备时的许可判断整笔写入，只要一片非 ACTIVE 或缺少同版本保护，就放弃全部提交值回填。
     bool allowsCommitValueCache() const;
 
    private:
@@ -99,14 +99,14 @@ class Writer {
   // while the fences are declared (see unsafe_skip_bypass_write_fences).
   // 跟踪事务借此决定首次 FDB 读取是否值得预取读版本。
   bool needsReadVersion() const { return !config_.unsafe_skip_bypass_write_fences(); }
-  // 在业务事务上声明冲突并按依赖登记，成功后调用方接管此次尝试。
+  // 成功时交出仍占在途计数的尝试，调用方须在原生提交前复查取消和许可期限。
   CoTryTask<Attempt> prepare(kv::IReadWriteTransaction &transaction, std::span<const Dependency> dependencies);
   // Finish errors never replace the business commit's outcome.
-  // 消费登记并结合原生提交结果与版本决定是否向目录发送完成通知。
+  // 返回目录收尾使用的分类，调用方仍向业务层返回原生提交结果。
   CoTask<CommitOutcome> complete(Attempt attempt,
                                  kv::IReadWriteTransaction &transaction,
                                  const Result<Void> &committed);
-  // 原生提交尚未开始时，以无写入效果结束可能到达目录的登记。
+  // 仅在原生提交前用空上界尝试关闭登记，是否取消底层事务由调用方决定。
   CoTask<void> abandon(Attempt attempt);
 
  private:
@@ -133,7 +133,7 @@ class Writer {
   uint64_t nextAttempt_ = 0;
   // 串行化序号分配和停机受理、计数变更，不跨网络等待持有。
   std::mutex mutex_;
-  // 记录已受理但尚未释放的尝试数，包括正在准备的写入。
+  // 从 prepare 受理计到 Attempt 释放，全旁路也计入，无依赖直接提交的事务不计入。
   size_t activeCommits_ = 0;
   // 停机时置假，此后 prepare 不再增加计数。
   bool accepting_ = true;

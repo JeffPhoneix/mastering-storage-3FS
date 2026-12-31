@@ -37,7 +37,7 @@ std::vector<ReadSessionClient::Group> ReadSessionClient::group(std::span<const u
     const auto shard = ReadSessionLayout::shardOf(inodes[position]);
     // 同分片后续编号复用首次查询结果。
     if (slot[shard] == kUnseen) {
-      // 这里取写目标许可，允许路由到尚不能提供缓存读的目录实例。
+      // 续报和查询都按写目标路由，分片处于只写或排空阶段也会联系记录中的实例。
       auto permit = snapshot->permit(shard);
       // 快照未提供有效许可时无法判断应向哪个实例发送。
       if (!permit) {
@@ -86,7 +86,7 @@ CoTryTask<void> ReadSessionClient::report(std::span<const uint64_t> inodes) {
   if (!missing.empty())
     // 用未就绪状态提示调用方稍后重报。
     firstError = Status(MetaCode::kReadSessionNotReady, "no current cache directory control record");
-  // 全部旁路或输入为空时无需发送。
+  // 没有可路由的组时跳过 RPC，缺许可的错误仍由下方返回。
   if (!groups.empty()) {
     // 每个请求携带目标实例和该实例负责的编号。
     std::vector<ReadSessionBatch> batches;
@@ -109,7 +109,7 @@ CoTryTask<void> ReadSessionClient::report(std::span<const uint64_t> inodes) {
     // 一次上报只计一次失败。
     reportFailed.addSample(1);
     // Reports are idempotent: the sender may retry through another Meta or later.
-    // 将底层原因附在统一的未就绪错误中，重复上报可再次刷新接收时间。
+    // 统一返回未就绪，本层不重发，重报通过 Meta 的时效检查后按目录接收时间续期。
     co_return makeError(MetaCode::kReadSessionNotReady, fmt::format("read-session report failed: {}", *firstError));
   }
   // 所有需要发送的组均成功，或本批没有需要发送的组。
@@ -137,7 +137,7 @@ CoTask<ReadSessionClient::Answers> ReadSessionClient::query(std::span<const uint
     batches.reserve(groups.size());
     // 复制查询编号，保留原分组中的位置表供异步返回后使用。
     for (auto &group : groups) batches.push_back({group.descriptor, group.inodes});
-    // 等待各服务端返回按分片排列的状态及有效期。
+    // RpcDirectory 先核对每个服务端的应答项数，再按原批次下标回填各组结果。
     auto results = co_await directory_.queryReadSessions(std::move(batches));
     // 分组独立验收，单组错误不丢弃其他组的有效答复。
     for (size_t index = 0; index < groups.size(); ++index) {
@@ -147,13 +147,13 @@ CoTask<ReadSessionClient::Answers> ReadSessionClient::query(std::span<const uint
       if (!results) {
         // 将整批错误用于本组，跳过状态解码。
         error = results.error();
-      // 分片仍在收集首个有效期内的报告时也会单独拒答。
+      // 例如目录首次观察到新实例后未满一个保护期，查询会被拒绝，此时仍能接收续报。
       } else if (!(*results)[index]) {
         // 保存该分片返回的具体错误。
         error = (*results)[index].error();
       // 目录和 Meta 的有效期必须按秒完全相同。
       } else if ((*results)[index]->ttlSeconds != ttlSeconds) {
-        // 过期规则不一致时不能采信该组的空闲判断。
+        // 过期规则不一致时整组作废，连持有状态也不回填。
         error = Status(MetaCode::kInconsistent, "read-session TTL differs between Meta and the cache directory");
       // 返回项数必须与原组位置表等长才能安全回填。
       } else if ((*results)[index]->states.size() != groups[index].positions.size()) {
@@ -180,7 +180,7 @@ CoTask<ReadSessionClient::Answers> ReadSessionClient::query(std::span<const uint
       for (size_t i = 0; i < states.size(); ++i) answers.states[groups[index].positions[i]] = states[i];
     }
   }
-  // 有未答项时记录批次失败和实际受影响的编号数。
+  // 指标按缺答批次计数，日志另列缺答位置数，重复编号也按位置计入。
   if (answers.firstError) {
     queryUnanswered.addSample(1);
     // 统计仍为空的位置，已确认空闲的项不计入缺答。

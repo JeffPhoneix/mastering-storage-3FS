@@ -29,7 +29,7 @@ class ReadBufferPool : public folly::NonCopyableNonMovable {
   using Index = uint32_t;
   // 每槽预留 128 字节，单桶读也独占一槽。
   static constexpr size_t kSlotBytes = 128;
-  // 批量读每槽连续接收 16 个八字节目录公开字。
+  // 每波每槽最多接收 16 个八字节公开字，远端桶号无需连续。
   static constexpr size_t kWordsPerSlot = kSlotBytes / sizeof(uint64_t);
   // 默认将空闲索引分散在八个独立队列中。
   static constexpr uint32_t kDefaultShardCount = 8;
@@ -60,12 +60,12 @@ class ReadBufferPool : public folly::NonCopyableNonMovable {
     // 同片所有槽共享这块注册内存，分片之间独立持有引用计数。
     net::RDMABuf memory;
     // MPMCQueue aligns its counters and the containing shard to cache lines.
-    // 并发读者从队列取走槽号，最后一个租约持有者负责归还。
+    // 并发读者从队列取走槽号，归还责任随唯一的租约转移。
     folly::MPMCQueue<Index> free;
   };
 
  public:
-  // 移动租约转移独占使用权，析构时才允许其他读取复用槽。
+  // 租约独占一个槽，析构或被移动赋值覆盖时归还原槽。
   class Lease : public folly::MoveOnly {
    public:
     // 从源对象取走分片指针，令其析构时不再归还。
@@ -93,11 +93,11 @@ class ReadBufferPool : public folly::NonCopyableNonMovable {
     uint8_t *data() const { return shard_->memory.ptr() + size_t(index_) * kSlotBytes; }
     // Views share the shard's registration, not the slot lease. Keep this lease
     // until every read using a view has consumed its terminal completion.
-    // 按槽内字节偏移和长度生成供 RDMA 请求使用的注册内存视图。
+    // 视图只共享内存注册，调用方须收齐使用该槽的 RDMA 读完成通知后才能归还租约。
     net::RDMABuf buffer(size_t offset, size_t bytes) const {
       // 先检查偏移再用剩余容量检查长度，避免跨槽写入。
       assert(offset <= kSlotBytes && bytes <= kSlotBytes - offset);
-      // 把槽内偏移换成整片内存中的字节偏移，视图本身不阻止槽被归还。
+      // 以槽首地址为基准，把槽内偏移换成相对整片起点的字节数。
       return shard_->memory.subrange(size_t(index_) * kSlotBytes + offset, bytes);
     }
 
@@ -175,7 +175,7 @@ class ReadBufferPool : public folly::NonCopyableNonMovable {
       // 走到数组末尾后从第零片继续，覆盖随机起点之前的候选片。
       if (++shardIndex == shardCount_) shardIndex = 0;
     }
-    // 目录层将空结果转为无缓冲错误，校验器据此放弃缓存命中。
+    // readMany 凑不齐一波所需的槽时，归还本组新借的槽并向整组返回 kRDMANoBuf。
     return std::nullopt;
   }
 

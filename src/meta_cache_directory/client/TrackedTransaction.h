@@ -34,12 +34,12 @@ class KeyPolicy {
   // The keys with dependencies that a transaction just committed successfully.
   // The directory already fences them; this only lets a local cache drop its
   // own copies early.
-  // 确定提交成功后通知策略淘汰这些键的本地旧副本。
+  // 成功后 MetaKeyPolicy 淘汰本机点值，MetadataWriter 只登记依赖，无本机缓存要清理。
   virtual void committed(std::span<const String> keys) const = 0;
   // Admission only; these callbacks never replace the transaction's real read.
   // Cache maintenance runs after the read or commit it follows has succeeded
   // and has no failure to report, hence noexcept.
-  // 默认不接收读回填，只有显式支持的策略才会触发取版本。
+  // 默认跳过读回填所需的版本查询，写屏障仍可独立请求版本。
   virtual bool cacheReads(std::string_view) const noexcept { return false; }
   // Whether reads served or admitted through the local cache, and the version
   // labels derived from them, may currently ask for the read version.
@@ -137,7 +137,7 @@ class TrackedTransaction final : public Base {
     std::lock_guard lock(mutex_);
     // 只查上一次成功提交保留的元数据写记录。
     auto found = committedWrites_.find(key);
-    // 未写过时返回空，创建响应可以改用读取时的版本。
+    // 未写过时返回空，BatchedOp::labelCreate 可用读版本，labelReturned 则返回零。
     if (found == committedWrites_.end()) return std::nullopt;
     // 取出该键是否只有一次可确定写入的证据。
     const auto &write = found->second;
@@ -172,7 +172,7 @@ class TrackedTransaction final : public Base {
   CoTryTask<std::optional<String>> get(std::string_view key) override { return read(key, false); }
   // 快照点读走相同回填逻辑，但底层使用快照接口。
   CoTryTask<std::optional<String>> snapshotGet(std::string_view key) override { return read(key, true); }
-  // 明确要求不回填时直接读取原生快照，跳过策略和版本查询。
+  // 绕过 read 的回填和取版本步骤，底层 FDB 仍可能随首次读取预取版本。
   CoTryTask<std::optional<String>> snapshotGetNoFill(std::string_view key) override { return Base::snapshotGet(key); }
 
   // 先让引擎执行点写及变更检查，再记录可用于提交回填的值。
@@ -188,7 +188,7 @@ class TrackedTransaction final : public Base {
   CoTryTask<void> clear(std::string_view key) override {
     // 先经底层变更钩子登记依赖，再在事务中清除该键。
     auto result = co_await Base::clear(key);
-    // 成功后用已记录的空值表示删除，供负缓存候选使用。
+    // 成功后用空值记录删除，MetaCache 可缓存目录项不存在的结果，但不缓存缺失的 inode。
     if (result) recordWrite(key, std::nullopt);
     // 删除失败时不留下成功清除的候选值。
     co_return result;
@@ -207,7 +207,7 @@ class TrackedTransaction final : public Base {
     }
     // 没有影响缓存的依赖时无需请求许可和登记桶。
     if (dependencies_.empty()) {
-      // 直接等待原生提交，仍会经过引擎的提交检查。
+      // 仍经过引擎的提交检查，但不占用 Writer 在途计数，也不受其停机开关限制。
       auto committed = co_await Base::commit();
       // 不论提交成败都停止本轮缓存读取。
       endCacheUse();
@@ -232,7 +232,7 @@ class TrackedTransaction final : public Base {
     if (!attempt->permitsValid()) {
       // 先尝试解除已经取得的目录登记，保留原生事务。
       co_await writer_.abandon(std::move(*attempt));
-      // 返回可重试错误，让下一次准备重新取得许可。
+      // 返回可重试错误，本轮写集仍在，若直接再调 commit 则重新取许可并登记。
       co_return makeError(TransactionCode::kRetryable, "write permit expired before commit");
     }
     // 接管需要淘汰的键列表，避免随后清理尝试状态时丢失。
@@ -246,7 +246,7 @@ class TrackedTransaction final : public Base {
     auto written = takeWrites();
     // Keep dependencies until the native commit finishes. An explicitly
     // qualified Base::commit must never reuse this write set without Writer.
-    // 允许引擎的 beforeCommit 检查通过，避免显式调用基类绕过登记。
+    // 本次原生提交已完成登记，beforeCommit 可放行，作用域外直接调用基类仍受检查。
     commitAuthorized_ = true;
     // 无论如何离开此作用域都撤销提交授权。
     SCOPE_EXIT { commitAuthorized_ = false; };
@@ -266,7 +266,7 @@ class TrackedTransaction final : public Base {
     // recorded payloads are published without reading the database again.
     // 默认不给提交值附可复用版本，零表示无法安全标记。
     uint64_t label = 0;
-    // 只有业务成功、分片允许且确有候选值时才需要提取版本。
+    // 此处只看业务结果和候选资格，前台通知失败也可尝试回填，使用时仍须校验桶。
     if (committed && fill && !values.empty()) {
       // 获取本次提交的实际版本，查询失败则跳过回填并保持零标签。
       if (auto version = Base::getCommittedVersionResult()) {
@@ -283,7 +283,7 @@ class TrackedTransaction final : public Base {
       std::lock_guard lock(mutex_);
       // 即使无法回填也保留写过哪些键，防止误用这些键的旧读版本。
       committedWrites_ = std::move(written);
-      // 记录本轮可安全用于单次写入的公共版本或零。
+      // 标签表示候选可用的提交版本，MetaCache::fill 仍可能因开关或版本下限拒绝驻留。
       committedLabel_ = label;
     }
     // 返回原生提交结果，目录恢复和本地缓存维护不改变业务结论。
@@ -354,7 +354,7 @@ class TrackedTransaction final : public Base {
       const auto contains = [&](Dependency::Kind kind, std::string_view dependencyKey) {
         // 扫描本次追加的依赖，找到匹配项即可结束。
         return std::any_of(added.begin(), added.end(), [&](const Dependency &dependency) {
-          // 同样的字节用作点键和前缀时属于不同的桶映射。
+          // 点依赖与前缀依赖必须分别匹配，即使哈希落到同一桶也不能互相替代。
           return dependency.kind == kind && dependency.key == dependencyKey;
         });
       };
@@ -473,7 +473,7 @@ class TrackedTransaction final : public Base {
     return Void{};
   }
   // The engine's reset(), successful onError() and cancel(), however called.
-  // 原生重置、成功重试或取消都会触发清理，取消路径随后再禁用缓存。
+  // reset、成功的 FDB onError 或原生取消触发清理，跟踪层 cancel 返回前再禁用缓存。
   void onNativeReset() override { forget(CacheUse::Fill); }
   // Drops the attempt's record; `next` is the cache use from here on.
   // 丢弃本次尝试的跟踪状态，并发布下一阶段允许的缓存操作。
@@ -508,7 +508,7 @@ class TrackedTransaction final : public Base {
   // Mutations may run concurrently. The caller must join them before
   // commit/retry/reset/cancel, and serialize those lifecycle operations.
   // The flags below are therefore also accessed without this lock by commit().
-  // 保护并发变更的容器及提交记录，提交前调用方须先等待所有变更结束。
+  // 锁只保护并发变更和记录访问，调用方须等变更结束后再串行执行提交、重试、重置或取消。
   mutable std::mutex mutex_;
   // 初始允许回填，写入或显式降级时向并发读取发布更严限制。
   std::atomic<CacheUse> cacheUse_{CacheUse::Fill};

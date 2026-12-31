@@ -14,7 +14,7 @@ namespace hf3fs::meta_cache_directory::client {
 struct Probe {
   // 由点键或前缀依赖映射而来，越界时拒绝使用缓存。
   uint64_t bucket = 0;
-  // 副本所带的版本，必须同时覆盖分片下限和桶内写入上界。
+  // 回源副本携带快照版本，直接回填的点写携带提交版本，两者都要覆盖分片下限和桶上界。
   uint64_t readVersion = 0;
 };
 
@@ -24,7 +24,7 @@ enum class Verdict : uint8_t {
   Valid,        // every write that may have touched the bucket is visible at readVersion
   // 副本早于分片下限或目录记录的写入上界。
   Stale,        // a later write committed, or the value predates the shard's cache floor
-  // 桶内仍有写入登记，不能据此给回源结果确定缓存版本。
+  // 桶内仍有未关闭的登记，MetaCache 点查会回源并禁止该项回填。
   Locked,       // a write is in flight; reload now and do not cache the result
   // 许可、通信或编码检查失败，无法证明副本有效。
   Unavailable,  // the shard is not readable now, or the read failed
@@ -34,11 +34,11 @@ enum class Verdict : uint8_t {
 // floor. Only Valid carries a stamp. A value loaded after this observation may
 // be cached at cacheStamp if its actual read version is at least cacheStamp;
 // subsequent use must still validate against the directory.
-// 一次桶观察可以复用于多个候选版本的比较。
+// Valid 表示取得了可比较的版本门槛，副本能否通过还要由 verdictOf 比较版本。
 struct Observation {
   // 默认拒绝缓存命中，只有成功读取或已知下限时才显式赋值。
   Verdict verdict = Verdict::Unavailable;
-  // 有效观察要求的最低版本，锁定或不可用时忽略此字段。
+  // 实读成功且未锁定时取桶上界与分片下限的较大值，锁定或不可用时忽略。
   uint64_t cacheStamp = 0;
 };
 
@@ -70,12 +70,12 @@ class Validator {
   // 接管探测数组并按原顺序逐项返回判定，允许部分分片不可用。
   CoTask<std::vector<Verdict>> validate(std::vector<Probe> probes);
   // Observe one bucket before loading data. Returns Valid, Locked or Unavailable.
-  // 回源前观察单桶，供父目录列表等路径确定可用的版本下限。
+  // 列目录用父前缀桶的观察值匹配缓存区间，回源快照也须达到该门槛才可缓存。
   CoTask<Observation> observe(uint64_t bucket);
   // observe() for many buckets in one directory call, aligned with `buckets`.
   // A probe at readVersion R is Valid exactly when the observation is Valid
   // and cacheStamp <= R, so one read can judge several versions of a value.
-  // 批量观察不预设副本版本，相同桶共享一次读取。
+  // MetaCache 批量核对客户端版本标签时先观察各桶，同桶的多个标签共用一次读取。
   CoTask<std::vector<Observation>> observe(std::span<const uint64_t> buckets);
   // The verdict validate() would give a probe at `readVersion`, judged from an
   // observation already made.

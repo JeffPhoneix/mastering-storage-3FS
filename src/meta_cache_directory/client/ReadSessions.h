@@ -27,20 +27,20 @@ class ReadSessionClient {
       : directory_(directory),
         view_(view) {}
 
-  // 接收已校验的 inode 编号，旁路分片可跳过，其余失败允许发送方重报。
+  // 调用方先校验编号和采样时间，整批上报成功也可能包含未向目录续期的旁路分片。
   CoTryTask<void> report(std::span<const uint64_t> inodes);
 
   // 同时保存逐项状态与首个错误，供不同调用方决定能否使用部分答案。
   struct Answers {
     // Aligned with the queried inodes; nullopt when the owner could not answer.
-    // 与输入位置一一对应，空项不能作为无人持有的证据。
+    // 与输入位置一一对应，GC 只将有答复的 inode 放入本轮状态表，缺答的任务留在原队列。
     std::vector<std::optional<ReadSessionState>> states;
     // The first failure, when some inode has no answer.
-    // 对外查询遇错即失败，内部检查在全部无答案时才返回该错误。
+    // 旧版查询无法编码未知状态，任一缺答就整批失败，供 GC 使用的 check 仅在全部缺答时返回此错误。
     std::optional<Status> firstError;
   };
   // `ttlSeconds` is the caller's TTL; replies with another TTL are rejected.
-  // 以 Meta 的整秒有效期核对目录答复，拒绝按不同过期规则得出的状态。
+  // ReadSessionManager 将保护期向上取整到秒，目录返回的秒数必须与之相等。
   CoTask<Answers> query(std::span<const uint64_t> inodes, uint32_t ttlSeconds);
 
  private:

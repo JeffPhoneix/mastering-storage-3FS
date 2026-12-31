@@ -13,7 +13,7 @@ namespace {
 
 // 统计整批登记失败或逐项检查中发现的失败。
 monitor::CountRecorder beginFailed("meta_cache_directory.client.begin_failed");
-// 统计提交成功且没有目录登记的尝试。
+// 只统计经 Writer 准备且全部分片旁路的成功提交。
 monitor::CountRecorder bypassCommits("meta_cache_directory.client.bypass_commit");
 // 统计提交成功且有目录登记的尝试。
 monitor::CountRecorder registeredCommits("meta_cache_directory.client.registered_commit");
@@ -105,7 +105,7 @@ bool Writer::Attempt::allowsCommitValueCache() const {
   return !permits_.empty() && std::all_of(permits_.begin(), permits_.end(), [](const Permit &permit) {
     // 旁路没有目标，无法依赖服务端的同版本保护。
     const auto *target = permit.writeTarget();
-    // 目标须声明同版本碰撞保护且准备时已是 ACTIVE，排除切换期未登记的并发写。
+    // 只写阶段取得的许可不足以回填，旧旁路写仍可能与本次写入共用激活时的下限版本。
     return target && target->commitValueCache && permit.canCacheRead();
   });
 }
@@ -122,7 +122,7 @@ void Writer::release(Attempt &attempt) {
 
 // 仅发送一次前台完成通知，不以通知结果覆盖业务结果。
 CoTask<void> Writer::finish(Attempt &attempt) {
-  // 在移交向量前保存应答数量，供检查部分失败。
+  // 在移交向量前保存预期应答数，供检查部分失败。
   const auto count = attempt.completions_.size();
   // 全旁路或所有登记均确定未发出时无需 RPC。
   if (!count) co_return;
@@ -178,7 +178,7 @@ CoTryTask<Writer::Attempt> Writer::prepare(kv::IReadWriteTransaction &transactio
   if (prepared.hasException()) {
     // An exception also leaves already-submitted begins uncertain, while this
     // business transaction is known not to have reached commit yet.
-    // 以无效果通知所有可能生效的登记。
+    // 以空上界尝试关闭所有可能已生效的登记，不在本次准备中重发 begin。
     co_await abandon(std::move(attempt));
     // 等待清理后继续传播原始异常。
     prepared.exception().throw_exception();
@@ -189,7 +189,7 @@ CoTryTask<Writer::Attempt> Writer::prepare(kv::IReadWriteTransaction &transactio
   if (!result) {
     // 移交尝试并等待前台撤销通知结束。
     co_await abandon(std::move(attempt));
-    // 将原准备错误返回给事务，保留其重新准备的机会。
+    // 返回原错误，已向业务事务追加的读冲突不会随登记一起撤销。
     co_return makeError(std::move(result).error());
   }
   // 将计数和登记所有权转给事务，直至完成或放弃。
@@ -279,7 +279,7 @@ CoTryTask<void> Writer::prepareImpl(kv::IReadWriteTransaction &transaction,
   for (auto &[shard, changed] : shards) {
     // The permit is the only authorization source; never read F in the
     // business transaction. Wait for the next refresh instead.
-    // 从控制视图取得当前许可，业务事务本身无需读取控制记录。
+    // 每片独立取当前许可，刷新可能穿插其间，提交前要逐一复查这些副本的期限。
     auto permit = view_.permit(shard);
     // 首轮刷新尚未提供许可或旧许可已过期时不能继续。
     if (!permit) {
@@ -342,7 +342,7 @@ CoTryTask<void> Writer::prepareImpl(kv::IReadWriteTransaction &transaction,
   for (size_t index = 0; index < count; ++index) {
     // 使用目录层恢复到原请求顺序的状态。
     const auto &item = (*begun)[index];
-    // 即使应答丢失，只要可能送达就必须保留完成通知。
+    // 丢失应答或收到服务端拒绝时仍保留完成项，只有确定未发送的项才可删去。
     if (item.mayHaveRegistered) {
       // 跳过此前确定未发送的空位，避免在下标相同时自移动。
       if (pending != index) attempt.completions_[pending] = std::move(attempt.completions_[index]);
@@ -372,7 +372,7 @@ CoTryTask<void> Writer::prepareImpl(kv::IReadWriteTransaction &transaction,
 CoTask<CommitOutcome> Writer::complete(Attempt attempt,
                                        kv::IReadWriteTransaction &transaction,
                                        const Result<Void> &committed) {
-  // 提交已开始，只有引擎明确列出的无效果错误才按未写入处理。
+  // 已调用原生提交，冲突等明确未生效的错误可撤销登记，取消或网络错误按未知处理。
   auto outcome = kv::classifyCommitOutcome(committed, true);
   // 成功写入需要把实际提交版本作为目录的写入上界。
   if (outcome == CommitOutcome::Committed) {
@@ -385,7 +385,7 @@ CoTask<CommitOutcome> Writer::complete(Attempt attempt,
     // 已登记却缺少提交版本时，空上界会错误地表示未写入。
     } else if (!attempt.completions_.empty()) {
       XLOGF(DFATAL, "Committed cache write has no version: {}", version ? "negative" : version.error().describe());
-      // 按未知结果处理，让目录依据原始屏障恢复。
+      // 仅把目录收尾降为未知，保留业务成功结果，仍活动的登记由服务端按原屏障恢复。
       outcome = CommitOutcome::Unknown;
     }
     // 按是否有登记区分成功的业务提交，与完成通知是否成功无关。
@@ -407,7 +407,7 @@ CoTask<CommitOutcome> Writer::complete(Attempt attempt,
 
 // 原生提交尚未开始，所有可能送达的登记均可以空上界结束。
 CoTask<void> Writer::abandon(Attempt attempt) {
-  // 即使调用者已取消也等待通知结束，迟到的登记由服务端关闭记录拦截。
+  // 屏蔽取消直到通知结束，若服务端先接受 finish，就在关闭记录保留期内拒绝迟到的 begin。
   co_await folly::coro::co_withCancellation(folly::CancellationToken{}, finish(attempt));
 }
 

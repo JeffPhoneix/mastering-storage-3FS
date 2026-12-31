@@ -31,7 +31,7 @@ class CacheClient {
     CONFIG_OBJ(writer, Writer::Config);
   };
 
-  // 借用控制引擎、网络客户端和配置，三者都要存活到后台任务退出。
+  // 控制引擎、网络客户端和配置由外部持有，须比 CacheClient 活得更久。
   CacheClient(kv::IKVEngine &controlEngine, net::Client &rpc, const Config &config)
       // 控制记录和恢复屏障使用能取得新鲜读版本的引擎。
       : store_(controlEngine),
@@ -80,15 +80,15 @@ class CacheClient {
     co_return Void{};
   }
 
-  // 正常停机先阻止新写入并等待已受理的提交收尾。
+  // MetaServer 先停业务请求和后台写入来源，这里只排空 Writer 受理的尝试并停止控制任务。
   CoTask<void> stop() {
-    // 未成功启动或已经进入停机的对象无需重复执行清理。
+    // 进入停机就会清除 started_，再次调用不会等待前一次停机完成。
     if (!started_) co_return;
     // 清除运行标志并永久关闭本对象的启动入口。
     started_ = false;
     stopped_ = true;
     // Drain accepted writers while their directory and permits are still alive.
-    // 等待在途登记和前台完成通知用完目录及许可。
+    // 关闭 prepare 入口并等在途计数归零，读会话和缓存校验不计入其中。
     co_await writer_.stop();
     // 停止可能继续发起探测和控制变更的任务。
     co_await controller_.stop();
@@ -100,7 +100,7 @@ class CacheClient {
   Writer &writer() { return writer_; }
   // MetaCache 用此引用校验点查结果和父目录列表。
   Validator &validator() { return validator_; }
-  // MetaOperator 把会话客户端交给 ReadSessionManager。
+  // MetaServer 经 MetaOperator 将此引用交给 ReadSessionManager。
   ReadSessionClient &readSessions() { return readSessions_; }
 
  private:

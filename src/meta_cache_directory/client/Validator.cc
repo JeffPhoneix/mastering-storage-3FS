@@ -38,7 +38,7 @@ void countFailure(const Status &error) {
 // A malformed public word is Unavailable.
 // 将协议不接受的公开字转换成无观察结果。
 std::optional<Word> decode(uint64_t raw) {
-  // 仅合法版本值和专用锁标记能通过协议解码。
+  // 最高位为零的值都是合法版本，最高位置位时只接受全一的锁标记。
   auto word = Word::decode(raw);
   // 保留有效公开字，避免拿非法编码参与版本比较。
   return word ? std::optional<Word>(*word) : std::nullopt;
@@ -63,7 +63,7 @@ std::optional<Word> accept(const Result<uint64_t> &raw) {
 
 // 在分片下限已满足后，依据桶状态完成单项判定。
 Verdict judge(const Word &word, uint64_t readVersion) {
-  // 锁标记代表仍有写入在途，必须先于数值比较处理。
+  // 登记未关闭时即使业务提交已经返回，读者仍只能判为锁定。
   if (word.isLocked()) return Verdict::Locked;
   // 只有副本读版本覆盖已发布的写入上界时才能命中。
   return word.raw <= readVersion ? Verdict::Valid : Verdict::Stale;
@@ -81,7 +81,7 @@ const Permit *permitFor(const ControlView::Snapshot &snapshot, uint64_t bucket) 
 
 // 校验一个缓存副本，能从控制记录确定过期时省去远程读。
 CoTask<Verdict> Validator::validateOne(Probe probe) {
-  // 持有快照直到异步读结束，保证描述符指针仍有效。
+  // 持有快照使描述符跨异步读存活，许可期限只在取用时检查，读完不再复查。
   const auto snapshot = view_.snapshot();
   // 以依赖桶号查找读许可，不使用仅能登记写入的许可。
   const auto *permit = permitFor(*snapshot, probe.bucket);
@@ -234,7 +234,7 @@ CoTask<std::vector<Observation>> Validator::observeMany(std::span<const uint64_t
     // floor alone is a stamp above it.
     // 有候选版本且早于下限时，已经足以判定过期。
     if (!readVersions.empty() && readVersions[entry.index] < floor) {
-      // 构造仅供 verdictOf 比较的观察，较低的候选版本必然得到过期判定。
+      // 此处的 Valid 只供当前低版本与下限比较，不能拿这个未读桶的结果验证更高版本。
       observations[entry.index] = Observation{Verdict::Valid, floor};
       // 不为该项分配读取，即使同桶其他版本仍需访问目录。
       continue;
@@ -272,7 +272,7 @@ CoTask<std::vector<Observation>> Validator::observeMany(std::span<const uint64_t
     if (failed == words.begin() + end) continue;
     // 多项读取失败也只按首个错误统计一次。
     countFailure(failed->error());
-    // 放弃本片所有实际读取结果，下限短路的项不受影响。
+    // 本片安排了读取的项一律返回 Unavailable，已由下限判旧的项仍会得到 Stale。
     std::fill(usable.begin() + begin, usable.begin() + end, false);
   }
 
@@ -286,7 +286,7 @@ CoTask<std::vector<Observation>> Validator::observeMany(std::span<const uint64_t
     ++observed;
     // 从条目关联的结果槽解释协议值。
     const auto word = decode(*words[entry.read]);
-    // 编码错误仅使使用该字的项不可用。
+    // 编码错误只影响共用该字的项，同片其他桶仍可判定。
     if (!word) continue;
     // 写回原位置，锁定时不给版本，否则合并桶上界和分片下限。
     observations[entry.index] =
