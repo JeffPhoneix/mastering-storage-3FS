@@ -37,7 +37,7 @@ class Inode : public meta::Inode {
   // 接收已有的协议对象，连同文件布局或目录名一起移入服务端对象。
   Inode(Base base)
       : Base(std::move(base)) {}
-  // 四类新节点的初始链接数均为一，访问、状态变更和修改时间均取创建时间。
+  // 四类新节点的链接数初值均为一，atime、ctime 和 mtime 共用传入的创建时刻，持久化精度为微秒。
   Inode(InodeId id, Acl acl, UtcTime time, decltype(InodeData::type) type)
       : Base{id, InodeData{std::move(type), acl, 1, time, time, time}} {}
 
@@ -75,13 +75,13 @@ class Inode : public meta::Inode {
   // 从存储键恢复当前对象的编号，二进制解析失败按数据损坏上报。
   Result<Void> unpackKey(std::string_view key);
 
-  // 从已有键值对还原节点，供元数据缓存解码，命中校验由缓存层另行完成。
+  // 从缓存候选的键取编号、从值取属性，结果仍需通过 MetaCache 的业务检查和版本校验。
   static Result<Inode> newUnpacked(std::string_view key, std::string_view value);
 
   // The difference of `snapshotLoad` and `load` is the former won't add key of inode into read conflict set.
   // 快照查询允许键缺失，若稍后依赖该状态写回须先补读冲突。
   static CoTryTask<std::optional<Inode>> snapshotLoad(IReadOnlyTransaction &txn, InodeId id);
-  // 普通查询把该键纳入事务读冲突检查，成功但无值表示节点不存在。
+  // 在读写事务中，普通点查也保护缺键结果，纯只读事务的 get 可沿用快照读。
   static CoTryTask<std::optional<Inode>> load(IReadOnlyTransaction &txn, InodeId id);
 
   // 将此前快照读到的节点纳入提交检查，无需重读属性。
@@ -100,12 +100,12 @@ class Inode : public meta::Inode {
   // 只清除节点键，树根和不可变节点禁止经此入口删除。
   CoTryTask<void> remove(IReadWriteTransaction &txn) const;
 
-  // 按目录反查父目录项并核对编号，名称缺失时允许扫描父目录。
+  // 仅目录自身未保存名称时才扫描父目录，已有名称却查不到原编号时返回 kNotFound。
   CoTryTask<DirEntry> snapshotLoadDirEntry(IReadOnlyTransaction &txn) const;
 
   // Conflict-read from parent through the first unlinked directory or self-parented root,
   // including that boundary. Callers must inspect it before treating the chain as a live path.
-  // 从指定父目录向上追加祖先，调用方须检查末项是否已脱链或属于回收树。
+  // 从指定父目录向上追加到零链接或自指目录，出错时不撤回已追加的节点。
   static CoTryTask<Void> loadAncestors(IReadWriteTransaction &txn, std::vector<Inode> &ancestors, InodeId parent);
 
  private:

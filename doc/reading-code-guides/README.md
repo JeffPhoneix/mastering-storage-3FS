@@ -109,7 +109,7 @@
 | 055 | meta/components · 分配器 | 5 | [BalancedChainAllocator.cc](../../src/meta/components/BalancedChainAllocator.cc#L693) |
 | 057 | meta/store/ops · 打开与属性 | 5 | [Open.cc](../../src/meta/store/ops/Open.cc#L53) |
 | 060 | meta/store · 路径解析和目录 | 4 | [DirEntry.cc](../../src/meta/store/DirEntry.cc#L397) |
-| 064 | meta/store · 文件与会话 | 4 | [Inode.cc](../../src/meta/store/Inode.cc#L222) |
+| 064 | meta/store · 文件与会话 | 4 | [Inode.cc](../../src/meta/store/Inode.cc#L221) |
 | 066 | meta/base | 3 | [RootAccess.h](../../src/meta/base/RootAccess.h#L27) |
 | 068 | meta/store/ops · 目录创建和链接 | 5 | [Mkdirs.cc](../../src/meta/store/ops/Mkdirs.cc#L32) |
 | 070 | meta/store/ops · 目录查询和清理 | 4 | [List.cc](../../src/meta/store/ops/List.cc#L56) |

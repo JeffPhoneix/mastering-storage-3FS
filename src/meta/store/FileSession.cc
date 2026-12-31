@@ -35,7 +35,7 @@ struct SessionByInode {
   }
   // 按编码顺序拆键，返回的是文件编号和会话编号这一对定位信息。
   static std::pair<InodeId, Uuid> unpackKey(std::string_view key) {
-    // 先读出键空间标识，防止把其他类型的键误当成会话键。
+    // 前缀仅用于下方的 DFATAL 检查，调用方须先限定会话键空间。
     kv::KeyPrefix prefix;
     // 暂存文件编号的八字节小端表示，待完整拆键后再转回数值。
     InodeId::Key inodeId;
@@ -161,7 +161,7 @@ CoTryTask<std::optional<FileSession>> loadSession(IReadOnlyTransaction &txn, Id 
   XLOGF(DBG, "Load session {}, {}", id, sessionId);
   // 按索引和会话编号生成完整键，同一文件的其他会话不参与点查。
   auto key = SessionType::packKey(id, sessionId);
-  // 普通读把该键纳入冲突检查，让并发关闭能使依赖旧值的清理事务重试。
+  // 若关闭在点读后先提交，清理事务会因该键冲突而无法按旧记录推进文件时间。
   auto value = co_await txn.get(key);
   // 数据库错误直接交给外层事务处理，不能当作记录不存在。
   CO_RETURN_ON_ERROR(value);
@@ -175,7 +175,7 @@ CoTryTask<std::optional<FileSession>> loadSession(IReadOnlyTransaction &txn, Id 
     // 将已核验的会话交给调用方，保留客户端和登记时间。
     co_return result;
   }
-  // 成功读到缺失键时，后台可跳过已关闭会话的时间更新。
+  // 扫描和清理分属不同事务，轮到清理时会话可能已经关闭。
   co_return std::nullopt;
 }
 
@@ -200,7 +200,6 @@ std::string FileSession::prefix(InodeId inodeId) { return SessionByInode::prefix
 
 // 生成单个会话的完整存储键，避免调用方自行拼接编号字节。
 std::string FileSession::packKey(InodeId inodeId, Uuid sessionId) {
-  // 复用按文件组织的索引编码，确保外部定位与实际写入相符。
   return SessionByInode::packKey(inodeId, sessionId);
 }
 
@@ -212,7 +211,6 @@ Result<std::pair<InodeId, Uuid>> FileSession::unpackByInodeKey(std::string_view 
 
 // 为后台清理提供指定文件和会话的普通点读入口。
 CoTryTask<std::optional<FileSession>> FileSession::load(IReadOnlyTransaction &txn, InodeId inodeId, Uuid session) {
-  // 将事务借给按文件索引的查询任务，保留缺失和失败的区别。
   return loadSession<SessionByInode, InodeId>(txn, inodeId, session);
 }
 
@@ -221,13 +219,13 @@ CoTryTask<std::vector<FileSession>> FileSession::list(IReadOnlyTransaction &txn,
                                                       InodeId inodeId,
                                                       bool snapshot,
                                                       size_t limit) {
-  // 把快照选择与总条数上限原样传给前缀扫描。
+  // 批量关闭检查延迟文件长度时，快照最多取待删会话数加一条，再按会话编号判断是否还有写者。
   return listSessions<SessionByInode>(txn, inodeId, snapshot, limit);
 }
 
 // 回收或开始迁移前检查文件是否仍有登记的写者。
 CoTryTask<std::optional<FileSession>> FileSession::checkExists(IReadWriteTransaction &txn, const InodeId inodeId) {
-  // 先用快照最多读取一条会话，命中时调用方会推迟回收或拒绝迁移。
+  // 快照命中时，事务模式的 GC 为该文件安排重试，迁移请求则返回 kMigrationFailed。
   auto exists = co_await snapshotCheckExists(dynamic_cast<IReadOnlyTransaction &>(txn), inodeId);
   // 探测失败时没有可靠的空闲结论，直接中止本次判断。
   CO_RETURN_ON_ERROR(exists);
@@ -308,7 +306,7 @@ CoTryTask<std::optional<FileSession>> FileSession::onlyWriter(IReadOnlyTransacti
   CO_RETURN_ON_ERROR(sessions);
   // 没有写者或至少有两个写者时都不返回候选身份。
   if (sessions->size() != 1) co_return std::nullopt;
-  // 移出唯一记录供上层核对客户端，多个句柄仍可能共享该会话。
+  // 截断同步比对 clientId，创建重放比对 sessionId，二者都不能从记录数推断句柄数。
   co_return std::move(sessions->front());
 }
 
@@ -318,11 +316,11 @@ CoTryTask<bool> FileSession::storeForOpen(IReadWriteTransaction &txn, Inode &ino
   assert(inode.id == inodeId && inode.isFile());
   // Even an open that sees no credential must conflict with a concurrent open
   // that installs one; snapshot reads alone cannot protect a delayed open.
-  // 显式保护节点键，让迟到的打开与并发写入新凭证的事务发生冲突。
+  // 即使快照里没有旧凭证、此次只写会话键，也要让先提交的新授权使本次打开冲突。
   CO_RETURN_ON_ERROR(co_await inode.addIntoReadConflict(txn));
   // 默认目标是无凭证，未请求授权或已有会话都会撤销旧凭证。
   std::optional<Uuid> token;
-  // 只有上层允许授予凭证时才需查询现有写者。
+  // 对已有文件，只有带 O_TRUNC 且启用截断完成提示的写打开才尝试授权，批量创建还要求只有一个创建请求。
   if (grant) {
     // 在本次登记之前普通读一条即可判空，保护首次授权免受并发登记影响。
     auto sessions = co_await list(txn, inodeId, false /* snapshot */, 1);
@@ -338,7 +336,7 @@ CoTryTask<bool> FileSession::storeForOpen(IReadWriteTransaction &txn, Inode &ino
   auto &current = inode.asFile().exclusiveWriteToken;
   // 在覆盖前比较新旧凭证，判断凭证变化是否要求额外写回节点。
   const bool dirty = current != token;
-  // 写入新凭证或清空旧值，截断同步使用非零凭证时还要核对唯一写者的客户端身份。
+  // 打开响应可带回新凭证，截断同步验证该凭证时要在同批会话被删除前查出唯一写者。
   current = token;
   // 返回的是节点是否变化，即使为假也已有待提交的会话写入。
   co_return dirty;
@@ -367,7 +365,7 @@ CoTryTask<void> FileSession::remove(IReadWriteTransaction &txn) const {
 
   // 只需两项编号即可重建键，无需重新读取时间和客户端字段。
   auto keyByInode = SessionByInode::packKey(inodeId, sessionId);
-  // 向事务追加清除操作，不在这里改动文件时间或独占写凭证。
+  // 批量关闭在调用前已撤销凭证，后台清理可留下旧凭证，但会话消失后它无法通过唯一写者检查。
   CO_RETURN_ON_ERROR(co_await txn.clear(keyByInode));
   // auto keyByClient = SessionByClient::packKey(clientId.uuid, sessionId);
   // CO_RETURN_ON_ERROR(co_await txn.clear(keyByClient));
@@ -376,7 +374,7 @@ CoTryTask<void> FileSession::remove(IReadWriteTransaction &txn) const {
   co_return Void{};
 }
 
-// 按文件编号低字节扫描普通写会话，后台逐页汇总仍有写者的文件。
+// 按文件编号低字节扫描普通写会话，刷新快照和清理失效会话各自从头遍历分片。
 CoTryTask<FileSession::ScanResult> FileSession::scanPage(IReadOnlyTransaction &txn,
                                                          size_t shard,
                                                          std::optional<FileSession> prev,
@@ -411,9 +409,9 @@ CoTryTask<FileSession::ScanResult> FileSession::scanPage(IReadOnlyTransaction &t
 
   // 两端都排除，按本页条数上限执行一次普通范围读。
   auto result = co_await txn.getRange({beginKey, false}, {endKey, false}, static_cast<int32_t>(limit));
-  // 读取失败时交给扫描方的事务重试逻辑，不能发布缺页的汇总结果。
+  // loadSessions 按页执行事务重试，重试仍失败时本轮刷新不会替换已发布的快照。
   CO_RETURN_ON_ERROR(result);
-  // 校验并转移整页记录，后台用末项续读并在锁内合并到待发布快照。
+  // 刷新时在写锁内合并本页，清理时逐条检查超时和清理标记，后续页失败不会撤销已提交的删除。
   co_return toScanResult(std::move(*result));
 }
 
@@ -421,7 +419,7 @@ CoTryTask<FileSession::ScanResult> FileSession::scanPage(IReadOnlyTransaction &t
 CoTryTask<FileSession::ScanResult> FileSession::listPrunePage(IReadOnlyTransaction &txn,
                                                               std::optional<Uuid> prev,
                                                               size_t limit) {
-  // 将扫描限制在清理请求专用的各位均为一的文件编号下。
+  // 清理标记统一挂在 InodeId(-1) 下，后台按会话编号匹配普通记录，不再比对客户端。
   auto prefix = SessionByInode::prefixOf(InodeId(-1));
   // 计算该特殊前缀之后的排他上界，避免跨到其他键空间。
   auto endKey = kv::TransactionHelper::prefixListEndKey(prefix);

@@ -41,7 +41,7 @@ Result<Inode> Inode::newUnpacked(std::string_view key, std::string_view value) {
   // 值只编码公共属性及具体类型的数据，解码目标排除了节点编号。
   if (auto result = serde::deserialize(inode.data(), value); result.hasError()) {
     XLOGF(CRITICAL, "Failed to deserialize inode value {}, data corruption!", result.error());
-    // 将无法解码的存储值统一报告为数据损坏，缓存方可放弃这次命中。
+    // 向 MetaCache::tryInode 报告损坏，后者放弃候选并回到事务查询，不直接向客户端报错。
     return makeError(StatusCode::kDataCorruption);
   }
   // 交出同时拥有编号和属性的对象，不再依赖输入字节的生命周期。
@@ -90,7 +90,7 @@ CoTryTask<std::optional<Inode>> Inode::loadImpl(IReadOnlyTransaction &txn, Inode
   // 按文件系统节点编号累计访问热度，便于识别频繁查询的节点。
   TopK::inodes().add(id, 1);
 
-  // 快照模式跳过读冲突登记，普通模式使并发改写影响后续提交。
+  // 写事务若依赖本次读取，可用普通读直接保护该键，也可在决定写入后为快照读补登记冲突。
   auto func = SNAPSHOT ? &IReadOnlyTransaction::snapshotGet : &IReadOnlyTransaction::get;
   // 等待当前事务按完整节点键取值，结果同时区分查询状态和键是否存在。
   auto result = co_await (txn.*func)(packKey(id));
@@ -116,7 +116,7 @@ CoTryTask<std::optional<Inode>> Inode::loadImpl(IReadOnlyTransaction &txn, Inode
       // 附带节点编号上报损坏，避免用默认布局或权限继续处理请求。
       co_return makeError(StatusCode::kDataCorruption, fmt::format("deserialize inode {} failed", id));
     }
-    // 将独立的节点对象移入可选结果，事务可继续用于关联查询。
+    // 零链接节点仍能读到，按编号打开由路径解析层检查链接数，GC 则需要它保存的布局。
     co_return std::move(inode);
   } else {
     // 键不存在仍是一次成功查询，需要节点的调用方再将空值转为未找到。
@@ -126,7 +126,6 @@ CoTryTask<std::optional<Inode>> Inode::loadImpl(IReadOnlyTransaction &txn, Inode
 
 // 供路径解析等无需保护本次读结果的查询取得节点快照。
 CoTryTask<std::optional<Inode>> Inode::snapshotLoad(IReadOnlyTransaction &txn, InodeId id) {
-  // 选择快照点读，后续若要据此写回需在同一事务补读冲突。
   return loadImpl<true>(txn, id);
 }
 
@@ -169,7 +168,7 @@ CoTryTask<void> Inode::store(IReadWriteTransaction &txn) const {
       // 将非法路径分量作为内部约束被破坏上报，避免写入无法正常回溯的名称。
       co_return makeError(MetaCode::kFoundBug, fmt::format("Directory {} invalid DirEntry name {}", id, name));
     }
-  // 普通文件写回前还要确保客户端能够按布局定位数据块。
+  // 普通文件写回前只检查布局结构，不查询路由或确认存储链是否在线。
   } else if (isFile()) {
     // 校验主布局和可选的次布局，并拒绝尚未解析的渐进条带禁用策略。
     if (auto valid = asFile().valid(); valid.hasError()) {
@@ -191,7 +190,7 @@ CoTryTask<void> Inode::store(IReadWriteTransaction &txn) const {
     co_return result;
   }
   XLOGF(DBG, "Store inode {}", id);
-  // 属性已加入事务，其他事务能否读到新值仍取决于提交结果。
+  // 此时只暂存了属性，打开操作还要等 OperationDriver 提交成功才能返回成功响应。
   co_return Void{};
 }
 
@@ -214,7 +213,7 @@ CoTryTask<void> Inode::remove(IReadWriteTransaction &txn) const {
     co_return makeError(MetaCode::kFoundBug, "Try remove inode with FS_IMMUTABLE_FL");
   }
   XLOGF(DBG, "Remove inode {}", id);
-  // 将单键清除结果交还调用方，回收队列可在同一事务中登记后续块回收。
+  // 清键不销毁当前对象，GcQueues::reclaim 随后仍从它提取布局，打包待删数据块的描述。
   co_return co_await txn.clear(packKey());
 }
 
@@ -245,7 +244,7 @@ CoTryTask<meta::DirEntry> Inode::snapshotLoadDirEntry(IReadOnlyTransaction &txn)
     std::string prev;
     // 每轮只检查一页，找到目标或父目录耗尽后结束。
     while (true) {
-      // 从上个名称之后快照读取，上限传负值时每页最多取 128 项，关闭子节点加载。
+      // 从上个名称之后快照读取，-1 采用每页 128 项的默认上限，按目录项编号匹配无需加载子节点。
       auto entries = co_await DirEntryList::snapshotLoad(txn, parent, prev, -1, false);
       // 分页失败不能推断目录已删除，保留实际查询错误。
       CO_RETURN_ON_ERROR(entries);
@@ -279,7 +278,7 @@ CoTryTask<meta::DirEntry> Inode::snapshotLoadDirEntry(IReadOnlyTransaction &txn)
     co_return makeError(MetaCode::kNotFound);
   }
 
-  // 返回已核对的目录项，调用方可用其中的名称和父编号继续拼接路径。
+  // GetRealPathOp 用真实名称拼接路径，SetAttrOp 写回目录权限副本前还会为该目录项补读冲突。
   co_return *entry;
 }
 
@@ -303,9 +302,9 @@ CoTryTask<Void> Inode::loadAncestors(IReadWriteTransaction &txn, std::vector<Ino
     ancestorIds.insert(currAncestorId);
 
     // NOTE: add dst's ancestors inode into read conflict set
-    // 普通点读把本级纳入提交冲突检查，缺失节点通过辅助函数转为未找到。
+    // 逐级保护父指针，若另一事务先改动已读祖先，本次重命名就不能按旧路径提交。
     auto currAncestor = (co_await Inode::load(txn, currAncestorId)).then(checkMetaFound<Inode>);
-    // 读取失败或祖先缺失时终止，已追加到调用方容器的节点不会回滚。
+    // checkMetaFound 将缺键转为 kNotFound，读取错误则原样返回。
     CO_RETURN_ON_ERROR(currAncestor);
     // 在判断终点前追加当前节点，使调用方也能检查边界节点的链接数和身份。
     ancestors.push_back(*currAncestor);
@@ -321,7 +320,7 @@ CoTryTask<Void> Inode::loadAncestors(IReadWriteTransaction &txn, std::vector<Ino
     // Retain the unlinked root so callers can distinguish it from a live root.
     // 零链接目录的历史父节点可能已回收，父编号等于自身则到达树根边界。
     if (currAncestor->nlink == 0 || currAncestor->asDirectory().parent == currAncestor->id) {
-      // 保留末项供重命名区分脱链目录、正常根和回收树根。
+      // RenameOp::checkLoop 检查目标链时拒绝零链接目录，也拒绝正常根以外的自指目录。
       break;
     }
 
@@ -329,7 +328,7 @@ CoTryTask<Void> Inode::loadAncestors(IReadWriteTransaction &txn, std::vector<Ino
     currAncestorId = currAncestor->asDirectory().parent;
   }
 
-  // 成功表示已读到边界，路径能否作为移动目标由调用方另行检查。
+  // 递归删除按返回顺序把每级目录名拼到原路径前端，遇到脱链边界也只拼到该级。
   co_return Void{};
 }
 

@@ -35,7 +35,7 @@ struct FileSession {
   SERDE_STRUCT_FIELD(clientId, ClientId::zero());
   // 会话编号构成键的末段，同一文件下重复登记相同编号会覆盖原值。
   SERDE_STRUCT_FIELD(sessionId, Uuid::zero());
-  // 记录构造时的 UTC 时间，扫描时按客户端取最大值供存活判断使用。
+  // 登记时间按 Unix 纪元以来的微秒数保存，后台按客户端汇总最新时间，单条会话超时不足以判定客户端失活。
   SERDE_STRUCT_FIELD(timestamp, UtcTime());
   // 预留的序列化字段，当前构造路径保留默认空串。
   SERDE_STRUCT_FIELD(payload, std::string());  // for placeholder
@@ -50,7 +50,7 @@ struct FileSession {
 
   // 从打开请求携带的身份构造会话，省略时间时使用服务端当前时刻。
   static FileSession create(InodeId inodeId, SessionInfo session, UtcTime timestamp = UtcClock::now()) {
-    // 保留客户端给出的会话编号，使共享句柄重开时仍命中同一条记录。
+    // 关闭时凭文件编号和打开时的会话编号即可删键，无需还原登记时间。
     return {inodeId, session.client, session.session, timestamp};
   }
   // 已分别持有客户端和会话编号时可直接构造，写入仍需另调存储接口。
@@ -59,7 +59,7 @@ struct FileSession {
     return {inodeId, clientId, sessionId, timestamp};
   }
 
-  // 普通点读精确查找一条会话，清理方据空值识别已关闭的记录。
+  // 后台清理若要推进文件时间，先在删除事务内点查会话，缺键时跳过时间更新。
   static CoTryTask<std::optional<FileSession>> load(IReadOnlyTransaction &txn, InodeId inodeId, Uuid session);
   // 按文件列举会话，快照模式不登记范围读冲突，条数上限为零表示不限量。
   static CoTryTask<std::vector<FileSession>> list(IReadOnlyTransaction &txn,
@@ -117,7 +117,7 @@ struct FileSession {
   }
 
   // One page of prune records after `prev` (exclusive), a snapshot read.
-  // 按会话编号续读一页清理标记，后台可为每页单独开启只读事务。
+  // 每页以会话编号续读，后台达到本轮标记数上限即停止，即使还有下一页。
   static CoTryTask<ScanResult> listPrunePage(IReadOnlyTransaction &txn, std::optional<Uuid> prev, size_t limit);
 
   // static CoTryTask<std::optional<FileSession>> load(IReadOnlyTransaction &txn, ClientId clientId, Uuid session);
