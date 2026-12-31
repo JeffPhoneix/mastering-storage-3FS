@@ -20,15 +20,15 @@ pub struct Allocators {
 
 // 新写入按容量选择档位，读取已有块则按每个物理位置找回原分配器。
 impl Allocators {
-    // 引擎打开时先加载全部标准档，再尝试恢复磁盘上已有的其他大小档。
+    // Engine::open 先为未提交版本独占的槽临时置位，再在这里加载标准档并扫描其余档位。
     pub fn new(path: &Path, create: bool, meta_store: Arc<MetaStore>) -> Result<Self> {
         // 暂按槽宽递增顺序收集分配器，确保后面数组下标与大小指数对应。
         let mut allocators = vec![];
-        // 逐档打开固定的十一组簇文件，任一标准档加载失败都会中止初始化。
+        // 十一个标准档都必须打开成功，任一档的文件或位图加载失败都会中止初始化。
         for i in 0..CHUNK_SIZE_NUMBER {
             // 从最小槽宽开始左移，生成与按位置查表相同的二次幂序列。
             let chunk_size = CHUNK_SIZE_SMALL * (1 << i);
-            // 沿用引擎的创建选项打开文件，加载的位图也包含恢复阶段临时占用的位置。
+            // 沿用引擎的创建选项，重开时若禁止创建，缺失的簇文件不会自动补齐。
             let allocator = Self::create(path, create, &meta_store, chunk_size)?;
             // 保存当前档的共享句柄，后续档加载失败时已打开的句柄随容器释放。
             allocators.push(allocator);
@@ -71,7 +71,7 @@ impl Allocators {
                                 // 将恢复出的分配器登记到对应槽宽，供引擎随后重建未提交块的引用。
                                 exact.insert(size, allocator);
                             }
-                            // 单个额外档恢复失败仅记警告，继续检查其余目录。
+                            // 此处只告警并继续扫描，若待恢复的块依赖缺失档位，稍后按位置选档仍会报错。
                             Err(e) => {
                                 tracing::warn!(
                                     "failed to recover exact size-class {}: {:?}",
@@ -99,14 +99,12 @@ impl Allocators {
     // 从容量目录名还原槽宽，数值部分须可解析为无符号整数。
     /// Parse a directory name like "100KiB", "1MiB" etc. back to a Size.
     fn parse_size_from_dir_name(name: &str) -> Option<Size> {
-        // 先匹配完整的二进制单位，避免共用的末尾 B 被当成字节后缀。
+        // TiB、GiB、MiB、KiB 都以 B 结尾，须先匹配这些单位再尝试按字节解析。
         if let Some(v) = name.strip_suffix("TiB") {
             // 以 1024 的四次方换算 TiB，数值解析失败则跳过该名称。
             v.parse::<u64>().ok().map(Size::tebibyte)
-        // GiB 目录按二进制吉字节换算，保留与目录命名一致的容量。
         } else if let Some(v) = name.strip_suffix("GiB") {
             v.parse::<u64>().ok().map(Size::gibibyte)
-        // MiB 后缀对应每单位 1024 个 KiB。
         } else if let Some(v) = name.strip_suffix("MiB") {
             v.parse::<u64>().ok().map(Size::mebibyte)
         // KiB 目录可表示 100 KiB 这类不在标准数组中的槽宽。
@@ -128,7 +126,6 @@ impl Allocators {
         meta_store: &Arc<MetaStore>,
         chunk_size: Size,
     ) -> Result<Arc<Allocator>> {
-        // 目录、槽宽和是否允许创建共同决定打开哪一组文件。
         let cluster_config = ClustersConfig {
             // 用容量的标准显示形式拼目录，恢复时也不直接沿用扫描到的原始名称。
             path: path.join(chunk_size.to_string()),
@@ -199,7 +196,7 @@ impl Allocators {
         }
     }
 
-    // 按标准档分配一个块，禁止现场扩组的小请求失败后可换档再试一次。
+    // 普通新写和整块写时复制可在这里换档，固定 64 KiB 首段和追加段直接向选定的 Allocator 领槽。
     pub fn allocate(
         &self,
         owner: ChunkOwner,
@@ -210,7 +207,7 @@ impl Allocators {
         let allocator = self.select_by_size(size)?;
         // 将所有者和扩组权限传给本档，成功时返回持有待提交槽的句柄。
         let result = allocator.allocate(owner, allow_to_allocate);
-        // 首次分配报任意错误、禁止扩组且原请求不超过 256 KiB 时才换档。
+        // 首选档分配返回任意错误、禁止扩组且传入容量不超过 256 KiB 时才换档。
         if result.is_err() && !allow_to_allocate && size * 2 <= CHUNK_SIZE_NORMAL {
             // when failing to allocate a small chunk, attempt to allocate a large chunk once.
             // 直接选择 512 KiB 档，不逐个尝试中间档位。
@@ -245,7 +242,7 @@ impl Allocators {
         // If aligned size is a standard power-of-two size, use the standard path.
         // 只有标准范围内的二次幂能复用数组，最小精确档虽是二次幂仍单独管理。
         if aligned.is_power_of_two() && aligned >= CHUNK_SIZE_SMALL && aligned <= CHUNK_SIZE_ULTRA {
-            // 转入标准分配也会沿用其禁止扩组时的小块换档规则。
+            // 例如 61 KiB 对齐到 64 KiB，禁止扩组且该档分配失败时仍会尝试 512 KiB。
             return self.allocate(owner, aligned, allow_to_allocate);
         }
 
@@ -285,7 +282,8 @@ impl Allocators {
         // Exact size classes are discovered lazily.  The engine may have been
         // reopened with `create=false`, but a previously unseen exact size still
         // needs to create its directory and cluster files.
-        // 在取得写表项前允许创建目录并加载位图，并发未命中可能重复打开文件，创建出错直接返回。
+        // 即使引擎以 create=false 重开，新档也允许建文件，并发未命中时可能重复打开同一套文件。
+        // 创建失败在竞争表项前就返回，本次调用不会再查另一线程是否已插入该档。
         let allocator = Self::create(&self.path, true, &self.meta_store, chunk_size)?;
         tracing::info!("created exact size-class allocator: {}", chunk_size);
 
@@ -296,7 +294,7 @@ impl Allocators {
         Ok(entry.value().clone())
     }
 
-    // 为小数据准备内联块句柄，内容由引擎随后填入元数据。
+    // 普通内联写随后填入正文，删除不存在的块也用此入口构造零长度占位。
     pub fn allocate_inline_chunk(&self, owner: ChunkOwner, size: Size) -> Result<Chunk> {
         // 最多 8 KiB 可放在元数据中，这条路径不消耗组内槽位。
         if size <= CHUNK_SIZE_INLINE {
@@ -309,7 +307,7 @@ impl Allocators {
                     inline_data: Some(Default::default()),
                     ..Default::default()
                 },
-                // 借用首档共享指针，析构时零位置会跳过减引用。
+                // 句柄持有首档的共享指针，析构时零位置会跳过减引用。
                 self.vec[0].clone(),
                 owner,
             ))
@@ -361,7 +359,7 @@ impl Allocators {
                 // 已建索引时复用同一集合查询所有段。
                 |indexed| indexed.contains(&pos),
             ) {
-                // 恢复引用保留待提交状态，若一直未提交，最后一个引用释放时即可回收。
+                // 所有恢复句柄进入在写表后，引擎才撤销数据库临时占位，未提交槽仍由内存引用保护。
                 ReferenceKind::Recovered
             // 未命中的磁盘段沿用已提交版本的占用，释放恢复句柄后槽位仍保留。
             } else {
@@ -377,7 +375,7 @@ impl Allocators {
         meta: ChunkMeta,
         kind: impl Fn(Position) -> ReferenceKind,
     ) -> Result<Chunk> {
-        // 先检查内联布局或磁盘段的大小、重复位置和总容量，失败时尚未修改引用。
+        // 内联布局只检查没有附加段，磁盘布局还要核对槽宽、对齐、位置唯一性及总容量能否容纳逻辑长度。
         meta.validate_positions()?;
         // 首段位置决定块对象直接持有哪个分配器，零位置会借用首档。
         let allocator = self.select_by_pos(meta.pos)?;
@@ -408,7 +406,7 @@ impl Allocators {
     ) -> usize {
         // 扩组和缩组每成功一次都计一项，空操作和错误不计入。
         let mut finish = 0usize;
-        // 两类分配器共用维护规则，每调用一次闭包都重新获得本档的批次额度。
+        // 每档独享批次额度，最低空组数由调用方传入，此处不再读取引擎的扩组开关。
         let mut do_allocate = |allocator: &Arc<Allocator>| {
             // 以槽宽严格大于 4 MiB 为超大档，恰好 4 MiB 归普通档。
             let is_ultra = allocator.clusters.chunk_size > CHUNK_SIZE_LARGE;
@@ -441,11 +439,11 @@ impl Allocators {
         for entry in self.exact.iter() {
             do_allocate(entry.value());
         }
-        // 引擎收到的是跨档成功次数，零也可能表示尝试失败。
+        // 预分配线程据此决定是否立即再扫，无任务或全部失败都返回零，线程请求等待 100 毫秒。
         finish
     }
 
-    // 汇总各档已分配和预留字节、位置引用及组数，各计数分别读取。
+    // 已分配字节包含整组内的空槽，预留字节只计空槽，各项独立采样，不能视作同一时刻的快照。
     pub fn used_size(&self) -> UsedSize {
         // 先按各档自身槽宽把槽数换算为字节，再累加标准档统计。
         let mut total: UsedSize = self
@@ -501,7 +499,7 @@ impl Allocators {
             .collect()
     }
 
-    // 引擎每轮扫描一个组后调用此处收尾，迁移出错也需解冻剩余槽。
+    // Engine::compact_groups 每扫描完一组就收尾，中途报错也解冻，之前已发布的迁移仍然有效。
     pub fn finish_compact_task(&self, group_id: GroupId) {
         // 用组内零号槽构造带槽宽的位置，仅用于查找分配器，不会占用该槽。
         self.select_by_pos(Position::new(group_id, 0))
@@ -546,7 +544,7 @@ impl Allocators {
     /// Since all allocators use files on the same filesystem, we only need to call syncfs once.
     pub fn syncfs(&self) -> Result<()> {
         // Use the first allocator's clusters to call syncfs.
-        // 借首档首个簇文件的普通描述符调用 syncfs，失败时上层会在清理标记前返回。
+        // 各档须位于同一文件系统，首档零号簇的 syncfs 失败时，上层保留脏标记但不回退已切换的代号。
         self.vec[0].clusters.syncfs()
     }
 }

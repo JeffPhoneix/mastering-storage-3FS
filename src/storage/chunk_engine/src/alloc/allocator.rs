@@ -39,11 +39,11 @@ impl Allocator {
         }))
     }
 
-    // 给指定所有者预留一个尚未提交的槽，调用者随后写数据并提交元数据。
+    // 为所有者预留一个槽，返回的单槽块既可直接写入，也可把引用转交给多段布局。
     pub fn allocate(self: &Arc<Self>, owner: ChunkOwner, allow_to_allocate: bool) -> Result<Chunk> {
         // 仅在现有槽耗尽且本次获准扩组时才调用这个一次性闭包。
         let pos = self.allocate_position_with(owner, allow_to_allocate, |group_id| {
-            // 按组号在对应簇文件上申请整组空间，前台路径在这里不写空组位图。
+            // 在组号指定的簇文件中预留连续 256 个槽，前台扩组不单独写空组位图。
             self.clusters.allocate(group_id)
         })?;
         // 新槽已经登记一次待提交引用，构造句柄时直接接管它。
@@ -53,7 +53,7 @@ impl Allocator {
                 pos,
                 ..Default::default()
             },
-            // 句柄持有分配器直到析构，届时还要按原所有者归还引用。
+            // 分配器随句柄保留，若首槽已转给附加段，归还引用的责任也随之转移。
             self.clone(),
             owner,
         ))
@@ -74,7 +74,7 @@ impl Allocator {
             match allocator.allocate(&self.clusters, owner, false) {
                 // 槽位图和待提交引用都已更新，返回时释放互斥锁。
                 Ok(pos) => return Ok(pos),
-                // 活跃组和空组都无法供给时才进入等待或扩组流程。
+                // 此处的 NoSpace 只说明没有现成槽位，尚未向文件系统申请空间。
                 Err(Error::NoSpace) => {}
                 // 其他错误直接交给调用者，扩组不能替代原错误的处理。
                 Err(err) => return Err(err),
@@ -89,7 +89,7 @@ impl Allocator {
             }
             // 没有正在进行的前台扩组时，禁止扩组的请求只能把缺槽交给上层处理。
             if !allow_to_allocate {
-                // 标准小块路径收到此错误后仍有机会换到更大的档位。
+                // 只有经过 Allocators::allocate 的小请求才可能换档，直接指定本档的调用会收到原错误。
                 return Err(Error::NoSpace);
             }
             // 在释放互斥锁前声明本线程负责扩组，使后来缺槽的前台线程进入等待。
@@ -120,7 +120,7 @@ impl Allocator {
         self.allocating_group.store(false, Ordering::Release);
         // 持锁通知全部等待者，它们要等本线程释放锁后才能再次选槽。
         self.group_allocation_done.notify_all();
-        // 申请失败也已完成收尾，发起者返回原错误，等待者可另行尝试。
+        // 扩组失败时仅发起者返回文件错误，等待者醒来仍缺槽且获准扩组时可再领任务。
         result?;
 
         // Publish and consume the newly allocated group while holding the same lock,
@@ -129,7 +129,7 @@ impl Allocator {
         allocator.allocate(&self.clusters, owner, false)
     }
 
-    // 为元数据加载或块克隆建立首段引用，附加段由调用方逐个补齐。
+    // 加载和克隆先取得首段引用，按 64 KiB 改写时也用此入口单独复用未改动的槽。
     /// Build only the first extent's guard. This is an intermediate handle:
     /// `Allocators` and `Chunk::clone` must attach all remaining extent guards
     /// before publishing it. Full metadata loads use `Allocators::reference`.
@@ -154,7 +154,8 @@ impl Allocator {
     ) -> Result<()> {
         // 空位置表示没有磁盘槽，内联块无需修改组位图或引用计数。
         if !pos.is_null() {
-            // 在同一把锁下核对占用、已有所有者和引用类型，通过后才增加引用。
+            // 槽须已占用且已有记录的所有者须匹配，Shared 还要求记录存在，允许共享待提交槽。
+            // Persisted 拒绝已有的非存活记录，Recovered 拒绝已存活记录，检查失败返回 MetaError。
             self.allocator.lock().unwrap().reference(pos, owner, kind)?;
         }
         Ok(())
@@ -162,11 +163,11 @@ impl Allocator {
 
     // 块或附加段句柄析构时交还一次引用，已提交的槽即使无人引用也继续占用。
     pub fn dereference(&self, pos: Position, owner: ChunkOwner) {
-        // 内联句柄构造时没有登记物理引用，析构时也跳过。
+        // 内联块和已把首槽转给附加段的临时块都留下空位置，析构时无需扣减。
         if !pos.is_null() {
             // 与提交和删除共用位图锁，防止最后一次减引用与存活标志更新交错。
             let mut allocator = self.allocator.lock().unwrap();
-            // 核对所有者后减计数，只有未存活且引用归零的槽才回到分配池。
+            // 最后一次减引用会移除跟踪记录，只有待提交或已删除的槽才同时清除占用位。
             allocator.dereference(pos, owner)
         }
     }
@@ -178,7 +179,7 @@ impl Allocator {
     pub fn mark_deleted(&self, pos: Position, owner: ChunkOwner) {
         // 只对真实磁盘位置执行删除后的内存更新。
         if !pos.is_null() {
-            // 持锁判断是否还有读写句柄，避免检查后又有线程建立引用。
+            // 检查引用和撤销占用须在同一临界区完成，最后一个旧句柄也可能正在析构。
             let mut allocator = self.allocator.lock().unwrap();
             // 有引用时只清除存活标志，无跟踪记录时直接释放已占用的位图位。
             allocator.mark_deleted(pos, owner)
@@ -203,7 +204,7 @@ impl Allocator {
     pub fn get_allocate_task(&self, min_remain: usize, max_remain: usize) -> AllocateTask {
         // 持锁检查空组数并取走候选组号，防止前台同时消费待回收的空组。
         let mut allocator = self.allocator.lock().unwrap();
-        // 低于下限申请一组，高于上限退回一组，处于区间内则无需操作。
+        // 只统计池中可领取的空组，在途补组尚未计入，因此多个维护线程可能各领一个组号。
         allocator
             .group_allocator
             .get_allocate_task(min_remain, max_remain)
@@ -213,7 +214,7 @@ impl Allocator {
     pub fn finish_allocate_task(&self, task: AllocateTask, succ: bool) {
         // 重新取得组池锁，与其他任务的领取和前台取组互斥。
         let mut allocator = self.allocator.lock().unwrap();
-        // 成功才调整组容量计数，扩组失败退回组号，缩组失败放回空组。
+        // 扩组失败退回组号，缩组失败放回空组，后台补组成功也不唤醒等待前台扩组的线程。
         allocator.group_allocator.finish_allocate_task(task, succ);
     }
 
@@ -253,7 +254,7 @@ impl Allocator {
 
         // 先完成内存收尾，再把文件或数据库错误交回本档维护循环。
         result?;
-        // 返回实际完成的任务类型，供调用方统计扩组和缩组次数。
+        // 上层将扩组和缩组合计为完成次数，只有 None 和错误会提前结束本档循环。
         Ok(task)
     }
 
@@ -261,7 +262,7 @@ impl Allocator {
     pub fn get_compact_task(&self, max_reserved_bytes: u64) -> Option<GroupId> {
         // 持锁完成候选选择和冻结，避免前台继续向待迁移组分配新槽。
         let mut allocator = self.allocator.lock().unwrap();
-        // 优先冻结编号最大的活跃组，未超阈值或没有候选时返回空。
+        // 空组和冻结组的空槽也计入预留字节，超过阈值后只能从活跃组中选编号最大的一组。
         allocator.get_compact_task(max_reserved_bytes)
     }
 
