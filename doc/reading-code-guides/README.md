@@ -155,7 +155,7 @@
 | 028 | client/storage · 批量读写与路由重试 | 1 | [StorageClientImpl.cc](../../src/client/storage/StorageClientImpl.cc#L235) |
 | 032 | client/storage · 副本选择与更新通道 | 7 | [StorageClientTxn.cc](../../src/client/storage/StorageClientTxn.cc#L679) |
 | 033 | client/storage · 存储客户端入口 | 2 | [StorageClient.h](../../src/client/storage/StorageClient.h#L1139) |
-| 036 | client/storage · 请求与执行状态声明 | 1 | [StorageClientImpl.h](../../src/client/storage/StorageClientImpl.h#L1346) |
+| 036 | client/storage · 请求与执行状态声明 | 1 | [StorageClientImpl.h](../../src/client/storage/StorageClientImpl.h#L1341) |
 | 038 | client/storage · 请求投递和批次状态 | 6 | [StorageMessenger.cc](../../src/client/storage/StorageMessenger.cc#L26) |
 | 040 | fuse · 异步文件操作 | 2 | [AsyncFuse.cc](../../src/fuse/AsyncFuse.cc#L3530) |
 | 042 | fuse · 客户端装配 | 2 | [FuseClients.cc](../../src/fuse/FuseClients.cc#L83) |

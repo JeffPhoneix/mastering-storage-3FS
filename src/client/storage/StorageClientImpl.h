@@ -69,9 +69,8 @@ class MultiIO : public OpBase<IOResult> {
                         .maxNumChunkIdsToProcess = static_cast<uint32_t>(ios.size())};
   };
 
-  // 返回实际请求的块号序列，供需要逐块身份的路径使用。
+  // 组合更新分批时用这些块号检查组间冲突，不能只比较首尾块号。
   std::vector<ChunkId> chunkIds() const override {
-    // 单独保存块号副本，返回后不依赖视图的生命周期。
     std::vector<ChunkId> chunkIds;
     // 按输入顺序追加每个块号，保留重复项。
     for (const auto &io : ios) chunkIds.push_back(io.chunkId);
@@ -91,7 +90,6 @@ class MultiIO : public OpBase<IOResult> {
 
   // 计算组批要计入的请求字节数，读锁比较数据也由子项自行计量。
   size_t dataLen() const override {
-    // 用与批次字节上限相同的大小类型累计。
     size_t len = 0;
     // 逐项调用各自的数据长度规则，避免把请求量与完成量混用。
     for (const auto &io : ios) len += io.dataLen();
@@ -107,7 +105,7 @@ class MultiIO : public OpBase<IOResult> {
     return std::all_of(ios.begin(), ios.end(), [](const IO &io) { return io.inlineOnly(); });
   }
 
-  // 按操作项数报告处理规模，不对块号去重。
+  // 即使部分子项失败也返回组内项数，不能据此判断成功块数。
   uint32_t numProcessedChunks() const override { return ios.size(); };
 
   // 整组收到统一结果时，同时覆盖子项和父项，适用于尚无逐项响应的失败。
@@ -118,7 +116,7 @@ class MultiIO : public OpBase<IOResult> {
     OpBase::setResult(std::move(res));
   }
 
-  // 根据逐项响应决定整组是否重试，允许部分成功的参数只改变异常日志级别。
+  // 将子项结果归并为供重试循环判断的父项状态，allowPartialSuccess 只影响日志级别。
   void updateStatus(bool allowPartialSuccess) {
     // 暂存失败项的地址，稍后从中选择能代表整组的错误。
     std::vector<const IO *> failedIOs;
@@ -154,7 +152,7 @@ class MultiIO : public OpBase<IOResult> {
       if (io->hasPermanentError() || (failFastIfChainUnavailable && io->chainUnavailable())) {
         // 用命中的子项提供父项错误码和块号。
         failed = io;
-        // 首个符合条件的错误已经足以决定本组的重试分类。
+        // 后续失败不再替换代表错误，外层还会按父项的快速失败标志和重试选项判断是否重发。
         break;
       }
     }
@@ -172,9 +170,8 @@ class MultiIO : public OpBase<IOResult> {
       return io->statusCode() == StorageClientCode::kChunkNotFound;
     });
 
-    // 只有缺块时父项仍报告失败，但其他块的成功结果可供调用者使用。
+    // 若失败项全是缺块，父项仍报缺块，其他子项保留成功结果，后续若重试则整组重发。
     if (onlyChunkNotFoundError) {
-      // 跳过下方统一改错，保留成功项的长度和数据。
       return;
     }
 
@@ -275,7 +272,7 @@ class UpdateOp : public IOBase {
         accessTimestamp(accessTimestamp) {}
 
  public:
-  // 按更新类型提供组批所需的数据量。
+  // 组批按此值计字节，截断和扩展也计入目标块长，实际不传输这段数据。
   size_t dataLen() const override {
     // 读锁的长度字段为零，比较字节单独计量，其余操作沿用基类长度。
     return updateType == UpdateType::READ_LOCK ? expectedInlineData_.size() : IOBase::dataLen();
@@ -294,7 +291,7 @@ class UpdateOp : public IOBase {
       // 非写操作只要携带任一外部指针就拒绝。
       if (this->data != nullptr || this->buffer != nullptr) {
         XLOGF(ERR, "Operation {} should have null data/buffer pointer", magic_enum::enum_name(updateType));
-        // 返回校验失败，让上层在发送之前结束本次校验路径。
+        // 外层会把一起校验的所有更新标为参数错误。
         return false;
       }
       // 两个指针都为空时无需验证用户缓冲区范围。
@@ -339,7 +336,8 @@ class UpdateOp : public IOBase {
   ChecksumInfo checksum;
   // When non-zero, both components of the chunk's access_timestamp must be <= the corresponding
   // components of this value (primary_ts and secondary_ts). Returns ChunkETagMismatch if violated.
-  // 非零上限同时约束主、次访问时间，任一越界都按标签不匹配拒绝更新。
+  // 高、低各 32 位分别存主、次访问时间上限，单位为纪元秒，整个字段为零时跳过检查。
+  // 非同步更新中任一分量超过对应上限时，客户端收到 kChunkAccessTimestampMismatch。
   const uint64_t maxAccessTimestamp;
   // When non-zero, override the chunk's access_timestamp with this value instead
   // of using the current wall-clock time. Used during sync or migration to preserve the original access time.
@@ -402,9 +400,8 @@ class MultiOp : public OpBase<typename Op::typeOfResult> {
   // 空组返回默认范围，非空时仅用首项代表整组，实际发送仍逐项展开。
   ChunkIdRange chunkRange() const override { return ops.empty() ? ChunkIdRange{} : ops.front().chunkRange(); }
 
-  // 收集全部子查询报告的块号，不假定每个查询只涉及一个块。
+  // 列举操作只提供各范围的起止块号，这里不展开范围内的块。
   std::vector<ChunkId> chunkIds() const override {
-    // 为合并后的块号序列单独分配存储。
     std::vector<ChunkId> ids;
     // 按子查询顺序展开，保留各自的块号顺序。
     for (const auto &op : ops) {
@@ -415,9 +412,8 @@ class MultiOp : public OpBase<typename Op::typeOfResult> {
     }
     return ids;
   }
-  // 统计全部子项声明的块号数量，无需构造展开数组。
+  // 每个列举范围按两个端点计数，即使起止块号相同也算两个。
   size_t numChunkIds() const override {
-    // 空组按零个块号计。
     size_t n = 0;
     // 逐项累计声明数量，范围交叠时不去重。
     for (const auto &op : ops) n += op.numChunkIds();
@@ -426,9 +422,8 @@ class MultiOp : public OpBase<typename Op::typeOfResult> {
 
   // 统计子查询已处理的块数，供完成阶段计量。
   uint32_t numProcessedChunks() const override {
-    // 尚无子项贡献时处理量为零。
     uint32_t n = 0;
-    // 使用各项实际处理量，避免把范围上限当成返回量。
+    // 列举时只累加成功页返回的元数据条数，失败页贡献零。
     for (const auto &op : ops) n += op.numProcessedChunks();
     return n;
   }
@@ -697,13 +692,13 @@ class StorageClientImpl : public StorageClient {
                                 UpdateFlags flags = {},
                                 void *userCtx = nullptr);
 
-  // 等待读调用配额后执行整批，逐项结果写回原数组，可选输出借用失败项指针。
+  // 取得读调用许可后逐项写回原数组，若提供失败列表则追加失败项指针，原数组须在使用指针期间保持有效。
   CoTryTask<void> batchRead(std::span<ReadIO> readIOs,
                             const flat::UserInfo &userInfo,
                             const ReadOptions &options = ReadOptions(),
                             std::vector<ReadIO *> *failedIOs = nullptr) override;
 
-  // 等待写调用配额并重试可恢复项，协程正常返回后仍须检查每个写结果。
+  // 写调用许可跨轮持有，批调用返回成功后仍须逐项检查 lengthInfo 及实际写入字节数。
   CoTryTask<void> batchWrite(std::span<WriteIO> writeIOs,
                              const flat::UserInfo &userInfo,
                              const WriteOptions &options = WriteOptions(),
@@ -829,14 +824,14 @@ class StorageClientImpl : public StorageClient {
                                         const flat::UserInfo &userInfo,
                                         const ReadOptions &options);
 
-  // 校验写范围后合并客户端与调用级重试选项，校验失败直接进入结果收集。
+  // 任一写入范围无效、单项超出批字节上限或未通过可选的重叠检查，整批报参数错误且不重试。
   CoTryTask<void> batchWriteWithRetry(ClientRequestContext &requestCtx,
                                       const std::vector<WriteIO *> &writeIOs,
                                       const flat::UserInfo &userInfo,
                                       const WriteOptions &options,
                                       std::vector<WriteIO *> &failedIOs);
 
-  // 将本轮写按节点分批，取得配额并复查路由后为顺序发送准备通道。
+  // 按链头所在节点分批，取得节点和全局配额后若查不到某条链或链版本已变，该批报路由版本不匹配。
   CoTryTask<void> batchWriteWithoutRetry(ClientRequestContext &requestCtx,
                                          const std::vector<WriteIO *> &writeIOs,
                                          const flat::UserInfo &userInfo,
@@ -849,7 +844,7 @@ class StorageClientImpl : public StorageClient {
                                    const flat::UserInfo &userInfo,
                                    const WriteOptions &options);
 
-  // 在一个节点批内逐项等待写响应，成功即归还通道，首个错误中止后续发送。
+  // 节点批内每项单发一次 RPC，成功即归还通道，首个错误使尚未发送的项保留原状态。
   CoTryTask<void> sendWriteRequestsSequentially(ClientRequestContext &requestCtx,
                                                 const std::vector<WriteIO *> &writeIOs,
                                                 std::shared_ptr<hf3fs::client::RoutingInfo const> routingInfo,
@@ -899,7 +894,7 @@ class StorageClientImpl : public StorageClient {
                                         const flat::UserInfo &userInfo,
                                         const WriteOptions &options);
 
-  // 展开全部子读统一检查缓冲区范围，校验通过后以父组为单位重试。
+  // 展开全部子读统一校验，失败时直接按父项收集结果，跳过发送和子项状态归并。
   CoTryTask<void> batchMultiReadWithRetry(ClientRequestContext &requestCtx,
                                           const std::vector<MultiReadIO *> &multiReads,
                                           const flat::UserInfo &userInfo,
@@ -919,7 +914,7 @@ class StorageClientImpl : public StorageClient {
                                             const WriteOptions &options,
                                             std::vector<MultiUpdateIO *> &failedMultiUpdates);
 
-  // 确定传输方式并计算校验后复查路由，通道申请成功才发送组合更新。
+  // 关闭通道重分配时每批只放一个更新组，开启时可合并同链且块号互异的组，仅为首组申请通道。
   CoTryTask<void> batchMultiUpdateWithoutRetry(ClientRequestContext &requestCtx,
                                                const std::vector<MultiUpdateIO *> &multiUpdates,
                                                const flat::UserInfo &userInfo,
@@ -957,7 +952,7 @@ class StorageClientImpl : public StorageClient {
   void updateCurrentRoutingInfo(std::shared_ptr<hf3fs::client::RoutingInfo const> routingInfo);
 
  public:
-  // 启动和监听回调共用此入口，忽略空路由和相同版本，版本不同时重建快照。
+  // 启动和监听回调共用此入口，空路由触发 DFATAL，路由表版本与当前快照不同时重建快照。
   void setCurrentRoutingInfo(std::shared_ptr<hf3fs::client::RoutingInfo const> latestRoutingInfo);
 
   // 获取当前路由的共享视图，允许调用方跨协程等待保留本轮版本。
@@ -973,7 +968,7 @@ class StorageClientImpl : public StorageClient {
     std::shared_ptr<const hf3fs::client::RoutingInfo> routingInfo;
     // 按值保存请求身份及只读属性，合批后共用这一份用户信息。
     flat::UserInfo user;
-    // 零表示首次发送，不同重试轮次的请求分开排队。
+    // 零表示首次发送，不同轮次的读可在同一队列等待，但不能合批。
     uint32_t retryCount;
     // 固定本轮请求超时，防止合批后由其他调用的预算替代。
     Duration timeout;
@@ -986,7 +981,7 @@ class StorageClientImpl : public StorageClient {
     // 记录内联读取字节阈值，零值不触发按总大小绕过信号量的条件。
     size_t inlineReadBytes;
 
-    // 队列只合并参数一致且操作数和字节数都能完整容纳的贡献。
+    // 此处只比较共用的请求参数，入队时另查两批的容量上限是否一致、剩余空间能否容纳全部子读。
     bool operator==(const ReadBatchParams &other) const {
       // 比较快照指针和用户身份，并显式核对只读位。
       return routingInfo == other.routingInfo && user == other.user && user.readonly == other.user.readonly &&
@@ -1010,7 +1005,7 @@ class StorageClientImpl : public StorageClient {
                                   const flat::UserInfo &userInfo,
                                   const ReadOptions &options);
 
-  // 展开读组后尝试合批，新批创建者负责发送，所有参与者等待同一完成通知。
+  // 全部子读的 buffer 为空，或总字节数不超过非零内联阈值时，单独发送并跳过两级请求配额。
   template <OpType Op>
   CoTask<bool> submitReadBatch(ClientRequestContext &requestCtx,
                                std::shared_ptr<const hf3fs::client::RoutingInfo> routingInfo,
@@ -1021,13 +1016,13 @@ class StorageClientImpl : public StorageClient {
                                size_t maxOps,
                                size_t maxBytes);
 
-  // 发送者通常先取节点再取全局配额，封批后发送，异常时也会封批并通知等待者。
+  // 队列中的批次在等待节点和全局配额期间仍可合并，发送者封批后将发送结果或异常存入 result，再用 done 通知提交者。
   CoTask<void> sendPendingReadBatch(ClientRequestContext &requestCtx,
                                     hf3fs::Semaphore &perServerSemaphore,
                                     ReadQueue *queue,
                                     std::shared_ptr<ReadQueue::Batch> batch);
 
-  // 在提交逐项结果前完成远程数据拉取，随后处理内联复制与校验，布尔值表示批响应是否成功。
+  // 按需拉取远程数据后回填结果，再复制内联数据并校验，返回 true 时单项仍可能校验失败。
   virtual CoTask<bool> sendReadBatch(ClientRequestContext &requestCtx,
                                      NodeId nodeId,
                                      const std::vector<ReadIO *> &reads,
@@ -1067,7 +1062,7 @@ class StorageClientImpl : public StorageClient {
                               BatchProcessFunc<Op> processFunc,
                               const HotLoadOperationConcurrency &config);
 
-  // 单轮发送函数借用本轮待处理列表，重试判断依赖它写回各项的状态。
+  // 单轮回调须把失败写回操作对象，重试循环不读取回调正常返回的 Result 错误码。
   template <OpType Op>
   using SendOpsFunc = std::function<CoTryTask<void>(const std::vector<Op *> &)>;
 
@@ -1315,7 +1310,7 @@ class StorageClientImpl : public StorageClient {
     uint32_t consecutiveFailures;  // failures since last success/cooldown trip; arms cooldown at threshold
     // 记录最近失败的纪元毫秒数，防止较早发出的成功请求清除较新故障。
     uint64_t lastFailTimeMs;       // most recent failure; guards stale-success clearing
-    // 零表示未启动冷却，非零时选路按起点加配置时长判断窗口是否仍有效。
+    // 允许任选副本时才按此纪元毫秒起点判断冷却，窗口过期后字段仍可非零。
     uint64_t cooldownStartTimeMs;  // when the current cooldown window started (0 = not in cooldown)
   };
 
@@ -1363,7 +1358,7 @@ CoTask<void> StorageClientImpl::sendOpsWithRetry(ClientRequestContext &requestCt
 
   // 复制操作指针以便逐轮缩减集合，结果始终写回原对象。
   std::vector<Op *> pendingOps(begin(ops), end(ops));
-  // 仅在首次发送前清除旧结果，后续轮次保留已有错误供预算耗尽时返回。
+  // 只在进入循环前重置顶层结果，顺序写中途停止时，未轮到的项可能仍是未初始化或上轮错误。
   for (auto &op : pendingOps) op->resetResult();
 
   // 每轮只发送上轮留下的操作，成功和终止失败都不再加入下一轮。
@@ -1428,7 +1423,7 @@ CoTask<void> StorageClientImpl::sendOpsWithRetry(ClientRequestContext &requestCt
 
     // 把轮次写入共享请求上下文，选路会据此区分首次探测与重试。
     requestCtx.retryCount = retryCount;
-    // 将本轮预算传给发送路径，排队和通信都可能消耗这段时间。
+    // 每次 RPC 都使用本轮超时值，排队耗时计入退避计算，不从 RPC 超时中扣除。
     requestCtx.requestTimeout = Duration(requestTimeout);
     // 有调试选项时重新生成本轮标志，避免直接沿用上一轮状态。
     requestCtx.reinitDebugFlags();
@@ -1452,7 +1447,7 @@ CoTask<void> StorageClientImpl::sendOpsWithRetry(ClientRequestContext &requestCt
       // 其他协程异常继续向上传播，业务失败则由后面的逐项状态判断。
       sendResult.throwUnlessValue();
     } else {
-      // 取消可能发生在部分批次完成之后，逐项检查以保留已成功的结果。
+      // 仅保留已成功的顶层操作，失败的组合操作会把取消码广播给子项。
       for (auto *op : pendingOps) {
         // 仅对未成功项写入取消码，使它们不受永久错误重试开关影响。
         if (!op->success()) op->setErrorCode(Status(StorageClientCode::kRequestCanceled));
@@ -1525,7 +1520,7 @@ CoTask<void> StorageClientImpl::sendOpsWithRetry(ClientRequestContext &requestCt
         if (op->failure()) {
           // Read quorum satisfied: the caller no longer needs this read — drop it from
           // the retry set like a permanent error, keeping the error of its last attempt.
-          // 默认没有因同组读取数量已足够而停止重试的理由。
+          // 达标只影响是否再发，此项仍参与下方的故障统计和退避计算。
           bool abortedByQuorum = false;
           // 仅普通读检查同组成功数，组合读按自身聚合状态处理。
           if constexpr (std::is_same_v<Op, ReadIO>) {
@@ -1545,7 +1540,7 @@ CoTask<void> StorageClientImpl::sendOpsWithRetry(ClientRequestContext &requestCt
 
           // 只有通信、超时、远端读写或目标离线等暂不可用错误才计入目标故障。
           if (op->targetTempUnavailable())
-            // 使用本次选中的目标及链版本去重，避免影响相同编号的其他路由版本。
+            // 按目标号、链号和链版本去重，路由表换版但链版本不变时仍共用记录。
             failedTargets.emplace(op->routingTarget.targetInfo.targetId,
                                   op->routingTarget.chainId,
                                   op->routingTarget.chainVer);
@@ -1692,7 +1687,7 @@ CoTask<void> StorageClientImpl::sendOpsWithRetry(ClientRequestContext &requestCt
       co_return;
     }
 
-    // 按即将再次发送的项数上报重试规模，排除已终止的操作。
+    // 此处统计待重试项，休眠后预算用尽时它们不会真正发出。
     reportNumRetriedOps(remainingOps, requestCtx);
     // 用本轮筛出的指针替换待发集合，原数组及其中结果保持原位。
     pendingOps.swap(remainingOps);
@@ -1722,7 +1717,7 @@ CoTask<void> StorageClientImpl::sendOpsWithRetry(ClientRequestContext &requestCt
     if (staleRoutingInfo)
       // 非强制异步触发可与已有刷新合并，这里不等待新版路由发布。
       co_await mgmtdClient_.refreshRoutingInfo(/*force=*/false, "storage_client_retry", /*async=*/true);
-    // 正间隔才挂起协程，零间隔直接回到循环重新检查剩余预算。
+    // 退避休眠在发送回调的异常捕获范围外，此处取消会向调用方传播。
     if (sleepTime.count() > 0) co_await folly::coro::sleep(sleepTime);
   }
 }
