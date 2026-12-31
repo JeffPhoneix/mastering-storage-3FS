@@ -23,6 +23,7 @@ namespace hf3fs::gc_worker::server {
  * - Checking whether a chain's GC owner is still local (for failover detection).
  * - Computing per-target capacity limits from disk space info.
  */
+// 为每轮扫描定位本机负责的链，并把物理盘空间换算为链回收预算。
 class GcChainLocator {
  public:
   /// @param chainTableToTables  Mapping from ChainTableId to table names.
@@ -31,6 +32,7 @@ class GcChainLocator {
   /// @param syncingDiskTracker  Optional tracker for syncing-chain disk cache.
   ///                            When provided, isTargetOnSyncingDisk() uses the cache
   ///                            for cheap O(1) lookups instead of full chain iteration.
+  // 共享管理客户端，复制主机名并接管链表映射，同步盘缓存仅借用。
   GcChainLocator(std::shared_ptr<::hf3fs::client::MgmtdClient> mgmtdClient,
                  const String &hostname,
                  robin_hood::unordered_map<flat::ChainTableId, std::vector<String>> chainTableToTables = {},
@@ -47,6 +49,7 @@ class GcChainLocator {
    * @param routingInfo Routing information containing chain/target/node mappings
    * @return Vector of chain IDs owned by this node for GC
    */
+  // 从给定路由选出负责人落在同机在线存储节点上的链，名称中的头指回收归属。
   std::vector<flat::ChainId> getLocalHeadChains(const flat::RoutingInfo &routingInfo) const;
 
   /**
@@ -56,6 +59,7 @@ class GcChainLocator {
    * @param chainId The chain to check
    * @return true if GC owner is still local, false otherwise
    */
+  // 分页时重读客户端缓存，无法确认负责人仍在本机就返回假。
   bool isGcOwnerLocal(flat::ChainId chainId) const;
 
   /**
@@ -79,6 +83,7 @@ class GcChainLocator {
    *        Exceeding the reported capacity logs DFATAL and uses it in release builds.
    * @return Vector of GcDiskStatus, one per disk on local storage nodes
    */
+  // 等待各本地存储节点的空间响应，失败节点不产生磁盘记录。
   CoTask<std::vector<gc_worker::GcDiskStatus>> computeCapacityLimits(
       const flat::RoutingInfo &routingInfo,
       storage::client::StorageClient &storageClient,
@@ -93,6 +98,7 @@ class GcChainLocator {
    * Note: LASTSRV targets are excluded — they are being drained and should not
    * be queried for access timestamps.
    */
+  // 按路由顺序返回对外服务的目标，合并阶段跳过其中的首项。
   std::vector<flat::TargetId> getServingTargetIds(flat::ChainId chainId) const;
 
   /**
@@ -102,11 +108,13 @@ class GcChainLocator {
    * provided.
    * @return true if the target's disk has at least one syncing chain
    */
+  // 实现仅查缓存，未传跟踪器或无法确定位置时直接返回假。
   bool isTargetOnSyncingDisk(flat::TargetId targetId) const;
 
   /// Build a reverse map from all routing chain tables, including historical versions.
   /// Configured chain tables take precedence, preserving configured-table scan assignments.
   /// Chains without a chain table remain eligible for discovery and default capacity allocation.
+  // 为表名筛选和磁盘配额建立反向索引，优先采用已配置链表的最新版本。
   robin_hood::unordered_map<flat::ChainId, flat::ChainTableId> buildChainToTableMap(
       const flat::RoutingInfo &routingInfo) const;
 
@@ -114,14 +122,20 @@ class GcChainLocator {
   /**
    * @brief Collects NodeIds of local storage nodes matching our hostname.
    */
+  // 只返回主机名相同且心跳连通的存储节点编号。
   std::vector<flat::NodeId> getLocalStorageNodeIds(const flat::RoutingInfo &routingInfo) const;
 
   /// Build the set of all routed chains except EC chains identified by crEcMappings.
+  // 从全量路由链中扣除映射明确指向的纠删码链。
   robin_hood::unordered_set<flat::ChainId> buildGcChainSet(const flat::RoutingInfo &routingInfo) const;
 
+  // 持有管理客户端，允许长时间扫描期间重新读取路由。
   std::shared_ptr<::hf3fs::client::MgmtdClient> mgmtdClient_;
+  // 用节点上报的主机名判断是否同机，回收节点与存储节点可有不同编号。
   const String hostname_;
+  // 键为复制链表编号，值为本轮生效物理表名列表，定位时使用键确定覆盖顺序。
   robin_hood::unordered_map<flat::ChainTableId, std::vector<String>> chainTableToTables_;
+  // 指向管理对象维护的跨轮缓存，空指针表示无法据此跳过列举。
   const SyncingDiskTracker *syncingDiskTracker_ = nullptr;
 };
 

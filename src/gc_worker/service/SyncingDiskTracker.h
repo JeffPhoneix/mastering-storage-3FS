@@ -23,10 +23,13 @@ namespace hf3fs::gc_worker::server {
  * Lifecycle: owned by GcWorkerOperator (server lifetime).  A pointer is passed
  * through GcScanner::Dependencies → GcChainLocator.
  */
+// 由扫描管理对象持有，供各链在列举前判断所在磁盘是否涉及同步。
 class SyncingDiskTracker {
  public:
   // Disk key: upper 32 bits = nodeId.toUnderType(), lower 32 bits = diskIndex.
+  // 节点号占高半部，避免不同存储节点的同号磁盘相互影响。
   using DiskKey = uint64_t;
+  // 同一盘即使参与多条同步链，在快照中也只保留一个键。
   using SyncingDiskSet = robin_hood::unordered_set<DiskKey>;
 
   /**
@@ -34,14 +37,18 @@ class SyncingDiskTracker {
    * If the routing info version has not changed since the last refresh,
    * this is a no-op.
    */
+  // 定时任务从管理客户端读取路由，缺少快照时保留上次结果。
   void refresh(const std::shared_ptr<::hf3fs::client::MgmtdClient> &mgmtdClient);
 
   /// Atomically loads a shared_ptr to the current syncing-disk set.
   /// Returns nullptr if the cache has not yet been populated.
+  // 读者持有不可变集合的共享引用，刷新替换指针后仍可查完旧集合。
   std::shared_ptr<const SyncingDiskSet> getSyncingDiskSet() const { return syncingDiskSet_.load(); }
 
  private:
+  // 单次发布整份集合，链任务不会看到只填了一半的磁盘列表。
   folly::atomic_shared_ptr<const SyncingDiskSet> syncingDiskSet_;
+  // 版本只用于刷新去重，初值为零时版本零也会跳过重算。
   std::atomic<uint64_t> lastRoutingVersion_{0};
 };
 
