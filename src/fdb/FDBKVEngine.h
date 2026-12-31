@@ -15,15 +15,20 @@ class MetaTestBase;
 }
 
 namespace kv {
+// 将一个 FDB 数据库适配为通用事务工厂，供业务池或控制路径持有。
 class FDBKVEngine : public IKVEngine {
  public:
+  // 接管传入句柄并改用共享持有，让延迟创建的事务仍能访问数据库。
   FDBKVEngine(fdb::DB db)
       : db_(std::make_shared<fdb::DB>(std::move(db))) {}
 
+  // 只读接口限制调用者可见的方法，底层仍复用同一种事务实现。
   std::unique_ptr<IReadOnlyTransaction> createReadonlyTransaction() override { return createReadWriteTransaction(); }
 
   // The native FDB transaction is created lazily on first use.
+  // 返回绑定本库的包装对象，首次操作由 FDBTransaction::prepare 创建原生事务。
   std::unique_ptr<IReadWriteTransaction> createReadWriteTransaction() override {
+    // 建库错误直接返回空指针，后续原生事务创建错误则由操作入口上报。
     return *db_ ? std::make_unique<FDBTransaction>(db_) : nullptr;
   }
 
@@ -35,6 +40,7 @@ class FDBKVEngine : public IKVEngine {
 
   void setReadonly(bool rdonly) { db_->readonly_ = rdonly; }
 
+  // 每个包装事务都保留一份共享引用，独立于工厂本身的寿命。
   std::shared_ptr<fdb::DB> db_;
 };
 }  // namespace kv
