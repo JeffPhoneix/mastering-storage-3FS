@@ -20,20 +20,20 @@ CoTryTask<RemoveCrEcMappingRsp> RemoveCrEcMappingOperation::handle(MgmtdState &s
       auto dataPtr = state.loadData();
       // 删除只依赖路由中的映射索引，无需解析两侧链表版本。
       const auto &ri = dataPtr->routingInfo;
-      // 若先前的删除已生效，重复请求也会走缺失分支。
+      // 按获锁时的编号判断，若排队期间同号映射已被替换，删除的是替换后的记录。
       if (!ri.crEcMappings.contains(req.mappingId)) {
         // 以参数错误结束并释放写锁，不为缺失记录递增版本。
         CO_RETURN_AND_LOG_OP_ERR(*this, StatusCode::kInvalidArg, "Mapping id not exist");
       }
     }
-    // 保持写锁等待事务结果，避免其他写者在此期间使用相同的下一版本。
+    // 写锁覆盖事务重试，重试复用同一个下一路由版本，不重新执行上面的存在性检查。
     auto persistRes =
         // 将下一路由版本与清除操作放入同一事务，启用写租约校验时每次尝试都会复核租约。
         co_await logAndUpdateStoredRoutingInfo(state, *this, [&](kv::IReadWriteTransaction &txn) -> CoTryTask<void> {
           // 按映射编号构造存储键并清除，保留关联的两张链表。
           co_return co_await state.store_.clearCrEcMappingInfo(txn, req.mappingId);
         });
-    // 事务最终报错时直接返回，不在本地提前抹去映射。
+    // 事务最终报错就保留本地映射，若提交结果未知，存储中的键可能已经清除。
     CO_RETURN_ON_ERROR(persistRes);
 
     // 在路由副本中递增版本并移除该键，一次发布让新读者同时看见两项变化。

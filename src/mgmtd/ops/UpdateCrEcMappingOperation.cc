@@ -33,9 +33,8 @@ CoTryTask<UpdateCrEcMappingRsp> UpdateCrEcMappingOperation::handle(MgmtdState &s
 
       // 从旧映射取得 CR 表编号，请求只能在这张表的版本之间切换。
       auto crit = ri.chainTables.find(mappingInfo.crChainTableId);
-      // 缺少整张 CR 表时，新旧来源链都无法解析。
+      // 缺表报 kInvalidChainTable，后续任一版本缺失则报 kInvalidChainTableVersion。
       if (crit == ri.chainTables.end()) {
-        // 返回无效链表并指出映射引用的 CR 表编号。
         CO_RETURN_AND_LOG_OP_ERR(*this,
                                  MgmtdCode::kInvalidChainTable,
                                  "cr chain table: {}",
@@ -45,7 +44,6 @@ CoTryTask<UpdateCrEcMappingRsp> UpdateCrEcMappingOperation::handle(MgmtdState &s
       auto oldCrvit = crit->second.find(mappingInfo.crChainTableVersion);
       // 如果旧版本丢失，就无法证明原来的 CR 分组仍然有效。
       if (oldCrvit == crit->second.end()) {
-        // 版本错误指向原映射中的 CR 版本，便于区分已有引用与请求参数。
         CO_RETURN_AND_LOG_OP_ERR(*this,
                                  MgmtdCode::kInvalidChainTableVersion,
                                  "cr chain table: {}, version: {}",
@@ -56,7 +54,6 @@ CoTryTask<UpdateCrEcMappingRsp> UpdateCrEcMappingOperation::handle(MgmtdState &s
       auto newCrvit = crit->second.find(req.crChainTableVersion);
       // 目标版本尚不存在时不能切换来源链集合。
       if (newCrvit == crit->second.end()) {
-        // 报出请求指定的 CR 版本，不自动改用最新版。
         CO_RETURN_AND_LOG_OP_ERR(*this,
                                  MgmtdCode::kInvalidChainTableVersion,
                                  "cr chain table: {}, version: {}",
@@ -68,7 +65,6 @@ CoTryTask<UpdateCrEcMappingRsp> UpdateCrEcMappingOperation::handle(MgmtdState &s
       auto ecit = ri.chainTables.find(mappingInfo.ecChainTableId);
       // 表编号缺失时无法确定旧分片位置。
       if (ecit == ri.chainTables.end()) {
-        // 返回无效链表并标明缺失的 EC 表。
         CO_RETURN_AND_LOG_OP_ERR(*this,
                                  MgmtdCode::kInvalidChainTable,
                                  "ec chain table: {}",
@@ -78,7 +74,6 @@ CoTryTask<UpdateCrEcMappingRsp> UpdateCrEcMappingOperation::handle(MgmtdState &s
       auto oldEcvit = ecit->second.find(mappingInfo.ecChainTableVersion);
       // 即使新表存在，旧版本缺失也无法核对分片布局。
       if (oldEcvit == ecit->second.end()) {
-        // 将原映射引用的 EC 版本作为无效版本返回。
         CO_RETURN_AND_LOG_OP_ERR(*this,
                                  MgmtdCode::kInvalidChainTableVersion,
                                  "ec chain table: {}, version: {}",
@@ -89,7 +84,6 @@ CoTryTask<UpdateCrEcMappingRsp> UpdateCrEcMappingOperation::handle(MgmtdState &s
       auto newEcvit = ecit->second.find(req.ecChainTableVersion);
       // 请求版本不存在就中止两端切换，已查到的 CR 版本也不会生效。
       if (newEcvit == ecit->second.end()) {
-        // 返回目标 EC 版本错误供调用方核对。
         CO_RETURN_AND_LOG_OP_ERR(*this,
                                  MgmtdCode::kInvalidChainTableVersion,
                                  "ec chain table: {}, version: {}",
@@ -103,7 +97,7 @@ CoTryTask<UpdateCrEcMappingRsp> UpdateCrEcMappingOperation::handle(MgmtdState &s
       auto newEcSize = newEcvit->second.chains.size(), oldEcSize = oldEcvit->second.chains.size();
       // 沿用原编码参数，以数据片数加校验片数作为 EC 组宽。
       auto ecGroupSize = mappingInfo.getEcGroupSize();
-      // 两张新表必须都没有残组且总组数相同，才能按组号配对。
+      // 取模和整除依赖旧映射的两个组宽都非零，新表须各自分成完整组且组数相等。
       if (newCrSize % mappingInfo.crGroupSize != 0 || newEcSize % ecGroupSize != 0 ||
           newCrSize / mappingInfo.crGroupSize != newEcSize / ecGroupSize) {
         // 无法整组对应时报告两侧链数和组宽，不写入任一版本。
@@ -120,7 +114,7 @@ CoTryTask<UpdateCrEcMappingRsp> UpdateCrEcMappingOperation::handle(MgmtdState &s
 
       // 按链数严格增长判断扩容，不按版本号大小判断。
       if (newCrSize <= oldCrSize) {
-        // CR 缩短或等长都报错，重复提交已经生效的版本也会被拒绝。
+        // 两处扩容错误的箭头左边都是请求链数，右边才是当前链数。
         CO_RETURN_AND_LOG_OP_ERR(*this,
                                  MgmtdCode::kInvalidChainTable,
                                  "CR chain table is not expanding {} -> {}",
@@ -137,7 +131,7 @@ CoTryTask<UpdateCrEcMappingRsp> UpdateCrEcMappingOperation::handle(MgmtdState &s
                                  oldEcSize);
       }
 
-      // 按原下标遍历旧 CR 区间，前面的长度检查保证新表能覆盖整个区间。
+      // Blob 客户端用 CR 下标除以组宽定位 EC 组，逐项保留前缀可让旧链沿用原组号。
       for (size_t i = 0; i < oldCrSize; i++) {
         // 同一位置换链会破坏旧表前缀，即使只是交换两条链也不允许。
         if (newCrvit->second.chains[i] != oldCrvit->second.chains[i]) {
@@ -192,7 +186,7 @@ CoTryTask<UpdateCrEcMappingRsp> UpdateCrEcMappingOperation::handle(MgmtdState &s
 
       // 从旧 CR 长度开始检查，已验证的前缀本就属于占用集合。
       for (size_t i = oldCrSize; i < newCrvit->second.chains.size(); i++) {
-        // 按新表下标取得追加的来源链编号。
+        // 这里只取链号查旧集合，不把本轮追加的链放回集合。
         auto chainId = newCrvit->second.chains[i];
         // 命中其他映射或本映射自己的旧链都会拒绝扩容。
         if (alreadyMappedChains.contains(chainId)) {
@@ -204,11 +198,11 @@ CoTryTask<UpdateCrEcMappingRsp> UpdateCrEcMappingOperation::handle(MgmtdState &s
         }
       }
 
-      // 仅扫描 EC 追加区，此处没有重复执行新增映射时的单目标检查。
+      // 已映射的 EC 表在建新版本时可跳过目标数一致性检查，这里也不复查新增映射时要求的单目标条件。
       for (size_t i = oldEcSize; i < newEcvit->second.chains.size(); i++) {
         // 取新增分片位置所引用的链，按链编号而非表内位置判重。
         auto chainId = newEcvit->second.chains[i];
-        // 集合只含更新前的链，此判断不检查两个追加区之间的重复。
+        // 只排除更新前已占用的链，追加区内部及两端之间的重复都不会在这里被拒绝。
         if (alreadyMappedChains.contains(chainId)) {
           // 发现已占用的 EC 链就报链表无效，整次更新退出。
           CO_RETURN_AND_LOG_OP_ERR(*this,
@@ -226,7 +220,7 @@ CoTryTask<UpdateCrEcMappingRsp> UpdateCrEcMappingOperation::handle(MgmtdState &s
       newMappingInfo.ecChainTableVersion = req.ecChainTableVersion;
     }
 
-    // 离开校验作用域后仍持有写锁，等待存储事务给出最终结果。
+    // 可重试错误触发事务重试时仍持写锁，重写同一路由版本，不重新选择扩容基准。
     auto persistRes =
         // 两端版本与下一路由版本在同一事务中提交，启用租约校验时重试也须匹配原租约。
         co_await logAndUpdateStoredRoutingInfo(state, *this, [&](kv::IReadWriteTransaction &txn) -> CoTryTask<void> {

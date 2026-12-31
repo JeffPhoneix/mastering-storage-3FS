@@ -22,7 +22,7 @@ struct UpdateCrEcMappingOperation : core::ServiceOperationWithMetric<"MgmtdServi
                        req.ecChainTableVersion.toUnderType());
   }
 
-  // 两端都须扩容，成功后通过新版路由提供完整映射。
+  // 两端链数都须严格增加，成功后重发相同版本会因等长而返回 kInvalidChainTable。
   CoTryTask<UpdateCrEcMappingRsp> handle(MgmtdState &state);
 };
 }  // namespace hf3fs::mgmtd

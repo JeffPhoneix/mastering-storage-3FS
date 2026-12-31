@@ -7,7 +7,7 @@
 namespace hf3fs::mgmtd {
 // 按编号解除 CR 与 EC 链表的关联，保留链表及各自版本。
 struct RemoveCrEcMappingOperation : core::ServiceOperationWithMetric<"MgmtdService", "RegisterNode", "op"> {
-  // 集群和用户用于检查操作权限，mappingId 指定删除键。
+  // 请求只用 mappingId 指定删除对象，不携带预期的表版本。
   RemoveCrEcMappingReq req;
 
   // 将请求移入操作对象，异步清除存储键和内存记录时沿用同一编号。
@@ -17,7 +17,7 @@ struct RemoveCrEcMappingOperation : core::ServiceOperationWithMetric<"MgmtdServi
   // 用映射编号关联删除日志，无需再查询链表。
   String toStringImpl() const final { return fmt::format("RemoveCrEcMapping {}", req.mappingId); }
 
-  // 只有现存映射才能删除，成功响应不携带原记录。
+  // 删除成功返回空响应，同一编号未重新登记时再次删除会返回 kInvalidArg。
   CoTryTask<RemoveCrEcMappingRsp> handle(MgmtdState &state);
 };
 }  // namespace hf3fs::mgmtd

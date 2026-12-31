@@ -13,9 +13,9 @@ CoTryTask<DisableTargetRsp> DisableTargetOperation::handle(MgmtdState &state) {
   // 启用认证时须通过用户查询且持有可写管理员令牌，失败就退出。
   CO_RETURN_ON_ERROR(co_await state.validateAdmin(*this, req.user));
 
-  // 这里按正式目标索引查找，只有孤立记录的编号无法禁用。
+  // 禁用只查正式目标表，强制移出链后仍在表中的目标也能命中。
   auto targetId = req.targetId;
-  // 保留客户端发起请求的时间，供其随后比较路由中的禁用进度。
+  // C++ 客户端重发时沿用首次请求的时间，随后也用它核对路由。
   auto timestamp = req.timestamp;
   // 零值表示调用者没有提供禁用时间。
   if (timestamp == UtcTime{}) {
@@ -23,7 +23,7 @@ CoTryTask<DisableTargetRsp> DisableTargetOperation::handle(MgmtdState &state) {
     timestamp = UtcTime::now();
   }
 
-  // 外层协程等待处理结束，引用捕获的目标编号和时间戳在等锁期间仍有效。
+  // doAsPrimary 在等锁前查主，本次内存更新没有事务内的租约复核。
   auto handler = [&]() -> CoTryTask<DisableTargetRsp> {
     // 与心跳更新共用写锁，防止两个写者从同一旧快照复制并互相覆盖。
     auto writerLock = co_await state.coScopedLock<"DisableTarget">();
@@ -35,13 +35,13 @@ CoTryTask<DisableTargetRsp> DisableTargetOperation::handle(MgmtdState &state) {
     // disabledPersistTimestamp to catch up with its timestamp.
     // 用错误占位接收同步回调的结果，布尔值只表示是否实际改动目标。
     Result<bool> result = makeError(StatusCode::kUnknown);
-    // 在副本中对未禁用或禁用时间较旧的目标写入标记和时间，回调结束后原子发布。
+    // 未禁用时直接写入请求时间，只有已禁用的目标才比较时间先后。
     state.rcuUpdateData([&](MgmtdData &data) { result = data.routingInfo.disableTarget(targetId, timestamp); });
-    // 目标不存在时返回 kTargetNotFound，已禁用且时间不早于请求时返回的 false 仍算成功。
+    // 此时副本已发布，目标缺失才返回 StorageCode::kTargetNotFound，未改动的 false 仍算成功。
     CO_RETURN_AND_LOG_ON_ERROR(result);
     XLOG_OP_INFO(*this, "{} disabled, timestamp {}", targetId, timestamp);
 
-    // 此时不等后台写入，C++ 客户端还要求目标已禁用、两时间戳相等且不早于请求、状态为离线。
+    // 客户端还要等 disabled 为真、两时间戳相等且不早于请求、localState 为 OFFLINE，等候超时不会撤销禁用。
     co_return DisableTargetRsp{};
   };
   // 主节点租约检查未通过时直接返回 kNotPrimary，不执行内存更新。

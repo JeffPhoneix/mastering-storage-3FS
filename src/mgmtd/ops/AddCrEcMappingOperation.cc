@@ -29,7 +29,7 @@ CoTryTask<AddCrEcMappingRsp> AddCrEcMappingOperation::handle(MgmtdState &state) 
       }
       // 逐条比对已有映射的两端表编号，跨版本也视为同一张表。
       for (const auto &[_, existedMapping] : ri.crEcMappings) {
-        // 候选的任一端都不能复用其他映射的 CR 表或 EC 表。
+        // 四种组合都只与旧映射比较，这里没有要求请求自身的两个表号不同。
         if (mappingInfo.crChainTableId == existedMapping.crChainTableId ||
             mappingInfo.crChainTableId == existedMapping.ecChainTableId ||
             mappingInfo.ecChainTableId == existedMapping.crChainTableId ||
@@ -42,9 +42,8 @@ CoTryTask<AddCrEcMappingRsp> AddCrEcMappingOperation::handle(MgmtdState &state) 
       }
       // 先用 CR 表编号找到它的所有版本，作为分组来源。
       auto crit = ri.chainTables.find(mappingInfo.crChainTableId);
-      // 连表编号都不存在时无法定位来源链。
+      // 缺表与缺版本分别返回 kInvalidChainTable 和 kInvalidChainTableVersion。
       if (crit == ri.chainTables.end()) {
-        // 返回无效链表并标明缺失的 CR 表编号。
         CO_RETURN_AND_LOG_OP_ERR(*this,
                                  MgmtdCode::kInvalidChainTable,
                                  "cr chain table: {}",
@@ -52,9 +51,8 @@ CoTryTask<AddCrEcMappingRsp> AddCrEcMappingOperation::handle(MgmtdState &state) 
       }
       // 精确查找请求指定的 CR 版本，避免最新表改变链的位置。
       auto crvit = crit->second.find(mappingInfo.crChainTableVersion);
-      // 已有表也可能没有请求引用的版本。
+      // 即使存在更新版本也不替换请求指定的链序列。
       if (crvit == crit->second.end()) {
-        // 将缺失版本与缺失表区分开，便于调用者核对版本参数。
         CO_RETURN_AND_LOG_OP_ERR(*this,
                                  MgmtdCode::kInvalidChainTableVersion,
                                  "cr chain table: {}, version: {}",
@@ -65,7 +63,6 @@ CoTryTask<AddCrEcMappingRsp> AddCrEcMappingOperation::handle(MgmtdState &state) 
       auto ecit = ri.chainTables.find(mappingInfo.ecChainTableId);
       // 找不到 EC 表就没有对应的分片链集合。
       if (ecit == ri.chainTables.end()) {
-        // 用无效链表错误指出缺失的是 EC 端。
         CO_RETURN_AND_LOG_OP_ERR(*this,
                                  MgmtdCode::kInvalidChainTable,
                                  "ec chain table: {}",
@@ -75,7 +72,6 @@ CoTryTask<AddCrEcMappingRsp> AddCrEcMappingOperation::handle(MgmtdState &state) 
       auto ecvit = ecit->second.find(mappingInfo.ecChainTableVersion);
       // 指定版本缺失时不回退到其他可用版本。
       if (ecvit == ecit->second.end()) {
-        // 报错携带 EC 表编号及其请求版本。
         CO_RETURN_AND_LOG_OP_ERR(*this,
                                  MgmtdCode::kInvalidChainTableVersion,
                                  "ec chain table: {}, version: {}",
@@ -101,14 +97,14 @@ CoTryTask<AddCrEcMappingRsp> AddCrEcMappingOperation::handle(MgmtdState &state) 
       auto crSize = crvit->second.chains.size();
       // EC 链数按分片总数折算为对应的目标组数。
       auto ecSize = ecvit->second.chains.size();
-      // 这里检查的是两张表的链数，后面的取模另以组宽非零为前提。
+      // 报错中的 group size 指表内链数，此判断没有排除零组宽。
       if (crSize == 0 || ecSize == 0) {
         // 任一表为空即返回参数错误，即使两端都为空也不接受。
         CO_RETURN_AND_LOG_OP_ERR(*this, StatusCode::kInvalidArg, "group size is 0");
       }
       // 每组 EC 链数等于数据片数加校验片数。
       auto ecGroupSize = mappingInfo.getEcGroupSize();
-      // 两端都须整分且组数相等，客户端才能用 CR 链下标算出同组 EC 链的起点。
+      // 两个除数都须非零，整分且组数相等时，CR 零基下标除以组宽所得的组号才有对应的 EC 组。
       if (crSize % mappingInfo.crGroupSize != 0 || ecSize % ecGroupSize != 0 ||
           crSize / mappingInfo.crGroupSize != ecSize / ecGroupSize) {
         // 有残组或组数不等时返回无效链表，并列出两端链数和组宽。
@@ -148,7 +144,7 @@ CoTryTask<AddCrEcMappingRsp> AddCrEcMappingOperation::handle(MgmtdState &state) 
         }
       }
 
-      // 逐一检查新 CR 表的来源链是否已被其他映射占用。
+      // 这里只查旧占用，若同一新 CR 链落入不同组且对应的 EC 链序列不同，Blob 客户端建索引时会拒绝。
       for (auto chainId : crvit->second.chains) {
         // 即使表编号不同，命中旧链也会造成链归属冲突。
         if (alreadyMappedChains.contains(chainId)) {
@@ -180,7 +176,7 @@ CoTryTask<AddCrEcMappingRsp> AddCrEcMappingOperation::handle(MgmtdState &state) 
           // 以映射编号生成键并写入完整记录，提交由外层事务负责。
           co_return co_await state.store_.storeCrEcMappingInfo(txn, mappingInfo);
         });
-    // 重试后仍报错就向调用方传播，跳过本次内存发布。
+    // 不可重试或重试耗尽就跳过本地发布，提交结果未知时不能据此断定存储中没有映射。
     CO_RETURN_ON_ERROR(persistRes);
 
     // 提交成功后在路由副本中推进内存版本，再执行插入并原子发布。
@@ -189,7 +185,7 @@ CoTryTask<AddCrEcMappingRsp> AddCrEcMappingOperation::handle(MgmtdState &state) 
       ri.crEcMappings[mappingInfo.crEcMappingId] = mappingInfo;
     });
 
-    // 返回空成功响应，Blob 客户端收到新版路由后才会重建按链查询的映射。
+    // 若成功应答丢失，客户端重发会重新检查编号，已发布的同号映射会触发 kInvalidArg。
     co_return AddCrEcMappingRsp::create();
   };
   // 先查主租约，无法确认本机为主时返回 kNotPrimary，处理协程不会取写锁。

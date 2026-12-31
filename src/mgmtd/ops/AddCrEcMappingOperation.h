@@ -27,7 +27,7 @@ struct AddCrEcMappingOperation : core::ServiceOperationWithMetric<"MgmtdService"
                        req.crEcMapping.encodingArgs.parityFragments);
   }
 
-  // 成功表示主节点已提交并发布映射，客户端刷新路由后才能使用。
+  // 成功只确认映射已提交并在本机发布，Blob 客户端还要用刷新后的路由构建链索引。
   CoTryTask<AddCrEcMappingRsp> handle(MgmtdState &state);
 };
 }  // namespace hf3fs::mgmtd

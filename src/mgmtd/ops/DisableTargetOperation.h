@@ -7,7 +7,7 @@
 namespace hf3fs::mgmtd {
 // 接受管理端禁用请求，将禁用意图登记到主节点的目标状态中。
 struct DisableTargetOperation : core::ServiceOperationWithMetric<"MgmtdService", "DisableTarget", "op"> {
-  // 目标编号定位正式目标，时间戳供客户端核对禁用进度。
+  // 目标编号定位正式记录，时间戳是自 Unix 纪元起的微秒数，零值由服务端补时。
   DisableTargetReq req;
 
   // 保存本次 RPC 的参数，异步鉴权期间无需借用调用者的请求。

@@ -17,7 +17,7 @@ struct ListOrphanTargetsOperation : core::ServiceOperationWithMetric<"MgmtdServi
   // 查询没有目标筛选条件，日志只标识全量列举操作。
   String toStringImpl() const final { return fmt::format("ListOrphanTargets"); }
 
-  // 返回主节点当前孤立目标的值副本，空列表也是有效结果。
+  // 返回主节点临时索引的快照，空列表不能证明各存储节点都没有孤立目标。
   CoTryTask<ListOrphanTargetsRsp> handle(MgmtdState &state);
 };
 }  // namespace hf3fs::mgmtd
