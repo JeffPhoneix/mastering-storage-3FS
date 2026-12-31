@@ -99,7 +99,7 @@ std::optional<Inode> BatchedOp::replayCachedResults() {
   size_t replayed = 0;
   // 同步和关闭共用查重流程，响应类型由等待队列决定。
   auto replay = [&](auto &waiters) {
-    // 逐项尝试恢复，部分命中不妨碍其余请求进入事务。
+    // 这里只查先前公布的结果，同批尚未完成的相同请求不会互相命中。
     for (auto &ref : waiters) {
       // 直接修改请求协程持有的等待对象。
       auto &waiter = ref.get();
@@ -115,7 +115,7 @@ std::optional<Inode> BatchedOp::replayCachedResults() {
         using Rsp = std::conditional_t<std::is_same_v<Req, SyncReq>, SyncRsp, CloseRsp>;
         // 只在首次命中时复制一份，供全量重放时返回。
         if (!last) last = *cached;
-        // 将这次命中的历史快照移入对应请求，不能用其他请求的结果替换。
+        // 缓存只保存快照和时间确认位，重建响应时条件查询版本沿用默认值零。
         waiter.result = Rsp(std::move(*cached));
         // 同步须恢复原时间确认状态，避免客户端误清待提交时间。
         if constexpr (std::is_same_v<Req, SyncReq>) waiter.result.value()->timesCommitted = timesCommitted;
@@ -151,7 +151,7 @@ CoTask<std::optional<Inode>> BatchedOp::tryCachedDataSync(MetaCache &cache, kv::
 
 // 验证缓存副本能否在不写持久化字段的前提下满足所有剩余请求。
 CoTask<std::optional<Inode>> BatchedOp::cachedDataSync(MetaCache &cache, kv::IKVEngine &engine) {
-  // 从空的增长下界开始汇总本批长度要求。
+  // 从零字节下界开始合并，任一未重放的请求缺少提示就要回到事务路径。
   LengthEvidence ev;
   // 逐项检查实际还需执行的数据同步。
   for (const auto &ref : syncs_) {
@@ -203,7 +203,7 @@ CoTask<std::optional<Inode>> BatchedOp::cachedDataSync(MetaCache &cache, kv::IKV
         }
         // 判断合并后的写入下界能否直接与当前长度比较。
         const auto hinted = hintedLength(cached, ev.hint);
-        // 无可用推断时仍需事务路径查询存储。
+        // 不能用这份副本推断时回到事务路径，按重新读到的版本判断是否需要查存储。
         if (!hinted) co_return false;
         // 精确长度模式只能确认已覆盖的写入，增长需要更新元数据。
         if (!cached.hasLazyEof()) co_return *hinted == current;
@@ -271,7 +271,7 @@ CoTryTask<Inode> BatchedOp::run(IReadWriteTransaction &txn) {
   std::optional<kv::Versionstamp> versionstamp;
   // 即使同批还包含其他操作，同步和关闭仍要求按文件归属执行。
   if (!syncs_.empty() || !closes_.empty()) {
-    // 在事务快照上读取成员版本并核对当前节点。
+    // 快照读成员版本只确认本轮读版本上的归属，需要约束提交顺序时再调用 fence。
     auto dist = co_await distributor().checkOnServer(txn, inodeId_);
     // 读版本落后等错误交给外层驱动决定是否重试。
     CO_RETURN_ON_ERROR(dist);
@@ -333,7 +333,7 @@ CoTryTask<Inode> BatchedOp::run(IReadWriteTransaction &txn) {
 
   // 没有同步和关闭时默认既不写文件也不删会话。
   SyncResult synced;
-  // 有任一类请求就统一解析长度，避免各自重复查询存储。
+  // 两类请求共用一次长度决策，纯时间更新可以不查长度。
   if (!syncs_.empty() || !closes_.empty()) {
     // 先完成会话判断和长度选择，再允许属性请求覆盖时间。
     auto result = co_await syncAndClose(txn, *inode);
@@ -423,7 +423,7 @@ CoTryTask<Inode> BatchedOp::run(IReadWriteTransaction &txn) {
   }
 
   // An acknowledged length is returned but not persisted.
-  // 只有写入值可直接代表响应时才允许使用提交版本。
+  // 只要另有确认长度就不给提交标签，即使跨块后新锚点恰好等于确认长度。
   storedReturned_ = dirty && !synced.ack;
   // 写入准备结束后才替换长度，防止把临时确认值当作锚点存储。
   if (synced.ack) inode->asFile().setVersionedLength(*synced.ack);
@@ -450,7 +450,7 @@ bool BatchedOp::mustPrecedeMembershipChange(const Inode &inode,
                                             bool sessionRemoved) const {
   // 开启或清除延迟标志都会影响新节点对尾块的解释。
   if (inode.hasLazyEof() != wasLazy) return true;
-  // 可能存在延迟末尾时，迟到的会话删除会干扰最后写者判断。
+  // 若旧文件未标记延迟且仅新节点开启延迟，迟到的会话删除仍可能让新节点漏判最后写者。
   if (sessionRemoved && (wasLazy || config().lazy_eof())) return true;
   // 版本推进若跨越换主，可能被新节点误认成自己的不确定提交。
   return inode.isFile() && inode.asFile().truncateVer != truncateVer;
@@ -660,7 +660,7 @@ CoTryTask<BatchedOp::SyncResult> BatchedOp::syncAndClose(IReadWriteTransaction &
     const auto anchor = inode.asFile().getVersionedLength();
     // 事务重试已有存储观测时省去重复探测。
     if (!queriedLength_) {
-      // 以一半操作超时预算查锚点尾块，在途请求仍可能超过此预算。
+      // 点查取得名额后按配置超时的一半计时，排队另计，也不会中断在途请求。
       auto tail = co_await fileHelper().queryTailLength(flat::UserInfo(user_),
                                                         inode,
                                                         anchor.length,
@@ -1050,7 +1050,7 @@ std::optional<VersionedLength> BatchedOp::hintedLength(const Inode &inode, std::
     return hint;
   }
   // An older-version write beyond the current length may have landed after the truncate.
-  // 超前版本本应已在逐项校验时排除，此处再次诊断。
+  // 同步已逐项拒绝超前版本，关闭没有同样的检查，合并后仍可能在此触发诊断。
   XLOGF_IF(DFATAL,
            hint->truncateVer > current.truncateVer,
            "file {}, hint {} > {}!!!",
@@ -1263,7 +1263,7 @@ CoTryTask<bool> BatchedOp::create(IReadWriteTransaction &txn, Inode &inode) {
   // A new entry is a change of this directory; the caller stores it when this returns true.
   // 各组只报告是否新建，父目录时间由外层统一处理。
   auto touch = [&](bool created) {
-    // 只有实际新增目录项且时间粒度允许时才要求写回父目录。
+    // 新增目录项后，只有配置间隔为正且距父目录两个时间中的较早者已满该间隔，才推进 mtime 和 ctime。
     return created && SetAttr::touchParent(inode, now(), config().dir_time_granularity());
   };
   // 单请求不可能有并发别名，省去分组和共享状态。
@@ -1396,7 +1396,7 @@ CoTryTask<bool> BatchedOp::create(IReadWriteTransaction &txn,
     }
     // 以文件编号而非名字查共享状态，让硬链接别名互相可见。
     auto &state = context->get(entry->value().id);
-    // 映射锁已释放，此处只锁目标文件，直到组内打开结束或提前返回。
+    // 别名组按取得文件锁的顺序串行执行，只有同名请求才按入队顺序打开。
     auto guard = co_await state.mutex.co_scoped_lock();
     // 等锁期间其他组可能失败，取得锁后再检查一次。
     if (context->failed.load(std::memory_order_relaxed)) co_return false;
@@ -1621,7 +1621,7 @@ CoTryTask<void> BatchedOp::openExists(IReadWriteTransaction &txn,
     } else {
       // 成功恢复后标记重放，完成时据此抑制重复审计。
       waiter.replayed = replay;
-      // 仅首次打开已有文件且要求截断时才让客户端执行截断。
+      // 每个非重放的 O_TRUNC 打开都让客户端继续截断，包括同组刚创建的文件。
       auto truncated = !replay && req.flags.contains(O_TRUNC);
       // 仅需截断的响应可携带当前独占写令牌。
       auto token = truncated ? inode.asFile().exclusiveWriteToken : std::nullopt;
@@ -1706,7 +1706,7 @@ CoTryTask<bool> BatchedOp::openExists(IReadWriteTransaction &txn, Inode &inode, 
 
   // 创建重放不能再次执行普通写打开的副作用。
   if (replay) {
-    // 不重建会话，仅按原会话是否仍唯一决定保留或撤销凭证。
+    // 重放不重建会话，只读时不动凭证，可写时仅原会话仍是唯一写者才保留已有凭证。
     co_return co_await prepareCreateReplay(txn, inode, req);
   }
 
@@ -1797,9 +1797,9 @@ uint64_t BatchedOp::labelReturned(const Inode &inode) {
   return written ? meta_.labelOf(inode, *written) : 0;
 }
 
-// 驱动处理失败时撤销本轮逐项结论，保留可跨尝试复用的事实。
+// 驱动先清理再问重试策略，若策略拒绝重试，已清空的请求由 finish 分发最终批次错误。
 void BatchedOp::retry(const Status &error) {
-  // 先清除失败尝试收集的事件，避免重试后重复输出。
+  // 基类清除普通事件，长度基准、拟写目标和存储观测留给 run 按新快照核对。
   Operation<Inode>::retry(error);
   // 逐项清理同步校验结论，下一轮文件状态可能不同。
   for (auto &waiter : syncs_) {
@@ -1833,7 +1833,7 @@ template <>
 void BatchedOp::Waiter<CreateReq, CreateRsp>::finish(BatchedOp &op, const Result<Inode> &r) {
   // 所有返回路径都在最后通知等待者，唤醒后不能继续访问其对象。
   SCOPE_EXIT { baton.post(); };
-  // 整批失败时替换未填结果或候选成功，保留更具体的单项错误。
+  // 整批失败时只保留到此刻仍在的单项错误，未填结果和候选成功都改为批次错误。
   if (r.hasError() && (!result.has_value() || result->hasValue())) {
     // A candidate response is not successful until the whole batch commits.
     // 将最终批次错误传给未能确认创建或打开的调用者。
@@ -1923,19 +1923,19 @@ void BatchedOp::Waiter<SyncReq, SyncRsp>::finish(BatchedOp &op, const Result<Ino
     const bool noTimeEvents = !req.atime && !req.mtime && !req.timeNeutral;
     // 批次失败直接传递错误，成功才使用返回快照。
     result = r.then([&](auto &inode) {
-      // 普通同步或无时间事件可直接确认，其余数据同步取决于本轮是否附带提交时间。
+      // 携带时间意图的 DataSync 若只确认了长度，FUSE 会把该文件重新加入待同步集合。
       SyncRsp rsp(inode, !req.dataSync || noTimeEvents || op.dataSyncTimesCommitted_);
       // 只为与持久化写入一致的快照附上可用标签。
       rsp.version = op.labelReturned(inode);
       return rsp;
     });
   }
-  // 批次和单项均成功且涉及查询所得长度、时间意图或数据同步时才缓存。
+  // 长度请求看整批是否有存储查询结果，带 timeNeutral、mtime 或 dataSync 的成功项即使用提示也尝试缓存。
   if (r.hasValue() && !hasError() &&
       ((req.updateLength && op.queriedLength_.has_value()) || req.timeNeutral || req.mtime || req.dataSync)) {
     // OperationDriver calls finish only after commit. Time events also need deduplication when
     // length came from a hint (or was not requested). Publish before waking the next batch.
-    // 连同时间确认位保存，重试时客户端才能判断是否仍需提交时间。
+    // 缓存直接应答的 DataSync 也尝试保存时间确认位，未存入不影响本次成功。
     op.meta_.getResultCache().put(resultCacheKey(req),
                                   result.value()->stat,
                                   std::nullopt,
@@ -2013,12 +2013,12 @@ void BatchedOp::Waiter<CloseReq, CloseRsp>::finish(BatchedOp &op, const Result<I
       return rsp;
     });
   }
-  // 查询所得长度、时间意图或无会话写关闭均需要在成功后支持查重。
+  // 单独删除会话或更新访问时间不触发缓存，无会话写关闭即使不更新长度也尝试缓存。
   if (r.hasValue() && !hasError() &&
       ((req.updateLength && op.queriedLength_.has_value()) || req.timeNeutral || req.mtime || req.sessionlessWrite)) {
     // OperationDriver calls finish only after commit. Time events also need deduplication when
     // length came from a hint (or was not requested). Publish before waking the next batch.
-    // 在下一批取得执行权前按本次请求键公布关闭结果。
+    // 在交接执行权前尝试发布，已有未过期结果时沿用首次响应且不续期。
     op.meta_.getResultCache().put(resultCacheKey(req), result.value()->stat);
   }
   // 仅成功结束写会话或无会话写时产生写关闭事件。

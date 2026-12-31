@@ -33,7 +33,7 @@ namespace hf3fs::meta::server {
 // 元数据服务按编号排队并负责调度批次。
 class MetaOperator;
 
-// 共享目标 inode 和事务结果，各项请求仍可独立失败。
+// 同一编号的请求共用一次批次执行，各自通过 Waiter 取结果，整批不写统一的幂等回执。
 class BatchedOp : public Operation<Inode> {
  public:
   // 更新长度或携带写时间的同步可能已有响应，单独访问时间不查重。
@@ -48,13 +48,13 @@ class BatchedOp : public Operation<Inode> {
     Req req;
     // 空表示尚无单项结论，创建的成功候选仍须等整批提交。
     std::optional<Result<Rsp>> result;
-    // 负责人等信号取得执行权，跟随者等信号读取结果。
+    // 首项等此信号启动整批，其余请求等它取回单项结果，超出容量时由入队方直接通知。
     folly::coro::Baton baton;
     // 跨重试保留本请求曾新建文件的事实以判定审计归属。
     bool attemptedCreation = false;  // Retained across retries, for creation audit only.
     // 本轮新建或恢复了本请求的创建时才记录创建事件。
     bool createdFile = false;        // This attempt created or recovered that creation.
-    // 标识结果来自更早的执行，避免重复施加副作用。
+    // 同步和关闭命中结果缓存时置位，创建则在目录项标识匹配且成功恢复后置位。
     bool replayed = false;           // Result recovered from an earlier execution.
     // Creates and opens: how many times this attempt had changed the returned
     // inode in memory when its copy was taken, see labelCreate().
@@ -139,7 +139,7 @@ class BatchedOp : public Operation<Inode> {
 
   // Called after acquiring the inode's batch slot, so queued retries see the previous batch's results.
   // Returns an inode only when every request was replayed and no transaction is needed.
-  // 取得执行权后重查排队期间完成的请求，全部命中才能跳过事务。
+  // 全部命中时直接完成整批，部分命中时保留各自的历史响应，只处理剩余请求。
   std::optional<Inode> replayCachedResults();
 
   // A pure DataSync batch can finish without the business transaction when a
@@ -150,7 +150,7 @@ class BatchedOp : public Operation<Inode> {
   // 尝试用已验证的副本完成纯数据同步，空结果交还常规事务路径。
   CoTask<std::optional<Inode>> tryCachedDataSync(MetaCache &cache, kv::IKVEngine &engine);
 
-  // 丢弃本轮候选结果并保留已重放的同步和关闭响应。
+  // 驱动在询问重试策略前调用，除已重放的同步和关闭外，单项成功和错误都会清空。
   void retry(const Status &error) override;
 
   // 最终成功或失败时逐项填写结果并通知等待者。
@@ -197,7 +197,7 @@ class BatchedOp : public Operation<Inode> {
   struct SyncResult {
     // 记录时间、长度、标志或凭证是否需要写回。
     bool dirty = false;           // the inode changed
-    // 即使文件没变，清理会话键也能搭载可选时间。
+    // 有会话键要清除就允许一并提交 DataSync 时间，无需先证明该键仍存在。
     bool sessionRemoved = false;  // session keys are cleared even if the inode is unchanged
     // 暂存无会话写关闭的最新访问时间以便判断写入阈值。
     std::optional<UtcTime> sessionlessAtime;
@@ -229,7 +229,7 @@ class BatchedOp : public Operation<Inode> {
     // 记录对应截断是否通过凭证或受信零令牌检查。
     bool truncateHoldsToken = false;
     // Merged growth hint of the non-truncate length requests, nullopt if any lacks one.
-    // 从零字节零版本合并增长下界，缺失任一提示即失效。
+    // 初值零字节、版本零，任一非截断长度请求缺少提示时置空，后续合并也保持为空。
     std::optional<VersionedLength> hint = VersionedLength{0, 0};
     // Every length request is a DataSync that allows lazy EOF.
     // 任一长度请求都可否决延迟发布。
@@ -335,7 +335,7 @@ class BatchedOp : public Operation<Inode> {
                                          bool truncate,
                                          std::optional<uint64_t> probeAt);
 
-  // 识别提交结果不明的上一轮是否已经写入目标。
+  // 重试读到上轮拟写的长度和截断版本时可沿用该目标，不能据此跳过整批其他操作。
   bool lengthUpdateVisible(const Inode &inode) const {
     // 目标异于原值才有辨识力，必须同时匹配长度和截断版本。
     return nextLength_ && nextLength_ != currLength_ && *nextLength_ == inode.asFile().getVersionedLength();
@@ -371,7 +371,7 @@ class BatchedOp : public Operation<Inode> {
   // read version and the in-memory changes per inode.
   // 借用驱动事务直至完成回调，直接缓存应答无需事务标签。
   IReadWriteTransaction *txn_ = nullptr;
-  // 已写批次对象且未用临时确认值替换长度时才置位。
+  // 只有写回批次对象且没有单独的长度确认值，labelReturned 才能采用提交版本。
   bool storedReturned_ = false;
   // 未写子文件或目录项可用的读版本，零表示无可用版本。
   uint64_t createReadVersion_ = 0;
@@ -388,7 +388,7 @@ class BatchedOp : public Operation<Inode> {
   std::optional<VersionedLength> nextLength_;
   // Only storage-query results (full or tail point query) are reused across
   // uncommitted transaction retries.
-  // 仅缓存存储查询所得长度，依赖会话的推断须重新验证。
+  // 跨轮复用尾块或全长查询结果，成员版本变化或出现目标以外的同版本增长时清空。
   std::optional<VersionedLength> queriedLength_;
   // The optional tail read of a last-writer session cleanup failed; retries skip it.
   // 可选尾块探测失败后，重试优先完成会话清理。
