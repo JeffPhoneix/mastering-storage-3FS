@@ -3,12 +3,12 @@
 // 三种容器共用 foldhash 的快速哈希构造器类型，散列值只用于内存查找，不参与块数据校验。
 use foldhash::fast::RandomState;
 
-// 在写列表的内层表用完整块标识索引 WritingHolder，读写该表时由外层分片锁保护。
+// WritingList 的内层表以完整块 ID 查找 WritingHolder，同一前缀下的不同块各自保留候选版本。
 pub type FastHashMap<K, V> = std::collections::HashMap<K, V, RandomState>;
-// 长布局校验用集合识别重复的物理位置，比较版本时也可用它筛掉共享位置。
+// ChunkMeta 校验布局时在附加段达到 16 个后用集合查重，比较版本时则要求两侧都达到该阈值才建索引。
 pub type FastHashSet<T> = std::collections::HashSet<T, RandomState>;
-// 在写列表按块标识前缀查找内层表，取得可变守卫后独占对应分片，守卫释放后其他线程才能修改该分片。
+// WritingList 按块 ID 前缀取分片写锁，persist_chunks_finish 在同一守卫下检查旧项的 abort 标记并决定能否替换。
 pub type FastDashMap<K, V> = dashmap::DashMap<K, V, RandomState>;
 
-// 重新导出构造扩展，分片映射和集合可用 with_capacity 预留容量并采用上述哈希构造器。
+// ShardsMap 和 ShardsSet 通过这两个扩展的 with_capacity 为各分片预留容量并使用上述哈希构造器。
 pub use foldhash::{HashMapExt, HashSetExt};
