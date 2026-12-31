@@ -99,7 +99,7 @@ struct BlobEntry {
   // 删除时带回显式分片组，以便残留清理记录指向实际分片。
   std::vector<kvcache::KvCacheEcGroup> ecGroups{};  // per-blob EC groups; needed so the remove GcChunk
                                                     // records the correct removingGroups (empty = implicit)
-  // 有链号时条件删除直接定位原链，缺失才根据配置推导。
+  // 未配置表的条件删除必须带非零链号和非空元数据标签，只有已配置表能在缺链号时重新选链。
   std::optional<flat::ChainId> chainId{};           // chainId for this blob (from listBlobs result)
   // 创建时间落在两轮起点之间时可记作新增对象。
   UtcTime createTime{};
@@ -122,7 +122,7 @@ struct BlobEntry {
   kvcache::StorageType storageType = kvcache::StorageType::CR;  // CR vs EC (determines remove path)
   // 由用户类型属性解析，无法识别时由具体规则决定是否匹配。
   UserType userType = UserType::UNKNOWN;                        // user type (from userAttrs["usertype"])
-  // 优先按类型属性分类，缺失时根据元数据深度和大小推断。
+  // type 存在时仅 block 算普通块，缺失时仅深度为零且长度超过 3_MB 的对象算状态对象。
   BlobType blobType = BlobType::BLOCK;                          // type of blob (block or state)
   // 未定义物理表只适用显式表规则，跳过全局水位和根级规则。
   bool isUndefinedTable = false;  // physical table absent from KvCache config; independent of virtual-table mapping
@@ -183,13 +183,13 @@ struct EvictResult {
   uint64_t evictedBlobs = 0;
   // 累加成功对象的逻辑字节数，作为本轮停止派发的判断依据。
   uint64_t evictedSize = 0;
-  // 累计已提交但失败的对象，包括版本冲突，不含尚未派发的候选。
+  // 按 remove 返回的失败项计数，包含客户端校验失败，不含未派发的候选。
   uint64_t skippedBlobs = 0;
 
   /// Copy eviction results into a GcChainSummary.
   // 用本轮汇总覆盖处理器继承的上一轮驱逐结果。
   void applyTo(gc_worker::GcChainSummary &summary) const {
-    // 发布成功对象数，供状态查询读取。
+    // 先改处理器的本地摘要，随后由 reportStatus 在单链写锁内发布。
     summary.evictedBlobs = evictedBlobs;
     // 记录成功对象总字节数，不代表磁盘即时释放量。
     summary.evictedSize = evictedSize;
@@ -246,9 +246,9 @@ struct GcContext {
   /// completes) so that shutdown is not blocked indefinitely.
   // 处理器只读共享停止标志，拥有者可在等待后台任务前将其置位。
   std::shared_ptr<const std::atomic<bool>> stopping;
-  // 上轮扫描起点作为新增对象创建时间的含入下界。
+  // 记录创建时间不早于此值的对象，首轮下界是管理对象的构造时间。
   UtcTime lastWorkerGcTime;
-  // 本轮扫描起点作为排除上界，边界上的新增对象留给下轮。
+  // 各链共用的新增记录上界不含端点，条件删除另用每条链开始处理时的整秒值。
   UtcTime currentWorkerGcTime;
   /// blobChangeLog updated by GcChainProcessor
   // 启用日志时由扫描器分配每链向量，空指针表示无需保留变更副本。

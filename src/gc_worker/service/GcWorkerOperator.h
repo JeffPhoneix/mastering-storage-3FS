@@ -15,7 +15,7 @@
 
 namespace hf3fs::gc_worker::server {
 
-// 前置声明服务器，扫描管理对象只借用其线程池和客户端。
+// 管理对象借用服务器读取节点身份、线程池和客户端。
 class GcWorkerServer;
 
 /**
@@ -35,7 +35,7 @@ class GcWorkerOperator {
   ~GcWorkerOperator();
 
   /// Returns per-disk observability snapshots with enriched per-chain GC status.
-  // 按存储节点过滤磁盘，逐链合并查询时可见的阶段和统计。
+  // 按存储节点过滤盘快照后逐链读取摘要，响应中的链状态可能来自不同轮次。
   GetDiskStatusRsp getDiskStatus(const GetDiskStatusReq &req) const;
 
   // 先通知链任务退出，再等待后台任务和专用协程池收尾。
@@ -47,7 +47,7 @@ class GcWorkerOperator {
   ChainStatusPtr getOrCreateChainStatus(flat::ChainId chainId);
 
   /// Replaces the full disk status snapshot (called from GcScanner after each scan cycle).
-  // 接收扫描器在派发前和等待结束后发布的整份盘列表。
+  // 整体替换盘列表，空间查询失败的节点不会沿用上一轮的磁盘记录。
   void updateDiskStatus(std::vector<GcDiskStatus> disks);
 
   /// Appends a trace log event (called from GcScanner via callback).
@@ -116,7 +116,7 @@ class GcWorkerOperator {
   mutable folly::Synchronized<std::vector<GcDiskStatus>> diskStatusSnapshot_;
 
   /// blob change logs of all chains, dumped to disk when it reaches capacity.
-  // 写锁保护各链向量的累积和整批移出，文件写入在锁外完成。
+  // 写锁保护批次追加、计数和移出，不保护链处理器对各自向量内容的写入。
   folly::Synchronized<std::vector<std::shared_ptr<std::vector<BlobChangeLog>>>> blobChangeLogBuffer_;
   // 单个许可限制同时写文件的任务数，不限制已排队的批次。
   hf3fs::Semaphore blobChangeLogDump_{1};

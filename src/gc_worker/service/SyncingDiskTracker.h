@@ -23,7 +23,7 @@ namespace hf3fs::gc_worker::server {
  * Lifecycle: owned by GcWorkerOperator (server lifetime).  A pointer is passed
  * through GcScanner::Dependencies → GcChainLocator.
  */
-// 由扫描管理对象持有，供各链在列举前判断所在磁盘是否涉及同步。
+// 任一成员公开状态为 SYNCING 时，整条链上位置已知的成员都会使同盘其他链受到跳过策略影响。
 class SyncingDiskTracker {
  public:
   // Disk key: upper 32 bits = nodeId.toUnderType(), lower 32 bits = diskIndex.
@@ -37,7 +37,7 @@ class SyncingDiskTracker {
    * If the routing info version has not changed since the last refresh,
    * this is a no-op.
    */
-  // 定时任务从管理客户端读取路由，缺少快照时保留上次结果。
+  // 调用前须已发布路由对象，若其 raw() 为空则保留上次结果。
   void refresh(const std::shared_ptr<::hf3fs::client::MgmtdClient> &mgmtdClient);
 
   /// Atomically loads a shared_ptr to the current syncing-disk set.

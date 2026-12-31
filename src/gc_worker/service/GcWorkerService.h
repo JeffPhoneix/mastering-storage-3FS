@@ -23,7 +23,7 @@ class GcWorkerService : public serde::ServiceWrapper<GcWorkerService, GcWorkerSe
 #undef DEFINE_SERDE_SERVICE_METHOD_FULL
 
  private:
-  // 仅状态查询需要访问此引用，服务器释放管理对象后引用即失效。
+  // getDiskStatus 借此读取跨轮状态，服务包装器本身不延长管理对象的寿命。
   GcWorkerOperator &operator_;
 };
 

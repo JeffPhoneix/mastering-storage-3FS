@@ -17,7 +17,7 @@ void SyncingDiskTracker::refresh(const std::shared_ptr<::hf3fs::client::MgmtdCli
 
   // 提取整份路由的版本号作为本次重算标识。
   uint64_t currentVersion = ri->routingInfoVersion.toUnderType();
-  // 与发布后的版本比较，命中时无需再次遍历全量目标。
+  // 只比较版本是否相等，初次读到版本零也会跳过，此时集合仍可能为空指针。
   if (currentVersion == lastRoutingVersion_.load(std::memory_order_acquire)) {
     // 继续复用上一份集合及其共享引用。
     return;
@@ -55,7 +55,7 @@ void SyncingDiskTracker::refresh(const std::shared_ptr<::hf3fs::client::MgmtdCli
 
   // 原子替换缓存，即使新集合为空也要撤销旧的同步标记。
   syncingDiskSet_.store(std::move(newSet));
-  // 集合发布后再记录版本，供下一次刷新用获取语义核对。
+  // 版本只供下次刷新去重，定位器查盘时不会用它校验目标位置是否来自同一版路由。
   lastRoutingVersion_.store(currentVersion, std::memory_order_release);
 }
 

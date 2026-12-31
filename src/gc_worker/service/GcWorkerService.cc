@@ -11,15 +11,13 @@ namespace hf3fs::gc_worker::server {
 
 // 回显只验证请求和响应通路，不依赖扫描进度。
 DEFINE_SERVICE_METHOD(echo, GcWorkerReq, GcWorkerRsp) {
-  // 每次调用单独构造响应，避免跨请求共享消息。
   GcWorkerRsp resp;
   // 原样复制请求消息，使响应不依赖请求缓冲区的寿命。
   resp.message = req.message;
-  // 将响应交给序列化框架回送。
   co_return resp;
 }
 
-// 同步读取已有磁盘和链状态后返回，不触发新扫描或等待本轮结束。
+// 查询只拼接已有快照和链摘要，首次发布前返回空盘列表，不触发扫描。
 DEFINE_SERVICE_METHOD(getDiskStatus, GetDiskStatusReq, GetDiskStatusRsp) { co_return operator_.getDiskStatus(req); }
 
 #undef DEFINE_SERVICE_METHOD

@@ -104,7 +104,7 @@ class GcRuleConfig : public ConfigBase<GcRuleConfig> {
   // Maximum time a matching STATE blob may remain unused, based on its merged
   // effective access time (including a still-valid secondary timestamp).
   // Expired STATE blobs are evicted even if capacity is available. 0s disables.
-  // 正时长使过期状态对象即使有剩余空间也被拒绝，零关闭过期判断。
+  // 正值时仅当状态对象的有效访问时间严格早于链扫描起点减去此时长才算过期，零禁用。
   CONFIG_ITEM(state_max_idle_time, 0_s, [](Duration v) { return v >= 0_s; });
   // Optional user type this rule applies to.  When specified, the rule is only applied to chains whose most recent
   // access (read or write) was by a user of this type.  This allows different GC policies for different user types,
@@ -258,7 +258,8 @@ class GcWorkerConfig : public ConfigBase<GcWorkerConfig> {
   // Maximum bytes to evict per chain per scan cycle.  Once the cumulative
   // evicted size reaches this limit the chain stops deleting and yields so
   // other chains can make progress.  0 means unlimited.
-  // 按每链每轮成功删除字节判断是否继续派发，零表示不限，整批完成可能越过门槛。
+  // 每链每轮按成功删除的逻辑字节计量，零表示不限，同波追加整批前还要计入在途和待发字节。
+  // 每波首批和收尾的不足一批都可能使实际删除量超过限额。
   CONFIG_HOT_UPDATED_ITEM(gc_evict_size_limit_per_chain, 100_GB);
 
   // Boost mode: a chain whose delete candidates exceed gc_evict_size_limit_per_chain
@@ -293,7 +294,7 @@ class GcWorkerConfig : public ConfigBase<GcWorkerConfig> {
   // targets generate heavy disk I/O that can slow down listBlob queries on
   // the same disk, so deferring GC scanning reduces latency impact.  The
   // chain will be retried in the next scan cycle.  Default is disabled.
-  // 首目标命中同步盘会放弃本轮列举，合并阶段命中则仅跳过对应副本。
+  // 首个服务目标命中时本链在残留清理前返回，合并阶段跳过同盘副本本身不算合并失败。
   CONFIG_HOT_UPDATED_ITEM(skip_list_on_syncing_disk, false);
 
   // Number of top hotspot root keys to report per table in GcTableStats.hotspots.
@@ -315,7 +316,7 @@ class GcWorkerConfig : public ConfigBase<GcWorkerConfig> {
 
   // Whether to actually evict (delete) blobs. When false, the GC worker
   // still scans and reports status but does not remove any chunks.
-  // 关闭时跳过按规则驱逐，列举后的残留清理仍会执行。
+  // 列举成功后先尝试清理残留记录，合并后才检查此开关，关闭时跳过规则评估和新增对象记账。
   CONFIG_HOT_UPDATED_ITEM(enable_evict, false);
 
   // How long the secondary timestamp (from check operations) extends a blob's
@@ -350,7 +351,7 @@ class GcWorkerConfig : public ConfigBase<GcWorkerConfig> {
   // For example, {"1": 0.6, "2": 0.2} means table 1 gets 60%, table 2 gets 20%,
   // and all other tables share the remaining 20%.
   // The sum of all ratios must not exceed 1.0.
-  // 以链表编号文本指定比例，剩余容量按未指定比例的目标数均分。
+  // 即使本盘没有某链表的目标也预留其比例，未列出的目标均分剩余容量，比例和超一时余量为零。
   CONFIG_HOT_UPDATED_ITEM(chain_table_capacity_ratio, (std::map<std::string, double>{}));
 
   // Per-table rules. Each rule specifies a shared capacity budget and an
@@ -373,7 +374,7 @@ class GcWorkerConfig : public ConfigBase<GcWorkerConfig> {
   CONFIG_HOT_UPDATED_ITEM(virtual_table_mappings, std::vector<VirtualTableMappingConfig>{});
 
   // Directory path of blob changes log (new blobs, evicted blobs)
-  // 空目录使扫描器不分配链日志向量，开启时记录新增和候选驱逐。
+  // 非空时为每条派发链分配日志向量，只有进入驱逐规则评估才会填入新增和候选记录。
   CONFIG_HOT_UPDATED_ITEM(blob_change_log_dir_path, String{});
 
   // number of blob change log in buffer

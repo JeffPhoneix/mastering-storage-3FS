@@ -70,7 +70,7 @@ auto GcWorkerOperator::stop() -> CoTask<void> {
   stopping_->store(true, std::memory_order_relaxed);
   // 运行器拒绝新任务并请求取消，等待登记的回调释放捕获对象。
   co_await backgroundRunner_.stopAll();
-  // 最后停止并等待工作池，避免过早撤掉链任务执行资源。
+  // 扫描回调退出后再停链任务池，这里没有向服务器传递停池的返回状态。
   gcPool_.stopAndJoin();
 }
 
@@ -130,11 +130,11 @@ GetDiskStatusRsp GcWorkerOperator::getDiskStatus(const GetDiskStatusReq &req) co
 
   // 只对通过节点筛选的磁盘补充运行状态。
   for (auto &disk : rsp.disks) {
-    // 同一条链可能在多块盘出现，每项仍保留自己的磁盘配额。
+    // 即使本机已不负责某链，仍按链号合并此前留下的摘要。
     for (auto &summary : disk.chains) {
       // 用磁盘条目携带的链号关联实时摘要。
       auto it = statusPtrs.find(summary.chainId);
-      // 尚未派发或没有有效状态对象时无法补充进度。
+      // 以复制索引时可见的指针为准，本轮尚未派发的链也可能有上轮摘要。
       if (it == statusPtrs.end() || !it->second) {
         // 保留本轮路由生成的默认摘要。
         continue;
@@ -145,7 +145,7 @@ GetDiskStatusRsp GcWorkerOperator::getDiskStatus(const GetDiskStatusReq &req) co
         auto chainId = summary.chainId;
         // 归属以盘快照为准，避免旧轮次的状态改变本机负责标志。
         auto isLocalHead = summary.isLocalHead;
-        // 暂存本盘计算的字节上限，防止被其他盘的任务值覆盖。
+        // 同链跨盘只派发一次，任务采用的首条配额可能与当前盘条目不同。
         auto capacityLimit = summary.capacityLimit;
         // 一次复制该链最近发布的阶段、错误和统计字段。
         summary = live;
@@ -175,7 +175,7 @@ bool GcWorkerOperator::tryMarkInProgress(flat::ChainId chainId) {
   return inProgressChains_.withWLock([&](auto &set) { return set.insert(chainId).second; });
 }
 
-// 链任务正常返回或捕获异常后通过回调释放占用。
+// 链处理正常返回或任务捕获 std::exception 后撤销登记，不改写最后发布的阶段。
 void GcWorkerOperator::clearInProgress(flat::ChainId chainId) {
   // 与登记使用同一写锁，移除后后续轮次才能重新认领。
   inProgressChains_.withWLock([&](auto &set) { set.erase(chainId); });
@@ -198,7 +198,7 @@ CoTask<void> GcWorkerOperator::runScanCycle() {
   std::vector<String> tables;
   // 复制链表编号映射到需要在该组链上列举的物理表。
   robin_hood::unordered_map<flat::ChainTableId, std::vector<String>> chainTableToTables;
-  // 从对象客户端原子取得已接受的配置，整次遍历持有同一快照。
+  // 本轮配置表清单取自这份快照，客户端扫描未知表时还会逐页重读生效配置。
   auto tableConfigs = server_.getKvCacheClient()->getEffectiveConfig();
   // 未初始化与已初始化但没有配置表不同，后者仍能发现未知表。
   if (!tableConfigs) {
@@ -241,7 +241,7 @@ CoTask<void> GcWorkerOperator::runScanCycle() {
     });
   }
 
-  // 取上一轮起点作为新增对象创建时间的含入下界。
+  // 新增记录包含上次推进边界的时刻，首轮从管理对象构造时算起。
   auto lastWorkerGcTime = lastWorkerGcTime_;
   // 本轮取时作为不含上界，所有链共享同一区间。
   auto currentWorkerGcTime = UtcTime::now();
@@ -289,7 +289,7 @@ CoTask<void> GcWorkerOperator::runScanCycle() {
                         .tryMarkInProgress = [this](flat::ChainId chainId) { return tryMarkInProgress(chainId); },
                         // 链任务收尾时先撤销登记，再更新待完成计数。
                         .clearInProgress = [this](flat::ChainId chainId) { clearInProgress(chainId); },
-                        // 派发前和等待后都能发布磁盘列表，查询无需等待所有链。
+                        // 派发前后发布的是同一份磁盘列表，链进度由查询另行合并。
                         .diskStatusCb = [this](std::vector<GcDiskStatus> disks) { updateDiskStatus(std::move(disks)); },
                         // 扫描器通过此回调交回按链收集的变更向量。
                         .processBlobChangeLog =
@@ -303,7 +303,8 @@ CoTask<void> GcWorkerOperator::runScanCycle() {
     // 放弃本轮，局部扫描器及所持快照随协程退出释放。
     co_return;
   }
-  // 等待扫描协程返回，内部通过待完成计数归零时发出的信号协调链任务。
+  // 扫描器逐链入队前才递增计数，早先任务可能在派发结束前就把计数减到零并发出完成信号。
+  // 此处只等扫描协程返回，不能据此断定最后入队的链也已退出。
   co_await scanner.scan();
 }
 
@@ -389,7 +390,7 @@ bool GcWorkerOperator::dumpBlobChangeLog(const Path &filePath,
 
 // 合并各轮变更，达到门槛后在后台串行写出取走的批次。
 void GcWorkerOperator::processBlobChangeLog(std::vector<std::shared_ptr<std::vector<BlobChangeLog>>> logs) {
-  // 目录为空表示关闭日志，本次传入的向量不会加入缓冲区。
+  // 目录为空时丢弃本次输入，已缓冲的批次留在原处，停机时没有强制写出步骤。
   if (config_.blob_change_log_dir_path().empty()) return;
 
   // 局部批次承接移出的共享向量，使文件操作无需持有缓冲区锁。
@@ -442,7 +443,7 @@ void GcWorkerOperator::processBlobChangeLog(std::vector<std::shared_ptr<std::vec
                             currentTime);
     // 使用错误码接收建目录失败信息。
     boost::system::error_code ec;
-    // 在提交后台任务前确保父目录存在。
+    // 在扫描回调中尝试创建日期目录，实际文件写入另行排队。
     boost::filesystem::create_directories(path.parent_path(), ec);
     // 创建失败仅告警，下面仍会尝试打开文件。
     if (UNLIKELY(ec.failed())) {

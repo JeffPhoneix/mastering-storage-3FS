@@ -59,7 +59,7 @@ class GcChainLocator {
    * @param chainId The chain to check
    * @return true if GC owner is still local, false otherwise
    */
-  // 分页时重读客户端缓存，无法确认负责人仍在本机就返回假。
+  // 按缓存重新选出节点后只比主机名，不复查初选要求的存储角色和心跳状态。
   bool isGcOwnerLocal(flat::ChainId chainId) const;
 
   /**
@@ -83,7 +83,7 @@ class GcChainLocator {
    *        Exceeding the reported capacity logs DFATAL and uses it in release builds.
    * @return Vector of GcDiskStatus, one per disk on local storage nodes
    */
-  // 等待各本地存储节点的空间响应，失败节点不产生磁盘记录。
+  // 返回同机在线节点中查询成功的盘，链上限按目标份额折算为逻辑字节，盘容量仍为上报值。
   CoTask<std::vector<gc_worker::GcDiskStatus>> computeCapacityLimits(
       const flat::RoutingInfo &routingInfo,
       storage::client::StorageClient &storageClient,
@@ -98,7 +98,7 @@ class GcChainLocator {
    * Note: LASTSRV targets are excluded — they are being drained and should not
    * be queried for access timestamps.
    */
-  // 按路由顺序返回对外服务的目标，合并阶段跳过其中的首项。
+  // 只取公开状态为 SERVING 的目标，首项用于同步盘检查，其余项用于补充访问统计。
   std::vector<flat::TargetId> getServingTargetIds(flat::ChainId chainId) const;
 
   /**

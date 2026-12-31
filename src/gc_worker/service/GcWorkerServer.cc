@@ -74,7 +74,7 @@ Result<Void> GcWorkerServer::beforeStart() {
   mgmtdClient_->updateHeartbeatPayload(flat::GcWorkerHeartbeatInfo{});
   // 在后台线程池启动管理客户端，同步等待启动协程返回。
   folly::coro::blockingWait(mgmtdClient_->start(&tpg().bgThreadPool().randomPick()));
-  // 发起非强制路由刷新，并在创建数据客户端前检查结果。
+  // 等待非强制刷新返回，之后扫描器和同步盘跟踪器直接对路由指针调用 raw()。
   auto mgmtdClientRefreshRes =
       folly::coro::blockingWait(mgmtdClient_->refreshRoutingInfo(/*force=*/false, "gc_worker_startup"));
   // 初始刷新失败按致命错误处理，无法继续初始化扫描依赖。
@@ -108,7 +108,7 @@ Result<Void> GcWorkerServer::beforeStart() {
     return makeError(kvStartRes.error());
   }
 
-  // 构造过程即启动周期任务，此时入站服务尚未注册。
+  // 构造时即调度首轮扫描，后面的服务注册即使失败，周期任务也已提交。
   operator_ = std::make_unique<GcWorkerOperator>(*this, config_.service());
 
   // 读取当前应用身份供注册前校验。
@@ -128,7 +128,7 @@ Result<Void> GcWorkerServer::beforeStart() {
 Result<Void> GcWorkerServer::beforeStop() {
   // 调度停止协程并等待其结束，期间后台线程可继续完成退出流程。
   operator_->stop().scheduleOn(&tpg().procThreadPool().randomPick()).start().wait();
-  // 释放管理对象，此时网络组尚未停止，协议层借用的引用也随之失效。
+  // 此处使状态查询借用的引用失效，基类要等本钩子返回才逐组停止并等待在途请求。
   operator_.reset();
   // 返回后由网络基类依次停止各服务组。
   return Void{};

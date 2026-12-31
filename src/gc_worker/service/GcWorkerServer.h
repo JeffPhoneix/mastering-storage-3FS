@@ -24,7 +24,7 @@ class GcWorkerServer : public net::Server {
  public:
   // 两阶段应用以此名称初始化日志等公共组件。
   static constexpr auto kName = "GcWorker";
-  // 启动器用回收节点类型区分同机的存储节点。
+  // 启动器以 GC_WORKER 身份加载节点信息，扫描时另按主机名查找 STORAGE 节点。
   static constexpr auto kNodeType = flat::NodeType::GC_WORKER;
 
   // 在通用应用配置上提供回收进程的默认日志设置。
@@ -99,7 +99,7 @@ class GcWorkerServer : public net::Server {
 
   // 扫描和同步盘刷新通过此共享引用读取管理端路由。
   std::shared_ptr<::hf3fs::client::MgmtdClient> getMgmtdClient() { return mgmtdClient_; }
-  // 提供供服务端存储访问使用的管理客户端适配器。
+  // 返回空间查询和对象访问共用的管理客户端适配器。
   std::shared_ptr<::hf3fs::client::MgmtdClientForServer> getMgmtdClientForServer() { return mgmtdClientForServer_; }
   // 定位器借此向同机存储节点请求磁盘容量。
   std::shared_ptr<storage::client::StorageClient> getStorageClient() { return storageClient_; }

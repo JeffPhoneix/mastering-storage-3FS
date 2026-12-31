@@ -34,7 +34,7 @@ std::optional<flat::NodeId> getGcOwnerNode(const flat::ChainInfo &chainInfo, con
       // 尚未追平的目标不承担本轮回收。
       continue;
     }
-    // 将位置纳入哈希，目标迁移后其候选分值也会改变。
+    // 目标号和节点号共同参与打分，迁到另一节点后需重新计算。
     auto h = folly::hash::hash_combine(uint32_t(t.targetId), uint32_t(targetInfo->nodeId.value()));
     // 仅更高分替换已有选择，同分时保留遍历中较早的成员。
     if (!bestNode.has_value() || h > bestHash) {
@@ -61,7 +61,7 @@ robin_hood::unordered_set<flat::ChainId> GcChainLocator::buildGcChainSet(const f
   }
   // 逐条检查复制链表到纠删码链表的映射。
   for (const auto &[_, mapping] : routingInfo.crEcMappings) {
-    // 使用映射记录的版本，避免误用其他版本的链成员。
+    // 版本为零时取最新链表，非零版本缺失时不会回退到其他版本。
     auto *ecTable = routingInfo.getChainTable(mapping.ecChainTableId, mapping.ecChainTableVersion);
     // 只有能解析出的纠删码链表才参与排除。
     if (ecTable != nullptr) {
@@ -174,7 +174,7 @@ std::vector<flat::ChainId> GcChainLocator::getLocalHeadChains(const flat::Routin
 
     // 先在全链选出负责人，再判断是否属于本机。
     auto ownerNode = getGcOwnerNode(*chainInfo, routingInfo);
-    // 只有获选且该节点在本地在线集合内才交给本机。
+    // 获选节点不在同机在线集合时直接跳过，不改选得分次高的本机副本。
     if (ownerNode.has_value() && localNodeIds.count(ownerNode.value()) > 0) {
       // 将链号加入本轮归属结果，后续还要与磁盘条目匹配。
       result.push_back(chainId);
@@ -185,7 +185,7 @@ std::vector<flat::ChainId> GcChainLocator::getLocalHeadChains(const flat::Routin
   return result;
 }
 
-// 分页复查回收归属，避免继续按扫描开始时的旧位置工作。
+// 基准列举和未知表残留清理在每页请求前复查归属，副本合并和条件删除不做此项复查。
 bool GcChainLocator::isGcOwnerLocal(flat::ChainId chainId) const {
   // 读取管理客户端当前缓存，不主动发起路由刷新请求。
   auto ri = mgmtdClient_->getRoutingInfo()->raw();
@@ -391,7 +391,7 @@ CoTask<std::vector<gc_worker::GcDiskStatus>> GcChainLocator::computeCapacityLimi
   for (auto nodeId : localNodeIds) {
     // 由存储客户端按节点号解析地址，等待空间信息或路由和通信错误。
     auto spaceResult = co_await storageClient.querySpaceInfo(nodeId);
-    // 单个节点查询失败只影响本轮该节点的磁盘记录。
+    // 失败节点不生成盘条目，仅在这些盘上出现的链即使归本机也不会派发。
     if (spaceResult.hasError()) {
       XLOGF(WARN, "GcChainLocator: failed to querySpaceInfo for node {}: {}", nodeId, spaceResult.error());
       // 跳过失败节点，继续查询其余本地节点。
@@ -560,7 +560,7 @@ CoTask<std::vector<gc_worker::GcDiskStatus>> GcChainLocator::computeCapacityLimi
         summary.chainId = chainId;
         // 标志表示本机负责该链回收，不要求当前盘承载服务链头。
         summary.isLocalHead = localHeadChainSet.count(chainId) > 0;
-        // 只有本机认领的链才纳入可调度计数。
+        // 此处按归属计数，尚未经过扫描器的跨盘去重和在途检查。
         if (summary.isLocalHead) {
           // 每盘独立计数，同链可能出现在多个磁盘上。
           ds.localHeadChains++;
@@ -576,7 +576,7 @@ CoTask<std::vector<gc_worker::GcDiskStatus>> GcChainLocator::computeCapacityLimi
             auto capIt = targetCapacity.find(t.targetId);
             // 零字节配额也是有效命中。
             if (capIt != targetCapacity.end()) {
-              // 直接采用该目标的上限，不累加多个副本的容量。
+              // 摘要采用首个命中值，扫描器再取同链首个本机负责的盘条目作为任务预算。
               summary.capacityLimit = capIt->second;
               // 首次命中就结束，不再比较其他目标。
               break;
@@ -625,7 +625,7 @@ std::vector<flat::TargetId> GcChainLocator::getServingTargetIds(flat::ChainId ch
       result.push_back(t.targetId);
     }
   }
-  // 没有满足条件的成员时也返回空列表。
+  // 合并阶段将空列表视为失败，只有一个服务目标时则直接报告成功。
   return result;
 }
 
