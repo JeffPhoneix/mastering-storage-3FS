@@ -44,7 +44,7 @@ class ConcurrencyLimiter {
   ConcurrencyLimiter(const ConcurrencyLimiterConfig &config)
       : config_(config) {}
 
-  // 一个守卫负责归还一个名额，例如重同步转发会持有它直到整块的重试结束。
+  // 一个守卫占一个名额，ResyncWorker 按块持有至重试结束，VerifyWorker 则按批持有至转发收齐结果。
   struct Guard {
     // 记住发放名额的限流器、分片和表项，以便退出作用域时原路归还。
     Guard(ConcurrencyLimiter &limiter, std::size_t pos, It it)
@@ -71,7 +71,7 @@ class ConcurrencyLimiter {
     It it_;
   };
 
-  // 返回守卫才表示获得名额，重同步的元数据和转发阶段分别在独立限流器上用键零申请。
+  // 重同步的元数据和转发阶段各用独立实例申请键零，同一阶段的所有链共享上限。
   CoTask<Guard> lock(const Key &key) {
     // 每次申请独享一个信号，排队时将它留在挂起的协程帧中。
     folly::coro::Baton baton;
@@ -84,7 +84,7 @@ class ConcurrencyLimiter {
           auto [it, succ] = map.emplace(key, State{});
           // 无论是否新建都操作表内原项，让归还方看到本轮修改。
           auto &state = it->second;
-          // 按当前上限判断，扩容后新申请可以直接使用新增名额。
+          // 调大上限本身不会唤醒队首，新申请即使看到已有排队者也能先用新增名额。
           if (state.concurrency < config_.max_concurrency()) {
             // 离开临界区前先计入本次占用，防止其他申请重复领取。
             ++state.concurrency;
@@ -97,9 +97,9 @@ class ConcurrencyLimiter {
           return std::make_pair(it, false);
         },
         pos);
-    // 此处分片锁已经释放，归还方可以进入同一分片。
+    // 出锁后归还方可能先发信号，Baton 会保留通知，随后等待也能直接继续。
     if (!succ) {
-      // 等待归还方直接移交名额，若已提前发出信号则可立即继续。
+      // 这里只等归还方移交名额，没有超时出队路径，分页重同步拿到守卫后还要复查停机和路由。
       co_await baton;
     }
     // 两条路径都已占有一个名额，被唤醒者无需再次增加计数。

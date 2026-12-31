@@ -101,12 +101,12 @@ class DefaultRetryStrategy {
 
   // 不带事务的入口只决定是否重试并执行退避。
   CoTryTask<void> onError(Status error) {
-    // 禁止重试提交结果不明的错误，冲突等可重试错误还必须有剩余次数。
+    // false 排除提交结果未知的 kMaybeCommitted，冲突等可重试错误还须有剩余次数。
     if (!kv::TransactionHelper::isRetryable(error, false) || !state_.canRetry()) {
       // 将本次失败原样交还调用者，不消耗预算也不触发等待。
       co_return makeError(std::move(error));
     }
-    // 用当前间隔等待，避免第一次失败就按翻倍后的值休眠。
+    // 即使初始间隔为零也会调用等待器，等待异常退出时不会推进计数或重置事务。
     co_await sleeper_(state_.retryInterval);
     // 等待正常完成后才消耗次数并计算下轮间隔。
     state_.next();

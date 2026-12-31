@@ -27,7 +27,7 @@ class ExponentialBackoffRetry {
         // 第一次取值从初始额度开始，此后才逐次翻倍。
         nextWaitTime_(initWaitTime) {}
 
-  // 每次取值都会检查总时限，有预算时还会推进退避进度，函数本身不休眠。
+  // 调用只计算时长，不会休眠或中断在途请求，初始值为零时即使还有总预算也会一直返回零。
   std::chrono::milliseconds getWaitTime() {
     // 按实际耗时扣减预算，已执行的请求和两轮间的等待都计入其中。
     auto elapsedTime = getElapsedTime();
@@ -37,7 +37,8 @@ class ExponentialBackoffRetry {
     // informative error from the last completed attempt
     // 剩余时间等于或小于初始额度的一半即停止，毫秒整数除法舍去余数。
     if (elapsedTime + initWaitTime_ / 2 >= maxRetryTime_) {
-      // 存储客户端收到零后结束重试，保留已有失败原因，只给尚无结果的操作补超时。
+      // sendOpsWithRetry 收到零就停止发包，仅给未初始化的操作补超时，已有错误原样保留。
+      // VerifyWorker::handleBatch 仍会读取本批，若本次读取超时才用零值阻止再试。
       return std::chrono::milliseconds::zero();
     }
 
@@ -46,7 +47,7 @@ class ExponentialBackoffRetry {
     // 下一轮按未截短的间隔翻倍并封顶，避免把本轮剩余预算当作新基数。
     nextWaitTime_ = std::min(nextWaitTime_ * kWaitTimeMultiplier, maxWaitTime_);
 
-    // 存储客户端以此设请求超时，再扣除实际请求耗时计算重试前的等待。
+    // 存储客户端以此设请求超时，扣除请求耗时后，快速重试或同批中止还可缩短等待。
     return waitTime;
   }
 
@@ -68,7 +69,7 @@ class ExponentialBackoffRetry {
                        maxRetryTime_.count());
   }
 
-  // 存储客户端首次发现连接超时时可按配置倍数放宽时限，原计时起点保持不变。
+  // 存储客户端仅在首次发现连接超时且倍数大于一时调用，已算出的本轮等待不变。
   void scaleTimeouts(uint32_t multiplier) {
     // 初始值同步放大，下一次检查剩余时间时停止阈值也随之变化。
     initWaitTime_ *= multiplier;

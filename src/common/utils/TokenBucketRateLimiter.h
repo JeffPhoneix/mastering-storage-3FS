@@ -105,7 +105,7 @@ class TokenBucketRateLimiter {
   // on rejection, in which case nothing is charged -- so rejected retries do not degrade
   // the bucket state. As with reserve(), burst tolerance is at least `cost`, so a single
   // request larger than the bucket is still admissible after a bounded wait.
-  // 为实例内的字节或操作次数申请有时限的预留，速率单位须与申请量相配。
+  // UserQosLimiter::reserveOn 分别按字节数和操作次数预留，两桶都成功时只等较长的一段。
   std::optional<Duration> reserveWithin(uint64_t units, auto rate, double burstSeconds, Duration maxWait) {
     // 复用静态算法，实例只提供自身时钟读数、桶快照和更新方式。
     return reserveWithin(units,
@@ -124,7 +124,7 @@ class TokenBucketRateLimiter {
   }
 
   // Also used with an aligned Linux interprocess CAS and a shared monotonic clock.
-  // 同时支持进程内桶和节点共享 RDMA 桶，调用方须让当前时刻与队尾处于同一时钟域。
+  // now 和 tat 须取自同一时钟域，节点共享 RDMA 桶用主机单调时钟和端口共享内存中的队尾。
   static std::optional<Duration> reserveWithin(uint64_t units,
                                                auto rate,
                                                double burstSeconds,
@@ -138,7 +138,7 @@ class TokenBucketRateLimiter {
     uint64_t burst = burstNanos(burstSeconds, cost);
     // 非正等待上限只允许立即放行，正值按 Duration 的纳秒计数比较。
     uint64_t maxWaitNanos = maxWait > Duration::zero() ? static_cast<uint64_t>(maxWait.count()) : 0;
-    // 更新冲突时用回填的队尾重算等待，不能沿用其他请求扣费前的结论。
+    // 竞争失败只更新队尾，不重新采样 now，因此返回的等待时长不会扣除循环本身的耗时。
     while (true) {
       // 取当前时刻与队尾的较大值，消除已经随时间偿清的欠额。
       uint64_t base = std::max(tat, now);

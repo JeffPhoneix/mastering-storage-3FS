@@ -16,7 +16,7 @@ class RequestInfo : public folly::RequestData {
     return token;
   }
 
-  // 借用当前上下文中的请求信息，调用方须检查空指针并保持对应上下文存活。
+  // 返回借用指针，除上下文外还须保证实现引用的对象存活，例如 FUSE 请求回复后就不能再查询它。
   static inline RequestInfo *get() {
     // 按令牌找到数据后校验动态类型，未安装或类型不匹配时返回空指针。
     return dynamic_cast<RequestInfo *>(folly::RequestContext::get()->getContextData(token()));
@@ -27,7 +27,8 @@ class RequestInfo : public folly::RequestData {
 
   // 提供取消日志中的来源标识，例如 FUSE 实现会给出发起进程号。
   virtual std::string describe() const = 0;
-  // 返回真表示应停止后续工作，具体实现可检查请求中断、截止时间或后台任务停止标志。
+  // 存储客户端发包前、元数据客户端截断文件的每轮删除前都会检查，取消不会回滚已完成的删除。
+  // FUSE 仅在启用中断时检查内核请求，FileHelper 还可叠加本地截止时间和父请求的取消状态。
   virtual bool canceled() const = 0;
 };
 

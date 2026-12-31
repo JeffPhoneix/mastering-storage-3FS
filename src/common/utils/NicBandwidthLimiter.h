@@ -65,7 +65,7 @@ class NicBandwidthLimiter {
   // burst tolerance. Returns true if admitted (or throttling is disabled / device unknown /
   // line rate unknown), false if it would exceed the burst tolerance. `ratio` is read on
   // every call so it can be hot-updated.
-  // 存储批量读在分配缓冲区前尝试一次扣除待经该网卡传输的实际数据字节数。
+  // 批量读在磁盘提交前按准备成功的 RDMA 拉取和写回项汇总 dataLength，内联响应不计入。
   bool tryAcquire(uint8_t deviceId, uint64_t bytes, double ratio, double burstSeconds) {
     // 根据本次传入的线速比例求每秒可用字节数，突发秒数另交给桶判断。
     auto rate = rateFor(deviceId, bytes, ratio);
@@ -74,7 +74,7 @@ class NicBandwidthLimiter {
       // 直接允许调用方继续处理，未消耗任何网卡额度。
       return true;  // fail open
     }
-    // 只有本次扣费能落在突发窗口内才成功，失败时批量读可返回带宽受限错误。
+    // 超出突发窗口时本次不扣费，StorageOperator::batchRead 以 kBandwidthThrottled 拒绝整批。
     return devices_[deviceId].bucket.tryConsume(bytes, *rate, burstSeconds) ==
            TokenBucketRateLimiter::Outcome::kAdmitted;
   }
@@ -82,7 +82,7 @@ class NicBandwidthLimiter {
   // Block policy: reserve `bytes` against (ratio x line rate) and sleep just long enough for
   // the bucket to admit it. A request larger than the bucket is admitted after a bounded
   // wait, so it can never deadlock.
-  // 无超时的传输先预留该网卡的带宽，等待完成后调用方再申请并发信号量。
+  // RDMA 反向申请走本地限流时没有显式期限，先等设备带宽，再等并发信号量。
   CoTask<void> acquire(uint8_t deviceId, uint64_t bytes, double ratio, double burstSeconds) {
     // 使用这次申请的比例计算速率，等待期间不会按新配置重新计费。
     auto rate = rateFor(deviceId, bytes, ratio);
@@ -102,7 +102,7 @@ class NicBandwidthLimiter {
 
   // Bounded block policy. Returns false without charging when the required bandwidth wait
   // exceeds maxWait.
-  // 带超时的传输以 maxWait 限制预计带宽等待，返回值只表示是否通过带宽检查。
+  // RDMA 主动读走本地限流时用剩余期限限制预计等待，实际恢复时可能已经超时。
   CoTask<bool> acquireFor(uint8_t deviceId, uint64_t bytes, double ratio, double burstSeconds, Duration maxWait) {
     // 以当前设备线速和本次比例核算字节速率。
     auto rate = rateFor(deviceId, bytes, ratio);
@@ -123,7 +123,7 @@ class NicBandwidthLimiter {
       // 按预留值等待，定时器恢复的实际耗时由调用方从剩余超时中扣除。
       co_await folly::coro::sleep(*wait);
     }
-    // 带宽检查完成，后续等待并发名额仍可能超时。
+    // 调用方用剩余时间等并发名额，即使这一步超时也不撤销已取得的带宽预留。
     co_return true;
   }
 
@@ -152,7 +152,7 @@ class NicBandwidthLimiter {
       // 未知带宽不阻断传输，也不修改桶状态。
       return std::nullopt;
     }
-    // 将比例乘以物理线速后截去小数，极小正比例可能得到有值的零速率。
+    // 乘积不足一字节每秒时仍返回有值的零速率，桶按零成本计算，但仍会检查已有欠额。
     return static_cast<uint64_t>(static_cast<double>(lineRate) * ratio);
   }
 
