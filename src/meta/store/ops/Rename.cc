@@ -65,19 +65,19 @@ class RenameOp : public Operation<RenameRsp> {
            ancestors[ancestors.size() - 2].asDirectory().name == "trash";
   }
 
-  // 决定驱动是否在执行前查重，并将最终结果保存到幂等记录中。
+  // 选择是否用独立的幂等记录查重，未启用时仍可在执行中核对目标目录项的请求标识。
   bool needIdempotent(Uuid &clientId, Uuid &requestId) const override {
     // 客户端或请求标识为零时不能组成有效键，交换和移入回收站还会在校验时失败。
     if (!req_.checkUuid()) return false;
     // Exchange leaves both names present, so a retry could swap them again
     // after another rename overwrites the directory-entry UUIDs.
-    // 交换和移入回收站强制保存结果，其他模式只有启用配置才使用独立记录。
+    // 交换和移入回收站强制查重，即使后续改名覆盖了目录项标识，也可凭尚存的记录识别重发。
     if (req_.flags != RENAME_EXCHANGE && !req_.moveToTrash && !config().idempotent_rename()) return false;
     // 客户端 UUID 确定幂等记录所属的调用方。
     clientId = req_.client.uuid;
     // 请求 UUID 区分同一客户端发起的不同重命名。
     requestId = req_.uuid;
-    // 驱动命中记录时直接返回保存的结果，避免再次改动两个名字。
+    // 成功应答与改名一起提交，遇到预期或不可重试的错误时，驱动重置事务并再次查重，未命中才单独保存错误。
     return true;
   }
 
@@ -88,7 +88,7 @@ class RenameOp : public Operation<RenameRsp> {
                             std::optional<Path> &origPath) {
     // 从新父目录开始保存祖先节点，目标末项尚不存在也能检查。
     auto dstAncestors = std::vector<Inode>();
-    // 普通事务读覆盖整条祖先链，并发移动祖先会使依赖旧层级的提交发生冲突。
+    // 普通读沿父指针走到自指根或零链接节点，把沿途祖先纳入读冲突集，防止并发改名绕过判环。
     CO_RETURN_ON_ERROR(co_await Inode::loadAncestors(txn, dstAncestors, dstResult.getParentId()));
     // 成功加载至少包含起始父节点，后续据此判断树根。
     assert(!dstAncestors.empty());
@@ -134,7 +134,7 @@ class RenameOp : public Operation<RenameRsp> {
       // 同一事务读取源祖先，避免用并发改名之前的祖先信息拼接原路径。
       CO_RETURN_ON_ERROR(co_await Inode::loadAncestors(txn, srcAncestors, srcResult.getParentId()));
 
-      // 显式移入回收站会让整棵子树脱离原位置，按递归删除权限检查。
+      // 目标在 /trash 下且请求显式指定移入时，即便源也在站内，仍按递归删除检查目录权限。
       if (req_.moveToTrash) {
         // 从源目录项取出随目录保存的访问控制信息。
         auto acl = srcResult.dirEntry->dirAcl;
@@ -152,7 +152,7 @@ class RenameOp : public Operation<RenameRsp> {
         auto recursiveCheck = config().recursive_remove_perm_check();
         // 预算为零时只执行上面的源目录权限检查。
         if (recursiveCheck) {
-          // 以源目录为起点按每批 128 项广度优先检查，预算限制了可遍历的范围。
+          // 每页请求 128 项，子目录按快照中的权限检查，不继承源目录的强制所有者配置，但仍检查粘滞位。
           auto res =
               co_await DirEntryList::recursiveCheckRmPerm(txn, srcResult.dirEntry->id, req_.user, recursiveCheck, 128);
           // 任一已检查的子目录拒绝访问或列举失败，整次移动都要中止。
@@ -172,7 +172,7 @@ class RenameOp : public Operation<RenameRsp> {
       }
     }
 
-    // 目标不在回收站时也可通过检查，此时不填写原路径。
+    // moveToTrash 本身不验证目标位置，目标父链未经过 /trash 时跳过递归权限检查和原路径拼接。
     co_return Void{};
   }
 
@@ -286,7 +286,7 @@ class RenameOp : public Operation<RenameRsp> {
       // emptiness is not checked at meta yet), but if an unexpected path ever gets
       // here, hand it to GC (tombstone + delayed scavenge) instead of dropping the
       // inode and leaking its chunks forever
-      // 补齐目录快照以识别需要延迟清理的 Blob 布局。
+      // 复用判空后读取的目录快照，区分普通目录与需要延迟清扫的 Blob 目录。
       CO_RETURN_ON_ERROR(co_await snapshotLoadInode(txn, *dst.dirEntry, dstInode));
       // 正常入口已拒绝覆盖 Blob 目录，意外进入时仍不能丢掉存储回收依据。
       if (dstInode->isBlobDir()) {
@@ -297,7 +297,7 @@ class RenameOp : public Operation<RenameRsp> {
         co_return std::pair<InodeId, uint16_t>{dst.dirEntry->id, 0};
       }
       // empty directory, can remove Inode directly
-      // 普通空目录直接删节点，旧目录项键稍后由新的目标目录项覆盖。
+      // 按编号直接清除普通空目录节点，旧目标名字由后续写入覆盖，不经过回收队列。
       CO_RETURN_ON_ERROR(co_await Inode(dst.dirEntry->id).remove(txn));
       // 返回已删除目录的编号，事件中的剩余链接数为零。
       co_return std::pair<InodeId, uint16_t>{dst.dirEntry->id, 0};
@@ -326,7 +326,7 @@ class RenameOp : public Operation<RenameRsp> {
       SetAttr::advanceAuto(inode->ctime, now);
       // 只扣除目标名字贡献的一个链接，并保留新计数用于事件。
       auto refcnt = --inode->nlink;
-      // 即使计数归零也写回节点，让缓存了符号链接编号的客户端仍可读取。
+      // 为兼容缓存了符号链接编号的客户端，这里即使归零也写回节点，特殊节点同样保留且不入队。
       CO_RETURN_ON_ERROR(co_await inode->store(txn));
       // if (refcnt != 0) {
       //   CO_RETURN_ON_ERROR(co_await inode->store(txn));
@@ -342,7 +342,7 @@ class RenameOp : public Operation<RenameRsp> {
   CoTryTask<RenameRsp> run(IReadWriteTransaction &txn) override {
     XLOGF(DBG, "RenameOp: {}", req_);
 
-    // 校验两条路径和标志组合，交换或移入回收站还要求有效的客户端及请求标识。
+    // 两端都要有合法末项，移入回收站只能用零标志，交换和移入回收站都要求两个 UUID 非零。
     CHECK_REQUEST(req_);
 
     // 在同一事务中并发解析两端并等待两者完成，末级符号链接均按链接本身处理。
@@ -355,12 +355,12 @@ class RenameOp : public Operation<RenameRsp> {
     CO_RETURN_ON_ERROR(dstResult);
 
     // check dst, transaction may already executed.
-    // 目标留有本次非零请求标识时先认定前次已完成，避免因源名消失误报失败。
+    // 两端父路径解析成功后，先比对目标上的非零请求 UUID，即使源末项已消失也可识别重发。
     if (dstResult->dirEntry.has_value() && dstResult->dirEntry->uuid != Uuid::zero() &&
         dstResult->dirEntry->uuid == req_.uuid) {
       // this may happens when FDB returns commit_unknown_result, or we failed to send response to client
       XLOGF(CRITICAL, "Rename already finished, dst {}, req {}, uuid {}", *dstResult->dirEntry, req_, req_.uuid);
-      // 按目标当前指向的节点构造重放响应，无需再次执行覆盖或交换。
+      // 这里重读目标当前属性，可能与独立幂等记录中保存的原始应答不同。
       auto inode = co_await dstResult->dirEntry->snapshotLoadInode(txn);
       // 已找到请求标识但节点不可读时仍须返回读取错误。
       CO_RETURN_ON_ERROR(inode);
@@ -396,7 +396,7 @@ class RenameOp : public Operation<RenameRsp> {
       co_return RenameRsp(std::move(*inode));
     }
     // move to trash shouldn't replace file already exists
-    // 移入回收站遇到已有普通文件时拒绝覆盖，保留站内原文件。
+    // 排除同一目录项后，moveToTrash 禁止覆盖已有普通文件，即使目标路径不在 /trash 下。
     if (dstResult->dirEntry.has_value() && dstResult->dirEntry->isFile() && req_.moveToTrash) {
       co_return MAKE_ERROR_F(MetaCode::kExists, "rename dest {} exist", req_.dest);
     }
@@ -454,7 +454,7 @@ class RenameOp : public Operation<RenameRsp> {
 
     // POSIX rename (and Linux exchange) of two hard links to the same inode
     // succeeds without removing either name or changing the link count.
-    // 不同名字若是同一节点的硬链接，移动和交换都保留两端名字及原链接数。
+    // 两个名字指向同一节点时，普通移动和交换都保留两个名字，禁止覆盖模式已在前面返回冲突。
     if (dstResult->dirEntry.has_value() && dstResult->dirEntry->id == srcResult->dirEntry->id) {
       // 从共同节点读取属性，供客户端按一次成功改名处理。
       auto inode = co_await srcResult->dirEntry->snapshotLoadInode(txn);
@@ -672,7 +672,7 @@ class RenameOp : public Operation<RenameRsp> {
                       .addField("host", req_.client.hostname)
                       .addRequestIps(req_)
                       .addField("flags", req_.flags);
-    // 操作对象保留跟踪记录并从请求补入地址，成功结束时统一追加。
+    // 驱动重试只清空普通事件，最终成功时可能一并追加先前尝试暂存的跟踪记录。
     addTrace(
         MetaEventTrace{
             .eventType = Event::Type::Rename,
@@ -704,7 +704,7 @@ class RenameOp : public Operation<RenameRsp> {
       event.addField("origPath", origPath->string());
     }
 
-    // 将移动后的源节点交给驱动，提交成功后客户端可直接取响应属性。
+    // 响应携带移到目标位置的源节点，客户端仅在响应缺少属性时才另行查询目标路径。
     co_return RenameRsp(std::move(inode));
   }
 

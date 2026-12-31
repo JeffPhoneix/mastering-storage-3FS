@@ -59,11 +59,11 @@ class RemoveOp : public Operation<RemoveRsp> {
     if (!req_.checkUuid()) {
       return false;
     }
-    // 递归删除始终保存结果，普通删除按配置决定是否为重发请求保留应答。
+    // 递归删除强制查重，普通删除按配置启用，命中记录时驱动直接返回先前的应答或错误。
     if (req_.recursive || config().idempotent_remove()) {
       // 以客户端标识隔离不同调用方的幂等记录。
       clientId = req_.client.uuid;
-      // 同一次删除重发时沿用请求标识，避免再次作用于同名新对象。
+      // 成功应答与摘名同事务保存，沿用两个标识重发并命中记录时，不会再删同名新对象。
       requestId = req_.uuid;
       return true;
     }
@@ -154,7 +154,7 @@ class RemoveOp : public Operation<RemoveRsp> {
     // Any error below discards this together with the removal.
     // 父目录时间和后续节点状态变更共用本轮的时间样本。
     auto ts = now();
-    // 仅在时间粒度允许时登记父节点读冲突并推进修改时间和状态时间，后续失败会丢弃这些写入。
+    // 间隔按微秒计算，间隔非正或 mtime 与 ctime 中的较早者距今不足一个间隔时，touchParent 跳过冲突登记和写回。
     CO_RETURN_ON_ERROR(co_await SetAttr::touchParent(txn, *parent, ts, config().dir_time_granularity()));
 
     // 用节点实际类型生成事件中的小写类型名。
@@ -168,7 +168,7 @@ class RemoveOp : public Operation<RemoveRsp> {
         .addField("name", entry.name)
         .addField("inode", entry.id)
         .addField("type", type)
-        // 这里直接解引用目录项的可选权限字段，按目录项约束非目录没有该值。
+        // 非目录按约定没有 dirAcl，这里仍直接解引用，下面的跟踪记录才从节点本身取所有者。
         .addField("owner", entry.dirAcl->uid)
         // 事件预记摘除一个名字后的链接数，此时节点本身尚未修改。
         .addField("nlink", inode.nlink - 1)
@@ -191,7 +191,7 @@ class RemoveOp : public Operation<RemoveRsp> {
     // 将请求携带的地址写入跟踪记录，便于关联发起端。
     trace.setRequestIps(req_);
 
-    // 回收信息先保留执行者和末级名字，需要回收目录时再补齐祖先路径。
+    // 先记删除者和末级名字，普通目录任务会保留补全后的路径，文件和 Blob 目录的等待队列只记节点编号。
     auto gcInfo = GcInfo{req_.user.uid, entry.name};
     // 目录还要区分直接删除、拒绝非空目录和交给后台回收三种情况。
     if (entry.isDirectory()) {
@@ -214,11 +214,11 @@ class RemoveOp : public Operation<RemoveRsp> {
         // directory id/layout are immutable, so reuse a successful empty probe for
         // this inode only; a recreated pathname must be probed again. Concurrent
         // puts after the probe retain the existing rmdir-wins semantics.
-        // 仅缓存成功判空的目录编号，冲突重试遇到同名新目录仍需重新探测。
+        // 同一操作重试只对这个编号复用空结果，探测后仍可能写入的对象交给延迟清扫。
         emptyBlobDir_ = inode.id;
       }
 
-      // 在事务内按目录项键前缀最多读一项，用范围读检测并发插入。
+      // 按子项键前缀做普通范围读，最多取一项，结果为空且没有后续页才算空目录。
       auto result = co_await DirEntryList::checkEmpty(txn, entry.id);
       // 范围读取错误不能作为进入递归回收的依据。
       CO_RETURN_ON_ERROR(result);
@@ -243,13 +243,13 @@ class RemoveOp : public Operation<RemoveRsp> {
 
           // 将事件留给驱动成功收尾时记录，重试会清空待发事件。
           addEvent(event);
-          // 把跟踪记录移入操作对象，成功收尾时追加到跟踪日志。
+          // 重试不会清空已暂存的跟踪，最终成功时可能连同先前尝试的记录一起追加。
           addTrace(std::move(trace));
 
           // 空目录的元数据已在本轮安排删除，无需再调用回收管理器。
           co_return RemoveRsp{};
         }
-      // 非递归请求发现子项时报告目录非空，前面准备的父目录更新不会提交。
+      // 非递归请求发现子项就返回非空，启用幂等时驱动会丢弃父目录更新，重新查重后才决定是否保存错误。
       } else if (!req_.recursive) {
         co_return makeError(MetaCode::kNotEmpty);
       }
@@ -264,7 +264,7 @@ class RemoveOp : public Operation<RemoveRsp> {
         auto recursiveCheck = config().recursive_remove_perm_check();
         // Blob 内容没有对应的子目录项，只有普通目录能通过遍历检查下级权限。
         if (recursiveCheck && !inode.isBlobDir()) {
-          // 按每批 128 项广度优先抽查子目录权限，预算耗尽不代表已扫描整棵树。
+          // 广度优先读取快照，每页请求 128 项，单个目录累计超过 1024 项仍未见子目录就停止对它翻页。
           auto res = co_await DirEntryList::recursiveCheckRmPerm(txn, inode.id, req_.user, recursiveCheck, 128);
           // 已发现的权限不足或读取错误会阻止本次递归删除。
           CO_RETURN_ON_ERROR(res);
@@ -272,22 +272,22 @@ class RemoveOp : public Operation<RemoveRsp> {
       }
 
       // recursive remove, save original path
-      // 祖先列表从直接父目录开始，供回收任务保留删除前的位置。
+      // 从直接父目录向上收集名字，普通目录任务和删除日志都要用到原路径。
       auto ancestors = std::vector<Inode>();
       // 沿父指针做带读冲突的查询，遇到断链或环时不使用残缺的查询结果。
       CO_RETURN_ON_ERROR(co_await Inode::loadAncestors(txn, ancestors, entry.parent));
-      // 按从近到远的顺序逐级恢复路径，直至已加载的最上层目录。
+      // 遇到零链接祖先就停止上溯，此时只能还原到该祖先，不能假定路径一直通到活跃树根。
       for (const auto &ancestor : ancestors) {
         // 每轮把祖先名字放到已有后缀之前，保留原始层级顺序。
         gcInfo.origPath = ancestor.asDirectory().name / gcInfo.origPath;
       }
       // 事件采用字符串形式，便于按原路径查找删除操作。
       event.addField("origPath", gcInfo.origPath.string());
-      // 跟踪记录保留与回收任务相同的路径。
+      // Blob 目录的队列项不带路径，跟踪记录仍保留这里拼出的路径。
       trace.origPath = gcInfo.origPath;
     }
 
-    // 同事务摘名并减链接数，文件和目录归零才入队，符号链接和特殊节点归零则直接删节点。
+    // 管理器为目录项和节点补登记读冲突，链接数减至零时将文件和目录入队，直接删除符号链接和特殊节点。
     auto result = co_await gcManager().removeEntry(txn, entry, inode, gcInfo, ts);
     // 摘名、节点写回或入队失败都会阻止本轮删除提交。
     CO_RETURN_ON_ERROR(result);
@@ -305,7 +305,7 @@ class RemoveOp : public Operation<RemoveRsp> {
  private:
   // 请求由上层服务协程持有，借用期覆盖本操作的全部事务尝试。
   const RemoveReq &req_;
-  // 空值表示没有可复用的存储判空结果，缓存仅在这次请求的重试间共享。
+  // 仅在同一操作的事务重试间缓存判空成功的编号，客户端重发会创建新操作。
   std::optional<InodeId> emptyBlobDir_;
 };
 
