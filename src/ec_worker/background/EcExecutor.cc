@@ -19,7 +19,7 @@ EcExecutor::EcExecutor(const EcConvertConfig &config, const flat::UserInfo &user
 CoTryTask<Void> EcExecutor::submit(EcWorkerOperatorImpl *impl, std::shared_ptr<JobInfo> jobInfo) {
   // 先取源链和块编号，后续查重与登记必须使用同一个键。
   auto jobId = jobInfo->getId();
-  // 临时指针仅供解锁后启动任务，所有权将交给任务表。
+  // 解锁后用裸指针启动任务，若此时并发调用 join，尚未启动的任务可能被直接销毁。
   EcTask *taskRef = nullptr;
   {
     // 用同一把写锁串行化容量检查、查重、插入和等待方的整表交换。
@@ -35,14 +35,14 @@ CoTryTask<Void> EcExecutor::submit(EcWorkerOperatorImpl *impl, std::shared_ptr<J
       co_return makeError(StatusCode::kQueueFull);
     // 同一源块已有任务时保留原任务及其回调，避免覆盖仍在运行的对象。
     } else if (lockedSet->find(jobId) != lockedSet->end()) {
-      // 重复记录不会共用原任务的成功标志，扫描器会把这次提交计为失败。
+      // 扫描器仍将这条新记录计入本轮配额，原任务的回调不会把它改为成功。
       co_return makeError(StatusCode::kQueueConflict);
     }
     // 从本次扫描选中的映射复制编码参数，任务运行时无需重新选择编码方案。
     auto args = jobInfo->encodingArgs;
     // 任务借用服务和缓冲池，复制身份与作业内容后可独立于扫描循环运行。
     auto task = std::make_unique<EcTask>(impl, rdmabufPool_.get(), userInfo_, *jobInfo, args);
-    // 移动独占指针不改变任务地址，调用方须等启动结束后才能取走并销毁任务。
+    // 先记下对象地址，随后移交独占指针时对象本身不会移动。
     taskRef = task.get();
     // the callback shares ownership of the job info, so a task that outlives the scan
     // round which submitted it (e.g. the scan coroutine is cancelled during shutdown)
@@ -78,7 +78,7 @@ Result<Void> EcExecutor::join() {
     // 若等待接口报错则记录并提前返回，当前实现等待完毕后总是返回成功。
     RETURN_AND_LOG_ON_ERROR(waitRes);
   }
-  // 整批等待结束后扫描器才读取各共享记录，首个失败会截断该链的进度更新。
+  // 正常扫描随后按链检查共享记录，停机时由 terminate 调到这里则只等待，不推进扫描进度。
   return Void{};
 }
 

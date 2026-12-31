@@ -17,26 +17,26 @@ namespace hf3fs::ec_worker::server {
 // 任务通过服务实现借用存储客户端并记录本节点的编码事件。
 struct EcWorkerOperatorImpl;
 
-// 扫描器为每个满足大小门槛的源块建立一条记录，按链保留提交顺序以便推进扫描进度。
+// 扫描器在剩余配额内为达到最小字节数的源块建立记录，按链保留提交顺序。
 struct JobInfo {
   // 同一源链上的同一块共用一个登记键，目标链表版本不参与去重。
   using JobId = std::pair<flat::ChainId, storage::ChunkId>;
 
-  // 列出该块的源 CR 链也是编码时读取原数据和更新元数据的链。
+  // 客户端从这条 CR 链读取完整副本，分片写完后仍在这条链上发布布局。
   flat::ChainId chainId;
   // 取自扫描结果的块编号，存储客户端会检查它是否为合法的 Blob 编号。
   storage::ChunkId chunkId;
-  // 映射指定的目标 EC 链表用于查找存放分片的链。
+  // CR 到 EC 的映射指定目标链表，客户端按表内位置选出分片链。
   flat::ChainTableId ecTableId;
   // 与链表编号一起指定扫描时选中的版本，供客户端解析目标链组。
   flat::ChainTableVersion ecTableVersion;
-  // 目标组在 EC 链表中的起始下标等于源组序号乘以每组 EC 链数。
+  // 目标组在 EC 链表中的起始下标等于组号乘以数据片与校验片的总数。
   uint32_t ecChainStart;
-  // 保存源块元数据中的时间戳，扫描器用它更新该链的内存进度。
+  // 源块的 UTC 修改时间精确到微秒，扫描器用连续成功记录的时间更新下轮列举下界。
   hf3fs::UtcTime timestamp;
   // 沿用 CR 到 EC 映射中的编码算法、数据分片数和校验分片数。
   erasure_coding::EncodingArgs encodingArgs;
-  // 拒绝提交或编码失败均保留假值，扫描器等本批结束后只越过连续成功的记录。
+  // 提交被拒时保持 false，已调度的任务在退出时回写，扫描器等 join 返回后才读取。
   bool success{false};
 
   // 按源位置生成执行器的查重键，扫描时间不同也能识别重复提交。

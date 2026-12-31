@@ -42,9 +42,9 @@ CoTryTask<Void> EcTask::run() {
   // 这里依赖服务配置选用 Blob 实现，强制转换不校验类型，客户端由服务器持有。
   auto storageClient =
       reinterpret_cast<storage::client::blob::StorageClientBlobImpl *>(impl_->getStorageClient().get());
-  // 未指定超时，池中名额用尽时挂起等待，底层分配失败也可能返回空缓冲区。
+  // 池中名额用尽时不限时等待，若等待抛出异常，退出回调仍按失败收尾。
   auto rdmabuf = co_await rdmabufPool_->allocate();
-  // 封装同一块 RDMA 内存供客户端检查范围，最后一个引用释放后池才能复用它。
+  // IOBuffer 共享这块内存，若分配失败得到空地址，客户端会在 validateDataRange 中标记单项错误。
   auto readBuffer = storage::client::IOBuffer{rdmabuf};
   // 在发起存储请求前记录编码尝试，事件本身不能证明分片已经写入。
   impl_->appendTraceLog(EcWorkerEventTrace{
@@ -67,7 +67,7 @@ CoTryTask<Void> EcTask::run() {
                                                 readBuffer.size(),
                                                 // 请求借用缓冲区对象检查地址范围并取得 RDMA 子区间，等待期间对象须保持有效。
                                                 &readBuffer,
-                                                // 固定参数重载会把这份编码方案包装成读取源数据后调用的取参函数。
+                                                // 读完整块后始终选用扫描时的编码参数，不再按读回长度筛选小块。
                                                 args_,
                                                 // 目标链表编号随编码元数据保存，供后续定位分片。
                                                 job_.ecTableId,
@@ -86,10 +86,10 @@ CoTryTask<Void> EcTask::run() {
     XLOGF(ERR, "Chunk {} from chain {} encode failed {}", job_.chunkId, job_.chainId, encodeIo.status());
     // 保持回调结果为失败，使扫描器在该记录处停止推进本链时间戳。
     success = false;
-    // 把单块错误交给协程结果，重试由客户端事务层决定，任务本身不再发起编码。
+    // 任务不自行重试，若发布布局时源块标签已变，客户端将本次后台事务判为永久失败。
     co_return makeError(encodeIo.status());
   }
-  // 客户端确认已无源数据时也会返回成功，因此该标志不代表一定新写了分片。
+  // 若列举后源数据块已消失，encodeImpl 返回零字节成功，扫描器仍可越过该记录。
   success = true;
   // 离开协程作用域时先执行回调，等待方随后才能观察到任务完成。
   co_return Void{};
