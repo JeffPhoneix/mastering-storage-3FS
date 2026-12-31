@@ -14,9 +14,9 @@ pub enum WorkerState {
     Continue,
     // 无限期等待条件变量，收到通知或虚假唤醒后回到循环。
     Pause,
-    // 最多按给定时长等待一次，通知可让线程提前复查停止标志。
+    // 给本次条件等待设置超时，提前唤醒也会复查停止标志，实际恢复执行还取决于线程调度。
     Wait(std::time::Duration),
-    // 回调主动结束循环，回填任务完成时走这条路径。
+    // 回填成功、主动中断和返回错误都结束本轮，失败原因另存于 BackfillState，线程不会自行重试。
     Stop,
 }
 
@@ -107,18 +107,18 @@ impl Worker {
                 .spawn(move || {
                     // 这把私有锁只用于条件等待，既不包围业务回调也不与停止端共用。
                     let mutex = Mutex::new(());
-                    // 每轮以获取顺序读取停止请求，置位后不再发起下一轮任务。
+                    // 循环入口读到停止请求就退出，若控制端在检查通过后才置位，本轮回调仍会执行。
                     while !stopping_clone.load(Ordering::Acquire) {
                         // 同步执行一轮回调，控制端无法强制中断已经开始的工作。
                         match f(&stopping_clone) {
-                            // 后台分配取得进展时立即重试，仍需经过循环顶部的停止检查。
+                            // 各档合计至少成功扩组或缩组一次就立即再扫，即使另一个档位本轮失败。
                             WorkerState::Continue => continue,
                             // 暂停没有超时，若通知早于进入等待且没有后续唤醒，线程可能一直休眠。
                             WorkerState::Pause => {
                                 // 等待时释放锁，醒来重新取得后立即释放，锁中毒时 unwrap 会触发 panic。
                                 drop(condvar_clone.wait(mutex.lock().unwrap()).unwrap());
                             }
-                            // 暂无分配进展时引擎请求等待 100 毫秒，避免连续空转。
+                            // 预分配本轮成功数为零就等待 100 毫秒，既可能无需调整，也可能尝试过但失败。
                             WorkerState::Wait(duration) => {
                                 // 丢弃锁守卫和超时结果，提前唤醒与到期都走相同的下一轮检查。
                                 drop(
@@ -151,7 +151,7 @@ impl Worker {
     pub fn stop_and_join(&mut self) {
         // 先发布停止请求，让被唤醒的线程在下一次检查时退出。
         self.stopping.store(true, Ordering::Release);
-        // 唤醒已经在等待的线程，通知不会排队留给尚未进入等待的线程。
+        // 通知不排队，若回调随后才进入等待，Wait 仍有超时兜底，Pause 则可能让 join 一直阻塞。
         self.condvar.notify_all();
         // 先取走句柄，默认实例和重复停止都跳过等待。
         if let Some(handle) = self.handle.take() {
@@ -160,7 +160,7 @@ impl Worker {
         }
     }
 
-    // 引擎用此状态判断能否启动新一轮回填，它不消费线程句柄。
+    // 引擎在回填句柄锁内据此决定能否再次启动，返回真不代表扫描成功或线程已经 join。
     pub fn stopped(&self) -> bool {
         // 以获取顺序读取运行标志并取反，仅发出停止请求还不足以判定结束。
         !self.running.load(Ordering::Acquire)

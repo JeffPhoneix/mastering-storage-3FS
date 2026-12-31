@@ -12,7 +12,6 @@ pub struct AlignedBuffer(&'static mut [u8]);
 impl AlignedBuffer {
     // 请求长度以字节计，返回的可见长度包含向上补齐的部分。
     pub fn new(size: usize) -> Self {
-        // 裸指针转切片要求地址非空且整段字节已初始化，这里没有显式检查或清零。
         Self(unsafe {
             // 先把零提升为一再向上取整，空请求也会分配一个对齐单元。
             let size = std::cmp::max(size, 1).next_multiple_of(ALIGN_SIZE.into());
@@ -20,7 +19,7 @@ impl AlignedBuffer {
             let layout = Layout::from_size_align_unchecked(size, ALIGN_SIZE.into());
             // 全局分配器返回未初始化内存，分配失败可能返回空指针。
             let ptr = std::alloc::alloc(layout);
-            // 切片覆盖补齐后的整段空间，业务有效长度仍需调用方另行记录。
+            // 构造可写切片要求指针非空且字节已初始化，这里未检查分配结果，也未在构造切片前初始化。
             std::slice::from_raw_parts_mut(ptr, size)
         })
     }
@@ -59,27 +58,27 @@ impl std::ops::DerefMut for AlignedBuffer {
     }
 }
 
-// 把引擎的字节计量转换为分配接口所需的 usize。
+// Chunk 的线程暂存区和全局补零区都按字节申请，补零区由调用方另行填零。
 pub fn create_aligned_vec(size: Size) -> AlignedBuffer {
     AlignedBuffer::new(size.into())
 }
 
-// 按当前子切片检查对齐，切掉非整页前缀可能改变首地址对齐性。
+// 向量写会先剔除空段，短写后还要逐段复查本批剩余切片的首地址和长度。
 #[allow(clippy::manual_is_multiple_of)]
 pub fn is_aligned_buf(data: &[u8]) -> bool {
     // 首地址和字节数都必须是对齐粒度的整数倍，空切片也要检查指针。
     data.as_ptr() as u64 % ALIGN_SIZE.0 == 0 && data.len() as u64 % ALIGN_SIZE.0 == 0
 }
 
-// 长度和块内偏移共用这个以字节为单位的倍数检查。
+// 单段读写用它检查槽内起点和每轮剩余字节数，短读写留下的非对齐尾段走普通句柄。
 #[allow(clippy::manual_is_multiple_of)]
 pub fn is_aligned_len(len: u32) -> bool {
     // 零的余数也为零，因此该条件不保证请求有数据。
     len % ALIGN_SIZE.0 as u32 == 0
 }
 
-// 簇文件的单段读写先用此结果筛选可走直接文件描述符的请求。
+// 单段读写在加上槽位基址前检查一次，初始不对齐时后续各轮都走普通句柄。
 pub fn is_aligned_io(data: &[u8], offset: u32) -> bool {
-    // 地址和长度通过后再检查相对偏移，调用方仍可强制使用普通文件描述符。
+    // 三项都通过仍可强制使用普通句柄，另一个句柄是否带 O_DIRECT 取决于 Cluster::open。
     is_aligned_buf(data) && is_aligned_len(offset)
 }

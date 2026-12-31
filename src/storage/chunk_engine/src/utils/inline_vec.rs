@@ -63,7 +63,7 @@ impl<T: Copy> InlineVecHeap<T> for ThinVec<T> {
     }
 }
 
-// 元组字段持有唯一的存储表示，ETag 与分片校验列表分别定义自己的持久化格式。
+// 内联与堆存储只影响内存布局，ETag 编码字节长度和原文，FragmentChecksums 编码项数和小端校验值。
 /// A small vector with configurable inline capacity and heap storage.
 ///
 /// Up to N elements are stored inline, without allocating to construct or clone.
@@ -117,7 +117,7 @@ impl<T: Copy + Default, const N: usize, H: InlineVecHeap<T>> InlineVec<T, N, H> 
         }
     }
 
-    // 返回当前表示可容纳的元素数，单位与元素类型一致。
+    // 容量按元素计，ETag 的一个槽位存一个字节，分片校验列表的一个槽位存一个 u32。
     pub fn capacity(&self) -> usize {
         // 内联上限固定，转到堆上后容量由具体策略提供。
         match &self.0 {
@@ -207,7 +207,7 @@ impl<T: Copy + Default, const N: usize, H: InlineVecHeap<T>> From<Vec<T>> for In
     }
 }
 
-// 分片校验解码可直接收集逐个还原的整数，无需先构造中间向量。
+// FragmentChecksums 解码先取足每项四字节的载荷，再把逐项还原的小端整数收集到这里。
 impl<T: Copy + Default, const N: usize, H: InlineVecHeap<T>> FromIterator<T>
     for InlineVec<T, N, H>
 {
@@ -265,7 +265,7 @@ impl<T, const N: usize, H: IntoIterator<Item = T>> IntoIterator for InlineVec<T,
                 // 截取前缀使按值遍历不会产出尾部默认值。
                 IterStorage::Inline(values.into_iter().take(len as usize))
             }
-            // 堆分支直接接管原容器的迭代进度和剩余元素。
+            // 整个堆容器移交给按值迭代器，从首项开始交出元素。
             Storage::Heap(values) => IterStorage::Heap(IntoIterator::into_iter(values)),
         })
     }

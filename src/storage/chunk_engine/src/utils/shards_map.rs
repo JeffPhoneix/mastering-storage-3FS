@@ -8,7 +8,7 @@ use std::borrow::Borrow;
 use std::collections::hash_map::Entry;
 use std::hash::{BuildHasher, Hash};
 
-// 默认将键值分到 64 片，位置引用表指定 256 片，互斥由外层分配器负责。
+// 活动组和冻结组各用默认的 64 片，位置引用表用 256 片，同一尺寸档的这些表共用 Allocator 的互斥锁。
 pub struct ShardsMap<K, V, const S: usize = 64> {
     // 每片单独管理容量，某片增长无需重建其他片的表。
     shards: [FastHashMap<K, V>; S],
@@ -77,7 +77,7 @@ where
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
-        // 命中后原地修改值，缺失时由上层判断能否继续。
+        // 位置表缺项时，mark_deleted 会复查槽位占用，dereference 则要求跟踪项必须存在。
         self.shards[self.shard(k)].get_mut(k)
     }
 
@@ -109,7 +109,7 @@ where
         self.shards[self.shard(&k)].insert(k, v)
     }
 
-    // 供位置跟踪路径在一次片内查找后决定插入记录还是更新已有记录。
+    // 新分配的位置必须对应空条目，已有位置通过归属和引用类型检查后才可在原条目上加计数。
     pub fn entry(&mut self, k: K) -> Entry<'_, K, V> {
         // 条目持有可变借用，其存活期间不能再通过映射修改其他片。
         self.shards[self.shard(&k)].entry(k)
@@ -121,7 +121,7 @@ where
         K: Borrow<Q>,
         Q: Eq + Hash + ?Sized,
     {
-        // 位置引用归零时可通过此路径取走跟踪状态，其他片不受影响。
+        // dereference 在引用归零时移除跟踪项，只有提交标志也已清除才另行释放槽位。
         self.shards[self.shard(k)].remove(k)
     }
 }

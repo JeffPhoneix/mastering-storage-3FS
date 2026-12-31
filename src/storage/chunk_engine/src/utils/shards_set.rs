@@ -6,7 +6,7 @@ use foldhash::fast::RandomState;
 use std::borrow::Borrow;
 use std::hash::{BuildHasher, Hash};
 
-// 默认用 64 片记录组标识，分配器借此区分满组等状态，集合内部没有分片锁。
+// 满组、已预分配的空组和可复用的未分配组号各用一套 64 片集合，组间状态转换由外层分配器加锁。
 pub struct ShardsSet<T, const S: usize = 64> {
     // 每片只保存元素本身，同一片内由哈希集合去重。
     shards: [FastHashSet<T>; S],
@@ -59,7 +59,7 @@ where
         self.hasher.hash_one(key) as usize % S
     }
 
-    // 分配器可据此检查某个组是否已经登记为满组。
+    // 组号既不在活动表也不在冻结表时，is_occupied 才查满组集合判断该槽是否占用。
     pub fn contains<Q>(&self, value: &Q) -> bool
     where
         T: Borrow<Q>,
@@ -81,7 +81,7 @@ where
         self.shards.iter().map(|m| m.len()).sum()
     }
 
-    // 依分片下标遍历，各片内部不保证组标识的顺序。
+    // GroupAllocator 用 iter().next() 取一个空组或未分配组号，首个成员未必是最小组号。
     pub fn iter(&self) -> ShardsSetIter<'_, T> {
         ShardsSetIter {
             // 首片已交由内层游标，余下分片从下标一开始。
@@ -91,13 +91,13 @@ where
         }
     }
 
-    // 只有首次加入成员才返回真，已存在的等价成员保持原样。
+    // 插入前成员不存在才返回真，扩组失败时组号会重新加入未分配集合，供后续任务领取。
     pub fn insert(&mut self, value: T) -> bool {
         // 借用待插入值确定片号后再移动它，重复检测只发生在该片。
         self.shards[self.shard(&value)].insert(value)
     }
 
-    // 满组释放位置后可以撤销满组标记，返回值指示此前是否存在。
+    // 满组释放首个槽位时，分配器先重建活动组位图再移除满组标记。
     pub fn remove<Q>(&mut self, value: &Q) -> bool
     where
         T: Borrow<Q>,

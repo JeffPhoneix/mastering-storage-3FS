@@ -15,19 +15,20 @@ pub enum Error {
     ChecksumMismatch(String),
     // 请求链版本低于块记录的链版本，拒绝沿过期链继续更新。
     ChainVersionMismatch(String),
-    // 非同步更新的预期标签不匹配且未满足缺块可创建的例外。
+    // 非同步更新的非空预期标签不匹配，缺块且允许匹配或创建时豁免，否则缺块由 C++ 改报元数据不存在。
     ChunkETagMismatch(String),
     // 非同步请求要求块不存在，实际已找到旧块。
     ChunkAlreadyExists,
-    // 主、次访问时间戳只要有一项超过请求上限就拒绝条件更新。
+    // 仅非同步请求指定非零访问时间上限时比较，主、次时间任一超过对应分量就拒绝更新。
     ChunkAccessTimestampMismatch(String),
     // 非同步请求显式指定的正更新版本已不高于提交版本。
     ChunkCommittedUpdate(String),
-    // 指定更新版本超过提交版本加一，说明中间仍缺更新。
+    // 非同步请求指定的版本跳过了下一版，同步请求直接采用来源版本，不做连续性检查。
     ChunkMissingUpdate(String),
-    // 回填扫描可在观察到停止请求后用此错误提前收尾。
+    // 回填在处理下一键前用此错误中止遍历，外层按正常停止收尾，未处理的键留待下次启动。
     Interrupted(String),
-    // 当前没有可用位置，分配器可先等待在途分配或尝试扩组。
+    // 前台缺槽时先等同档正在进行的前台扩组，醒来重新取槽，若无扩组可等且禁止新建组则向上返回。
+    // 标准分配禁止扩组且请求不超过 256 KiB 时，首选档分配失败还会改试一次 512 KiB 档。
     NoSpace,
 }
 
@@ -43,7 +44,7 @@ pub enum ChecksumMismatchSource {
     Unknown = 0,
     // 写入方提供的数据校验失败，不能据此认定磁盘中的旧数据损坏。
     IncomingWrite = 1,
-    // 更新时读出的旧数据校验失败，服务端可据此下线该磁盘上的存储目标。
+    // 更新读回的旧数据校验失败，StorageOperator 收到 4080 和此来源时会下线同盘目标。
     StoredDataRead = 2,
 }
 
@@ -59,7 +60,7 @@ pub enum UpdateIoErrorSource {
     Unknown = 0,
     // 引擎开始更新时主动设置写方向，普通写失败沿用该值。
     Write = 1,
-    // 读取旧内容失败时覆盖默认值，使桥接调用方改报块读取失败。
+    // 读旧内容遇到 IoError 才覆盖默认方向，ChunkEngine::update 据此把写失败码 4011 改报块读失败。
     StoredDataRead = 2,
 }
 
@@ -89,11 +90,8 @@ impl Error {
     pub fn kind(&self) -> ErrorKind {
         // 只按变体匹配，不解析可能随上下文变化的错误字符串。
         match self {
-            // 文件错误即使带有块标识也归入同一类。
             Self::IoError(_) => ErrorKind::Io,
-            // 数据库错误保留专门分类，便于调用方区分失败来源。
             Self::RocksDBError(_) => ErrorKind::RocksDB,
-            // 校验错误无需从描述中提取关键字即可识别。
             Self::ChecksumMismatch(_) => ErrorKind::ChecksumMismatch,
             // 其余错误共用兜底值，不能仅据此还原具体变体。
             _ => ErrorKind::Other,

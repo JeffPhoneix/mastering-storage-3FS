@@ -84,13 +84,14 @@ impl Size {
         self.0.is_power_of_two()
     }
 
-    // 找到不小于当前长度的最小二次幂，零会提升为一。
+    // 超过首档且未超上限时，标准分配按容量向上取二次幂，例如 100 KiB 选 128 KiB。
+    // 查找已有位置必须沿用原槽宽，不能把 100 KiB 的精确档也取整到 128 KiB。
     pub fn next_power_of_two(&self) -> Size {
         // 沿用整数取整规则，超过最大可表示二次幂时没有饱和保护。
         Size(self.0.next_power_of_two())
     }
 
-    // 对二次幂块大小，低位连续零的个数就是分配器换算下标所需的指数。
+    // 标准槽宽是二次幂，字节数的尾零数减去首档指数 16 就是分配器下标。
     pub fn trailing_zeros(&self) -> u32 {
         // 零输入返回位宽 64，不能直接用作有效块大小的指数。
         self.0.trailing_zeros()
@@ -258,7 +259,7 @@ impl std::ops::Rem<Self> for Size {
     }
 }
 
-// 分配器用常规显示结果拼接目录名，选能整除字节数的最大单位以保留精确大小。
+// Allocators::create 用精确大小拼目录名，例如 1536 KiB 写成 1536KiB，重开时可按整数和单位还原槽宽。
 impl std::fmt::Display for Size {
     // 将精确结果直接写给格式化器并向上传递输出错误。
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -288,7 +289,7 @@ impl std::fmt::Display for Size {
 impl std::fmt::Debug for Size {
     // 交给近似显示逻辑选择单位，再写入调试格式化器。
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // 这里输出已生成的字符串，不再使用精确整除规则。
+        // 同一槽宽在调试输出中可显示为 1.50MiB，目录解析只接受整数，不能用这个结果拼路径。
         write!(f, "{}", self.around())
     }
 }
