@@ -13,16 +13,20 @@
 
 namespace hf3fs::blob_kv {
 
+// 读写双方用前缀界定已有逐项结果的计划，再处理未派发的后缀。
 struct BufferedRoundsResult {
   // Every plan in [0, resolvedPrefix) has a terminal per-plan result.
+  // 从零开始连续得到终态的计划数，其中可以包含失败项。
   size_t resolvedPrefix = 0;
 
   // Set only when the current round explicitly proved that none of its plans
   // were dispatched. If unset and resolvedPrefix < numPlans, buffer allocation
   // stopped before the next round, so the remaining suffix was also not dispatched.
+  // 仅回调明确报告整轮未派发时携带原因，取不到首块缓冲时保持空值。
   std::optional<Status> notDispatchedError{};
 };
 
+// 按缓冲池可用数量分轮执行固定计划，每轮从上次已决前缀之后接续。
 /// Multi-round buffer allocation loop shared by the put and get paths.
 ///
 /// The caller holds a fixed sequence of `numPlans` buffer-sized plans (chunk
@@ -53,40 +57,61 @@ struct BufferedRoundsResult {
 /// When notDispatchedError is unset, plans in [resolvedPrefix, numPlans) were
 /// definitely not dispatched because the next buffer could not be obtained.
 template <typename ExecFn>
+// 各轮共用同一分配器和绝对期限，回调负责在返回前保存逐项结果。
 CoTask<BufferedRoundsResult> runBufferedRounds(ChunkBufAllocator &allocator,
                                                Deadline deadline,
                                                size_t numPlans,
                                                ExecFn exec) {
+  // 前缀长度也是下一轮首个计划在原序列中的下标。
   size_t resolvedPrefix = 0;
+  // 轮次从零起供回调统计，不能用它推算本轮起点。
   uint32_t round = 0;
 
+  // 空计划直接结束，每轮至少取得一个缓冲才调用执行方。
   while (resolvedPrefix < numPlans) {
     // Block for the first buffer of this round, up to the deadline.
+    // 未持有本轮缓冲时才等待配额，避免占住部分配额再等齐全批。
     auto first = co_await allocator.alloc(deadline.timePoint());
+    // 期限已到或等待失败时，余下计划都没有进入回调。
     if (!first) {
+      // 保留之前各轮的终态，由调用者按前缀差额处理超时。
       break;
     }
 
+    // 本轮每个计划独占一个注册缓冲，生命周期随后由回调接管。
     std::vector<net::RDMABuf> bufs;
+    // 只预留剩余计划的句柄空间，此处不占用池中配额。
     bufs.reserve(numPlans - resolvedPrefix);
+    // 转移首个缓冲后，即使池已空也能执行一项。
     bufs.push_back(std::move(*first));
 
     // Greedily grab buffers for the remaining plans (non-blocking).
+    // 后续只尝试补足未处理的计划数，避免多占其他请求的缓冲。
     while (bufs.size() < numPlans - resolvedPrefix) {
+      // 非阻塞地领取当前空闲的下一块。
       auto buf = allocator.tryAlloc();
+      // 池暂时耗尽就用已有缓冲执行，无需等到截止时间。
       if (!buf) break;
+      // 按领取顺序与本轮连续的计划逐一配对。
       bufs.push_back(std::move(*buf));
     }
 
+    // 移交容器前记下覆盖数，回调结束后据此推进下标。
     size_t got = bufs.size();
+    // 等待执行方处理从前缀末端开始的这一段，期间不启动下一轮。
     auto result = co_await exec(resolvedPrefix, round, std::move(bufs));
+    // 只有确定整轮均未派发，才能把本轮连同后缀交回调用方。
     if (result.isNotDispatched()) {
+      // 附带原始错误立即结束，保留此前各轮结果。
       co_return BufferedRoundsResult{.resolvedPrefix = resolvedPrefix, .notDispatchedError = result.error()};
     }
+    // 已派发且逐项有结论的失败也计入前缀，防止再次执行。
     resolvedPrefix += got;
+    // 一轮可能覆盖多项，轮号只增加一次。
     ++round;
   }
 
+  // 错误字段为空时仍需比较前缀和总数，才能区分全部完成与分配中断。
   co_return BufferedRoundsResult{.resolvedPrefix = resolvedPrefix};
 }
 
