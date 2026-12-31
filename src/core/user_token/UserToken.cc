@@ -24,21 +24,19 @@ constexpr std::array<uint8_t, 18> mapping = {
 };
 // clang-format on
 
-// 两种令牌共用同一布局，调用方通过魔数和盐值区分签发与派生。
+// 两种令牌共用同一布局，仅由魔数决定八字节字段表示读写令牌的盐值还是只读令牌的摘要前缀。
 String packToken(uint16_t magic, uint32_t uid, uint64_t salt) {
   // 下方直接复制整数的内存表示，限定小端序才能保持既有令牌的字节顺序。
   static_assert(folly::Endian::order == folly::Endian::Order::LITTLE);
 
   // 前十四字节容纳三个字段，末四字节留给校验和。
   std::array<uint8_t, 18> tmp;
-  // 写入游标始终指向下一个字段的起点。
   auto *p = tmp.data();
 
   // 首字段固定占两字节，读写和只读令牌的后续字段偏移相同。
   static_assert(sizeof(magic) == 2);
   // 把令牌类型纳入后续校验和的计算范围。
   std::memcpy(p, &magic, sizeof(magic));
-  // 跳过魔数，紧接着写用户编号。
   p += sizeof(magic);
 
   // 用户编号占四字节，保证盐值从偏移六开始。
@@ -50,7 +48,6 @@ String packToken(uint16_t magic, uint32_t uid, uint64_t salt) {
 
   // 随机盐和派生摘要前缀都必须填满八字节。
   static_assert(sizeof(salt) == 8);
-  // 即使用户编号相同，不同盐值也会改变令牌正文。
   std::memcpy(p, &salt, sizeof(salt));
   // 此时游标位于偏移十四，指向正文后的校验字段。
   p += sizeof(salt);
@@ -64,9 +61,8 @@ String packToken(uint16_t magic, uint32_t uid, uint64_t salt) {
 
   // 单独存放重排结果，避免覆盖尚未读取的源字节。
   std::array<char, 18> buffer;
-  // 遍历正文和校验和的全部字节，每个目标位置只写一次。
+  // 正文和校验和一起重排，例如原始偏移零的魔数首字节会写到偏移十二。
   for (size_t i = 0; i < 18; ++i) {
-    // 将原始位置 i 的字节放到解码端约定的读取位置。
     buffer[mapping[i]] = tmp[i];
   }
   // 按完整长度编码，以免二进制字段中的零字节截断令牌。
@@ -79,7 +75,6 @@ String encodeUserToken(uint32_t uid, uint64_t salt) { return packToken(magicNum,
 
 // 还原并检查令牌字段，整个过程不查询用户记录或有效期。
 Result<DecodedUserToken> decodeUserToken(std::string_view token) {
-  // 将 Folly 报告的 Base64 解码异常转换为调用方可传播的格式错误。
   try {
     // 先得到重排后的二进制内容，长度检查针对解码结果。
     auto decoded = folly::base64Decode(token);
@@ -88,9 +83,8 @@ Result<DecodedUserToken> decodeUserToken(std::string_view token) {
 
     // 恢复打包时计算 CRC 所用的字段顺序。
     std::array<uint8_t, 18> tmp;
-    // 按原始位置依次取回字节，直到末尾的校验和也恢复完整。
+    // 打包时按表写入，这里按同一张表读取，依次还原正文和校验和。
     for (size_t i = 0; i < 18; ++i) {
-      // 打包时写入 mapping[i] 的正是原始位置 i 的内容。
       tmp[i] = decoded[mapping[i]];
     }
 
@@ -100,34 +94,28 @@ Result<DecodedUserToken> decodeUserToken(std::string_view token) {
     uint32_t uid = 0, crc = 0;
     // 两种令牌都先原样读取八字节，具体含义由魔数决定。
     uint64_t salt = 0;
-    // 从已恢复顺序的缓冲区起点逐字段读取。
+    // 按打包时的字段宽度逐段复制，缓冲区内的字段之间没有对齐填充。
     auto *p = tmp.data();
-    // 先取出类型标记，稍后只接受两种已知取值。
     std::memcpy(&mn, p, sizeof(mn));
-    // 越过魔数到达用户编号的起点。
     p += sizeof(mn);
     // 取出供 UserStoreEx 查找用户属性的编号。
     std::memcpy(&uid, p, sizeof(uid));
-    // 按打包宽度前进到偏移六。
     p += sizeof(uid);
     // 保留盐值或摘要前缀，解码本身无法确认对应的源令牌。
     std::memcpy(&salt, p, sizeof(salt));
-    // 跳过正文最后一个字段，定位到随包校验值。
     p += sizeof(salt);
     // 单独读取末四字节，复算时不把它们计入正文。
     std::memcpy(&crc, p, sizeof(crc));
 
     // 未知标记不能默认归入读写分支。
     if (mn != magicNum && mn != readonlyMagicNum) {
-      // 与长度错误一样按格式错误返回，不交出已读取的用户编号。
       return makeError(StatusCode::kInvalidFormat, "Decode token fail: invalid format");
     }
 
     // 复用打包时的长度和初值，在还原后的十四字节上计算期望值。
     auto expectedCrc = folly::crc32(tmp.data(), 14, 0);
-    // 校验值不一致时，调用方不能使用这次解析出的字段。
+    // CRC 只检查正文与校验值是否一致，能否匹配用户记录中的读写令牌由 validateUserToken 判断。
     if (crc != expectedCrc) {
-      // 保留 CRC 失败的具体原因，错误码仍与其他解码失败一致。
       return makeError(StatusCode::kInvalidFormat, "Decode token fail: invalid crc");
     }
     // 只有已识别的只读魔数会使返回结构中的 readonly 为真。
@@ -154,9 +142,8 @@ Result<String> deriveReadonlyToken(std::string_view rwToken) {
   auto decoded = decodeUserToken(rwToken);
   // 源令牌格式有误时不生成派生结果。
   RETURN_ON_ERROR(decoded);
-  // 服务端只从存储的读写令牌重算一次，不能再从只读令牌继续派生。
+  // 校验端只从登记的读写令牌派生一层，拒绝把只读令牌再作为来源。
   if (decoded->readonly) {
-    // 即使解码成功，只读类型也不符合此接口的输入约定。
     return makeError(StatusCode::kInvalidFormat, "Cannot derive from a read-only token");
   }
 
@@ -176,7 +163,7 @@ Result<String> deriveReadonlyToken(std::string_view rwToken) {
   return packToken(readonlyMagicNum, decoded->uid, salt);
 }
 
-// 在调用方提供的用户属性快照上同步校验，成功值供 UserStoreEx 设置本次请求的只读标志。
+// 只校验 UserStoreEx 从缓存或事务取得的属性副本，匹配失败不会触发重新读库。
 Result<bool> validateUserToken(const flat::UserAttr &attr, std::string_view token, UtcTime now) {
   // 根据提交的令牌格式选择直接比较或重新派生。
   auto decoded = decodeUserToken(token);
@@ -184,14 +171,14 @@ Result<bool> validateUserToken(const flat::UserAttr &attr, std::string_view toke
   RETURN_ON_ERROR(decoded);
   // 读写令牌在用户记录中有原文，无需计算派生摘要。
   if (!decoded->readonly) {
-    // 先查当前令牌，再按 now 检查匹配的历史令牌，透传过期或不匹配错误。
+    // 与下方只读分支一样，当前令牌优先，历史令牌按逆序首次命中的条目判定是否过期。
     RETURN_ON_ERROR(attr.validateToken(token, now));
     // false 是成功结果，表示令牌本身没有附加只读限制。
     return false;
   }
 
   // read-only tokens are not stored: recompute the derivation from each stored read-write token.
-  // 在本次调用内逐个检查候选源令牌，匹配和有效期判断分开进行。
+  // 每个候选只比较派生文本，期限取自命中的源记录，派生文本本身不含截止时间。
   auto matches = [&](const flat::Token &rwToken) {
     // 用记录中的读写文本重算该用户对应的只读令牌。
     auto derived = deriveReadonlyToken(rwToken);
@@ -207,9 +194,8 @@ Result<bool> validateUserToken(const flat::UserAttr &attr, std::string_view toke
   for (auto it = attr.tokens.rbegin(); it != attr.tokens.rend(); ++it) {
     // 仅在派生值命中时检查期限，其他过期记录不影响本次校验。
     if (matches(it->token)) {
-      // 截止时间为零或严格晚于 now 才有效，等于非零截止时间时已过期。
+      // 用调用方读完属性后取得的同一 UTC 微秒时刻比较，零表示无限期，非零截止时刻本身已过期。
       if (it->active(now)) {
-        // 旧读写令牌仍有效，其派生令牌继续沿用只读限制。
         return true;
       }
       // 首个匹配项已过期就立即返回，不再查找更早的记录。

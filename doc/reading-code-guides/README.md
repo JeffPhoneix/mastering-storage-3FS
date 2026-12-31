@@ -72,7 +72,7 @@
 | 179 | core/user | 5 | [UserStore.cc](../../src/core/user/UserStore.cc#L155) |
 | 185 | core/app | 14 | [MgmtdClientFetcher.cc](../../src/core/app/MgmtdClientFetcher.cc#L61) |
 | 186 | core/service | 10 | [ConfigAdminAuth.cc](../../src/core/service/ConfigAdminAuth.cc#L10) |
-| 193 | core/user_token | 2 | [UserToken.cc](../../src/core/user_token/UserToken.cc#L81) |
+| 193 | core/user_token | 2 | [UserToken.cc](../../src/core/user_token/UserToken.cc#L77) |
 | 194 | core/new_service | 2 | [NewCoreService.cc](../../src/core/new_service/NewCoreService.cc#L102) |
 | 198 | core/service/ops | 7 | [RenderConfigOperation.h](../../src/core/service/ops/RenderConfigOperation.h#L22) |
 | 199 | core/utils | 2 | [ServiceOperation.h](../../src/core/utils/ServiceOperation.h#L155) |
