@@ -28,7 +28,7 @@ class WithTimestamp {
   // 查询方只读协议内容，无须把本机计时值带入响应。
   const T &base() const { return base_; }
 
-  // 清理任务用这个时间与同一单调时钟上的截止条件比较。
+  // 清理任务在读锁下初筛、写锁下复查，两次都要求此时刻加超时时长严格早于本轮采样时间。
   SteadyTime ts() const { return ts_; }
   // 已有会话成功续期后从当前时刻重新计算存活时间。
   void updateTs() { ts_ = SteadyClock::now(); }

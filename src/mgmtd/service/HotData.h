@@ -18,7 +18,7 @@ struct NodeHotData {
   mutable std::atomic<int64_t> lastHeartbeatTsUs{0};
   // 超时扫描使用本机单调时钟计数，新任期装载时会重新设置起点。
   mutable std::atomic<int64_t> steadyTsNs{0};
-  // 同一节点的心跳版本跨租约保留，初值零也参与严格递增检查。
+  // 同一 MgmtdState 重载时保留已有版本，新建条目从零开始，版本零的心跳也会被拒绝。
   mutable std::atomic<uint64_t> hbVersion{0};
 
   // 把管理端采样时间转成微秒单独写入，不与版本或单调时间组成原子快照。
@@ -39,7 +39,7 @@ struct NodeHotData {
 
   // 直接覆盖版本会跳过新旧比较，心跳准入使用下方的条件更新。
   void setHbVersion(flat::HeartbeatVersion v) const { hbVersion.store(v.toUnderType(), std::memory_order_relaxed); }
-  // 心跳预检和过期错误应答都要读取服务端已接受的版本。
+  // 预检和过期应答读取已占用的版本，对应心跳可能仍在等待存储提交。
   flat::HeartbeatVersion getHbVersion() const {
     // 转回协议版本类型，读完后并发心跳仍可能继续推进。
     return flat::HeartbeatVersion(hbVersion.load(std::memory_order_relaxed));
@@ -47,7 +47,7 @@ struct NodeHotData {
 
   /// Atomically advance hbVersion to newVer if newVer > current.
   /// Returns true on success, false if current >= newVer (stale heartbeat).
-  // 快慢路径共用一次原子比较决定版本归属，慢路径后续持久化失败也不会回退版本。
+  // 快慢路径都在这里抢占版本，慢路径随后持久化失败也不回退，原版本重发会被判为过期。
   bool tryAdvanceHbVersion(flat::HeartbeatVersion newVer) const {
     // 先取比较基准，不能仅凭此前读取路由时的预检放行。
     auto cur = hbVersion.load(std::memory_order_relaxed);
@@ -55,7 +55,7 @@ struct NodeHotData {
     while (cur < newVer.toUnderType()) {
       // 仅当基准未变才写入，失败后按回填的当前版本重新判断。
       if (hbVersion.compare_exchange_weak(cur, newVer.toUnderType(), std::memory_order_relaxed)) {
-        // 此时只确认版本已占用，时间戳和目标用量由心跳处理方随后写入。
+        // 此处只保证版本递增，并发心跳随后写入时间戳和目标用量的顺序可能与版本顺序不同。
         return true;
       }
       // cur is updated by compare_exchange_weak on failure
@@ -79,9 +79,9 @@ struct TargetHotData {
   // 仅在重新构建路由时采样，已缓存的响应不会随之改变。
   uint64_t getUsedSize() const { return usedSize.load(std::memory_order_relaxed); }
 
-  // 心跳、离线处理和链调整均可让目标进入后续扫描范围。
+  // 心跳和后台任务都可覆盖此值，链更新器回写的是本轮扫描起点，可能早于并发心跳的采样时间。
   void setSteadyTs(SteadyTime ts) const { steadyTsNs.store(ts.time_since_epoch().count(), std::memory_order_relaxed); }
-  // 链更新器将该时刻与上次成功扫描的起点比较。
+  // 链更新器筛选晚于上次成功扫描起点的目标，失联检查器选出超时目标后不再核对时间就写入离线状态。
   SteadyTime getSteadyTs() const {
     // 沿用单调时钟自身的计数单位，避免经过墙上时间转换。
     return SteadyTime(SteadyTime::duration(steadyTsNs.load(std::memory_order_relaxed)));

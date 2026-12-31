@@ -14,7 +14,7 @@ class NodeInfoWrapper {
  public:
   // 注册或心跳按节点编号新建表项后再填充节点信息。
   NodeInfoWrapper() = default;
-  // 重载路由时只接收节点协议字段，历史从空缓冲区开始。
+  // RoutingInfo::reset 只传入临时节点的协议字段，装载时追加的状态记录不会进入新快照。
   explicit NodeInfoWrapper(flat::NodeInfo info)
       : base_(std::move(info)) {}
 
@@ -23,7 +23,7 @@ class NodeInfoWrapper {
   // 生成路由响应时只复制节点本身，随后再从热数据补心跳时间。
   const flat::NodeInfo &base() const { return base_; }
 
-  // 由注册、启停或心跳路径显式记录新状态及其 UTC 发生时间。
+  // 注册、启停和心跳等路径显式追加状态与 UTC 时间，超时扫描直接改写节点状态，不经过这里。
   void recordStatusChange(flat::NodeStatus status, UtcTime now) {
     // 缓冲区满时先淘汰最早一条，否则 push 会拒绝本次记录。
     if (statusChanges_.full()) statusChanges_.pop();

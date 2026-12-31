@@ -42,7 +42,7 @@ Result<Void> MgmtdData::checkConfigVersion(core::ServiceOperation &ctx,
   return Void{};
 }
 
-// 将取最新配置和按历史版本精确查询两种语义映射为可选结果。
+// 通过版本上界检查后，查最新配置返回空表示已是最新版，精确查询返回空表示缺少指定版本。
 std::optional<flat::ConfigInfo> MgmtdData::getConfig(flat::NodeType type,
                                                      flat::ConfigVersion version,
                                                      bool latest) const {
@@ -147,12 +147,12 @@ std::shared_ptr<const flat::RoutingInfo> MgmtdData::getRoutingInfo(flat::Routing
       // version != 0: the client gave a concrete older version, the latest cached copy is always a
       // valid (newer) answer. version == 0 is a force refresh: only serve from cache while the cached
       // copy is fresh enough, to bound staleness of the baked-in hot fields. max age 0 disables it.
-      // 非零版本已知落后，只需提供当前拓扑，不另检查热字段年龄。
+      // 非零旧版请求直接复用同版缓存，即使启动期已结束也不重算缓存中的启动标志。
       if (version != 0) {
         // 复制共享所有权，缓存随后被替换也不影响本次应答。
         return *cachePtr;
       }
-      // 版本零用于首次获取或强制刷新，需要限制响应内心跳和用量的陈旧程度。
+      // 首次获取和强制刷新都传零，限制的是缓存对象的年龄，节点本身可能更久没有上报。
       auto maxAge = config.force_refresh_routinginfo_cache_max_age();
       // 从对象构造时刻算起，只有正时限内的缓存可以直接应答。
       if (maxAge.count() > 0 && RelativeTime::now() - (*cachePtr)->cacheBuiltAt <= maxAge) {
@@ -166,7 +166,7 @@ std::shared_ptr<const flat::RoutingInfo> MgmtdData::getRoutingInfo(flat::Routing
   auto res = std::make_shared<flat::RoutingInfo>();
   // 用所持快照的版本标识整份结果，供请求方下次比较。
   res->routingInfoVersion = info.routingInfoVersion;
-  // 将构建时的启动期状态写入响应，供已有路由的客户端判断是否接纳。
+  // 已有路由的客户端若不接受启动期的不完整视图，看到此标志且仍有节点在连接心跳时会保留旧图。
   res->bootstrapping = bootstrapping(config);
   // 遍历路由节点表确定成员，热表中的残留编号不会单独出现在结果里。
   for (const auto &[id, nw] : info.nodeMap()) {
@@ -212,7 +212,7 @@ std::shared_ptr<const flat::RoutingInfo> MgmtdData::getRoutingInfo(flat::Routing
     // always try to update cache even for a force refresh since the result is reusable to other requests
     // 重新独占缓存槽，组装期间其他请求可能已发布更新版本。
     auto cachePtr = caches.routingInfoCache.wlock();
-    // 同版允许替换以更新采样值，较旧的构建结果不能覆盖较新版本。
+    // 拒绝低版本覆盖高版本，同版不比较构建时间，后拿到写锁的请求可能带着更早的采样值。
     if (!*cachePtr || (*cachePtr)->routingInfoVersion <= info.routingInfoVersion) {
       // 缓存和当前调用方共同持有这份已完成的响应。
       *cachePtr = res;
@@ -226,7 +226,7 @@ std::shared_ptr<const flat::RoutingInfo> MgmtdData::getRoutingInfo(flat::Routing
 void MgmtdData::appendChangedChains(flat::ChainId chainId,
                                     std::vector<flat::ChainInfo> &changedChains,
                                     bool tryAdjustTargetOrder) const {
-  // 新建或重载的链仍在保护期内，等待检查器解除标记后再调整。
+  // 即使保护时长已过，标记仍会阻止调整，检查器移除标记时会刷新成员计时以触发重算。
   if (routingInfo.newBornChains.contains(chainId)) return;
   // 目标指向的链可能已不存在，跳过以免触发 getChain 的缺失检查。
   if (!routingInfo.chains().count(chainId)) return;
@@ -247,7 +247,7 @@ void MgmtdData::appendChangedChains(flat::ChainId chainId,
   // 仅启用自动调整且有首选顺序时才检查末项，末项仍在服务表示全链都在服务。
   if (tryAdjustTargetOrder && !oldChain.preferredTargetOrder.empty() &&
       newTargets.back().publicState == flat::PublicTargetState::SERVING) {
-    // 遇到首个顺序偏差时将当前位置的成员离线移到末尾，一轮至多调整一个。
+    // 首个错位处的现有成员移到末尾并标为公开离线，后续发布只改目标的公开状态，保留本地观测。
     newTargets = rotateAsPreferredOrder(newTargets, oldChain.preferredTargetOrder);
   }
   // 成员顺序或扩展状态发生变化才产生待写入的新链。
@@ -266,7 +266,7 @@ void MgmtdData::appendChangedChains(flat::ChainId chainId,
       newChain.targets.push_back(ti);
     }
     XLOGF(WARN, "append changed chain {}", serde::toJsonString(newChain));
-    // 转交调用方累积，本次追加本身不代表已经提交。
+    // 链更新器分批提交，全部成功后才一次发布内存变更，后批失败不会撤销已提交的前批。
     changedChains.push_back(std::move(newChain));
   }
 }

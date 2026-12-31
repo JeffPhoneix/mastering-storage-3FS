@@ -31,7 +31,7 @@ struct MgmtdConfig;
 /// to avoid being deep-copied on every rcuUpdateData().
 // 多个路由请求共享已组装的协议对象，生命周期独立于单次数据快照。
 struct RoutingInfoCaches {
-  // 读锁下复制共享指针，写锁下重新比较版本后才能替换缓存。
+  // 命中时在读锁下复制共享指针，未命中时先释放读锁，构建完成后再取写锁回填。
   folly::Synchronized<std::shared_ptr<const flat::RoutingInfo>> routingInfoCache;
 };
 
@@ -59,7 +59,7 @@ struct MgmtdData {
 
   // 路由查询须先拒绝比本快照更新的请求版本。
   Result<Void> checkRoutingInfoVersion(core::ServiceOperation &ctx, flat::RoutingInfoVersion version) const;
-  // 同版返回空指针，旧版返回完整路由，传入热表时在构建阶段补充动态值。
+  // 同版返回空指针，旧版返回完整路由，版本零也能命中缓存，只有重建时才采样热表。
   std::shared_ptr<const flat::RoutingInfo> getRoutingInfo(flat::RoutingInfoVersion version,
                                                           const MgmtdConfig &config,
                                                           RoutingInfoCaches &caches,

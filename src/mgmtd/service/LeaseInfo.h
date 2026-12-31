@@ -21,7 +21,7 @@ enum class LeaseChangedReason : uint8_t {
 struct LeaseInfo {
   // 可记录其他主节点的租约，空值表示本机当前没有租约信息。
   std::optional<flat::MgmtdLeaseInfo> lease;
-  // 本机取得新任期后置位，装载并清空旧会话成功后才解除请求限制。
+  // 租约变化且本机为主时先置位再等数据写锁，发布新快照并清空会话后才允许新的主节点检查通过。
   bool bootstrapping = false;
 
   /// Why `newLease` counts as a change against this (previous) lease state.
@@ -31,7 +31,7 @@ struct LeaseInfo {
     if (!lease.has_value()) return LeaseChangedReason::PREV_NO_LEASE;
     // 先检查归属，避免把换主误归类为同一节点重新取得租约。
     if (lease->primary.nodeId != newLease.primary.nodeId) return LeaseChangedReason::PRIMARY_ID_CHANGED;
-    // 起点不同意味着旧快照对应的写事务不能再沿用原任期。
+    // 同一节点失去租约后重新接管也要重载，普通续租则保留原起点。
     if (lease->leaseStart != newLease.leaseStart) return LeaseChangedReason::LEASE_START_CHANGED;
     // 上轮失败会留下此标志，下一轮仍为主时再次执行装载。
     if (bootstrapping) return LeaseChangedReason::STILL_BOOTSTRAPPING;

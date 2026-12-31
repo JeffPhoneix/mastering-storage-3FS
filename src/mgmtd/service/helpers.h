@@ -80,7 +80,7 @@ inline Result withReadWriteTxn(MgmtdState &state,
   constexpr auto retryInterval = std::chrono::milliseconds(1000);
   // 按当前配置取得内部重试策略，每个新事务会重新初始化重试进度。
   auto strategy = state.createRetryStrategy();
-  // 要求本机为主且未显式指定任期时，采用计算写入内容所依据的数据任期。
+  // 默认取调用此函数时的数据任期，新主装载还没发布新数据，须显式传入刚取得的租约起点。
   if (expectSelfPrimary && !expectedLeaseStart) {
     // 只在循环前读取一次，避免重试时改用后来取得的新租约。
     expectedLeaseStart = state.loadData()->leaseStart;
@@ -99,14 +99,14 @@ inline Result withReadWriteTxn(MgmtdState &state,
         [&](kv::IReadWriteTransaction &txn) -> Result {
           // 争取租约时传入 false 跳过此前提，普通主节点写还受配置开关控制。
           if (expectSelfPrimary && state.config_.validate_lease_on_write()) {
-            // 在事务内核对持有者、截止时间和预期起点，读取或校验失败就跳过业务修改。
+            // 用普通读核对持有者、期限和任期起点，让校验后发生的租约改写也能在提交时触发冲突。
             CO_RETURN_ON_ERROR(
                 co_await state.store_.ensureLeaseValid(txn, state.selfId(), state.utcNow(), expectedLeaseStart));
           }
           // 将事务借给业务协程，成功结果仍须经过外层提交确认。
           co_return co_await handler(txn);
         });
-    // 成功、外层次数耗尽或错误不可重试时结束，提交结果未知仍允许重试。
+    // 只有仍有次数且错误可重试才另开事务，提交结果未知也可重试，回调不能假定上次写入一定未生效。
     if (res || i == maxRetryTimes || !kv::TransactionHelper::isRetryable(res.error(), /*allowMaybeCommitted=*/true))
       // 将最后一次结果交还调用方，由其决定是否继续发布内存状态。
       co_return res;
@@ -134,7 +134,7 @@ template <typename Handler>
 inline CoTryTask<void> updateStoredRoutingInfo(MgmtdState &state, core::ServiceOperation &ctx, Handler &&handler) {
   // 保留同一份快照，同时取得版本基准及其所属任期。
   auto dataPtr = state.loadData();
-  // 重试复用本次计算的下一版本，不随回调执行次数累加。
+  // 重试复用同一版本，链更新器分批调用时尚未推进内存版本，各批也写入同一个后继值。
   auto nextv = nextVersion(dataPtr->routingInfo.routingInfoVersion);
   // 等待包含租约检查和最终提交的完整读写流程。
   auto res = co_await withReadWriteTxn(
@@ -154,7 +154,7 @@ inline CoTryTask<void> updateStoredRoutingInfo(MgmtdState &state, core::ServiceO
   // Record after the transaction succeeds so retried transactions are not double counted.
   // 仅在事务报告成功后记录一次存储版本推进。
   if (res) recordRoutingInfoVersionBump(ctx, /*stored=*/true, nextv);
-  // 提交错误原样交还，调用方据此跳过对应的内存发布。
+  // 任一步骤报错都交还调用方跳过内存发布，提交结果未知时不能据此断定存储未变化。
   co_return res;
 }
 

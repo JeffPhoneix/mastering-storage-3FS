@@ -25,7 +25,7 @@ flat::TargetInfo makeTargetInfo(flat::ChainId chainId, const flat::ChainTargetIn
   ti.targetId = info.targetId;
   // 公开状态由链记录决定，即使本地尚未收到心跳也保留。
   ti.publicState = info.publicState;
-  // 在存储节点上报可用状态前先按本地离线处理。
+  // 重载时即使链中仍为 SERVING，本地也从 OFFLINE 开始，等待心跳补回实际状态。
   ti.localState = flat::LocalTargetState::OFFLINE;
   // 记录所属链，目标发生变化时链更新器据此筛选候选链。
   ti.chainId = chainId;
@@ -52,7 +52,7 @@ Result<Void> updateSelfConfig(MgmtdState &state, const flat::ConfigInfo &cfg) {
     // 仍报告成功，允许调用方只推进记录的配置版本。
     return Void{};
   }
-  // 将内容和更新说明同步交给回调，失败时调用方不会登记新版本。
+  // 应用失败不推进版本，新主仍继续装载，从节点则在后续心跳中继续上报旧版本。
   return updater(cfg.content, cfg.genUpdateDesc());
 }
 
@@ -148,7 +148,7 @@ CoTryTask<Void> ensureSelfIsPrimary(MgmtdState &state) {
   if (lease.has_value()) {
     // 持有者与本机编号相同才允许进入业务回调。
     if (lease->primary.nodeId == state.selfId()) {
-      // 仅确认此刻本机为主，后续写事务仍需检查持久租约。
+      // 本次检查不保留租约，后续主节点写事务仅在开启 validate_lease_on_write 时由事务封装复核。
       co_return Void{};
     } else {
       // 已知其他主节点时将编号写入错误消息，供客户端重新定位。

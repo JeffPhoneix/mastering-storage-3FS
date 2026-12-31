@@ -126,10 +126,10 @@ CoTask<std::optional<flat::MgmtdLeaseInfo>> MgmtdState::currentLease(UtcTime now
   // 保留共享引用，避免并发续租替换槽后本次读取的对象失效。
   auto leasePtr = loadLease();
   const auto &lease = *leasePtr;
-  // 必须有租约且截止时间严格晚于当前时刻加安全余量，等于边界也不采信。
+  // 本地准入要求剩余租期严格大于安全余量，事务内的 ensureLeaseValid 只在截止时间早于采样时刻时判过期。
   bool canTrustLease =
       lease.lease.has_value() && now + config_.suspicious_lease_interval().asUs() < lease.lease->leaseEnd;
-  // 即使期限充足，本机尚未完成新任期数据装载时也不能接收主节点请求。
+  // 装载期间拒绝新的主节点检查，已通过检查的协程不会因此被取消。
   if (canTrustLease && !lease.bootstrapping) {
     // 返回租约副本，调用方可核对本机身份或取得远端主节点地址。
     co_return lease.lease;

@@ -11,7 +11,7 @@ namespace hf3fs::mgmtd {
 struct MgmtdConfig : ConfigBase<MgmtdConfig> {
   // 申请或延长租约时以当前 UTC 时间加此时长计算候选截止时间。
   CONFIG_HOT_UPDATED_ITEM(lease_length, 60_s);
-  // 控制续租轮次间隔，后台启动等待首轮的时限取该值的两倍。
+  // 后台启动最多等两个续租间隔，首轮结束只表示尝试已返回，失败或等待超时也会继续调度其他任务。
   CONFIG_HOT_UPDATED_ITEM(extend_lease_interval, 10_s);
   // If true, this node will not acquire or extend the lease and only acts as a follower.
   // Hot-updatable: setting to true at runtime causes the node to release its lease within one cycle.
@@ -44,7 +44,7 @@ struct MgmtdConfig : ConfigBase<MgmtdConfig> {
   CONFIG_HOT_UPDATED_ITEM(close_transport_on_timeout, false);
   // 会话最后一次本地计时超过该时长后，清理任务在分片写锁内复查再删除。
   CONFIG_HOT_UPDATED_ITEM(client_session_timeout, 20_min);
-  // 从数据重载起计算响应中的启动期，租约装载完成后此标志仍可为真。
+  // 从重载时刻起计算路由和会话响应的启动期，复用路由缓存时沿用构建时的判断。
   CONFIG_HOT_UPDATED_ITEM(bootstrapping_length, 2_min);
   // 控制根据目标变动重新计算链状态的频率。
   CONFIG_HOT_UPDATED_ITEM(update_chains_interval, 1_s);
@@ -55,7 +55,7 @@ struct MgmtdConfig : ConfigBase<MgmtdConfig> {
   // deprecated
   // 旧配置项已弃用，当前路由更新将未知目标登记到孤立目标表。
   CONFIG_HOT_UPDATED_ITEM(heartbeat_ignore_unknown_targets, false);
-  // 对带非零链版本的已知目标，可跳过链不存在或版本落后的路由字段更新。
+  // 开启后，已知目标上报非零链版本且链缺失或上报版本落后时跳过路由字段，心跳仍会刷新用量和计时。
   CONFIG_HOT_UPDATED_ITEM(heartbeat_ignore_stale_targets, true);
   // 控制读写事务用尽内部重试后可再新建多少次事务，仅适用于可重试错误。
   CONFIG_HOT_UPDATED_ITEM(retry_times_on_txn_errors, -1);  // -1 means infitely retry, 0 means no retry
@@ -63,11 +63,11 @@ struct MgmtdConfig : ConfigBase<MgmtdConfig> {
   CONFIG_HOT_UPDATED_ITEM(update_metrics_interval, 1_s);
   // 控制后台筛选位置或禁用状态有变化的目标并写回存储的频率。
   CONFIG_HOT_UPDATED_ITEM(target_info_persist_interval, 1_s);
-  // 每轮收集到该数量的候选目标后停止扫描，事务内还会复核成员关系。
+  // 每加入一个候选才检查批量上限，非正值也会选入首个候选，事务内按链是否存在及版本是否相同复核。
   CONFIG_HOT_UPDATED_ITEM(target_info_persist_batch, 1000);
   // 定期尝试回填持久化的目标信息，同一任期完整装载后跳过后续轮次。
   CONFIG_HOT_UPDATED_ITEM(target_info_load_interval, 1_s);
-  // 开启后允许自动调整全部处于服务状态且设有首选顺序的链。
+  // 开启后首次扫描也检查时间戳未变的目标，只有重算后所有成员都在服务的链才尝试按首选顺序调整。
   CONFIG_HOT_UPDATED_ITEM(try_adjust_target_order_as_preferred, false);
   // 开启时若本机发布版本低于持久租约中的版本，续租逻辑沿用原租约。
   CONFIG_HOT_UPDATED_ITEM(extend_lease_check_release_version, true);
@@ -103,7 +103,7 @@ struct MgmtdConfig : ConfigBase<MgmtdConfig> {
   CONFIG_HOT_UPDATED_ITEM(update_chains_batch, 16384u);
   // 控制保存链表时是否尝试压缩序列化内容。
   CONFIG_HOT_UPDATED_ITEM(compress_chain_table, false);
-  // 原始序列化字节数小于阈值时即使开启压缩也直接保存原文。
+  // 原始序列化字节数小于阈值时跳过压缩，原文仍须通过单值大小检查。
   CONFIG_HOT_UPDATED_ITEM(compress_chain_table_min_size, 1000000u);
   // 服务端将心跳请求单独调度到此协程池，避免与路由查询争用队列。
   CONFIG_OBJ(coroutines_pool_heartbeat, DynamicCoroutinesPool::Config);

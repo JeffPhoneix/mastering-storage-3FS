@@ -129,7 +129,7 @@ class ShardedClientSessionMap {
       // 延长本片写锁的持有期，直至所有分片都清空。
       locks.emplace_back(std::move(lock));
     }
-    // 全部写锁到手后才开始删除，避免清空过程中其他操作插入新会话。
+    // 全部写锁到手后才开始删除，已通过主节点检查但仍在等锁的续期可能在解锁后插入。
     for (auto &lock : locks) {
       // 销毁分片内的会话及其版本和计时记录。
       lock->clear();
@@ -201,7 +201,7 @@ struct MgmtdState {
     SteadyTime start_ = SteadyClock::now();
   };
 
-  // 修改数据快照的操作先等待这把锁，再读取用于计算的当前版本。
+  // 快照写方在锁内读取当前版本，锁外已选好候选项的任务还需复查，例如目标回填会核对重载时刻。
   template <NameWrapper method>
   CoTask<WriterMutexGuard> coScopedLock() {
     // 等待前一写方完成发布，读快照和仅改热字段的心跳不排队。
@@ -269,14 +269,14 @@ struct MgmtdState {
 
   /// Cache for getRoutingInfo responses.
   /// Lives outside MgmtdData to avoid deep-copy on every rcuUpdateData().
-  // 组装结果由独立读写锁保护，重载主节点数据时清空该槽。
+  // 重载先清空缓存再发布数据，仍持旧快照的查询可能回填旧版，读缓存时还要与所持快照比版本。
   mutable RoutingInfoCaches routingInfoCaches_;
 
   /// What this node answers GetRoutingInfo from while it is not the primary.
   // 从节点用它向主节点确认版本，再回答允许转发确认的非零版本查询。
   RoutingInfoRelay routingInfoRelay_;
 
-  // 会话独立于路由快照，续期只需取得客户端所在分片的锁。
+  // 续期先从快照取配置和标签，再锁定会话分片，响应中的标签和会话更新并非同一时刻的快照。
   ShardedClientSessionMap clientSessionMap_;
 
  private:
