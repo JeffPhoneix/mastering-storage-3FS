@@ -60,18 +60,18 @@ class GcQueues;
 using ICommonMgmtdClient = hf3fs::client::ICommonMgmtdClient;
 
 // Capture once per transaction attempt so file admission and checks use a consistent view.
-// 把写会话检查策略与一次完整扫描绑定，避免同次准入和查找使用不同快照。
+// 文件转队时用同一份视图裁定扫描截止时间和写占用，事务重试会重新取视图。
 struct GcSessionView {
   // 控制是否检查写会话，关闭时文件无需做写入占用判断。
   bool check = false;
   // 记录是否选择内存扫描模式，目录派发还会独立检查此标志。
   bool memory = false;
-  // 持有已通过时间校验的扫描结果，空指针表示本次未取得可用快照。
+  // 目录派发先校验快照时间，后续批次可换用 generation 更大的完整扫描结果。
   SessionManager::SnapshotPtr snapshot{};
 
   // 仅在启用检查且选择内存模式时，用快照中的写入集合判断文件忙闲。
   bool usesMemory() const { return check && memory; }
-  // 文件只有依赖内存检查时才需等快照，事务检查可直接访问会话键。
+  // 文件入口和混合重试队列用此条件决定能否转队，目录派发另看 memory 和 snapshot。
   bool ready() const { return !usesMemory() || snapshot != nullptr; }
 };
 
@@ -109,7 +109,7 @@ class GcManager {
   bool isProtectedDirectory(InodeId id) const { return !id.isTreeRoot() && (id == trashDir_ || id == orphanDir_); }
 
   // now: the caller's clock sample for the ctime of a remaining link, so a transaction samples once.
-  // 在调用方事务内摘除名字并修改传入的节点，最后一条链接消失时按类型决定是否入队。
+  // 在调用方事务内摘名并按剩余链接数决定是否入队，失败时传入的节点副本可能已被修改。
   CoTryTask<void> removeEntry(IReadWriteTransaction &txn,
                               const DirEntry &entry,
                               Inode &inode,
@@ -121,7 +121,7 @@ class GcManager {
   // was answered.
   // 批量查询按输入顺序返回读会话状态，单项缺答和整批错误都不能作为无人读取的证据。
   using ReadSessionCheckFunc = std::function<CoTryTask<ReadSessionManager::CheckResult>(std::vector<InodeId>)>;
-  // 启动前由元数据操作层注入查询函数，扫描协程在事务外等待其结果。
+  // 扫描器在事务外查询，答复只供首次读写尝试使用，有效期从发起查询算起十秒。
   void setReadSessionCheck(ReadSessionCheckFunc check) { readSessionCheck_ = std::move(check); }
 
  private:
@@ -139,7 +139,7 @@ class GcManager {
   friend class TestFileHelperStatFs;
 
   // Metric lanes, orthogonal to the queues. Files are classified by length.
-  // 这些分类用于区分任务指标，枚举值不决定工作池出队顺序。
+  // 分类用于指标和批次策略，文件池出队顺序由 GcWorkerQueue 另行决定。
   enum class GcLane {
     // 普通目录遍历在独立协程池中执行。
     DIRECTORY = 0,
@@ -158,24 +158,18 @@ class GcManager {
   // "instance" tag value used to break GC metrics down by lane
   // 将任务分类映射到固定的指标标签，队首等待和执行结果可按相同名称关联。
   static const char *instanceOf(GcLane lane) {
-    // 各分类显式映射到标签，避免枚举值调整改变已有指标名称。
+    // 文件标签按批次保存的优先级选择，热更新大小阈值不会改变在队批次的归类。
     switch (lane) {
-      // 普通目录与 Blob 目录的等待和执行成本分开统计。
       case GcLane::DIRECTORY:
         return "directory";
-      // 中等文件单独归组，避免与同档调度的墓碑混计。
       case GcLane::FILE_MEDIUM:
         return "file_medium";
-      // 大文件沿用独立标签，便于和超大文件比较。
       case GcLane::FILE_LARGE:
         return "file_large";
-      // 超大文件即使优先级字节不同也归入这一组。
       case GcLane::FILE_XLARGE:
         return "file_xlarge";
-      // 小文件按批次上报执行结果，每个成功文件另计删除量。
       case GcLane::FILE_SMALL:
         return "file_small";
-      // 墓碑清扫样本归到专属标签，不计入普通目录。
       case GcLane::BLOB_DIRECTORY:
         return "blob_directory";
     }
@@ -187,7 +181,7 @@ class GcManager {
   // batch's priority byte drives both; priorities are ranges so tiers can be inserted later.
   // 把持久化优先级的区间起点与对应的文件指标分类配对。
   struct FileLane {
-    // 记录本档起始字节，第一档还覆盖更小的历史取值。
+    // 第一档从零开始匹配，后续各档从各自的优先级字节开始匹配。
     uint8_t priority;
     // 供队首年龄、执行结果和删除块数统一分组。
     GcLane lane;
@@ -255,7 +249,7 @@ class GcManager {
   // Directory dispatch requires a fresh snapshot; admitted tasks retain it while running.
   // 文件入口按纳秒读取基础延迟与读保护下限的较大值，写快照另限制扫描截止时间。
   std::atomic<int64_t> gcFileDelayNs_{0};
-  // 普通目录入口按纳秒读取含快照最大年龄和宽限期的等待时间。
+  // 普通目录入口等待时间以纳秒保存，至少为快照最大年龄与写会话宽限期之和。
   std::atomic<int64_t> gcDirectoryDelayNs_{0};
   // 墓碑入口按纳秒读取文件基础延迟与缓存布局保护时间之和。
   std::atomic<int64_t> gcBlobDelayNs_{0};
@@ -278,7 +272,7 @@ class GcManager {
   // (0 means the sweep found nothing and the tombstone can be dropped). Runs through the
   // BlobDirectory protocol layer over one of the GC storage clients, so each object goes through
   // the backend's logical deletion state machine, never a physical prefix drop
-  // 返回本轮逻辑删除数，只有成功且为零才允许调用方移除墓碑。
+  // 返回索引和数据范围合计逻辑删除的块数，只有成功且为零才允许调用方移除墓碑。
   CoTryTask<size_t> scavengeBlobDirChunks(const Inode &inode);
   // 记录已完成文件的归属、长度和本轮删除块数。
   void logFileGc(const GcFile &file, size_t chunks, GcLane lane);
@@ -291,7 +285,7 @@ class GcManager {
   // 对可重试的事务错误重新执行整个处理函数，调用方需能识别可能已提交的操作。
   template <typename H>
   std::invoke_result_t<H, IReadWriteTransaction &> runReadWrite(H handler) {
-    // 退避上限设为一秒，最多重试十次，允许重试提交结果不确定的事务。
+    // 单次调用最多重试十次，允许重试提交结果不确定的事务，队列交接可在外层再发起调用。
     auto retry = kv::FDBRetryStrategy({1_s, 10, true});
     // 每次处理成功后由事务包装器提交，最终失败则向调用协程返回错误。
     co_return co_await kv::WithTransaction(retry).run(kvEngine_->createReadWriteTransaction(), std::move(handler));
@@ -314,7 +308,7 @@ class GcManager {
   analytics::StructuredTraceLog<MetaEventTrace> &metaEventTraceLog_;
   // 为扫描和持久任务交接提供只读或读写事务。
   std::shared_ptr<kv::IKVEngine> kvEngine_;
-  // 提供活动元数据节点列表，供分布式回收选择写入节点。
+  // 分布式入队从本节点和路由中的其他活跃元数据节点中选择，缺少路由时仍可写本地队列。
   std::shared_ptr<ICommonMgmtdClient> mgmtd_;
   // 固定路径缺失时为新目录分配全局节点编号。
   std::shared_ptr<InodeIdAllocator> idAlloc_;
@@ -324,7 +318,7 @@ class GcManager {
   std::shared_ptr<SessionManager> sessionManager_;
   // 保存操作层提供的读会话查询，缺失时开启读保护的文件不能据此放行。
   ReadSessionCheckFunc readSessionCheck_;
-  // 递归处理时查询原发起者的当前用户属性。
+  // 按递归删除发起者的用户编号取权限属性，查询可能命中用户缓存。
   std::shared_ptr<core::UserStoreEx> userStore_;
 
   // Storage clients used for GC chunk removal. Round-robined per file so deletion load spreads across

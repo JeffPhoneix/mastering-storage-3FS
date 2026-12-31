@@ -20,7 +20,7 @@ struct GcWorkerPriority {
 
 // Guarantee running slots while capacity allows; for very small pools guarantee starts
 // instead. In both cases idle reservations go to the highest-priority queued work.
-// 每个工作协程取任务时先分配保留机会，再把闲置容量交给高优先级任务。
+// 扫描器按分片限制已投递任务数，这里跨分片选择工作协程下一次取出的文件批次或墓碑。
 template <class Job>
 class GcWorkerQueue {
  public:
@@ -35,7 +35,7 @@ class GcWorkerQueue {
       // 闭包中的队列引用和待执行条目随任务移入容器。
       queues_[priority].push_back(std::move(job));
     }
-    // 先解锁再发布一个可取名额，唤醒的协程无需等待本次入队释放锁。
+    // 信号只增加可取总数，消费者醒来后按当时的退出请求和各通道积压选取一项。
     available_.signal();
   }
 
@@ -56,7 +56,7 @@ class GcWorkerQueue {
   void setConcurrency(uint32_t concurrency) {
     // 把限额变更和选队串行化，已派发的任务继续计入原通道。
     std::lock_guard lock(mutex_);
-    // 不足五个协程时改用轮流启动，否则每道至少保留一个名额，较大池按并发数的八分之一取整。
+    // 目标并发不足五时按出队轮次轮转，否则每道优先补到目标并发的八分之一，向下取整且至少为一。
     floor_ = concurrency < P::kCount ? 0u : std::max(1u, concurrency / 8);
   }
 
@@ -76,7 +76,7 @@ class GcWorkerQueue {
       co_return queue.pop(&lane);
     }
 
-    // 池等待处理函数结束后调用一次，即使捕获到处理异常也会归还名额。
+    // 池在处理函数返回或抛出异常后调用一次，挂起等待存储和交接重试期间一直占用名额。
     void complete() {
       // 与下次选队互斥，让其他协程能按更新后的运行数补足保留名额。
       std::lock_guard lock(queue.mutex_);
@@ -87,7 +87,7 @@ class GcWorkerQueue {
   // 为每个工作协程单独保存通道下标，避免并发完成时扣错计数。
   Consumer consumer() { return Consumer{*this}; }
 
-  // 停池等所有协程退出后，循环调用此接口销毁尚未执行的闭包。
+  // 停池等所有协程退出后逐个丢弃未运行的闭包，持久任务键仍可在重启后被扫描。
   bool try_dequeue() {
     // 没有剩余信号就结束清理，停池线程不会阻塞等待新任务。
     if (!available_.try_wait()) return false;
@@ -118,7 +118,7 @@ class GcWorkerQueue {
       // 本次仍返回切换前选中的通道。
       return lane;
     }
-    // 只有中等文件排队时直接派发，不改变下次竞争次序。
+    // 中等文件无需与墓碑竞争时直接优先于小文件，不改变下次竞争次序。
     if (!queues_[P::kMedium].empty()) return P::kMedium;
     // 只剩墓碑和可能的小文件时先派墓碑。
     if (!queues_[P::kBlob].empty()) return P::kBlob;
@@ -132,7 +132,7 @@ class GcWorkerQueue {
     if (floor_) {
       // 最多走遍五个通道，找到首个未达保留数且有任务的通道即停。
       for (size_t i = 0; i < P::kCount; ++i) {
-        // 从上次补缺位置的下一道开始，越过最后一道后回到首道。
+        // 从上次补位的下一通道开始，越过末尾后回到超大文件。
         const auto lane = (nextLane_ + i) % P::kCount;
         // 只给有任务且在途数不足的通道补位，空队列不占住协程。
         if (running_[lane] < floor_ && !queues_[lane].empty()) {
@@ -148,7 +148,7 @@ class GcWorkerQueue {
     // Fewer workers than lanes: alternate priority and round-robin reservations.
     // 小池按出队次数分配启动机会，任务运行时长不参与轮转。
     const auto turn = smallPoolTurn_;
-    // 每两次取任务为一个通道留一次机会，十次后回到首道。
+    // 每十次业务出队各通道依次获得一次优先机会，缩容和停池的退出请求不占轮次。
     smallPoolTurn_ = (turn + 1) % (2 * P::kCount);
     // 相邻的偶数轮和奇数轮对应同一个候选通道。
     const auto reserved = turn / 2;
@@ -162,7 +162,7 @@ class GcWorkerQueue {
     std::lock_guard lock(mutex_);
     // 有退出请求时不推进调度游标，也不取走业务闭包。
     if (retirements_) {
-      // 本次只抵消一个缩容名额，其他协程各自领取剩余请求。
+      // 每个空结果只消耗一个退出请求，缩容和停池都使用这条路径。
       --retirements_;
       // 空结果让池跳出消费循环，无需扣减任何通道的运行数。
       return std::nullopt;
@@ -176,11 +176,9 @@ class GcWorkerQueue {
       // 出队时就占用名额，直到异步处理结束才释放。
       ++running_[lane];
     }
-    // 选定通道后只修改其队首，其他通道保持原有顺序。
+    // 通道内按入队顺序移交闭包，并发执行时完成顺序可以不同。
     auto &queue = queues_[lane];
-    // 先移出任务所有权，避免弹出节点时销毁待执行的闭包。
     auto job = std::move(queue.front());
-    // 移除已被取走的队首，与之前消耗的一个信号对应。
     queue.pop_front();
     // 返回后释放队列锁，处理函数在临界区外执行。
     return job;
@@ -194,7 +192,7 @@ class GcWorkerQueue {
   std::array<std::deque<Job>, P::kCount> queues_;
   // 每道从零开始统计已取出且处理函数尚未结束的任务数。
   std::array<size_t, P::kCount> running_{};
-  // 每道优先保证的在途数，零表示按小池规则分配启动次数。
+  // 各通道优先补足的在途数，允许借用空闲份额，缩容时也不抢占已运行的任务。
   size_t floor_ = 0;
   // 尚未被工作协程领取的退出请求数，独立于业务队列长度。
   size_t retirements_ = 0;

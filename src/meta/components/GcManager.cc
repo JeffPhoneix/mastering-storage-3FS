@@ -25,7 +25,7 @@ monitor::ValueRecorder GcManager::gcFileDelayMs_("meta_server.gc_file_delay_ms",
 monitor::ValueRecorder GcManager::gcDirectoryDelayMs_("meta_server.gc_directory_delay_ms", std::nullopt, false, true);
 
 namespace {
-// 每个成功返回的工作任务计一次，一个文件批次可以包含多个文件。
+// 按工作闭包的成功返回计数，文件合批只计一次，墓碑重新入队也可能计成功。
 monitor::CountRecorder gcSuccCount("meta_server.gc_success");
 // 文件批次即使只有部分文件失败，整体错误也计入该分类。
 monitor::CountRecorder gcFailCount("meta_server.gc_fail");
@@ -73,13 +73,12 @@ class RequestInfo : public hf3fs::RequestInfo, folly::NonCopyableNonMovable {
 CoTryTask<flat::UserAttr> GcManager::getGcUser(flat::Uid uid) {
   // 用户记录提供主组和附加组，供后续目录权限检查使用。
   auto res = co_await userStore_->getUser(uid);
-  // 仅认证失败走用户缺失的兼容分支，其他查询错误不能伪装成用户不存在。
+  // 命中用户不存在的缓存记录或查库无此用户时都返回认证失败，其他错误仍交给目录任务。
   if (res.hasError() && res.error().code() == StatusCode::kAuthenticationFail) {
     // user not found, maybe running in unittest, or user has been removed
     // 保留原用户编号并以同号组作为主组，不补授额外组权限。
     co_return flat::UserAttr{.gid = flat::Gid(uid.toUnderType()), .uid = uid};
   }
-  // 查到的属性或未处理的错误交给目录任务，失败时本轮无法继续遍历。
   co_return res;
 }
 
@@ -87,7 +86,7 @@ CoTryTask<flat::UserAttr> GcManager::getGcUser(flat::Uid uid) {
 bool GcManager::directoryAclAllowsGc(const Acl &acl, const flat::UserAttr &user, bool checkRecursive) {
   // 处理非目录项时不要求递归访问权限，但仍禁止直接删除不可变对象。
   if (!checkRecursive) return !(acl.iflags & FS_IMMUTABLE_FL);
-  // 传入原用户及组并关闭强制属主要求，仍检查不可变标志、粘滞位和读写执行权限。
+  // 关闭统一的属主要求，粘滞目录仍要求非根用户是属主，另查不可变标志和读写执行权限。
   return acl.checkRecursiveRmPerm(flat::UserInfo(user.uid, user.gid, user.groups), false).hasValue();
 }
 
@@ -140,7 +139,7 @@ CoTryTask<bool> GcManager::moveToOrphanIfNeeded(IReadWriteTransaction &txn,
   CO_RETURN_ON_ERROR(co_await entry.remove(txn));
   // Record the observed source before commit: a MaybeCommitted retry may no longer see it.
   // This is a move attempt; retries can repeat it and the destination must be checked in metadata.
-  // 用遍历保存的原父路径拼回源名，便于事后查找迁移前的位置。
+  // 用任务携带的路径和源名还原删除时的位置，原父目录可能已经摘链。
   const auto origPath = parentInfo.origPath / entry.name;
   // 提交前记录迁移尝试，提交结果不确定时重试可能重复发出事件。
   Event(Event::Type::GCOrphan)
@@ -334,7 +333,7 @@ CoTryTask<void> GcManager::initOrphanDirectories() {
         directory.acl = acl;
         // 补齐旧节点反向名称，使其与查找路径一致。
         directory.asDirectory().name = std::string(name);
-        // 即使时钟粒度内重复修改，也尽量让状态变更时间单调推进。
+        // 时间样本未超过旧值时仍将 ctime 推进一微秒，达到微秒计数上限后保持上限。
         SetAttr::advanceAuto(directory.ctime, UtcTime::now().castGranularity(config_.time_granularity()));
         // 节点写入失败则整条路径的修改都不能提交。
         CO_RETURN_ON_ERROR(co_await directory.store(txn));
@@ -534,7 +533,7 @@ CoTryTask<void> GcManager::removeEntry(IReadWriteTransaction &txn,
 
   // 先扣除当前名字对应的一条链接，后续按剩余数量决定是否回收。
   inode.nlink--;
-  // 优先采用调用方的时间样本，否则使用按配置粒度取样的时间，并防止状态变更时间倒退。
+  // 优先沿用调用方样本，未传时采用本地时间，摘掉最后一个名字也会更新保留节点的 ctime。
   SetAttr::advanceAuto(inode.ctime, now.value_or(UtcClock::now().castGranularity(config_.time_granularity())));
 
   // add into read conflict set
@@ -584,7 +583,7 @@ CoTryTask<void> GcManager::removeEntry(IReadWriteTransaction &txn,
       // this is not last reference, can't remove
       XLOGF(DBG, "Inode {} has {} links after remove {}", inode.id, inode.nlink, entry);
     } else {
-      // 最后一条链接消失后按文件、普通目录或墓碑写入入口队列，入队失败与摘链一起回滚。
+      // 按类型登记入口任务，入队失败时调用方须放弃整个事务，已递减的内存副本不会自动复原。
       CO_RETURN_ON_ERROR(co_await queues_->add(txn, inode, std::move(gcInfo)));
     }
   }
@@ -594,9 +593,9 @@ CoTryTask<void> GcManager::removeEntry(IReadWriteTransaction &txn,
 
 // 为一次准入判断取得检查开关、检查方式和可用的写会话快照。
 GcSessionView GcManager::sessionView() const {
-  // 分开记录是否检查和是否使用内存模式，目录派发会单独查看模式。
+  // 内存模式即使关闭写占用检查也要取快照，ExecDir 派发时仍要求快照可用。
   GcSessionView view{.check = config_.gc().check_session(), .memory = config_.gc().session_check_mode() == "memory"};
-  // 事务模式直接返回，文件检查需要时再读取事务中的会话记录。
+  // FDB 模式下，未用满条带的小中型文件在启用跳查且 mtime 足够旧时可免查会话键。
   if (!view.memory) return view;
   // 取得最近一次完整扫描的共享引用，后续发布新扫描不会替换本次持有的对象。
   auto snapshot = sessionManager_->snapshot();
@@ -650,12 +649,12 @@ void GcManager::refreshGcDelays() {
     // 空阶梯使用最低剩余空间百分比触发紧急回收。
     if (steps.empty()) {
       // Already bounded by defaultDelay; incomplete samples need no additional cap.
-      // 剩余比例换算成百分数后严格低于阈值才清零基础等待，缺样或相等时保留默认值。
+      // 即使部分节点缺样，只要有盘的空闲百分比严格低于阈值就清零基础延迟。
       if (space.minFreeRatio && *space.minFreeRatio * 100 < config.gc_delay_free_space_threshold()) base = 0_s;
     } else {
       // 即使没有可用的使用率，也先以首档作为阶梯候选值。
       base = steps.front().delay();
-      // 有有效磁盘样本才按最高使用率向后匹配。
+      // 取单盘最高使用率与各档比例直接比较，这里无需换算成百分数。
       if (space.maxUsedRatio) {
         // 依次检查各档，把最后一个已达到的阈值对应的延迟留下。
         for (const auto &step : steps) {
@@ -708,7 +707,7 @@ void GcManager::refreshGcDelays() {
   // Execution, continuations and moves only require a fresh scan.
   // 目录可能转交给使用内存检查的节点，任何模式下都要覆盖快照最大年龄和打开写会话的宽限期。
   const auto directory = std::max(directoryBase, config.session_snapshot_max_age() + config.session_check_grace());
-  // 以纳秒独立发布文件入口等待值，扫描器还会结合本次写会话快照限制截止点。
+  // 文件入口按纳秒发布，启用内存检查时转队截止时间还不能晚于扫描开始时间减去宽限期。
   gcFileDelayNs_.store(fileEntry.count(), std::memory_order_relaxed);
   // 发布普通目录的固定安全下限与基础值中较长的等待时间。
   gcDirectoryDelayNs_.store(directory.count(), std::memory_order_relaxed);
@@ -720,7 +719,7 @@ void GcManager::refreshGcDelays() {
   const auto sessions = sessionView();
   // 非内存模式无需快照，内存模式即使关闭检查也如实报告快照可用性。
   gcSessionReady.set(!sessions.memory || sessions.snapshot != nullptr);
-  // 目录指标按毫秒记录已经包含安全下限的等待值。
+  // 目录指标只计入口等待毫秒数，转入执行队列后等合格快照的时间不计在内。
   gcEffectiveDirectoryDelayMs.set(directory.asMs().count());
   // 文件需要内存检查却没有合格扫描时，无法给出可执行的等待时长。
   if (!sessions.ready()) {
@@ -736,7 +735,7 @@ void GcManager::refreshGcDelays() {
   }
 }
 
-// 对已摘链的 Blob 目录执行一轮逻辑清扫，是否移除墓碑由队列按返回数量决定。
+// GcQueues::blob 已提交 sweepStarted 标记，若清扫中断后重读到该标记，先重新计时再扫。
 CoTryTask<size_t> GcManager::scavengeBlobDirChunks(const Inode &inode) {
   // 从仍然保留的目录节点取得索引布局和历史数据布局。
   const auto &dir = inode.asDirectory();
@@ -781,9 +780,9 @@ CoTryTask<size_t> GcManager::scavengeBlobDirChunks(const Inode &inode) {
                                                    dir.blobDir->dataLayouts);
   // 任一范围失败都返回错误，即使先前的范围已删除部分对象也不能据此确认清空。
   CO_RETURN_ON_ERROR(removed);
-  // 按成功轮次记录逻辑删除数，包含确认没有剩余对象的零值。
+  // 按成功轮次记录索引和数据合计删除的块数，零表示本轮没有删到块。
   chunksDist.addSample(*removed, {{monitor::TagKey::kInstance, instanceOf(GcLane::BLOB_DIRECTORY)}});
-  // 非零时队列重走完整等待窗口，零时才在交接事务里删除节点和源任务。
+  // 源任务仍在时，finish 在本轮删过块的情况下重新登记清扫任务，未删到块才一并删除墓碑和源键。
   co_return *removed;
 }
 
@@ -815,7 +814,7 @@ void GcManager::logFileGc(const GcFile &file, size_t chunks, GcLane lane) {
       .addField("length", file.length)
       .addField("chunks", chunks)
       .log();
-  // 将原文件长度和实际删除块数一起写入追踪日志，两者单位不同。
+  // length 是文件字节数，removedChunks 只计本次成功调用，先前失败尝试已删的块不在其中。
   metaEventTraceLog_.append(MetaEventTrace{
       .eventType = Event::Type::GC,
       .inodeId = file.id,
@@ -869,7 +868,7 @@ CoTask<void> GcManager::runGcJob(GcJob job) {
   auto begin = SteadyClock::now();
   // Disabled jobs still hand off their durable entry. Shutdown waits for the current request
   // to return, then explicit stop_ checks leave unfinished tasks in place for restart.
-  // 即使已禁用也调用闭包，由队列决定重新投递、保留原记录或执行回收。
+  // execute 会复查开关，停机时保留源键，仅禁用时将文件和目录执行项排回原队列、墓碑转入重试。
   auto result = co_await job.job();
   // 开始时未启用或结束时正在停机都跳过统计，避免把停机早退计成成功。
   if (!enabled || stop_) co_return;
@@ -878,7 +877,7 @@ CoTask<void> GcManager::runGcJob(GcJob job) {
   // 队列返回错误时记录任务身份，工作池不在此重复发起重试。
   if (result.hasError()) {
     XLOGF(ERR, "GC task {} failed, error {}", job.name, result.error());
-    // 每个失败任务只计一次，文件批次的失败子集由队列另行保存。
+    // files 交接失败子集并记录成功文件后才返回首个文件错误，整个批次只计一次失败。
     gcFailCount.addSample(1, tag);
   } else {
     // 以闭包成功返回为统计单位，不能由此推断墓碑已被最终移除。

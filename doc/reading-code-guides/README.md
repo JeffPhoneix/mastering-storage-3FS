@@ -259,7 +259,7 @@
 |---|---|---:|---|
 | 052 | meta/components · 回收队列 | 4 | [GcQueues.cc](../../src/meta/components/GcQueues.cc#L965) |
 | 058 | meta/components · 目录回收 | 2 | [GcDirectoryTask.cc](../../src/meta/components/GcDirectoryTask.cc#L1286) |
-| 062 | meta/components · 回收调度 | 3 | [GcManager.cc](../../src/meta/components/GcManager.cc#L240) |
+| 062 | meta/components · 回收调度 | 3 | [GcManager.cc](../../src/meta/components/GcManager.cc#L239) |
 | 065 | meta/store/ops · 重命名与删除 | 2 | [Rename.cc](../../src/meta/store/ops/Rename.cc#L342) |
 | 071 | meta/store/ops · 迁移 | 3 | [StartMigration.cc](../../src/meta/store/ops/StartMigration.cc#L25) |
 | 095 | fbs/migration | 1 | [SerdeService.h](../../src/fbs/migration/SerdeService.h#L178) |
