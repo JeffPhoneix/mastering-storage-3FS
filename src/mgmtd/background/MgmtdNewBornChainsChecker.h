@@ -5,13 +5,13 @@
 namespace hf3fs::mgmtd {
 // 检查器通过引用访问管理服务，无需在头文件展开状态定义。
 struct MgmtdState;
-// 让新建或重新加载的链先收集心跳，等待期满再交给链更新任务。
+// 新建或重载的链暂缓重算，检查器按登记时间解除保护，无需每个成员都已上报心跳。
 class MgmtdNewBornChainsChecker {
  public:
   // 从后台运行器借用记录租约和链创建时间的服务状态。
   explicit MgmtdNewBornChainsChecker(MgmtdState &state);
 
-  // 每轮只解除到期链的保护并刷新目标时间，链版本由更新任务推进。
+  // 到期后移除保护登记并刷新现有成员的时间，只有后续重算发现变化才会推进链版本。
   CoTask<void> check();
 
  private:

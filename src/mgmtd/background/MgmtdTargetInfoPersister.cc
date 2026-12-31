@@ -64,7 +64,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", OP_NAME, "bg"> {
         // 只有已知节点且节点或盘号不同才因位置入选，未知节点不会单独触发写入。
         bool locationDirty = ti.base().nodeId &&
                              (ti.persistedNodeId != ti.base().nodeId || ti.persistedDiskIndex != ti.base().diskIndex);
-        // 用状态时间与持久化时间的差异识别尚未确认的启用或禁用操作。
+        // 启停决定的 UTC 时间与已确认值不同就要写回，即使目标还没有节点号。
         bool disabledDirty = ti.base().disabledTimestamp != ti.base().disabledPersistTimestamp;
         // 两类字段均无需写回时不占用本轮批次名额。
         if (!locationDirty && !disabledDirty) continue;
@@ -77,7 +77,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", OP_NAME, "bg"> {
         candidates.push_back({ti.base(), chain->chainVersion});
         // 只在待写副本上将确认时间对齐到状态时间，内存确认要等提交成功。
         candidates.back().info.disabledPersistTimestamp = candidates.back().info.disabledTimestamp;
-        // 每次加入后检查批量上限，达到上限就结束扫描，余下目标留给后续周期。
+        // 加入候选后才检查条数上限，配置为零时仍会选入第一个符合条件的目标。
         if (static_cast<int>(candidates.size()) >= state.config_.target_info_persist_batch()) break;
       }
     }
@@ -102,7 +102,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", OP_NAME, "bg"> {
       std::vector<Candidate> persisted;
       // 按整批候选数预留空间，校验未通过的目标不会加入结果。
       persisted.reserve(candidates.size());
-      // 在事务内读取主租约，使并发换届能够与本次写入发生读写冲突。
+      // 即使关闭通用写租约校验，也用普通读核对主节点和任期，使并发改租约能触发冲突。
       auto leaseRes = co_await state.store_.loadMgmtdLeaseInfo(txn);
       // 读取租约失败交给事务封装处理，不能当作租约记录不存在。
       CO_RETURN_ON_ERROR(leaseRes);
@@ -175,7 +175,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", OP_NAME, "bg"> {
       co_return persisted;
     };
 
-    // 在服务写锁之外等待提交，可重试错误会重新执行租约和链版本校验。
+    // 在写锁外等待提交，重试沿用原候选并重新校验，启用通用写租约校验时还会先检查租约期限。
     auto res = co_await withReadWriteTxn(state, std::move(handler));
     // 最终失败时不更新内存确认值，下一轮仍可根据差异重新写入。
     CO_RETURN_ON_ERROR(res);
@@ -185,7 +185,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", OP_NAME, "bg"> {
       co_return Void{};
     }
 
-    // 提交后才与心跳和管理操作互斥，防止回填时覆盖并发发布的路由。
+    // 提交后才与心跳慢路径和管理操作互斥，在最新路由上合并确认值。
     auto writerLock = co_await state.coScopedLock<"PersistTargetInfo">();
     // Under writerMu_ the lease slot and MgmtdData are mutually consistent.
     // 持锁后重新读取租约槽，检查事务等待期间是否发生切换。
@@ -198,7 +198,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", OP_NAME, "bg"> {
         // The lease changed while persisting: MgmtdTargetInfoLoader is (re)loading the
         // persisted info, do not clobber the freshly loaded data with our stale snapshot.
         XLOG_OP_INFO(*this, "lease changed while persisting, skip in-memory update");
-        // 此处不撤销已提交的写入，改由新租约的加载器读取库中最新记录。
+        // 退出回调只跳过确认，已提交的写入仍在库中，管理数据重建后由加载器重新读取。
         return;
       }
       // 同批确认共用一个单调时间，供链更新器判断是否晚于上轮扫描。
@@ -229,7 +229,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", OP_NAME, "bg"> {
           // Only record what has been persisted, never write back disabledTimestamp itself:
           // the persisted* fields must reflect the kv content, while disabledTimestamp is
           // owned by heartbeat/DisableTarget.
-          // 只确认本次提交的状态时间，客户端还要检查禁用标志、请求时间和本地离线状态。
+          // 只回填本次写入的时间，管理客户端确认禁用和存储端确认启用都要求它与当前启停时间相等。
           ti.base().disabledPersistTimestamp = info.disabledTimestamp;
           // 把持久化确认标为关键变化，即使链内容没变也能触发路由版本检查。
           ti.importantInfoChangedTime = steadyNow;
@@ -242,7 +242,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", OP_NAME, "bg"> {
         });
         // 刷新目标热时间，让链更新器按新的时间重新检查所属链。
         state.hotData_.getOrCreateTarget(info.targetId).setSteadyTs(steadyNow);
-        // 标记路由需要提升版本，使按版本拉取的客户端能看到持久化确认。
+        // 直接登记待升版，即使链尚未重算，版本更新任务也能让按版本拉取的读者看到确认值。
         data.routingInfo.routingInfoChanged = true;
       }
     });

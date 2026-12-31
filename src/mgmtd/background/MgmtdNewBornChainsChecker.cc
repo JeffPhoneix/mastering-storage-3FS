@@ -14,7 +14,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", "CheckNewBornChains
 
   // 先从快照选出等待期已满的链，再持锁解除同一租约下的保护。
   auto handle(MgmtdState &state) -> CoTryTask<void> {
-    // 将新链等待时长换算为微秒，用于与单调时钟记录的出生时间相加。
+    // 每轮按当前配置把等待时长换算为微秒，已登记的链也使用本轮的时长。
     auto bootstrapInterval = state.config_.new_chain_bootstrap_interval().asUs();
 
     // 保存扫描所见的本地租约起点，以识别等待写锁期间发生的重新初始化。
@@ -34,7 +34,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", "CheckNewBornChains
 
       // 按链号检查各自的登记时刻，无需假定登记表按时间排序。
       for (const auto &[chainId, bornTime] : ri.newBornChains) {
-        // 到达或超过等待期限才允许链更新器依据已收集的心跳计算状态。
+        // 恰好到期也入选，链更新器仍要等保护登记实际移除后才能重算。
         if (bornTime + bootstrapInterval <= steadyNow) {
           // 暂存到期链号，稍后在同一次路由发布中移除保护。
           candidates.push_back(chainId);
@@ -60,7 +60,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", "CheckNewBornChains
 
       // 在当前数据副本上批量删除登记，回调结束后整体发布。
       state.rcuUpdateData([&](MgmtdData &data) {
-        // 在待发布副本上核对租约，避免把旧候选用于重新登记的链。
+        // 再次确认管理数据未重建，随后按候选链号解除保护，不再比较各链的登记时间。
         if (leaseStartTs != data.leaseStartTs) {
           // 租约不符时结束回调，保留副本中的全部保护记录。
           return;
@@ -79,7 +79,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", "CheckNewBornChains
           const auto &chain = data.routingInfo.getChain(cid);
           // 逐个刷新成员时间，避免保护期内的心跳已被扫描后整条链失去重算机会。
           for (const auto &cti : chain.targets) {
-            // 写入热时间使下一轮链扫描能选中该链，同时更新心跳超时判断的基准。
+            // 该时间严格晚于上次链扫描起点时，成员可触发重算，心跳超时检查也以此计时。
             state.hotData_.getOrCreateTarget(cti.targetId).setSteadyTs(steadyNow);
           }
         }

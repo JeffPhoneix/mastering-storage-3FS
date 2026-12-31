@@ -14,7 +14,7 @@ namespace {
 
 // 一次后台操作覆盖租约检查、逐页恢复和扫描结束后的补标记。
 struct Op : core::ServiceOperationWithMetric<"MgmtdService", OP_NAME, "bg"> {
-  // 借用加载器跨轮保存的完成时间，只有走完收尾步骤才更新它。
+  // 借用加载器跨轮保存的重建时间，用它标识哪一版管理数据已完成扫描。
   Op(SteadyTime &loadedLeaseStart)
       : loadedLeaseStart_(loadedLeaseStart) {}
 
@@ -51,7 +51,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", OP_NAME, "bg"> {
         return state.store_.loadTargetsFrom(txn, startTid);
       };
 
-      // 每页单独开启只读事务，等待键值库期间不占用服务写锁。
+      // 每页单独开启只读事务，等待期间不占写锁，各页也不共享同一份数据库快照。
       auto res = co_await withReadOnlyTxn(state, std::move(handler));
       // 读页或解码失败就退出，已发布的页保留，下轮仍从零开始。
       CO_RETURN_ON_ERROR(res);
@@ -67,7 +67,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", OP_NAME, "bg"> {
       CO_RETURN_ON_ERROR(co_await ensureSelfIsPrimary(state));
 
       {
-        // 只在合并这一页时与心跳、禁用请求和路由重建互斥。
+        // 合并本页时与心跳慢路径、禁用请求和路由重建互斥，快速心跳仍可更新热数据。
         auto writerLock = co_await state.coScopedLock<"LoadTargetInfo">();
         {
           // 等锁后读取最新快照，不能直接沿用发起读事务时的路由。
@@ -90,7 +90,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", OP_NAME, "bg"> {
           for (auto &loaded : *res) {
             // 先保存目标号，后面会把整条记录移入更新回调。
             auto tid = loaded.targetId;
-            // 只恢复当前目标表中仍存在的条目，不能靠旧记录重建成员关系。
+            // 只按目标号匹配当前目标表，不用库中的链号或公开状态重建成员关系。
             if (!data.routingInfo.getTargets().find(tid)) {
               // Orphan record: the target is not in any chain (e.g. left behind by old
               // versions or races). Ignore it instead of tripping DFATAL in updateTarget.
@@ -100,7 +100,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", OP_NAME, "bg"> {
             }
             // 回调持有读出的记录，在最新内存目标的副本上合并字段。
             auto updater = [this, loaded = std::move(loaded)](TargetInfo &ti) {
-              // 此目标已有明确的持久化基准，后续持久化任务可比较变化。
+              // 本页发布后写回任务就能筛选该目标，无需等到整表扫描结束。
               ti.locationInitLoaded = true;
               // 单独记住库中节点，即使心跳已上报其他节点也保留这一比较依据。
               ti.persistedNodeId = loaded.nodeId;
@@ -111,7 +111,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", OP_NAME, "bg"> {
                           loaded.targetId,
                           loaded.nodeId,
                           OptionalFmt(loaded.diskIndex));
-              // 心跳尚未给出节点时才用持久化位置填空，已有位置整组保留。
+              // 仅在内存缺少节点号时恢复整组位置，已有节点但盘号为空也不单独补盘号。
               if (!ti.base().nodeId) {
                 // 恢复上次写入的节点归属，供路由定位目标。
                 ti.base().nodeId = loaded.nodeId;
@@ -139,7 +139,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", OP_NAME, "bg"> {
       }
     }
 
-    // 空页读取后也要复查主节点身份，防止失去租约后宣告加载完成。
+    // 空页也要在等写锁前复查主节点身份，锁内另用重建时间识别数据切换。
     CO_RETURN_ON_ERROR(co_await ensureSelfIsPrimary(state));
 
     {
@@ -150,7 +150,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", OP_NAME, "bg"> {
         auto currentData = state.loadData();
         // 若服务已按新租约重建，旧扫描无法证明新目标在库中没有记录。
         if (loadingLeaseStart != currentData->leaseStartTs) {
-          // 保留原完成时间，交给后续周期重新扫描。
+          // 不更新加载标记，后续周期按新的重建时间重新扫描。
           co_return Void{};
         }
       }
@@ -177,7 +177,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", OP_NAME, "bg"> {
           auto updater = [this](TargetInfo &ti) {
             // 跳过已按页恢复或创建时已标明无旧记录的目标。
             if (!ti.locationInitLoaded) {
-              // 完整扫描未找到记录也算初始化完成，允许持久化任务首次写入。
+              // 未读到记录也解除写回限制，是否首次写入仍取决于位置或启停时间有无差异。
               ti.locationInitLoaded = true;
               XLOG_OP_DBG(*this, "TargetInfo of {} not found in kv", ti.base().targetId);
             }

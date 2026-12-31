@@ -14,7 +14,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", "UpdateChains", "bg
 
   // 按上次成功扫描的时间和排序开关筛选链，成功时返回新的扫描起点。
   CoTryTask<SteadyTime> handle(MgmtdState &state, SteadyTime lastUpdateTs, bool lastAdjustTargetOrderFlag) {
-    // 从选链到提交和发布一直持有写锁，防止心跳或管理操作改掉计算依据。
+    // 从选链到发布一直持有写锁，心跳慢路径和管理操作不能改写路由，快速心跳仍可刷新热数据。
     auto writerLock = co_await state.coScopedLock<"UpdateChains">();
 
     // 多个目标可指向同一条链，按链号去重后每轮只计算一次。
@@ -48,13 +48,13 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", "UpdateChains", "bg
           // 把所属链纳入本轮，避免等待下一次目标更新才尝试调序。
           candidateChains.insert(ti.base().chainId);
         }
-        // 累积本地状态、节点归属或持久化确认的变化，后续未变目标不能清除此标记。
+        // 独立检查目标的创建、本地状态或节点变化及持久化确认，即使所属链未入选也可能需要升版。
         needPromoteRoutingInfoVersion |= ti.importantInfoChangedTime > lastUpdateTs;
       }
 
       // 在同一快照上逐链计算，遍历顺序不决定链内副本顺序。
       for (auto chainId : candidateChains) {
-        // 跳过保护期内或已删除的链，按本地状态及排序配置生成有变化的新链版本。
+        // 跳过受保护或已删除的链，其余链先重算公开状态，全部可服务且有首选顺序时才可能调序。
         dataPtr->appendChangedChains(chainId, changedChains, state.config_.try_adjust_target_order_as_preferred());
       }
     }
@@ -66,7 +66,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", "UpdateChains", "bg
       // Promote-only (localState/nodeId changed, no chain content change): don't bump
       // versions directly — the heartbeat storm after a mgmtd restart floods this path.
       // Flag routingInfoChanged and let MgmtdRoutingInfoVersionUpdater do one paired bump.
-      // 在路由副本上置位，由版本更新任务合并多次变化并先写库再提升内存版本。
+      // 只登记待升版，若其他路由写入未先升版清标记，版本更新任务会合并处理。
       state.rcuUpdateData([](MgmtdData &data) { data.routingInfo.routingInfoChanged = true; });
       // 标记发布即算本轮完成，无需等待版本更新任务执行。
       co_return steadyNow;
@@ -74,13 +74,13 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", "UpdateChains", "bg
 
     // 批量配置至少按一条链计算，确保循环下标能向前推进。
     size_t updateBatch = std::max(state.config_.update_chains_batch(), 1u);
-    // 各批独立提交，所有批次都以尚未提升的内存路由版本为基准。
+    // 各批独立提交，内存版本在循环结束前不变，因此每批写入同一个下一版路由号。
     for (size_t first = 0; first < changedChains.size(); first += updateBatch) {
       // 用右开边界截断最后一批，避免访问变更列表末尾之外的记录。
       auto last = std::min(first + updateBatch, changedChains.size());
       // 等待本批事务及其重试结束，期间仍持有服务写锁。
       auto commitRes =
-          // 事务先写入内存路由版本加一的值，再由回调写入本批链记录。
+          // 启用写租约校验时先核对主节点、期限和任期，再将路由版本与本批链记录写入同一事务。
           co_await logAndUpdateStoredRoutingInfo(state, *this, [&](kv::IReadWriteTransaction &txn) -> CoTryTask<void> {
             // 仅遍历当前批次，事务重试时按相同边界重写。
             for (size_t idx = first; idx < last; idx++) {
@@ -105,7 +105,7 @@ struct Op : core::ServiceOperationWithMetric<"MgmtdService", "UpdateChains", "bg
     for (const auto &chain : changedChains) {
       // 链内每个成员都用同一个扫描起点，包括未直接触发重算的成员。
       for (const auto &cti : chain.targets) {
-        // 补齐热记录并刷新心跳超时检查所用的时间，下轮严格比较时不会重复选中。
+        // 直接写回扫描起点也会影响超时判断，期间快速心跳写入的较晚时间可能被覆盖。
         state.hotData_.getOrCreateTarget(cti.targetId).setSteadyTs(steadyNow);
       }
     }
@@ -133,7 +133,7 @@ CoTask<void> MgmtdChainsUpdater::update(SteadyTime &lastUpdateTs) {
 
   // 先核验当前租约归属，再等待本轮链更新结束。
   auto res = co_await doAsPrimary(state_, std::move(handler));
-  // 失败时保留时间和排序开关，下一轮仍能检查同一批变化。
+  // 失败时保留上次成功的时间和开关，下一轮从最新路由重新选链。
   if (res.hasError()) {
     // 无有效主租约或主节点另有其人时正常跳过，其余错误按操作失败记录。
     if (res.error().code() == MgmtdCode::kNotPrimary)
