@@ -91,7 +91,7 @@ CoTryTask<std::optional<Uuid>> BlobDirectory::removeBlob(const flat::UserInfo &u
   auto result = co_await removeBlobImpl(userInfo, dirId, layout, name);
   // 记录对外结果，内部尽力清理失败另有计数。
   guard.reportWithCode(getStatusCode(result));
-  // 返回空值时由上层决定是否映射成名称不存在。
+  // 空值在普通 unlink 和 USRBIO 删除中映射为未找到，删除会话则按目标已不存在收尾。
   co_return result;
 }
 
@@ -112,7 +112,7 @@ CoTryTask<std::optional<Uuid>> BlobDirectory::removeBlobImpl(const flat::UserInf
   // chunks we then clean — a concurrent rebind of the name (replace or delete+create)
   // can only make the CAS miss, never make us delete a generation we did not observe and
   // then clean a different one's data.
-  // 每轮重新确定当前绑定，只有标签冲突允许下一轮。
+  // 按名删除只在标签冲突时重读，下一轮可删除刚替换上来的另一代。
   for (uint32_t attempt = 0;; attempt++) {
     // 读取同一条索引中的 UUID、长度与布局，供删除成功后成套使用。
     auto record = co_await readIndexRecord(userInfo, chainId, indexId);
@@ -123,7 +123,7 @@ CoTryTask<std::optional<Uuid>> BlobDirectory::removeBlobImpl(const flat::UserInf
       // 空结果表示本调用没有可用于解绑的已删代际。
       co_return std::nullopt;  // the name does not exist (or a concurrent delete won)
     }
-    // 当前删除只构造十六字节标签，不能省略带序号版本的修订信息。
+    // 下方只用 16 字节 UUID 构造删除条件，无法匹配格式二标签中额外的 8 字节序号。
     if ((*record)->versionedETag()) {
       // 拒绝修改格式二对象，保留其索引和数据。
       co_return makeError(StatusCode::kNotSupported, "cannot remove a blob with a versioned etag");
@@ -139,7 +139,7 @@ CoTryTask<std::optional<Uuid>> BlobDirectory::removeBlobImpl(const flat::UserInf
       // 读完索引后另一个删除者可能已经先移除名称。
       if (isNotFound(removed.error().code())) {
         // Another delete won after our read. Its caller owns generation cleanup.
-        // 交由先删除的一方清理，本次不再访问数据。
+        // 本轮未确认删除，既不清理读到的那一代，也不重查同名新对象。
         co_return std::nullopt;
       }
       // 预期标签不匹配表明原观察值已不能用于删除当前绑定。
@@ -148,7 +148,7 @@ CoTryTask<std::optional<Uuid>> BlobDirectory::removeBlobImpl(const flat::UserInf
         // generation (each round deletes whatever the name currently points at).
         // 记录一次条件竞争，即使本轮已无重试额度。
         removeCasRetry.addSample(1);
-        // 尝试下标从零开始，连同当前轮一起检查八轮上限。
+        // 八轮上限包含首次尝试，不计存储客户端在单次批量更新内部的重试。
         if (attempt + 1 >= kMaxCasAttempts) {
           // 持续冲突到达上限后报错，不退化为无条件删除。
           co_return makeError(StorageClientCode::kFoundBug,
@@ -177,7 +177,7 @@ CoTryTask<std::optional<Uuid>> BlobDirectory::removeBlobImpl(const flat::UserInf
       // 等待旧代数据清理，期间同一名称可以发布新的 UUID。
       co_await cleanupGeneration(userInfo, dirId, layout, (*record)->dataLayout, name, generation, (*record)->length);
     }
-    // 即使清理留下残块，也返回实际删除的 UUID 供缓存核对。
+    // 即使清理失败也返回已删 UUID，解绑时还要核对清理期间名称缓存是否已换代。
     co_return generation;
   }
 }
@@ -241,7 +241,7 @@ CoTryTask<uint64_t> BlobDirectory::removeDirChunks(const flat::UserInfo &userInf
     // 汇总两侧实际删除总数，包含回执等非用户数据。
     removedChunks.addSample(removed);
   }
-  // 返回逻辑删除数量，零也可能是重复扫描的正常结果。
+  // GcQueues::blob 在计数非零时重新排队等待，只有成功扫出零项才在交接事务中删除目录 inode。
   co_return removed;
 }
 
@@ -256,7 +256,7 @@ CoTryTask<uint64_t> BlobDirectory::removeGeneration(const flat::UserInfo &userIn
                                                     uint32_t removeBatchSize) {
   // 将本次清理与发起它的删除或提交操作分开计量。
   auto guard = detail::recordOp("sweep_generation");
-  // 根据当代布局、首块名称和长度上界求可能承载数据的链。
+  // 用该代布局和字节长度上界推算候选链，沿用目录布局时还要用对象名定位首块。
   auto chains = generationChains(layout, dataLayout, name, putUuid, length);
   // 取址失败时无法证明扫描范围完整。
   if (chains.hasError()) {
@@ -279,7 +279,7 @@ CoTryTask<uint64_t> BlobDirectory::removeGeneration(const flat::UserInfo &userIn
     // 按逻辑数据块计数，不包含已先行删除的名称。
     removedChunks.addSample(*result);
   }
-  // 让显式调用者区分清理失败与成功但无残块。
+  // cleanupGeneration 只在收到错误时记录清理失败，成功删除零块也属正常。
   co_return result;
 }
 
@@ -427,7 +427,7 @@ CoTryTask<uint64_t> BlobDirectory::removeRangeOnChains(const flat::UserInfo &use
           removed += update.result.checksum.type != storage::ChecksumType::NONE;
         }
       }
-      // 若仍需继续而整轮总数不变，再扫可能无限重复。
+      // 索引点删按整轮判断进展，只要任一链删到键，其他报告有余项的链也可继续。
       if (!next.empty() && removed == removedBeforeRound) {
         // 返回无进展错误，让目录回收任务处理此次失败。
         co_return makeError(StorageClientCode::kFoundBug, "blob dir index removal made no progress with more chunks");
@@ -472,7 +472,7 @@ CoTryTask<uint64_t> BlobDirectory::removeRangeOnChains(const flat::UserInfo &use
       const auto &result = ops[i].result;
       // 单链失败不能被其他链的成功计数掩盖。
       CO_RETURN_ON_ERROR(result.statusCode);
-      // 累加后端实际删除量，不能用请求上限估算。
+      // 对象后端分别限量列举数据键和元数据键，且跨内部重试累计删除数，不能用批量参数代替返回值。
       removed += result.numChunksRemoved;
       // 仅对仍需重扫的链执行进度检查。
       if (result.moreChunksInRange) {

@@ -21,7 +21,7 @@ using detail::layoutChains;
 namespace {
 
 // the read side's size distributions, sampled on success only
-// 只统计成功读取的实际字节数，文件尾返回零也计入。
+// 每次 readBlob 成功都采样实际字节数，即使首读随后改选版本并丢弃试读结果。
 monitor::DistributionRecorder readBytes{"blob_dir.read.bytes"};
 // 每次完整列举成功后记录交给调用者的条目总数。
 monitor::DistributionRecorder listEntries{"blob_dir.list.entries"};
@@ -128,7 +128,7 @@ CoTryTask<uint64_t> BlobDirectory::ReadSession::read(BlobDirectory &dir,
 
   // 在取提示前登记选择窗口，直到本次返回都保留期间发布的失效状态。
   auto selection = versions_->select();
-  // 在初始化锁内读取最新本地缓存，打开时只固定了复查策略。
+  // FUSE 在此按名称取缓存快照，打开时保存的复查策略仍适用于这次选版。
   const auto hint = hint_();
   // 有属性才按完整版本取得共享状态，缺少提示时没有可试读的候选。
   auto candidate = hint.attr ? versions_->get(hint.attr->version()) : nullptr;
@@ -140,7 +140,7 @@ CoTryTask<uint64_t> BlobDirectory::ReadSession::read(BlobDirectory &dir,
   auto query = [&]() -> CoTryTask<std::optional<BlobAttr>> {
     // 标记已发起查询，避免把诊断得到的失效再次当作未查询的竞争。
     queried = true;
-    // 优先让挂载端同步更新属性缓存，未提供回调时直接读索引。
+    // FUSE 回调还会尝试把查询结果合入名称缓存，未提供回调时只查索引。
     auto current = stat ? co_await stat() : co_await dir.statBlob(userInfo, dirId, layout, name);
     // 查询失败不提供可用于恢复的观察值。
     CO_RETURN_ON_ERROR(current);
@@ -169,7 +169,7 @@ CoTryTask<uint64_t> BlobDirectory::ReadSession::read(BlobDirectory &dir,
         query(),
         // 试读传空回调，缺块时独立复查索引，不与并行查询共写闭包状态。
         dir.readBlob(userInfo, dirId, layout, name, *hint.attr, offset, data, length, buffer, {}, candidate));
-    // 即使试读成功，也不能忽略强制复查的错误。
+    // 先检查并行查询，查询失败时即使试读成功也不固定版本。
     CO_RETURN_ON_ERROR(current);
     // 查询确认名称消失时丢弃试读结果。
     if (!*current) co_return makeError(StorageClientCode::kStaleVersion, "blob name disappeared during read");
@@ -192,7 +192,7 @@ CoTryTask<uint64_t> BlobDirectory::ReadSession::read(BlobDirectory &dir,
     // 补查失败时返回查询错误，保留未初始化状态。
     CO_RETURN_ON_ERROR(current);
   }
-  // 只有失效错误且已取得存在的索引，才有依据继续选版。
+  // 并行查询即使发现新版本，也只有试读成功或报版本失效时才能继续选版。
   if (read.hasError() && (read.error().code() != StorageClientCode::kStaleVersion || !observed)) {
     // 其他失败直接交回调用者，不将部分试读当成成功。
     CO_RETURN_ERROR(read);
@@ -204,9 +204,9 @@ CoTryTask<uint64_t> BlobDirectory::ReadSession::read(BlobDirectory &dir,
   pinned_.emplace(attr, versions_->get(attr.version()));
   // 在会话锁内借用已固定的版本，供最后一次读取或失效检查使用。
   const auto &version = pinned_->second;
-  // 强制查询时没有试读，版本变化时原数据不可用，两者都需完整读取所选范围。
+  // 未试读时直接读所选版本，试读后即使只有序号变化也要重读。
   if (mustQuery || attr.version() != hint.attr->version()) {
-    // 从原始缓冲起点重读，避免把旧代已填入的部分数据拼进新代结果。
+    // 从原缓冲起点按所选长度读取，若新对象更短，返回字节数以外可能仍有试读数据。
     read = co_await dir.readBlob(userInfo, dirId, layout, name, attr, offset, data, length, buffer, {}, version);
   // 若沿用试读结果，返回前再检查选择期间是否已收到失效通知。
   } else if (version->stale.load(std::memory_order_acquire)) {
@@ -298,7 +298,7 @@ CoTryTask<uint64_t> BlobDirectory::readBlobImpl(const flat::UserInfo &userInfo,
   CO_RETURN_ON_ERROR(layoutChains(dataLayout));  // div-by-zero gate before the geometry math
   // 每块覆盖的字节数可能随写入代使用的布局而异。
   const uint32_t chunkSize = dataLayout.chunkSize;
-  // 偏移已达固定长度时不发出任何数据请求。
+  // 非零请求即使从文件尾开始，也要先通过可选的版本检查和数据布局校验。
   if (offset >= attr.length) {
     // 文件尾按成功读取零字节返回。
     co_return 0;
@@ -381,7 +381,7 @@ CoTryTask<uint64_t> BlobDirectory::readBlobImpl(const flat::UserInfo &userInfo,
       }
     }
   }
-  // 全部切片完整即可返回，无需为成功读取追加索引查询。
+  // 切片完整就按快照返回，本层不再查索引或重查失效标志，不能据此断定名称仍指向该版本。
   if (!dataError) co_return readLen;
 
   // Index and data reads are not atomic. Recheck only after an anomaly, and never
@@ -593,7 +593,7 @@ CoTryTask<std::vector<BlobDirectory::BlobEntry>> BlobDirectory::listBlobsImpl(co
         // 仅在本页响应存活期间借用键字节。
         const std::string_view id = meta.chunkId.data();
         // The scan already restricts the namespace and directory; only decode the name.
-        // 先确认存在名称，再按无符号长度字节核对剩余后缀。
+        // 这里只核对非空名称的字节数，不重做点查入口对保留名等内容的校验。
         if (id.size() <= kIndexIdOverhead || uint8_t(id[kIndexIdOverhead - 1]) != id.size() - kIndexIdOverhead) {
           XLOGF(DFATAL, "invalid blob index chunk id {}", meta.chunkId);
           // 键结构损坏时停止列举，无法可靠还原名称。

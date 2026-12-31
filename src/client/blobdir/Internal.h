@@ -43,7 +43,7 @@ inline Result<std::span<const uint32_t>> layoutChains(const meta::Layout &layout
     // 在构造任何分块请求前将非法布局退给调用方。
     return makeError(StatusCode::kInvalidArg, "blob dir layout is empty or invalid");
   }
-  // 统一展开连续链范围或显式链表，保留原槽位顺序和重复值。
+  // 连续范围按布局记录的洗牌策略展开，显式列表直接借用，两者都保留重复槽位。
   auto chains = layout.getChainIndexList();
   // 槽数必须等于声明的条带宽度，否则按槽取模与布局不一致。
   if (chains.empty() || chains.size() != layout.stripeSize) {
@@ -160,7 +160,7 @@ inline Result<BlobIndex> decodeIndex(std::string_view bytes) {
                                  index.formatVersion,
                                  BlobDirectory::kMaxBlobFormatVersion));
   }
-  // 仅在记录自带布局时检查其格式约束和内容。
+  // 格式一和二缺少布局时也能通过解码，读端随后沿用目录布局。
   if (index.dataLayout) {
     // 格式零只能沿用目录布局，出现独立布局说明记录自相矛盾。
     if (index.formatVersion < BlobDirectory::kBlobFormatDataLayout) {
@@ -238,7 +238,7 @@ inline Result<BlobDirectory::BlobAttr> decodeBlobAttr(std::string_view bytes,
     }
     // 持久化时间优先于本次读到的副本时间。
     attr.timestamp = UtcTime::fromMicroseconds(record->mtimeUs);
-    // 标记时间来源，供属性缓存区分内容时间和回退值。
+    // FUSE 合并同版本属性时优先采纳持久化时间，避免副本时间覆盖它。
     attr.hasPersistedMtime = true;
   }
   // 旧格式保留默认序号零，只有新格式读取后八字节。

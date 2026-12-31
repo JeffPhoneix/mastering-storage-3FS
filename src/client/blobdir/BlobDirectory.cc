@@ -199,7 +199,7 @@ bool BlobDirectory::combinedCommitEligible(uint32_t chunk0Length, uint32_t chunk
       return false;
     }
   }
-  // 通过此检查仍需调用方确认同链才能合并。
+  // 调用方已确认同链，可以把首块和索引放进同一批更新。
   return true;
 }
 
@@ -339,7 +339,7 @@ Result<flat::ChainRef> BlobDirectory::dataChain(const meta::Layout &layout,
   // low 64 bits of the uuid, read little-endian (matches Uuid::from(low, high))
   // 按 UUID 构造约定读取低位字，不能假设字节地址对齐。
   const auto uuidLow = folly::Endian::little(folly::loadUnaligned<uint64_t>(putUuid.data));
-  // 以代际散列为起点按块号轮转，独立布局的零号块也走此路径。
+  // 将 UUID 低 64 位与块号相加后按槽数取模，独立布局的零号块也按此规则选链。
   return chainAt(dataLayout ? *dataLayout : layout, uuidLow + index);
 }
 
@@ -406,7 +406,7 @@ Result<flat::ChainId> BlobDirectory::resolveChain(const flat::ChainRef &ref) con
     // 未拿到路由时报告版本不匹配，不能将其解释为对象不存在。
     return makeError(StorageClientCode::kRoutingVersionMismatch, "no routing info");
   }
-  // 按布局保存的链表号、版本和下标查找物理链。
+  // 表号和版本均为零时直接把槽内值当作链号，否则按链表解析，版本零取该表最新版。
   auto chainId = routing->raw()->getChainId(ref);
   // 已有路由也可能无法解析该条历史引用。
   if (!chainId) {
@@ -485,7 +485,7 @@ Result<std::vector<flat::ChainId>> BlobDirectory::generationChains(const meta::L
   }
   // Chunks >= 1 wrap around the stripe; once they cover every slot, there is no
   // need to resolve every chunk individually. Chunk 0 has independent placement.
-  // 超过条带宽度时直接扫全布局，避免按大对象的每一块重复解析。
+  // 块数恰等于条带宽度时，按名称放置的首块可能与后续块同链，仍逐块选链。
   if (numChunks > stripes->size()) {
     // 全布局路径同样会对物理链去重。
     return allChains(data);
@@ -509,7 +509,7 @@ Result<std::vector<flat::ChainId>> BlobDirectory::generationChains(const meta::L
   // Chunk 0 can overlap the UUID-routed tail; stripes may also repeat a chain.
   // 将首块与其他块可能共用的链排到一起。
   std::sort(chains.begin(), chains.end());
-  // 每条链只执行一次该代的前缀扫描。
+  // 同一物理链只加入一次清理计划，范围内有剩余块时仍需多轮删除。
   chains.erase(std::unique(chains.begin(), chains.end()), chains.end());
   // 返回适用于此长度上界的物理链集合。
   return chains;

@@ -105,7 +105,7 @@ class BlobDirectory {
 
   // id byte counts per the encoding above: an index id is 11 header bytes
   // ([type][ns][8B dirInode][nameLen]) plus the name; a data id is always 28.
-  // 名称从索引键第十一个字节偏移处开始，之前包含长度字段。
+  // 索引键的前 11 字节包含目录前缀和名称长度，名称从偏移 11 开始。
   static constexpr size_t kIndexIdOverhead = 11;
   // 数据键固定包含目录前缀、十六字节 UUID 和两字节块号。
   static constexpr size_t kDataIdLength = 28;
@@ -331,7 +331,7 @@ class BlobDirectory {
   // ReadSession awaits it under the initialization lock. Speculative reads, retries
   // and pinned reads diagnose errors with statBlob directly, without this callback.
   // Empty uses statBlob directly.
-  // 首读可传入异步查属性回调，将索引观察同步给调用方的缓存。
+  // FUSE 回调返回本次索引查询结果，即使名称缓存因并发更新而未采纳它。
   using ReadStat = std::function<CoTryTask<std::optional<BlobAttr>>()>;
 
   // 本地提示把缓存值和是否必须重查的判断一起交给会话。
@@ -350,13 +350,13 @@ class BlobDirectory {
   // 每个只读句柄独立固定一次版本，同一名称的句柄可共享失效通知。
   class ReadSession {
    public:
-    // 只有固定属性提示的用户使用独立版本表，可选择在首读并行复查。
+    // 直接传入属性时会话独享版本表，固定的是候选提示，首读仍可改选版本。
     explicit ReadSession(BlobAttr hint, bool revalidateOnFirstRead = false)
         // 按值捕获提示，使会话不依赖构造参数的生命周期。
         : ReadSession([hint] { return ReadHint{hint}; }, std::make_shared<ReadVersions>(), revalidateOnFirstRead) {}
     // 挂载端传入实时提示提供者、名称级版本表和打开时的复查策略。
     ReadSession(ReadHintProvider hint, std::shared_ptr<ReadVersions> versions, bool revalidateOnFirstRead = false)
-        // 保留回调直到首读，打开之后的属性更新仍可见。
+        // 会话持有回调，选版前失败的请求可在下次读取时重新取得提示。
         : hint_(std::move(hint)),
           // 持有共享表以接收其他句柄诊断出的失效状态。
           versions_(std::move(versions)),
@@ -398,7 +398,7 @@ class BlobDirectory {
   // `data` must point into `buffer`'s registered memory (storage client convention): the
   // caller owns IO memory (FUSE leases from its own pool) and data chunks are read
   // straight into it, no internal staging or copy.
-  // 按指定属性读入注册缓冲，诊断回调可选，共享状态若存在须与该属性版本一致。
+  // 按属性长度裁剪请求并读入注册缓冲，未记录独立布局时还用目录布局定位数据块。
   CoTryTask<uint64_t> readBlob(const flat::UserInfo &userInfo,
                                meta::InodeId dirId,
                                const meta::Layout &layout,
@@ -457,7 +457,7 @@ class BlobDirectory {
   // (kMaxCasAttempts). Returns the generation actually removed, or nullopt if no
   // index was removed. Callers updating a name cache must match this generation:
   // a newer generation may have been published while cleanup was in flight.
-  // 仅返回本次实际移除的 UUID，调用者用它防止清理期间重建的同名缓存被误删。
+  // 确认删除后返回该代 UUID，FUSE 结合删除前的缓存修订号保留期间新绑定的其他版本。
   CoTryTask<std::optional<Uuid>> removeBlob(const flat::UserInfo &userInfo,
                                             meta::InodeId dirId,
                                             const meta::Layout &layout,
@@ -519,7 +519,7 @@ class BlobDirectory {
 
   // Constructor defaults; FUSE supplies configured cleanup and listing batch sizes.
   // GC sweeps take the removal batch size explicitly from their caller's config.
-  // 清理默认每链每轮限制四项，目录回收可显式覆盖。
+  // 默认每条链的范围请求传入 4，对象后端分别用它限制数据键和元数据键的列举量。
   static constexpr uint32_t kRemoveBatchSize = 4;
   // 完整列举默认每链每页最多返回一千零二十四条。
   static constexpr uint32_t kListBatchSize = 1024;
@@ -638,7 +638,7 @@ class BlobDirectory {
   // guarded delete of the index (fails with isETagMismatch() when the object was rebound
   // to another generation in between). Returns whether an object was removed (false =
   // it no longer existed, which remove treats as success).
-  // 在指定链按预期标签点删索引，返回假表示未确认实际删除，标签不符由上层重试。
+  // 带预期标签点删时，索引缺失返回错误，更新成功但校验和类型为 NONE 才返回假。
   CoTryTask<bool> removeIndexRecord(const flat::UserInfo &userInfo,
                                     meta::InodeId dirId,
                                     flat::ChainId chainId,

@@ -19,7 +19,7 @@ namespace hf3fs::blobdir {
 struct BlobVersion {
   // 数据块键只编码这一代的 UUID，单靠它无法辨认后续修订。
   Uuid uuid = Uuid::zero();
-  // 零表示标签中没有序号，带序号的标签由解码器保证从一开始。
+  // 零表示标签中没有序号，解码器只检查显式序号非零，不校验修订是否连续。
   uint64_t seq = 0;
   // 默认比较同时检查两项，避免把同一 UUID 的新修订当成旧版本。
   bool operator==(const BlobVersion &) const = default;
@@ -40,7 +40,7 @@ struct ReadVersion {
       : id(id) {}
   // 建立后身份不可变，读数据前会与属性快照核对。
   const BlobVersion id;
-  // 只有索引复查证实版本已变或消失才置位，后续读取不再尝试旧数据。
+  // 数据异常后复查确认版本已变或消失才置位，已通过检查的在途读不会被取消。
   std::atomic<bool> stale{false};
 
  private:
@@ -52,7 +52,7 @@ struct ReadVersion {
   struct Registry {
     // 同一把短锁串行化登记、查找和发布，持锁期间不等待存储请求。
     std::mutex mutex;
-    // 表按完整版本弱引用读状态，句柄和选择令牌都释放后即可回收。
+    // 表只保留弱引用，名称缓存、句柄和选版期间的临时引用都可能延长读状态的寿命。
     std::unordered_map<BlobVersion, std::weak_ptr<ReadVersion>, BlobVersion::Hash> versions;
     // 每个弱引用对应一次尚可能在等待查询的首读，锁定失败表示选择已结束。
     std::vector<std::weak_ptr<Pins>> selecting;
@@ -66,7 +66,7 @@ class ReadVersions {
  public:
   // Opaque lifetime token: invalidations published during this selection are
   // retained until it registers its chosen version or abandons initialization.
-  // 读提示前先登记选择窗口，返回值存活到会话固定版本或提前退出。
+  // ReadSession 在取提示前登记，直到本次调用退出才释放令牌，期间可能已固定版本并在重读。
   std::shared_ptr<void> select() {
     // 新建本次选择独享的强引用列表，初始没有待交接的失效版本。
     auto pins = std::make_shared<ReadVersion::Pins>();
@@ -86,7 +86,7 @@ class ReadVersions {
     std::lock_guard lock(registry_->mutex);
     // 只回收已无强引用的项，仍被窗口保留的旧版本继续可查。
     std::erase_if(registry_->versions, [](const auto &entry) { return entry.second.expired(); });
-    // 首次见到这个版本时先取得一个空槽。
+    // 已登记的版本沿用原槽，查不到时才插入空弱引用。
     auto &entry = registry_->versions[id];
     // 提升为强引用后，即使其他句柄关闭也能继续使用。
     auto version = entry.lock();
@@ -99,7 +99,7 @@ class ReadVersions {
       // 后来的同版本读者将从这个槽取得同一对象。
       entry = version;
     }
-    // 句柄持有返回值，跨越后续异步数据读取。
+    // 名称缓存和句柄各自持有返回值，缓存换代不会重置旧句柄的失效标志。
     return version;
   }
 
