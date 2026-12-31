@@ -28,7 +28,7 @@ inline meta::VersionedLength joinVersionedLength(meta::VersionedLength a, meta::
 
 // The length direct reads zero-fill holes up to: the metadata-confirmed length, raised by the end of the writes this
 // mount acknowledged at the same truncate version. A failed write does not lower it.
-// 计算直读可以补零到的文件偏移，依据元数据确认值和本挂载点已应答的写末尾。
+// 直读用 confirmedLength 和 ackedEnd 计算补零上界，属性应答另计的 bufferedAckedEnd 不直接扩大此范围。
 inline uint64_t zeroFillBound(meta::VersionedLength confirmed, meta::VersionedLength acked) {
   // 只有截断版本一致时才允许写末尾扩大边界，版本不符时单用确认长度。
   return acked.truncateVer == confirmed.truncateVer ? std::max(confirmed.length, acked.length) : confirmed.length;
@@ -48,7 +48,7 @@ struct DirectReadSample {
 };
 
 // Whether no local write was in flight from the sample until after the storage read.
-// 判断从读前采样到读后复查期间是否可以排除本挂载点的在途写。
+// 按本挂载点的写票据判断读期间是否有写入交错，截断由调用方另查序号。
 inline bool localWritesQuiet(const DirectReadSample &before, uint64_t writesStartedAfter) {
   // 读前两数相等排除未结束的写，启动数未变还可排除读期间开始又结束的写。
   return before.writesStarted == before.writesFinished && writesStartedAfter == before.writesStarted;
@@ -67,7 +67,7 @@ inline uint64_t directReadEnd(uint64_t off,
                               uint64_t writesStartedAfter) {
   // 先把请求末尾限制在采样边界内，避免按读期间才增长的长度补零。
   auto end = std::min(off + size, before.bound);
-  // 若本地存在并发写，界外数据可能只是乱序到达的片段，不能据此扩大回复。
+  // 无法排除并发写时，界外数据可能只是先到的写片段，此时保留上面的限制。
   if (localWritesQuiet(before, writesStartedAfter)) {
     // 排除本地写干扰后保留实际读出的更远数据，允许看到其他挂载点写出的部分。
     end = std::max(end, dataEnd);
@@ -92,12 +92,12 @@ struct alignas(folly::hardware_destructive_interference_size) DirectReadState {
   std::atomic<uint64_t> bound{0};
   // 本地截断在持有独占 IO 门锁时进出各递增一次，与元数据截断版本分开使用。
   std::atomic<uint64_t> truncateSeq{0};
-  // 累计本挂载点登记的写操作次数，拆成多少存储片段都由写票据的登记决定。
+  // 每次 WriteTicket::start 计一次，缓冲写首次填满时登记整笔写，flushBuf 每次准入成功还会另行登记。
   std::atomic<uint64_t> writesStarted{0};
   // 累计已结清的写操作次数，失败也须结清，不能把它当作成功写入数。
   std::atomic<uint64_t> writesFinished{0};
 
-  // 快速路径按固定顺序读取各原子量，调用方负责在存储返回后验证这次采样。
+  // 无锁读若遇到奇数序号或读后序号改变，调用方会持共享门锁重新采样再读，期间仍允许普通写入。
   DirectReadSample sample() const {
     // 用局部副本跨越异步存储等待，后续状态变化不会改写已采的值。
     DirectReadSample s;
@@ -127,7 +127,7 @@ struct alignas(folly::hardware_destructive_interference_size) DirectReadState {
   void finishWrites(uint64_t n) {
     // 没有待结清尾段时省去对共享计数的原子修改。
     if (!n) return;
-    // 原子累加并换算成更新后的总数，在计数可见前完成相应边界的发布。
+    // 这里只增加完成数，需要更新边界时由 finishWriteLocked 在调用前发布。
     auto finished = writesFinished.fetch_add(n, std::memory_order_acq_rel) + n;
     // 读取已登记总数，校验本次结清后是否仍与启动记录匹配。
     auto started = writesStarted.load(std::memory_order_acquire);
@@ -214,7 +214,7 @@ class WriteTicket {
   uint64_t truncateVer() const { return truncateVer_; }
 
   // Call only after the write's acknowledged end has been published to the bound.
-  // 成功路径先发布已应答末尾再结清，失败路径只需结束对应的在途登记。
+  // 刷写失败且丢弃缓冲时，finishWriteLocked 也会先合并已应答末尾并发布边界，再结清票据。
   void finish() {
     // 空票据、已移动或已移交的票据都没有剩余责任。
     if (state_) {
@@ -224,7 +224,7 @@ class WriteTicket {
   }
 
   // Hand the finish over to the caller, who counts it with DirectReadState::finishWrites().
-  // 缓冲写仍有尾段时把结清责任移给 pendingFinish，待尾段写出或被丢弃后统一计数。
+  // handleWrite 先递增 pendingFinish 再解除票据，刷写失败若保留缓冲，这笔登记也留到下次刷写。
   void detach() { state_ = nullptr; }
 
  private:

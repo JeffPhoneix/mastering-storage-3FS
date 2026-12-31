@@ -36,7 +36,7 @@ executeRead 失败直接返回错误。调用整体成功后仍须 finishIo，[�
 
 ```cpp
 auto start = SteadyClock::now();
-// 服务端按目标查询块引擎并等待批读完成，客户端回填原数组，等待期间描述符和目的区须保持有效。
+// 客户端按目标组批并回填原描述符，网络完成顺序不改变 finishIo 遍历的文件区间顺序。
 auto res = co_await storageClient_.batchRead(rios_, userInfo, options);
 // 协程恢复后记录整批耗时，包含客户端内部限流等待和重试。
 storageExecLatency.addSample(SteadyClock::now() - start, kReadTag);

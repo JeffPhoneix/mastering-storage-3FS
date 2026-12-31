@@ -8,7 +8,7 @@
 
 namespace hf3fs::lib::agent::detail {
 // The caller must keep the read view stable while collecting and filling holes.
-// 按原请求的片段顺序合并字节数和错误，调用方须保持读视图及缓冲区稳定直至补零结束。
+// 同一 userCtx 的片段须按文件偏移连续排列，合并期间读缓冲区须保持有效且可写。
 template <typename Io>
 void concatIoRes(bool read,
                  std::vector<ssize_t> &res,
@@ -67,7 +67,7 @@ void concatIoRes(bool read,
         // so the hole size always ends at the last chunk end, and we can add it to res to calc the correct read size
         // and if the hole is not a hole, but the eof, the prev res will be the no. of bytes read from the file
 
-        // 用当前片的前一片定位空洞末端，起点仍由 holeIo 记录。
+        // 当前片的数据从片首开始，缺口止于前一片末尾，即使两片属于同一块也如此。
         const auto &lastIo = ios[i - 1];
         // 解包前片块号，供日志定位缺口所在文件和块。
         auto lastChunk = meta::ChunkId::unpack(lastIo.chunkId.data());
@@ -90,7 +90,7 @@ void concatIoRes(bool read,
               holeOff,
               holeSize);
 
-        // 只有允许空洞的读请求才能把缺失部分变成可返回的零字节。
+        // handleRead 总是允许补内部空洞，IoRing 可用 HF3FS_IOR_FORBID_READ_HOLES 禁止。
         if (read && allowHoles) {  // zerofill the hole we found
           // 回到首个短片，不能从最后一个缺块的位置开始补。
           auto &hio = ios[*holeIo];
@@ -120,7 +120,7 @@ void concatIoRes(bool read,
     } else if (read && io.result.lengthInfo.error().code() == StorageClientCode::kChunkNotFound) {
       // 调用方可省略缺块位图，此时仍按短读规则合并。
       if (hasChunkNotFound) {
-        // 标记整个原请求曾缺块，供上层结合布局快照年龄决定是否重新查询。
+        // 即使已有负结果也记录缺块，快照超过配置的期限才触发查询，查到布局变化才按新布局重读。
         (*hasChunkNotFound)[iovIdx] = true;
       }
       XLOGF(DBG, "chunk #{} not found", i);
@@ -159,7 +159,7 @@ void concatIoRes(bool read,
       //   iolen = io.length;
       // }
     }
-    // 累加实际数据长度，尾部是否再补零由上层结合直读边界决定。
+    // 尾部缺口不计入本轮长度，读方另行决定补零范围，flushBuf 只在 flushAll 时续写短缺的后缀。
     res[iovIdx] += iolen;
   }
 }

@@ -39,7 +39,7 @@ class WritePayload {
     static monitor::CountRecorder heapFallbacks("fuse.write_payload.heap_fallbacks");
     // 单独记录因等待名额耗尽而回退的次数，便于区分限额和分配问题。
     static monitor::CountRecorder waitLimitFallbacks("fuse.write_payload.wait_limit_fallbacks");
-    // 先按单个池缓冲区容量校验协商的写入上限，堆路径也不能绕过此限制。
+    // 先把本次写入字节数与单个池缓冲区容量比较，走堆复制也受同一上限约束。
     if (size > pool.bufSize()) {
       // 超限直接返回参数错误，FUSE 回调据此回复 EINVAL，写任务不会入队。
       return MAKE_ERROR_F(StatusCode::kInvalidArg, "write of {} bytes exceeds max_write {}", size, pool.bufSize());
@@ -50,11 +50,11 @@ class WritePayload {
       return heapCopy(data, size);
     }
     // nullopt: every buffer is in use, or a new one could not be allocated and registered.
-    // 先非阻塞尝试获取池槽，池内在锁下取空闲块，必要时在锁外分配并注册新块。
+    // tryAllocate 不等池名额，但拿到名额后若没有空闲块，仍会在回调线程同步分配并注册。
     auto buffer = pool.tryAllocate();
-    // 首次未取得缓冲区且策略允许等待时，才考虑占用回调线程重试。
+    // 池满和新块注册失败都会得到空值，允许等待时两者都可再尝试一次 allocate。
     if (!buffer && waitWhenFull) {
-      // 配有限额时必须先取得等待名额，失败就放弃阻塞，给其他请求留出回调线程。
+      // hf3fs_write 传入的信号量只允许最多 maxThreads / 2 个回调线程同时进入等待分配路径。
       if (waitLimit && !waitLimit->try_wait()) {
         // 记录拒绝等待的原因，后续仍由公共回退分支完成堆复制。
         waitLimitFallbacks.addSample(1);
@@ -109,7 +109,7 @@ class WritePayload {
   // 返回用户提交的有效字节数，供写协程确定复制和应答长度。
   size_t size() const { return size_; }
   // The registered buffer holding the payload at its start, or nullptr for a heap copy.
-  // 返回借用的注册句柄供构造共享底层内存的 IOBuffer，空指针表示还需要注册区副本。
+  // 直写和虚拟文件写由 registeredPayload 复用此句柄，缓冲写直接从 data() 复制到节点写缓冲。
   const net::RDMABuf *registered() const { return registered_ ? &*registered_ : nullptr; }
 
  private:

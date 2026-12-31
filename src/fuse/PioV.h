@@ -26,14 +26,14 @@ class PioV {
                               storage::client::IOBuffer &memh);
   // if metaClient and userInfo are not nullptr,
   // meta server will be contacted for latest file length if known length is shorter than off
-  // 可选的写前检查只为越过已知长度的间隔排入块长度操作，返回真表示已排入，错误另行传播。
+  // 仅显式调用才会为写起点前的间隔安排块长度调整，flushBuf 和 IoRing::process 都直接调用 addWrite。
   CoTryTask<bool> checkWriteOff(size_t idx,
                                 meta::client::MetaClient *metaClient,
                                 const UserInfo *userInfo,
                                 const meta::Inode &inode,
                                 size_t off);
   //__attribute__((abi_tag("cxx11")))
-  // 借用源数据和注册句柄构造写片段，准备成功后仍需执行批写并检查各槽结果。
+  // 源数据和注册句柄须保留到批写返回，拆分出错也不会撤销已追加的片段。
   hf3fs::Result<Void> addWrite(size_t idx,
                                const meta::Inode &inode,
                                off_t off,
@@ -46,7 +46,7 @@ class PioV {
   // 先执行已排入的长度调整，再提交保留下来的写片段，批次返回值不代表每项都成功。
   CoTryTask<void> executeWrite(const UserInfo &userInfo,
                                const storage::client::WriteOptions &options = storage::client::WriteOptions());
-  // 每批执行成功后调用一次，只有读请求可按 allowHoles 补齐两段数据之间的空洞。
+  // 每批执行成功后只合并一次，allowHoles 允许读时补齐后面还有数据的缺口，尾部短读留给调用方。
   void finishIo(bool allowHoles);
   // const std::vector<ssize_t> &results() const { return res_; }
   // const std::vector<ssize_t> &offsets() const { return offs_; }
@@ -68,7 +68,7 @@ class PioV {
   std::shared_ptr<flat::RoutingInfo> routingInfo_;
   // 按原请求下标累计字节数，通常以负状态码表示该项失败。
   std::vector<ssize_t> &res_;
-  // 可选的调用方位图，读到缺块时置位，供上层判断是否需要刷新布局。
+  // 读到缺块时按原请求下标置位，IoRing 即使只重读部分请求也要按 res_ 的大小清零位图。
   std::vector<bool> *hasChunkNotFound_;
   //  std::vector<ssize_t> &offs_;
   // 按拆分顺序保存读描述符，存储客户端回填各自的实际长度或错误。

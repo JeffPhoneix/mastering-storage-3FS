@@ -28,7 +28,7 @@ PioV::PioV(storage::client::StorageClient &storageClient,
   auto &mgmtdClient = storageClient_.getMgmtdClient();
   // 读取当前路由快照，后续逐块查链无需重新取表。
   auto routingInfo = mgmtdClient.getRoutingInfo();
-  // 缺少路由包装对象或底层表会触发 DFATAL，此处没有返回错误的分支，继续执行仍会解引用。
+  // 构造时要求快照和底层表都有效，DFATAL 检查后若继续执行，取表和查链仍会分别解引用。
   XLOGF_IF(DFATAL, !routingInfo || !routingInfo->raw(), "RoutingInfo not found");
   // 持有底层表的共享引用，管理客户端替换快照后本批仍可使用原表。
   routingInfo_ = routingInfo->raw();
@@ -63,7 +63,7 @@ hf3fs::Result<Void> PioV::addRead(size_t idx,
 
   // 从目的缓冲区起点累计已分配的字节数，与文件内偏移分开计算。
   size_t bufOff = 0;
-  // 同步拆分失败就返回错误，此前回调已追加的片段不会自动撤销。
+  // 拆分失败时已追加的片段仍在，handleRead 放弃本轮，IoRing 则记下该项错误后继续执行批读。
   RETURN_ON_ERROR(chunkIo(inode,
                           off,
                           len,
@@ -195,7 +195,7 @@ hf3fs::Result<Void> PioV::addWrite(size_t idx,
 
   // 源缓冲区游标从零开始，文件起点 off 只参与文件定位和长度估算。
   size_t bufOff = 0;
-  // 逐片追加写描述符，后续定位失败不会回滚已追加项或长度估计。
+  // 后续块定位失败时 flushBuf 放弃本批，IoRing 仍会提交已追加的写片段并以负结果收尾。
   RETURN_ON_ERROR(chunkIo(inode,
                           off,
                           len,
@@ -218,7 +218,7 @@ hf3fs::Result<Void> PioV::addWrite(size_t idx,
                                                                             reinterpret_cast<void *>(idx)));
                             // 游标前移后已包含本片长度，下一片从紧邻位置取数据。
                             bufOff += chunkLen;
-                            // 这里在已推进的游标上又加一次片长再取最大值，估计值可能超过实际写末尾。
+                            // 游标已含本片，这里又加一次片长，后续 checkWriteOff 可能据此把写起点误判为未越过文件末尾。
                             potentialLens_[inode.id] = std::max(potentialLens_[inode.id], off + bufOff + chunkLen);
                           }));
 
@@ -255,7 +255,7 @@ Result<Void> PioV::chunkIo(
     // 将本轮起点换回绝对文件偏移，供布局选链和计算块号使用。
     auto opOff = off + lastL;
 
-    // 用主布局的条带映射取得链引用，再在本批路由表中查实际链号。
+    // 用主布局和本批路由快照确定链号，链上的目标由存储客户端在每轮发送时另选。
     auto chain = f.getChainId(inode, opOff, *routingInfo_);
     // 布局无效或路由尚未就绪时停止拆分，不为该块创建操作。
     RETURN_ON_ERROR(chain);
@@ -279,7 +279,7 @@ Result<Void> PioV::chunkIo(
           l,
           lastL);
 
-    // 在本块覆盖范围内逐片前进，零长度区间不会触发回调。
+    // 零长度请求也会走到上面的链号和块号检查，但这里不会为它创建描述符。
     for (size_t co = 0; co < chunkLen; co += rcs) {
       // 同步交付块内偏移和剩余范围内的片长，末片可以短于上限。
       consumeChunk(*chain, chunk, chunkSize, chunkOff + co, std::min(rcs, chunkLen - co));
@@ -305,7 +305,7 @@ CoTryTask<void> PioV::executeRead(const UserInfo &userInfo, const storage::clien
 
   // 从调用客户端之前开始用单调时钟计时。
   auto start = SteadyClock::now();
-  // 服务端按目标查询块引擎并等待批读完成，客户端回填原数组，等待期间描述符和目的区须保持有效。
+  // 客户端按目标组批并回填原描述符，网络完成顺序不改变 finishIo 遍历的文件区间顺序。
   auto res = co_await storageClient_.batchRead(rios_, userInfo, options);
   // 协程恢复后记录整批耗时，包含客户端内部限流等待和重试。
   storageExecLatency.addSample(SteadyClock::now() - start, kReadTag);
@@ -313,7 +313,7 @@ CoTryTask<void> PioV::executeRead(const UserInfo &userInfo, const storage::clien
   co_return res;
 }
 
-// 按先调整块长度再写入数据的顺序执行，局部调整失败时筛除关联写片段。
+// 仅当 checkWriteOff 排入了操作才先调整块长度，普通写直接进入 batchWrite。
 CoTryTask<void> PioV::executeWrite(const UserInfo &userInfo, const storage::client::WriteOptions &options) {
   // 写批不能携带待读片段。
   assert(rios_.empty());
@@ -338,13 +338,13 @@ CoTryTask<void> PioV::executeWrite(const UserInfo &userInfo, const storage::clie
     CO_RETURN_ON_ERROR(r);
     // 仅在存在逐项失败时重建写数组，全部成功则沿用原描述符。
     if (!failed.empty()) {
-      // 逐个按失败操作携带的上下文定位结果槽和关联写片段。
+      // checkWriteOff 未传第六参，失败操作的 userCtx 均为空，无法据此找回非零请求下标。
       for (auto op : failed) {
         // 空上下文会落到零号槽，同槽多次失败时后写入的状态码覆盖前值。
         res_[reinterpret_cast<size_t>(op->userCtx)] = -static_cast<ssize_t>(op->result.lengthInfo.error().code());
         // 扫描全部写片段，同一原请求可能横跨多个块和链。
         for (size_t i = 0; i < wios_.size(); ++i) {
-          // 按上下文相等关联，不能仅根据当前失败块筛选。
+          // 按上下文相等筛选，因此这里剔除的是零号请求的所有写片段。
           if (wios_[i].userCtx == op->userCtx) {
             // 记录待剔除的位置，避免遍历时擦除造成下标变化。
             badWios.insert(i);
@@ -377,7 +377,7 @@ CoTryTask<void> PioV::executeWrite(const UserInfo &userInfo, const storage::clie
     }
   }
 
-  // 即使筛选后为空也会调用批写，发往服务端的写经可靠更新流程进入块引擎，结果逐片回填。
+  // 即使筛选后为空也会调用批写，客户端重试时复用写描述符，最终逐片回填 lengthInfo。
   auto res = co_await storageClient_.batchWrite(wios_, userInfo, options);
   // 记录到批写返回为止的总耗时，前置批次直接报错的路径不经过这里。
   storageExecLatency.addSample(SteadyClock::now() - start, kWriteTag);
