@@ -13,8 +13,8 @@
 // 协程校验失败时以 co_return 结束当前协程，等待方仍能按状态码判断失败原因。
 #define CO_RETURN_AND_LOG_OP_ERR(...) RETURN_AND_LOG_OP_ERR_IMPL(co_return, __VA_ARGS__)
 
-// 先把格式串 s 和可选参数合成一份消息，日志额外带上 op 的请求标识和状态码名称。
-// RETURN 决定退出方式，code 同时用于日志和 makeError，调用方应避免传入有副作用的表达式。
+// 日志和返回错误共用格式化后的消息，操作前缀和状态码名称只写入日志。
+// 启用错误日志时 code 会在日志和 makeError 中各求值一次，应传入无副作用的表达式。
 #define RETURN_AND_LOG_OP_ERR_IMPL(RETURN, op, code, s, ...)             \
   do {                                                                   \
     auto _msg = fmt::format(s __VA_OPT__(, ) __VA_ARGS__);               \
@@ -69,7 +69,7 @@
   } while (false)
 
 namespace hf3fs::core {
-// 让不同服务的操作把同一份请求标识传给校验、执行和收尾日志。
+// 同一操作的校验、执行和收尾日志共用一个本地编号，后台任务也按操作取号。
 struct ServiceOperation {
   // 经基类指针销毁时也要释放派生操作持有的请求等成员。
   virtual ~ServiceOperation() = default;
@@ -83,10 +83,9 @@ struct ServiceOperation {
   String toString() const {
     // 首次取描述才调用派生实现，之后即使请求字段变化也沿用首次生成的文本。
     if (!cache) {
-      // 服务名标明来源，派生描述补充业务参数，编号区分描述相同的并发操作。
+      // 服务名和业务参数相同时，仍可用 reqId 区分独立取号的操作。
       cache = fmt::format("[{}Op {} No.{}]", serviceNameImpl(), toStringImpl(), reqId);
     }
-    // 首次填充和后续命中都从同一个可选值复制字符串。
     return *cache;
   }
 
@@ -120,7 +119,7 @@ struct ServiceOperation {
   // 具体操作决定展示哪些请求信息，例如 GetConfig 的节点类型和配置版本。
   virtual String toStringImpl() const = 0;
 
-  // 各服务操作共用本地编号序列，客户端和服务端各自取号，不能据此跨进程配对。
+  // 各派生类共用本地序列，客户端和服务端独立取号，不能据此跨进程配对。
   static int64_t nextReqId() {
     // 函数静态计数器从 1 起步，跨操作实例保留下一次待分配的值。
     static std::atomic<int64_t> id{1};
@@ -128,9 +127,9 @@ struct ServiceOperation {
     return id.fetch_add(1, std::memory_order_acq_rel);
   }
 
-  // 默认初始化时取号，同一对象跨协程挂起和恢复仍使用这个编号。
+  // 默认成员初始化时取号，隐式拷贝构造会沿用源对象的编号。
   const int64_t reqId = nextReqId();
-  // 初始为空，const 日志接口也会写入缓存，同一对象的首次填充没有锁保护。
+  // const 接口首次生成描述时仍会写入缓存，调用方须避免多个线程同时首次访问同一对象。
   mutable std::optional<String> cache;
 };
 
@@ -151,29 +150,25 @@ struct ServiceOperationWithMetric : ServiceOperation {
   // 要求服务名之后还有指标分类，避免生成空的名称段。
   static_assert(!metricNamePrefix.empty());
 
-  // 返回当前模板实例共享的只读标签集，供记录器初始化时使用。
+  // 同一组模板参数只构造一次标签集，记录器初始化时取用，操作对象销毁后标签仍有效。
   static const monitor::TagSet &getTagSet() {
-    // 首次访问时一次性构造完整标签集，后续请求复用同一份静态对象。
     static auto tagSet = [] {
-      // 在局部对象上组装固定标签，避免修改其他操作的标签。
       monitor::TagSet ts;
       // instance 列保存操作名，例如同属 MgmtdService.op 的 GetConfig 和 SetConfig。
       ts.addTag(monitor::TagKey::kInstance, String(opName));
-      // 用填好操作名的集合初始化静态对象。
       return ts;
     }();
-    // 共享引用的有效期不依赖发起本次调用的操作对象。
     return tagSet;
   }
 
   // 每次调用取得独立计时守卫，调用方应在拿到执行结果后报告实际状态码。
   static monitor::SimpleOperationRecorder::Guard startRecord() {
-    // 每组模板参数只创建一个记录器，以服务名和分类为总量、在途数及耗时等指标的共同前缀。
-    // 固定标签区分操作，开启 recordErrorCode 后失败计数还会按状态码细分。
+    // 服务名和分类组成指标前缀，模板参数完全相同的派生类也会共用记录器。
+    // 首次报告时 total 加一，按成败分别采集纳秒耗时，只有 fails 额外按状态码细分。
     static monitor::SimpleOperationRecorder recorder(fmt::format("{}.{}", serviceName, metricNamePrefix),
                                                      getTagSet(),
                                                      /*recordErrorCode=*/true);
-    // 在途数加一并开始计时，守卫首次报告时扣回，未显式报告就析构则按未知失败收尾。
+    // record 先给 current 加一，守卫首次报告时扣回，既未报告也未调用 dismiss 就析构时按 kUnknown 收尾。
     return recorder.record();
   }
 

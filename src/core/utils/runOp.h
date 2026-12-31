@@ -2,13 +2,14 @@
 
 #include "common/utils/UtcTime.h"
 
-// 在当前协程中执行一次操作并直接返回结果，调用方需让 op 及其借用的对象存活到等待结束。
-// NORMAL_PATH_LOG_LEVEL 只选择开始和成功日志的级别，peer 标明请求来源，后台任务可传入 background。
-// 开始日志之后才创建计时守卫，管理客户端在工作队列中等待出队的时间不计入这里的耗时。
-// 其余实参传给 handle，守卫跨越 co_await，直到拿到业务结果才结算，包含 handle 内部的重试时间。
-// 报告状态码时守卫保存耗时并扣回在途数，因此两条路径都先报告再解引用 latency，析构不会重复扣减。
-// 失败时按实际错误码计数并写 ERR 日志，CO_RETURN_ERROR 保留错误码，消息为空时补充调用位置。
-// 成功时按 kOK 记录耗时并返回整个结果，即使 GetConfig 没有更新可返回也算成功。
+// 宏直接结束所在协程，开始日志、计时和收尾日志多次使用 op，应传入能跨越等待的同一操作对象。
+// peer 只用于开始日志，传给 handle 的是其后的实参，例如管理服务的共享状态 state_。
+// 管理客户端出队后才开始计时，入队失败不会生成本次操作的耗时样本。
+// 这里只调用一次 handle，路由刷新在 withRetry 内找主和重发的时间都算在这一次调用中。
+// 两个分支都先报告状态码，守卫此时才保存可供日志读取的耗时并扣回在途数。
+// 失败先记录原错误，CO_RETURN_ERROR 在消息非空时移交整个状态，消息为空时仅沿用原码并补上调用位置。
+// 成功时上报 kOK 并原样返回结果，例如管理服务的 GetConfig 查询最新配置时，版本未变也算成功。
+// 存储启动时，队列消费者等刷新操作返回后才通过 promise 唤醒等待方，刷新成功后还要在目标表副本上试装路由。
 #define CO_INVOKE_OP(NORMAL_PATH_LOG_LEVEL, op, peer, ...)                           \
   XLOG_OP_##NORMAL_PATH_LOG_LEVEL(op, "start execution. from:{}", peer);             \
   auto guard = op.startRecord();                                                     \

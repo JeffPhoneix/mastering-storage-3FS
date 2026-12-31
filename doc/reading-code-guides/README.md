@@ -75,7 +75,7 @@
 | 193 | core/user_token | 2 | [UserToken.cc](../../src/core/user_token/UserToken.cc#L77) |
 | 194 | core/new_service | 2 | [NewCoreService.cc](../../src/core/new_service/NewCoreService.cc#L100) |
 | 198 | core/service/ops | 7 | [RenderConfigOperation.h](../../src/core/service/ops/RenderConfigOperation.h#L22) |
-| 199 | core/utils | 2 | [ServiceOperation.h](../../src/core/utils/ServiceOperation.h#L155) |
+| 199 | core/utils | 2 | [ServiceOperation.h](../../src/core/utils/ServiceOperation.h#L154) |
 
 ### [02 路由与心跳](02-routing.md)
 
