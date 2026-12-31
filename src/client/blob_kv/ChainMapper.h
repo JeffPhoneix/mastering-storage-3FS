@@ -30,29 +30,38 @@ namespace hf3fs::blob_kv {
 // compatibility (same as kvcache's policy).
 // ============================================================================
 
+// 将表和块标识映射为链表下标，调用方再从指定版本的有序链表取出链 ID。
 class ChainMapper {
  public:
+  // 工厂返回基类共享指针，允许按实际映射策略销毁对象。
   virtual ~ChainMapper() = default;
 
   /// Map raw chunkId bytes for `table` to an index in [0, numChains).
+  // 接收完整二进制标识，候选落点评估可直接传入栈上编码的字节视图。
   virtual size_t mapBytesToIndex(const Uuid &table, std::string_view chunkIdBytes, size_t numChains) const = 0;
 
   /// Map a (table, chunkId) pair to an index in [0, numChains).
   /// @param table Table UUID, or the Catalog's fixed UUID.
   /// @param chunkId   The chunk identifier (already encodes table prefix in its bytes).
   /// @param numChains Number of chains in the chain table.
+  // 已持有 ChunkId 的元数据操作和维护读取共用此入口。
   size_t mapToIndex(const Uuid &table, const ChunkId &chunkId, size_t numChains) const {
+    // 保留标识中的类型和表前缀，按与候选计算相同的字节序列选链。
     return mapBytesToIndex(table, chunkId.data(), numChains);
   }
 
   /// Batch version: map multiple chunkIds to indices in one call (avoids per-element virtual dispatch).
   /// Default implementation loops over mapToIndex; subclasses may override for tighter loops.
+  // 批内所有块共享表 UUID 和链数，输出槽位由调用方按输入顺序准备。
   virtual void mapToIndices(const Uuid &table,
                             std::span<const ChunkId> chunkIds,
                             size_t numChains,
                             std::span<size_t> outIndices) const {
+    // 输入与输出必须一一对应，否则按输入下标写回可能越界。
     assert(chunkIds.size() == outIndices.size());
+    // 默认实现逐块调用单块策略，不要求派生类另写批处理。
     for (size_t i = 0; i < chunkIds.size(); i++) {
+      // 保持位置对应，方便读路径把分组后的结果还原到原请求。
       outIndices[i] = mapToIndex(table, chunkIds[i], numChains);
     }
   }
@@ -76,26 +85,41 @@ class ChainMapper {
 // Naming follows kvcache convention (hash_v1, hash_v2, ...).
 // ============================================================================
 
+// 已写入块的寻址依赖这套固定算法，读写两端需使用相同的策略和链表顺序。
 class HashV1ChainMapper : public ChainMapper {
  public:
+  // 对一个原始块标识计算下标，表 UUID 参与种子计算。
   size_t mapBytesToIndex(const Uuid &table, std::string_view chunkIdBytes, size_t numChains) const override {
+    // 取模要求链表非空，ChunkStore 启动时会拒绝空链表。
     assert(numChains > 0);
+    // 直接取 UUID 的原始字节，避免引入文本格式差异。
     auto bytes = table.asStringView();
+    // 用零种子生成表级散列，批量实现也按此规则计算。
     auto seed = folly::hash::SpookyHashV2::Hash64(bytes.data(), bytes.size(), 0);
+    // 即使块标识已含表前缀，仍按既有算法用表级种子散列完整标识。
     auto hash = folly::hash::SpookyHashV2::Hash64(chunkIdBytes.data(), chunkIdBytes.size(), seed);
+    // 结果仅在当前链数下有效，链表扩容后读取旧块仍要用原版本。
     return hash % numChains;
   }
 
+  // 读请求按路由分组后可复用同一表的种子，省去逐块虚调用。
   void mapToIndices(const Uuid &table,
                     std::span<const ChunkId> chunkIds,
                     size_t numChains,
                     std::span<size_t> outIndices) const override {
+    // 调用方需为组内每个块预留一个下标。
     assert(chunkIds.size() == outIndices.size());
+    // 取本组共用的表标识，不能用某个块的标识替代。
     auto bytes = table.asStringView();
+    // 每组只计算一次种子，保证与单块路径的初值一致。
     auto seed = folly::hash::SpookyHashV2::Hash64(bytes.data(), bytes.size(), 0);
+    // 按分组内的原顺序计算，允许多个块落在同一条链上。
     for (size_t i = 0; i < chunkIds.size(); i++) {
+      // 借用当前块的二进制标识，视图只在本轮散列时使用。
       auto &data = chunkIds[i].data();
+      // 显式传入长度，使标识内部的零字节也参与散列。
       auto hash = folly::hash::SpookyHashV2::Hash64(data.data(), data.size(), seed);
+      // 调用方须提供非零链数，再用此下标查本组链表。
       outIndices[i] = hash % numChains;
     }
   }
@@ -110,10 +134,14 @@ class HashV1ChainMapper : public ChainMapper {
 // Add new strategies here following kvcache's naming: hash_v2, hash_v3, etc.
 // ============================================================================
 
+// KeyStore 和 ChunkStore 启动时分别按配置名称选择寻址算法。
 inline Result<std::shared_ptr<ChainMapper>> createChainMapper(const std::string &name) {
+  // 名称必须精确匹配已有策略，不能随意改变历史数据的落点。
   if (name == "hash_v1") {
+    // 返回可由块存储与落点选择器共享的无状态映射器。
     return std::make_shared<HashV1ChainMapper>();
   }
+  // 未知名称直接使启动方收到参数错误，避免静默改用其他映射。
   return makeError(StatusCode::kInvalidArg, fmt::format("unknown chain_mapper: {}", name));
 }
 
