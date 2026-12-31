@@ -77,11 +77,11 @@ struct BlobReader::Impl {
     return currentTime >= lastVerifiedAt_ + kDefaultBlobReaderReadGrace;
   }
 
-  // 版本变化后，用外置布局和逻辑属性判断能否按压缩搬迁更新位置。
+  // 修订变化后按外置记录的属性推断能否沿用已读前缀，这里不比较新旧载荷。
   bool isCompactionRelocation(const GetRsp &probedRsp) const {
     // 新记录须存活且新旧两侧都有外置位置，排除删除和存储方式切换。
     return !probedRsp.meta.tombstone && !probedRsp.meta.locations.empty() && !snapshot_.meta.locations.empty() &&
-           // 创建时间必须一致，避免仅凭内容相同就接受重写的对象。
+           // 即使长度和校验值相同，创建时间不同也不能按搬迁处理。
            probedRsp.meta.createTimestampUs == snapshot_.meta.createTimestampUs &&
            // 同时核对逻辑长度和整值校验，已有顺序前缀才可沿用。
            probedRsp.logicalSize == snapshot_.logicalSize && probedRsp.meta.crc32 == snapshot_.meta.crc32 &&
@@ -145,9 +145,8 @@ struct BlobReader::Impl {
     } else if (isCompactionRelocation(probedRsp)) {
       // 后续切片改为从新位置列表裁出物理片段。
       snapshot_.meta.locations = std::move(probedRsp.meta.locations);
-      // 新位置必须配套使用搬迁后记录的链表编号。
+      // 以新记录的链表编号和版本查找新块所在的历史链表。
       snapshot_.meta.chunkChainTableId = probedRsp.meta.chunkChainTableId;
-      // 同步历史链表版本，使目标链解析与新布局对应。
       snapshot_.meta.chunkChainTableVersion = probedRsp.meta.chunkChainTableVersion;
       // 后续刷新和缺块复查都要与迁移后的修订标识比较。
       snapshot_.etag = std::move(probedRsp.etag);
@@ -189,7 +188,7 @@ struct BlobReader::Impl {
       // 仅用快照剩余窗口生成硬盘读期限。
       return Deadline::fromTimeout(graceRemainingUs);
     }
-    // 两种预算均有限时以较短者生成后续各步共用的期限。
+    // 取较短预算限制各步的缓冲区等待和派发重试，到期不会主动取消在途读。
     return Deadline::fromTimeout(std::min(nsToTimeoutUs(remainingCall->count()), graceRemainingUs));
   }
 
@@ -275,7 +274,7 @@ struct BlobReader::Impl {
       std::optional<Status> chunkNotFoundError;
       // 检查整步结果，即使先遇到其他错误也要继续寻找缺块。
       for (auto &res : stepResults) {
-        // 成功槽位无需携带响应对象，数据已经写入挂接区。
+        // 每个切片只保留一个错误，同一切片后报的缺块可能已被先前的错误遮住。
         if (res.hasError()) {
           // 只有数据块缺失需要结合当前元数据重新判定原因。
           if (res.error().code() == StorageClientCode::kChunkNotFound) {
@@ -292,7 +291,7 @@ struct BlobReader::Impl {
         }
       }
 
-      // 任何一个切片缺块都优先于本步其他失败。
+      // 只要有切片返回缺块，就优先复查版本，本次调用不会改读新位置。
       if (chunkNotFoundError.has_value()) {
         // 先以原始缺块为返回值，只有复查成功才改判。
         auto err = std::move(*chunkNotFoundError);
@@ -311,7 +310,7 @@ struct BlobReader::Impl {
             get_reread.addSample(
                 /*val=*/1,
                 readTag.newTagSet(monitor::TagKey::kIo, tombstoneOrMissing ? "tombstone" : "changed"));
-            // 记住旧版本已失效，后续读取不能再为该快照续期。
+            // 停止续期，后续调用在原宽限期内仍可尝试读取旧位置。
             stale_ = true;
             // 将本次缺块改报版本过期，调用者可重新打开键。
             err = Status(StorageClientCode::kStaleVersion, "blob version changed during read");
@@ -526,7 +525,7 @@ struct BlobReader::Impl {
     // 所有范围来自同一个键，按一个对象采样。
     num_blobs.addSample(/*val=*/1, readTag);
 
-    // 按原范围描述取数，定位读不把返回的拼接校验并入顺序前缀。
+    // 定位读只检查取数状态，即使范围覆盖整个对象也不拿拼接校验值与整值 CRC32C 比较。
     auto res = co_await fetchRangesPayload(ranges, timeoutUs, readTag);
     // 任一范围失败即报告整次调用失败，已写目标内容不保证完整。
     if (res.hasError()) {
@@ -540,7 +539,7 @@ struct BlobReader::Impl {
     co_return Void{};
   }
 
-  // 借用打开读器的客户端，读取结束前客户端必须保持运行。
+  // 内层读器只借用客户端，库层读器另持运行时的共享引用。
   Client &client_;
   // 固定对象所属表，用于查询元数据、构造块号和标记读操作。
   const Uuid tableId_;
@@ -608,7 +607,7 @@ CoTryTask<std::optional<BlobReader>> Client::openBlob(Uuid table,
                                                       const TableConfig &tableConfig) {
   // 从第一次元数据查询开始计龄，不能把等待时间额外加到宽限期。
   const auto probeStart = SteadyClock::now();
-  // 将调用方键名复制到本次单项批量请求中。
+  // 请求自持键名，但命中后还会从原视图复制键名，调用方须保留其存储直到打开完成。
   const GetReq req{.key = std::string(key)};
   // 仅保留内联载荷，外置对象只取记录和位置，暂不按整值安排硬盘读。
   auto prepared = co_await prepareBatchGetImpl(table, {&req, 1}, ReadPayloadMode::kInlineOnly, timeout_us, tableConfig);

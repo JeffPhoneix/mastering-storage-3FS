@@ -49,7 +49,7 @@ struct ValidatedKeyRecord {
   uint64_t logicalSize;
 };
 
-// 前台读和后台扫描共用相同的记录格式及表级容量校验。
+// 前台读、表统计和压缩整理共用记录解码及表级容量校验。
 // Shared by foreground reads and inline metadata scans.
 Result<ValidatedKeyRecord> decodeKeyRecord(std::string_view bytes, const TableConfig &config);
 
@@ -183,7 +183,7 @@ struct ReadRequestRuntime {
     uint32_t crc32c = 0;
   };
 
-  // 保存待取值的记录，完成时移入响应，缺块时用于判别数据来源。
+  // 整值读保留记录供完成或复查使用，读器切片直接从快照规划，不在此复制记录。
   KeyRecord meta;
   // 元数据读取时的修订标识，复查时据此判断引用是否已变更。
   ETag etag;  // Revision of the KeyRecord read, so a missing Blob can be told apart from a replaced value.
@@ -204,7 +204,7 @@ struct ReadRequestRuntime {
 
   // 根据记录标记识别内联来源，无需依赖源向量当前是否已释放。
   bool hasInlineValue() const noexcept { return meta.isInlineValue(); }
-  // 复查缺块时识别仍需读取外置片段或复制内联字节的新值。
+  // 供 valueSize 和缺块复查识别待取值的记录，是否已读完须另看结果槽。
   bool hasPendingValue() const noexcept { return !meta.locations.empty() || hasInlineValue(); }
 
   // 绑定长度与本请求完全一致的目标，避免另行保存一份载荷。
@@ -279,16 +279,16 @@ Result<ReadBatchRuntime> prepareReadBatch(const MetaReadBatch &metaBatch,
 /// Drop the parts of requests that already hold an error, so later steps neither read them nor overwrite the error.
 void eraseFailedParts(std::vector<ReadPartPlan> &parts, const GetResults &results);
 
-// 按成功命中的逻辑长度统计已交付字节，供复查计算剩余额度。
+// 按命中响应的逻辑长度统计成功字节，供完成阶段计量和缺块复查计算剩余额度。
 /// Total logical bytes of found values in `results`.
 uint64_t returnedValueBytes(const GetResults &results);
 
-// 选出有外置位置且读块缺失的原请求下标，供普通批量读复查一次。
+// 普通批量读只对结果为缺块的外置请求复查一次，替代值再缺块也不递归重查。
 /// Requests whose planned value failed with a missing Blob (kChunkNotFound): reclamation may have removed it after
 /// the KeyRecord was read, so a re-read of the KeyRecord decides the result.
 std::vector<size_t> requestsToReread(const ReadBatchRuntime &batch, const GetResults &results);
 
-// 让目标链、块号和块内位置相近的片段在装箱前相邻。
+// 装箱前按链、块号和块内偏移排序，同链片段仍可能因缓冲区不足分轮派发。
 /// Reorder physical parts by HDD locality so reads hitting the same node/chunk
 /// are adjacent. Sort key is (chainId, dataChunkId, chunkOffset):
 ///   - same chainId  → one batched RPC to that HDD node;

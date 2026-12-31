@@ -22,7 +22,7 @@ namespace hf3fs::blob_kv {
 /// committed into the logical output after a successful physical read.
 class ReadRound {
  public:
-  // 接管与本轮各箱配对的缓冲区，跳过已有错误的请求并校验索引及范围。
+  // 本轮只取连续几个箱，仍须传入完整片段表，构造失败时执行方会改写整批结果。
   static Result<ReadRound> create(std::span<const ReadPartPlan> parts,
                                   std::span<const ReadBinPlan> bins,
                                   std::vector<net::RDMABuf> scratchBuffers,
@@ -31,7 +31,7 @@ class ReadRound {
 
   // 供批量读原位回填每项状态和校验值，视图只在本轮存活时有效。
   std::span<ChunkStore::ReadOpBuf> ops() { return ops_; }
-  // 存储客户端按操作中的缓冲区下标核对接收地址归属。
+  // 供 ChunkStore 在派发前按本轮缓冲区下标检查每个接收区间。
   std::span<storage::client::IOBuffer> scratchBuffers() { return scratchBuffers_; }
   // 所有槽位都因先前错误被跳过时，调用方无需发起存储读。
   bool empty() const { return ops_.empty(); }
@@ -41,7 +41,7 @@ class ReadRound {
   /// Returns the number of physical operations affected for metrics.
   size_t failAll(std::span<const ReadPartPlan> parts, const Status &status, GetResults &results) const;
 
-  // 等批量读逐项返回后再拷贝成功片段，失败码按物理操作收集。
+  // 仅在批量读已给出逐项结果时调用，按操作数组顺序保留每个请求的首错。
   /// Commit successful scratch ranges into cross-round logical outputs and
   /// record per-request failures. Returns one status code per failed physical
   /// operation for the caller's metrics.

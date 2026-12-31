@@ -56,7 +56,7 @@ Result<ReadRound> ReadRound::create(std::span<const ReadPartPlan> parts,
                                      requests.size(),
                                      results.size()));
       }
-      // 前轮已有失败时跳过该请求余下的片段，保留原错误。
+      // 前轮已失败的请求不再发读，原槽位留空，后续片段仍沿用装箱时的偏移。
       if (results[part.requestIndex].hasError()) continue;
 
       // 多个片段通过请求号共享同一份跨轮输出。
@@ -92,7 +92,7 @@ Result<ReadRound> ReadRound::create(std::span<const ReadPartPlan> parts,
           .ioBufIndex = binIndex,
           // 使用客户端按历史链表版本解析出的目标链。
           .chainId = part.chainId,
-          // 初值不能作为完成信号，只有派发已解析后才能逐项提交。
+          // 未派发时该初值仍可能是成功，执行方须走 failAll，不能据此复制接收区。
           .result = Status::OK,
       });
     }
@@ -101,7 +101,7 @@ Result<ReadRound> ReadRound::create(std::span<const ReadPartPlan> parts,
   return round;
 }
 
-// 批量读未能派发时，将同一个错误分发到本轮涉及的逻辑请求。
+// 批量读未派发时只标记本轮涉及的请求，执行方仍会推进箱下标，不重派本轮。
 size_t ReadRound::failAll(std::span<const ReadPartPlan> parts, const Status &status, GetResults &results) const {
   // 只遍历实际构造的操作对应的片段，跳过的槽位不重复计错。
   for (auto partIndex : partIndices_) {
@@ -133,7 +133,7 @@ std::vector<status_code_t> ReadRound::commit(std::span<const ReadPartPlan> parts
     if (!op.result.isOK()) {
       // 先记录错误码，随后状态对象可能移入请求结果。
       failures.push_back(op.result.code());
-      // 其他片段已报错时不覆盖该请求的失败原因。
+      // 同一请求后续的失败只计入统计，后报的缺块不会覆盖首错来触发版本复查。
       if (!results[part.requestIndex].hasError()) {
         // 将首个物理错误交给逻辑请求的消费者。
         results[part.requestIndex] = makeError(std::move(op.result));
@@ -141,7 +141,7 @@ std::vector<status_code_t> ReadRound::commit(std::span<const ReadPartPlan> parts
       // 继续检查其他操作，使同轮其余请求仍能完成。
       continue;
     }
-    // 即使本片成功，同一请求已有失败也无需继续拼装。
+    // 首错之后跳过该请求的成功片段，之前已复制到调用方目标的字节不会撤销。
     if (!results[part.requestIndex].hasError()) {
       // 在本轮销毁前复制数据并按逻辑片号保存校验值。
       requests[part.requestIndex].commitPart(part, op.data, op.crc32c);

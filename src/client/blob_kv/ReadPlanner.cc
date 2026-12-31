@@ -31,7 +31,7 @@ Result<uint64_t> validateLogicalSize(const KeyRecord &record, const TableConfig 
     // 内联尾部长度已在解码时核实，可直接作为逻辑大小。
     return logicalSize;
   }
-  // 外置路径检查位置数量、块标识及范围并累加长度，空列表得到零。
+  // 外置值逐段检查块内范围并累加字节数，同一值即使区间互不相交也不能重复引用同一块。
   return validateLocations(record, config.chunk_size(), config.max_value_size(), config.chunkDataCapacity());
 }
 
@@ -91,7 +91,7 @@ void appendReadParts(Uuid table,
     }
     // 当前右端同时是下一个位置的逻辑起点。
     const uint64_t locationLogicalEnd = locationLogicalStart + location.size;
-    // 右端恰好等于请求起点时没有公共字节，跳过该位置。
+    // 当前位置必须延伸到切片起点之后，恰好相接时没有公共字节。
     if (locationLogicalEnd > sliceOffset) {
       // decodeKeyRecord has already validated every UUID and physical range.
       // 只为相交位置提取组成数据块号所需的标识。
@@ -179,7 +179,7 @@ void ReadRequestRuntime::commitPart(const ReadPartPlan &part, const uint8_t *scr
   assert(part.partIndex < partCrc32cs.size() && partCrc32cs[part.partIndex].length == part.length);
   // 按请求内偏移写入，其他轮次可独立填充前后片段。
   std::memcpy(dst.data() + part.logicalOffset, scratchData, part.length);
-  // 保留存储层返回的片段校验值，合并时无需再扫描输出。
+  // 保存 ChunkStore 从返回校验信息还原或从接收区算出的 CRC32C，合并时无需再扫描输出。
   partCrc32cs[part.partIndex].crc32c = scratchCrc32c;
 }
 
@@ -227,7 +227,7 @@ GetRsp ReadRequestRuntime::intoResponse() && {
                 .etag = std::move(etag),
                 // 即使响应向量为空，也要独立交付有效字节数。
                 .logicalSize = logicalSize,
-                // 取走自有向量后仍能识别外借目标，供上层选择取数位置。
+                // 缺块复查另建请求，替代值随响应返回，不能沿用首轮挂接目标的标志。
                 .readIntoOutputBuffer = destination.isAttached()};
 }
 
@@ -267,7 +267,7 @@ bool ReadBatchRuntime::materializeInlineValues(bool verifyCrc, GetResults *resul
       // 留给相应完成路径处理，避免覆盖已有响应。
       continue;
     }
-    // 调用方准备输出时可能已经报告长度或分配错误。
+    // 准备阶段后若挂接的目标长度不符，setOutputBuffer 已将该项标为失败。
     if ((*results)[i].hasError()) {
       // 放弃失败请求占用的内存，保留原结果中的失败原因。
       request.releaseOutput();
@@ -292,13 +292,13 @@ bool ReadBatchRuntime::materializeInlineValues(bool verifyCrc, GetResults *resul
 MetaReadBatch MetaReadBatch::build(Uuid table, std::span<const GetReq> reqs, uint32_t maxKeyLen, GetResults &results) {
   // 新批次只包含即将送往键存储的有效项。
   MetaReadBatch batch;
-  // 两张并行数组最多各含一项对应每个输入键。
+  // 按全部键都合法的情形预留块号与原下标空间。
   batch.metaChunkIds_.reserve(reqs.size());
   batch.requestIndices_.reserve(reqs.size());
 
   // 保持原始遍历次序，重复键也分别拥有自己的结果位置。
   for (size_t i = 0; i < reqs.size(); ++i) {
-    // 依据表允许的最大键长过滤超长键。
+    // 键长按字节比较，空键和长度恰好达到上限的键都可送读。
     if (auto validation = validateKey(reqs[i].key, maxKeyLen); validation.hasError()) [[unlikely]] {
       // 参数错误直接归到原请求，不影响同批合法键。
       results[i] = makeError(std::move(validation.error()));
@@ -408,7 +408,7 @@ Result<ReadBatchRuntime> prepareReadBatch(const MetaReadBatch &metaBatch,
     if (mode == ReadPayloadMode::kFullValues) {
       // 用剩余额度比较当前长度，避免先相加导致无符号溢出。
       if (decoded->logicalSize > maxLogicalBytes - aggregateReadBytes) {
-        // 超限会拒绝整个批次，不能只返回先放得下的键。
+        // 首查超限时 lookupKeyRecords 改写整批结果，缺块复查超限时调用方保留首轮缺块错误。
         return makeError(StatusCode::kInvalidArg,
                          fmt::format("batchGet logical bytes exceed limit {}", maxLogicalBytes));
       }
@@ -416,7 +416,7 @@ Result<ReadBatchRuntime> prepareReadBatch(const MetaReadBatch &metaBatch,
       aggregateReadBytes += decoded->logicalSize;
     }
 
-    // 已排除墓碑和内联值，空位置列表表示命中的零字节对象。
+    // 内联值也没有外置位置，须同时排除内联载荷才能把这条活记录判为零字节对象。
     if (decoded->record.locations.empty() && !decoded->record.isInlineValue()) {
       // 用有值的可选响应保留空对象与缺失键的区别。
       results[requestIndex] = std::optional<GetRsp>(GetRsp{.meta = std::move(decoded->record),
@@ -478,7 +478,7 @@ uint64_t returnedValueBytes(const GetResults &results) {
 std::vector<size_t> requestsToReread(const ReadBatchRuntime &batch, const GetResults &results) {
   // 保存原请求下标，复查结果还需映射回首轮位置。
   std::vector<size_t> indices;
-  // 按原结果遍历，一键缺少多个片段也只选中一次。
+  // 每个结果槽最多入选一次，同一键在输入中重复出现时仍分开复查。
   for (size_t i = 0; i < results.size(); ++i) {
     // 只有缺块错误且原记录确实引用外置数据时才可通过版本复查判别。
     if (results[i].hasError() && results[i].error().code() == StorageClientCode::kChunkNotFound &&

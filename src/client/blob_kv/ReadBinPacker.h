@@ -10,7 +10,7 @@ namespace hf3fs::blob_kv {
 // 一个槽位把物理读与接收它的注册内存子区间对应起来。
 /// Placement of one read within its bin's RDMA buffer.
 struct ReadSlot {
-  // 记录长度数组下标，前台读按此下标找回已排序的物理片段。
+  // 下标相对完整输入，前台读直接索引排序后的片段，维护读还需经本阶段的下标表换算。
   size_t readIndex;      // index into the input lengths span (caller may remap)
   // 相对本箱缓冲区起点的字节数，具体地址要等本轮分配后才能确定。
   uint32_t offsetInBuf;  // byte offset within the bin's buffer
@@ -21,7 +21,7 @@ struct ReadSlot {
 struct ReadBinPlan {
   // 槽位按输入顺序排列，执行时逐个生成读操作。
   std::vector<ReadSlot> slots;
-  // 已排入的字节总数也是下一个槽位的起始偏移。
+  // 累计预留字节数作为下一槽的偏移，维护端的零长度探测也会预留一字节。
   uint64_t usedBytes;
 };
 
@@ -45,12 +45,12 @@ inline std::vector<ReadBinPlan> planReadBins(std::span<const uint32_t> lengths, 
     if (!current.slots.empty()) {
       // 转移已排好的槽位，后续追加不会改变这批偏移。
       bins.push_back(std::move(current));
-      // 下一箱使用另一块缓冲区，偏移重新从零计算。
+      // 下一箱的偏移从零开始，跨轮时可以复用前一轮归还的缓冲区。
       current = ReadBinPlan{.slots = {}, .usedBytes = 0};
     }
   };
 
-  // 每次消费一个物理读长度，调用方须保证单片能放入一箱。
+  // 每项预留空间须能放入一箱，超容量时这里只会换箱，不会拆分或报错。
   for (size_t i = 0; i < lengths.size(); i++) {
     // 允许恰好填满，只有放不下整个片段时才换箱。
     if (current.usedBytes + lengths[i] > bufCapacity) {
