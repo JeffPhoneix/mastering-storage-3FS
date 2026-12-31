@@ -19,7 +19,7 @@ class BlobFileNode : public VirtNode {
 
   // 普通编号可打开读会话或截断替换会话，私有编号不能再次打开。
   CoTryTask<std::unique_ptr<VirtFileHandle>> open(meta::InodeId ino, int flags, const meta::UserInfo &ui) override;
-  // 按字节范围读固定版本或本句柄暂存的数据，返回实际读取长度。
+  // 偏移和长度均按字节计，普通读句柄首次非零长度读取时选版，读写句柄只读自己的写入。
   CoTryTask<uint64_t> read(VirtFileHandle &fh,
                            uint64_t off,
                            uint8_t *data,
@@ -32,11 +32,11 @@ class BlobFileNode : public VirtNode {
                             uint64_t len,
                             storage::client::IOBuffer *buffer,
                             uint64_t lockOwner) override;
-  // 区分显式同步和关闭刷新，竞争的同步请求共享同一次收尾结果。
+  // 显式同步无需匹配写者，写入后的关闭刷新只有匹配所有者才能发起收尾。
   CoTryTask<void> sync(VirtFileHandle &fh, bool isFsync, uint64_t lockOwner) override;
-  // 允许写句柄在首次写入和最终收尾前选择提交方式。
+  // 首写和收尾前可选择提交方式，自动刷新空对象后仍可切换，原子写入口只接受手动模式。
   CoTryTask<void> ioctl(VirtFileHandle &fh, unsigned int cmd, std::span<const char> input) override;
-  // 最后关闭时收回打开引用，未完成的会话按提交方式中止或记为放弃。
+  // 最后释放只清理会话和打开引用，遗漏关闭刷新的自动写入不会在此补交。
   CoTask<void> release(meta::InodeId ino, VirtFileHandle &fh) override;
   // 禁止通过改大小启动替换，其他属性请求仅可按配置忽略。
   CoTryTask<VirtAttrs> setattr(meta::InodeId ino,

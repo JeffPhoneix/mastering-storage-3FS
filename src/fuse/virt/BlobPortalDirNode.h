@@ -6,7 +6,7 @@ namespace hf3fs::fuse {
 
 // Common directory lifecycle for blob operation portals. Child LOOKUP remains
 // ENOENT; CREATE returns a private file served by the concrete operation node.
-// 两类操作目录共用真实目录快照，子文件只能通过创建取得私有句柄。
+// 写入和删除入口各自保存真实目录快照，查找子项始终返回不存在，只有创建才分配私有句柄。
 class BlobPortalDirNode : public VirtNode {
  public:
   // 用操作标签隔离同一真实目录下的写入入口和删除入口。
@@ -16,7 +16,7 @@ class BlobPortalDirNode : public VirtNode {
   VirtAttrs bind(const meta::Inode &dir);
   // 将真实目录号编码到入口编号中，供权限变动时定位缓存。
   meta::InodeId vino(meta::InodeId dir) const { return dirs_.vino(dir); }
-  // 按请求发起时间过滤过期的权限更新，返回是否替换了快照。
+  // 过滤较早发起的查询回包，仅在权限改变并替换快照时通知调用方刷新入口属性。
   bool updateAcl(const meta::Inode &dir, SteadyTime requestedAt) { return dirs_.updateAcl(dir, requestedAt); }
   // 查询入口属性时还要确认背后的真实目录存活。
   CoTryTask<VirtAttrs> getattr(meta::InodeId ino, const meta::UserInfo &ui) override;

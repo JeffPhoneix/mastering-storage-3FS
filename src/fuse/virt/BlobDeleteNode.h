@@ -15,7 +15,7 @@ class BlobDeleteNode : public BlobPortalDirNode {
       : BlobPortalDirNode(meta::InodeId::VirtTag::kBlobDelete) {}
   // 入口属性随目录更新，会话属性取自创建时保存的快照。
   CoTryTask<VirtAttrs> getattr(meta::InodeId ino, const meta::UserInfo &ui) override;
-  // 普通关闭不删除对象，显式同步复用首次提交的结果。
+  // 关闭不触发删除，显式同步通过只读预检后只提交一次，失败也会重放。
   CoTryTask<void> sync(VirtFileHandle &fh, bool isFsync, uint64_t lockOwner) override;
   // 归还打开引用，未同步的会话也不会在此补删。
   CoTask<void> release(meta::InodeId ino, VirtFileHandle &fh) override;
@@ -28,7 +28,7 @@ class BlobDeleteNode : public BlobPortalDirNode {
                                                                                  const std::string &name,
                                                                                  int flags,
                                                                                  const meta::UserInfo &ui) override;
-  // 按句柄中的目录和名称删除当前对象，等待目录项失效通知执行完毕。
+  // 按名删除，目标缺失也算成功，返回前等待真实目录项的通知调用结束。
   CoTryTask<void> commit(BlobDeleteFileHandle &fh);
   // 按会话编号保存删除目标，打开引用与查找引用都归还后移除。
   BlobDeleteSessionTable entries_;

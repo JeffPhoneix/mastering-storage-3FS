@@ -63,7 +63,7 @@ BlobDeleteNode::createSession(const meta::Inode &dir, const std::string &name, i
   CO_RETURN_ON_ERROR(d.checkBlobAcl(dir.acl, ui, meta::AccessType(meta::AccessType::WRITE | meta::AccessType::EXEC)));
   // The common directory path has already checked liveness. CREATE holds the
   // parent i_rwsem: allocate local state only, without touching the blob index.
-  // 创建独立句柄，让并发同步共享这一请求的锁和结果。
+  // 创建时记下目录和名称，不锁定代际，显式同步时才查该名称指向的对象。
   auto handle = std::make_unique<BlobDeleteFileHandle>();
   // 保存创建者身份，后续即使由其他进程同步也按原身份访问存储。
   handle->ui = ui;
@@ -100,11 +100,11 @@ CoTryTask<void> BlobDeleteNode::commit(BlobDeleteFileHandle &fh) {
   CO_RETURN_ON_ERROR(co_await d.ensureBlobDirAlive(dir.id, fh.ui));
   // 记录请求前的缓存修订号，防止迟到的删除结果覆盖并发新建。
   const auto before = d.blobTable.observation();
-  // 客户端按读到的代际条件删除索引，冲突时有限重试，成功后尽力清理该代数据。
+  // 标签冲突时重新读取并尝试删除新代，最多八轮，带修订序号的标签不支持删除。
   auto removed = co_await d.blobDir->removeBlob(fh.ui, dir.id, dir.asDirectory().layout, entry->name);
   // 存储错误直接交给同步路径保存，不把失败当作目标不存在。
   CO_RETURN_ON_ERROR(removed);
-  // 只有返回被删代际时才能识别并保护并发替换的新版本。
+  // 只有确认移除了索引才返回被删代际，其他删除者抢先完成或去重应答都可能返回空值。
   if (*removed) {
     // 若缓存已换成更新的不同代际，解绑操作会保留它。
     d.blobTable.unbindName(dir.id, entry->name, **removed, before);
@@ -118,7 +118,7 @@ CoTryTask<void> BlobDeleteNode::commit(BlobDeleteFileHandle &fh) {
   folly::coro::Baton notified;
   // 按值持有目标记录，通知在表锁外执行，避免占住名称缓存等待内核。
   d.notifier.add([entry, &notified] {
-    // 失效的是实际对象路径，即使索引已缺失也需清除旧的路径缓存。
+    // 即使未删到索引，也请求内核让真实目录下的名称过期，操作入口下的私有文件不受影响。
     notify_inval_entry(entry->dir.id, entry->name);
     // 通知函数返回后唤醒同步协程，通知接口不向这里传递错误码。
     notified.post();
@@ -138,7 +138,7 @@ CoTryTask<void> BlobDeleteNode::sync(VirtFileHandle &fh, bool isFsync, uint64_t)
   if (!isFsync) {
     co_return Void{};
   }
-  // 会话锁覆盖结果检查、索引操作和通知等待，防止重复删除后来创建的同名对象。
+  // 同一句柄的同步在锁内等到通知结束再共享结果，独立创建的同名删除会话不受这把锁约束。
   auto lock = co_await handle.mtx.co_scoped_lock();
   // 尚未保存结果时才允许本次同步发起提交。
   if (!handle.result) {

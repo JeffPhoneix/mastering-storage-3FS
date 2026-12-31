@@ -32,7 +32,7 @@ CoTryTask<std::shared_ptr<const meta::Inode>> BlobPortalDirNode::directory(meta:
   }
   // Reuse the liveness stat to refresh ACLs even when only a virtual dirfd
   // remains. Reacquire the snapshot after the observation updates the table.
-  // 确认窗口过期才向元数据服务查询，目录已删或查询失败都终止操作。
+  // 没有可复用的存活记录时按真实目录号查询，确认间隔为零时每次都查。
   CO_RETURN_ON_ERROR(co_await d.ensureBlobDirAlive(dir->id, ui));
   // 查询可能触发权限快照替换，旧指针即使仍有效也不能代表最新授权。
   dir = dirs_.get(ino);
@@ -87,7 +87,7 @@ CoTask<void> BlobPortalDirNode::forget(meta::InodeId ino, uint64_t n) {
   co_return;
 }
 
-// 为跨多次读取的目录句柄固定入口快照的查表资格。
+// 目录句柄保留入口绑定，期间权限更新仍可替换表内快照。
 CoTask<void> BlobPortalDirNode::opendir(DirHandle &dh) {
   // The kernel still owns a lookup credit while OPENDIR is in flight.
   // 在查找引用仍有效时增加一次持有，防止遗忘请求提前移除绑定。

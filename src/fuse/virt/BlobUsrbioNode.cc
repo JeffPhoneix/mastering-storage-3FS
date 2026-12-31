@@ -13,7 +13,7 @@ FuseClients &d = AsyncFuse::getFuseClientsInstance();
 
 // Counts the open in the directory's userOpens: a ring may address a directory only
 // while its user holds the control file open, which the kernel reached by path.
-// 用句柄寿命限定提交队列可使用该用户目录权限的时间。
+// 每个句柄贡献一份打开计数，关闭只影响后续检查，不撤回已通过检查的操作。
 struct BlobUsrbioHandle : VirtFileHandle {
   // 保持登记表所属的缓存节点存活，避免撤销登记时访问已销毁的表。
   std::shared_ptr<RcInode> dir;
@@ -77,11 +77,11 @@ CoTryTask<std::unique_ptr<VirtFileHandle>> BlobUsrbioNode::open(meta::InodeId in
   auto handle = std::make_unique<BlobUsrbioHandle>();
   // 已按标签分派的编号应指向对象目录，同时取回持有打开表的缓存节点。
   auto dir = co_await blobDirInode(dirOf(ino), true, &handle->dir);
-  // 不为失效目录留下用户登记。
+  // 缓存未命中或目录格式不兼容时，在登记之前返回。
   CO_RETURN_ON_ERROR(dir);
-  // 用打开方向对应的权限检查目录，队列消费时还会复查。
+  // 打开时可沿用内核权限检查，队列准备每项操作时仍直接校验目录快照的 ACL。
   CO_RETURN_ON_ERROR(d.checkBlobAcl(dir->acl, ui, access));
-  // 按用户号和打开标志登记，提交端用同一表核对读写方向。
+  // 读写打开同时增加两个方向的计数，队列按环用户和方向检查，多个句柄可共同维持资格。
   handle->userOpen = handle->dir->userOpens.open(ui.uid, flags);
   // 把登记凭据交给文件句柄，打开应答失败时随句柄一起释放。
   co_return handle;

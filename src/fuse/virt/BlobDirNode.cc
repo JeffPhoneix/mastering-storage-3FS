@@ -45,7 +45,7 @@ CoTryTask<meta::Inode> blobDirInode(meta::InodeId dirId, bool routed, std::share
   auto snapshot = pi->inode.load()->inode;
   // 外部队列可提交普通目录号，必须先确认目录类型再按对象布局寻址。
   if (!snapshot.isBlobDir()) {
-    // 只有已经过内容路由的请求才将类型不符视为内部异常。
+    // 内容分派和控制文件路径预期命中对象目录，队列提供的编号类型不符时只返回错误。
     XLOGF_IF(DFATAL, routed, "inode {} routed to the blob dir node but is not a blob dir", dirId);
     // 未通过类型检查的编号不能用于对象索引操作。
     co_return makeError(MetaCode::kNotFound, "not a blob dir");
@@ -74,7 +74,7 @@ namespace {
 VirtAttrs committedEntryAttrs(const BlobInode &inode, const BlobAttrs &cached) {
   // 使用绑定的虚拟编号和本次选定的代际属性构造文件信息。
   auto attrs = blobEntryAttrs(inode, *cached.attr);
-  // 名称缓存期限可单独覆盖，未配置时沿用挂载端默认值。
+  // 查找应答可按秒覆盖用户的名称缓存期限，带属性的目录页则由上层强制置零。
   attrs.entryTimeout = d.config->blob_dir().entry_timeout();
   // 观察结果有冲突时将属性有效期置零，促使内核下次重新查询。
   attrs.attrTimeout = cached.needsRefresh ? std::optional<double>(0) : d.config->blob_dir().attr_timeout();
@@ -144,7 +144,7 @@ CoTryTask<VirtAttrs> BlobDirNode::lookup(meta::InodeId parent, const std::string
                                                   dirInode->acl,
                                                   before,
                                                   blobdir::BlobDirectory::putDataLayout(dirInode->asDirectory()));
-  // 使用绑定时一起取得的属性，避免再次查表混入另一代结果。
+  // 若并发删除使共享属性为空，绑定可借本次查到的属性应答，但将属性有效期置零。
   co_return committedEntryAttrs(*bound, cached);
 }
 
@@ -205,7 +205,7 @@ CoTryTask<VirtAttrBatch> BlobDirNode::getChildrenAttrs(std::span<const meta::Ino
   const auto attrTimeout = d.config->blob_dir().attr_timeout();
   // 逐项补充缓存期限，保持与输入编号一一对应。
   for (auto &attrs : batch.attrs) {
-    // 跳过已消失的绑定，上层只返回原编号和类型，不交付查找引用。
+    // 空槽也保留名称在页内的位置，上层沿用快照的编号和类型，将应答的 nodeid 留为零。
     if (attrs) {
       // 仅填充未指定的期限，保留因状态冲突而显式设置的零值。
       if (!attrs->attrTimeout) attrs->attrTimeout = attrTimeout;
@@ -259,7 +259,7 @@ CoTryTask<std::pair<VirtAttrs, std::unique_ptr<VirtFileHandle>>> BlobDirNode::cr
   }
   // 在分配代际和绑定前验证目标名可作为对象索引键。
   if (blobdir::BlobDirectory::validateName(name).hasError()) {
-    // 超过长度上限返回专门错误，其他非法名称按不允许创建处理。
+    // 长度按字节计，超过 255 字节报名称过长，保留前缀等其他非法名称报无权限。
     co_return name.size() > blobdir::BlobDirectory::kMaxNameLength
         ? makeError(MetaCode::kNameTooLong, "blob name too long")
         : makeError(MetaCode::kNoPermission, "invalid blob name");
@@ -276,7 +276,7 @@ CoTryTask<std::pair<VirtAttrs, std::unique_ptr<VirtFileHandle>>> BlobDirNode::cr
     putMode = blobdir::BlobDirectory::PutMode::kFailIfExists;
   // 普通截断和非独占原子写都声明整对象替换。
   } else if ((flags & O_TRUNC) || origin == BlobPutContext::Origin::AtomicPut) {
-    // 允许替换已有代际或发布到尚不存在的名称。
+    // 替换允许新建或覆盖，提交时仍要按索引标签做条件写。
     putMode = blobdir::BlobDirectory::PutMode::kReplace;
   } else {
     // 普通创建未声明独占或截断时，不能推断是否允许覆盖。
@@ -296,7 +296,7 @@ CoTryTask<std::pair<VirtAttrs, std::unique_ptr<VirtFileHandle>>> BlobDirNode::cr
   const auto &layout = dir.asDirectory().layout;
   // 固定打开时的提交标记配置，后续空对象续写也沿用它。
   const bool enableCommitMarker = d.config->blob_dir().enable_commit_marker();
-  // 解析当前写入的数据布局，供会话寻址和后续绑定复用。
+  // 新写入选目录数据布局列表的最后一项，列表为空时沿用索引布局。
   auto putDataLayout = blobdir::BlobDirectory::putDataLayout(dir.asDirectory());
   // 创建路径不提供旧代际提示，客户端检查布局与暂存池后生成写会话。
   auto session =
@@ -363,7 +363,7 @@ CoTryTask<void> BlobDirNode::unlink(meta::InodeId parent, const std::string &nam
   // the dentry itself on a successful unlink reply
   // 记录删除前的缓存修订号，以便识别并发重建。
   const auto before = d.blobTable.observation();
-  // 客户端按代际条件删除索引，冲突时重新读取当前代际再尝试。
+  // 按读到的代际条件删除，标签冲突才重新读索引，最多八轮，耗尽后原样返回客户端错误。
   auto removed = co_await d.blobDir->removeBlob(ui, dirInode->id, dirInode->asDirectory().layout, name);
   // 索引操作失败时不将本地名称标记为已删除。
   CO_RETURN_ON_ERROR(removed);

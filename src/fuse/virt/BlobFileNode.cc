@@ -62,8 +62,8 @@ CoTryTask<std::unique_ptr<VirtFileHandle>> BlobFileNode::open(meta::InodeId ino,
   auto cached = d.blobTable.attrs(*inode);
   // 即使私有写入已发布，后续打开也必须经真实名称取得普通编号。
   if (cached.publication != BlobInode::Publication::Normal)
-    // 共享名称记录保存真实目录、布局和跨句柄复用的版本信息。
     co_return makeError(MetaCode::kNotFound, "private blob session cannot be reopened");
+  // 普通编号的各次打开共享目录权限、布局和读版本失效信息。
   const auto &entry = *inode->entry;
 
   // A write open declares whole-blob replacement; O_RDWR also reads its own put.
@@ -113,7 +113,7 @@ CoTryTask<std::unique_ptr<VirtFileHandle>> BlobFileNode::open(meta::InodeId ino,
     // the blob rebound since lookup — costs one conflicted round trip at commit)
     // 将提交标记开关固定到本次打开，避免续写时策略变化。
     const bool enableCommitMarker = d.config->blob_dir().enable_commit_marker();
-    // 用缓存代际作为首次条件写提示，按名称记录中的当前数据布局创建新代。
+    // 缓存代际仅供首次条件写参考，客户端会丢弃带修订序号的提示，提交时再判断能否替换。
     auto session = co_await d.blobDir->beginPut(ui,
                                                 entry.dirId,
                                                 entry.layout,
@@ -175,7 +175,7 @@ CoTryTask<uint64_t> BlobFileNode::read(VirtFileHandle &fh,
     if (ctx.sealed()) {
       // 按显式同步语义检查终态，提交失败和成功中止都会阻止读回。
       CO_RETURN_ON_ERROR(ctx.syncResult(true));
-      // 复制本会话的代际属性，解锁后仍按该代寻址。
+      // 即使同步因本代被取代而返回成功，读回仍按本代寻址，数据可能已被清理。
       attr = ctx.session.attr();
       // A private reader needs only its own stale flag, created on its first read.
       // 普通替换可已有共享版本，私有句柄首次读回才创建独立失效标记。
@@ -203,7 +203,7 @@ CoTryTask<uint64_t> BlobFileNode::read(VirtFileHandle &fh,
                                                   buffer,
                                                   {},
                                                   h.putReadVersion)
-                   // 普通读会话在首次非空读时选择并固定版本，此后不会随名称替换而切换。
+                   // 首读在选版前失败仍可重选，一旦固定版本，即使随后重读失败也不再换代。
                    : co_await h.reader
                          ->read(*d.blobDir, h.ui, entry.dirId, entry.layout, entry.name, off, data, len, buffer, stat);
   // Map only the final error: ReadSession must see StaleVersion to recover a
@@ -254,7 +254,7 @@ CoTryTask<uint64_t> BlobFileNode::write(VirtFileHandle &fh,
   if (!ctx.owner.has_value()) {
     // 保存内核提供的锁所有者标识，后续写入和关闭刷新都用它判定归属。
     ctx.owner = lockOwner;
-    // 从首次写开始计时，系统挂起时间也计入写入时限。
+    // 在检查写入长度前记录首写时距系统启动的纳秒数，系统挂起时间也计入时限。
     ctx.firstWriteBoottime = boottimeNow();
     // 先前的自动刷新可能已提交空对象，继续写入需要另起一个代际。
     if (ctx.emptyPublished) {
@@ -315,7 +315,7 @@ CoTryTask<uint64_t> BlobFileNode::write(VirtFileHandle &fh,
     // 将当前错误交回请求处理器，由它向内核应答并归还缓冲区。
     co_return makeError(res.error());
   }
-  // 全部范围已被会话接收才应答请求长度，此时名称索引仍未提交。
+  // 返回本次接收的字节数，新代尚未写入索引，先前发布的空代可能仍可见。
   co_return len;
 }
 
@@ -381,7 +381,7 @@ CoTryTask<void> abortAndSeal(BlobVirtFileHandle &h) {
 // rather than lose the race to a seal. The caller decides whether to seal.
 // 在数据准备前和索引写入前复核提交条件，再按客户端结果更新本地缓存。
 CoTryTask<CommitResult> commitPut(BlobVirtFileHandle &h) {
-  // 非空提交靠收尾标志独占会话，自动空提交则由调用者持续持锁。
+  // 只有无写者的自动关闭刷新持锁提交，显式同步即使提交空对象也靠收尾标志独占会话。
   auto &ctx = *h.put;
   // 从绑定取得真实目录和共享版本集合，供存活检查和读者失效处理使用。
   const auto &entry = *h.inode->entry;
@@ -392,7 +392,7 @@ CoTryTask<CommitResult> commitPut(BlobVirtFileHandle &h) {
   // staging-pool wait can outlast the freshness window checked at entry, and
   // an index must never land in a directory namespace that was rmdir'd and
   // GC'd meanwhile.
-  // 同一个检查回调既用于快速拒绝，也交给客户端在数据阶段结束后再次调用。
+  // 数据准备前先检查一次，客户端在数据准备后、首次写索引前再查一次，条件写重试不重复检查。
   auto gate = [&]() -> CoTryTask<void> {
     // 起始时间为零表示尚未写入，空提交不受首次写入时限约束。
     if (ctx.firstWriteBoottime.count() != 0 &&
@@ -425,7 +425,7 @@ CoTryTask<CommitResult> commitPut(BlobVirtFileHandle &h) {
     // 目录已不存在时单独记录，便于定位写入与删除目录的竞争。
     if (error.code() == MetaCode::kNotFound) {
       event = "dir_gone";
-    // 只有确实超过写入时限才归为会话超时，避免混入元数据查询超时。
+    // 存活查询也可能超时，只有此时距首写已超限才计入写入超时。
     } else if (error.code() == MetaCode::kOperationTimeout && ctx.firstWriteBoottime.count() != 0 &&
                boottimeNow() - ctx.firstWriteBoottime > d.config->blob_dir().max_put_duration()) {
       event = "overage";
@@ -463,7 +463,7 @@ CoTryTask<CommitResult> commitPut(BlobVirtFileHandle &h) {
     co_return makeError(res.error());
   }
 
-  // 替换重试中观察到竞争代际再次变化时，客户端可返回已被取代的非错误结果。
+  // 普通替换的两次条件冲突若返回不同的竞争代际，客户端按已被取代收尾，不再覆盖后来者。
   if (auto *superseded = std::get_if<blobdir::BlobDirectory::PutSession::Superseded>(&*res)) {
     // 撤销待发布的私有绑定，仅在缓存仍指向先前观察代际时要求刷新。
     d.blobTable.commitSuperseded(*h.inode, superseded->observedBefore);
@@ -536,10 +536,10 @@ CoTryTask<void> BlobFileNode::sync(VirtFileHandle &fh, bool isFsync, uint64_t lo
       // no staging buffer; concurrent writes wait and may continue afterwards.
       // 空提交无需借暂存缓冲区，持锁等待使并发首写能在完成后继续。
       auto result = co_await commitPut(h);
-      // 普通替换的非错误结果可继续，其他模式要求明确发布成功。
+      // 替换即使已被取代也允许续写，独占创建则必须确认空代已发布。
       if (!result.hasError() && (ctx.session.mode() == blobdir::BlobDirectory::PutMode::kReplace ||
                                  std::holds_alternative<Published>(*result))) {
-        // 标记空提交已完成，后续首写会换用新代而非修改空代。
+        // 该标志只说明空提交无需重做，首写会另起一代，不能据此推断名称仍指向空代。
         ctx.emptyPublished = true;
         // 仅结束这次刷新，保留会话直到续写、显式同步或最后关闭。
         co_return Void{};
@@ -636,13 +636,13 @@ CoTask<void> BlobFileNode::release(meta::InodeId ino, VirtFileHandle &fh) {
         co_await ctx.finalDone;
       // 已封存的会话已完成记账，仅未封存者需要补做收尾。
       } else if (!ctx.sealed()) {
-        // 只发布过空对象且未续写时，其索引已经生效。
+        // 自动空提交已返回成功且没有续写，即使空代已被取代也无需再提交。
         if (ctx.emptyPublished && !ctx.owner.has_value()) {
           // 标记本次释放负责封存，防止其他请求接手。
           ctx.finalizing = true;
           // 放锁后调用内部会自行加锁的封存函数。
           lock.unlock();
-          // 保留空对象并结束活跃计数，不再写入索引。
+          // 只封存成功结果并结束活跃计数，不再写入索引。
           co_await sealPut(ctx, Void{});
         // 手动模式直到最后释放仍未提交时，即使没有写入也要中止。
         } else if (ctx.manualCommit) {
@@ -656,7 +656,7 @@ CoTask<void> BlobFileNode::release(meta::InodeId ino, VirtFileHandle &fh) {
           // A normal AUTO flush publishes an empty blob or seals the owner's
           // data. If FLUSH was skipped, unreferenced
           // data remains for scrub and is surfaced by the abandoned counter.
-          // 自动模式遗漏刷新时记录放弃，释放阶段不补交索引，遗留块由后台核对回收。
+          // 自动模式未能收尾时只记录放弃，既不补交索引，也不在此清扫已写出的数据块。
           ctx.finalResult = makeError(MetaCode::kNotFound, "blob put abandoned at close");
           // 是否有所有者表示是否发生过写请求，不按对象长度推断。
           zeroWrite = !ctx.owner.has_value();

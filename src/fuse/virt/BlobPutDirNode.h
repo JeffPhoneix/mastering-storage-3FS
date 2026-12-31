@@ -14,7 +14,7 @@ class BlobPutDirNode : public BlobPortalDirNode {
       : BlobPortalDirNode(meta::InodeId::VirtTag::kBlobAtomicPut) {}
 
  private:
-  // 以手动提交模式创建写会话，调用者须显式同步才能发布。
+  // 只有显式同步才发起提交，写入后由所有者先关闭则中止，未写入时关闭刷新不发布空对象。
   CoTryTask<std::pair<VirtAttrs, std::unique_ptr<VirtFileHandle>>> createSession(const meta::Inode &dir,
                                                                                  const std::string &name,
                                                                                  int flags,

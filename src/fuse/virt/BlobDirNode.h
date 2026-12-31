@@ -13,7 +13,7 @@ struct RcInode;
 // unsupported directory format. `routed`: content dispatch has proved `dirId` a blob
 // directory, so anything else is a bug; ids from USRBIO submissions are unproved.
 // `rcinode`, when given, receives the cached inode on success.
-// 取已缓存的对象目录快照，外部提交的编号可关闭路由断言并取回节点引用。
+// 仅从缓存取对象目录快照，队列传入 routed=false 仍校验类型，另取节点引用核对用户打开记录。
 CoTryTask<meta::Inode> blobDirInode(meta::InodeId dirId,
                                     bool routed = true,
                                     std::shared_ptr<RcInode> *rcinode = nullptr);
@@ -33,7 +33,7 @@ class BlobDirNode : public VirtNode {
   CoTryTask<VirtAttrs> lookup(meta::InodeId parent, const std::string &name, const meta::UserInfo &ui) override;
   // 返回可分页使用的条目快照，最后一个持有者负责释放绑定。
   CoTryTask<VirtEntries> list(meta::InodeId ino, const meta::UserInfo &ui) override;
-  // 按输入顺序取当前子项属性，可为带属性的目录应答预留查找引用。
+  // 按输入位置返回普通绑定的缓存属性，缺失项留空，retain 为真时只给有效项增加查找引用。
   CoTryTask<VirtAttrBatch> getChildrenAttrs(std::span<const meta::InodeId> inos,
                                             const meta::UserInfo &ui,
                                             bool retain) override;
@@ -47,7 +47,7 @@ class BlobDirNode : public VirtNode {
   CoTryTask<void> unlink(meta::InodeId parent, const std::string &name, const meta::UserInfo &ui) override;
 
   // Shared put setup; the snapshot always addresses a real blob directory.
-  // 两种创建路径共享权限和布局检查，来源决定替换规则及默认提交方式。
+  // 普通创建和原子写入口共用此路径，独占标志优先，来源决定能否省略截断标志及如何提交。
   static CoTryTask<std::pair<VirtAttrs, std::unique_ptr<VirtFileHandle>>> createPut(const meta::Inode &dir,
                                                                                     const std::string &name,
                                                                                     int flags,
