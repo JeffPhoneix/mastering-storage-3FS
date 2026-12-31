@@ -63,7 +63,7 @@ class PriorityCoroutinePool {
     return result;
   }
 
-  // 停机允许当前任务收尾，并销毁未被消费者取走的积压。
+  // 调用方先停止投递和手动调容，池等待已取走的任务收尾，再销毁剩余积压。
   void stopAndJoin() {
     // 只让首次调用执行停机，重复调用直接返回。
     if (stopped_.test_and_set()) {
@@ -80,7 +80,7 @@ class PriorityCoroutinePool {
     // ask every worker to exit right after its current job: the sentinels take the urgent lane
     // ahead of all queued jobs, so the backlog is dropped instead of drained and a restart is
     // never delayed by it
-    // 为目标数量内的所有消费者安排优先退出。
+    // 按当前目标数补发紧急退出标记，先前缩容已发出的标记仍然有效。
     setCoroutinesNum(0);
     // 释放池自身的计数，即使从未启动也能触发完成通知。
     afterCoroutineStop();  // release the self token
@@ -89,7 +89,7 @@ class PriorityCoroutinePool {
     // jobs still in the queue will never run: drop them now so that destroying them (e.g.
     // breaking their promises) unblocks anyone waiting on results, instead of hanging until the
     // pool itself is destructed
-    // 反复尝试取件并立即销毁，让依赖任务析构的等待者及时解阻。
+    // 逐个销毁剩余的 GC 闭包，不调用 runGcJob，也不会在这里改写持久化回收记录。
     while (queue_.try_dequeue());
     XLOGF(INFO, "coroutines pool {} is stopped", fmt::ptr(this));
   }
@@ -109,7 +109,7 @@ class PriorityCoroutinePool {
       return Void{};
     }
     XLOGF(INFO, "pool {} coroutines num {} -> {}", fmt::ptr(this), coroutinesNum_, num);
-    // 先让文件回收队列重算各类别的保底名额，默认队列忽略该通知。
+    // 文件回收并发数少于五时交替按优先级和轮转顺序取件，至少五时优先补足各通道保留名额。
     queue_.setConcurrency(num);
     // 扩容只需补齐相对上次目标的差额。
     if (coroutinesNum_ < num) {
@@ -144,7 +144,7 @@ class PriorityCoroutinePool {
     while (true) {
       // 把取件异常和成功取到的空哨兵分开判断。
       auto result = co_await co_awaitTry(consumer.co_dequeue());
-      // 取件异常时没有可交付的任务，记录后退出该消费者。
+      // 取件异常使本循环退出，目标数不变，再次设置相同目标也不会补建消费者。
       if (UNLIKELY(result.hasException())) {
         XLOGF(ERR, "a coroutine in pool {} is stopped (exception: {})", fmt::ptr(this), result.exception().what());
         break;
@@ -155,7 +155,7 @@ class PriorityCoroutinePool {
       }
       // 等业务协程返回并保留异常，确保后面仍能归还名额。
       auto handlerResult = co_await co_awaitTry(handler_(std::move(**result)));
-      // 文件回收按本次取件类别扣减运行数，默认队列无需记账。
+      // 文件回收按取件时记下的通道归还名额，即使处理协程报错也先归还，目录回收队列无需记账。
       consumer.complete();
       // 处理异常触发 DFATAL，若日志未终止进程则循环继续取件。
       if (UNLIKELY(handlerResult.hasException())) {
@@ -181,7 +181,7 @@ class PriorityCoroutinePool {
     }
     // 其余释放者无需访问完成信号。
     if (last) {
-      // 解锁后最后一次访问池成员，唤醒方此后即可销毁池。
+      // 必须先释放计数锁，发出信号后停机线程即可清理队列并销毁池及其锁。
       baton_.post();
     }
   }

@@ -15,9 +15,9 @@ namespace hf3fs {
 
 // 各种任务共用同一配置类型，调用方无需为每种 Job 重定义参数。
 struct CoroutinesPoolBase {
-  // 构造时按此配置建队列，启动时再读协程数，两处必须一致。
+  // 分队时构造函数和各个 run 都按协程数推算队列下标，初始化期间须保持分队开关和协程数一致。
   class Config : public ConfigBase<Config> {
-    // 每个工作协程一次只等待一个处理函数完成。
+    // 每次 start 启动的消费者数，设为零时即使启动返回成功也无人取件。
     CONFIG_ITEM(coroutines_num, 64u);
     // 共享时为整队容量，分队时用作计算每队容量的总预算。
     CONFIG_ITEM(queue_size, 1024u);
@@ -25,7 +25,7 @@ struct CoroutinesPoolBase {
     CONFIG_ITEM(enable_work_stealing, false);
 
    public:
-    // 默认参数适用于由上层配置对象直接嵌入的池。
+    // FUSE 的周期同步配置在默认值上单独调整协程数。
     Config() = default;
     // 显式构造允许调用方同时指定并发数、积压预算和窃取策略。
     Config(uint32_t coroutinesNum, uint32_t queueSize, bool enableWorkStealing = false) {
@@ -66,7 +66,7 @@ class CoroutinesPool : public CoroutinesPoolBase {
   // 在队列和取消源销毁前等工作协程退出。
   ~CoroutinesPool() { stopAndJoin(); }
 
-  // 处理函数接管单个任务，业务完成信号由任务或处理函数自行传递。
+  // 池只等待处理函数结束，例如 SessionManager 的回调等待 CloseTask::run，但不把关闭结果传回清理协程。
   using Handler = std::function<CoTask<void>(Job job)>;
   // 此重载把所有消费者调度到构造时指定的执行器。
   Result<Void> start(Handler handler) {
@@ -92,7 +92,7 @@ class CoroutinesPool : public CoroutinesPoolBase {
   Result<Void> start(Handler handler, CPUExecutorGroup &executor) {
     // 消费者数由池配置决定，可以与组内执行器数不同。
     auto coroutinesNum = config_.coroutines_num();
-    // 为每个消费者保留独立的队列序号和处理函数副本。
+    // 每个循环持有处理函数副本，只有分队模式才用序号选择首选队列。
     for (auto i = 0u; i < coroutinesNum; ++i) {
       // 每次启动都推进组的轮选游标，结束时仍由本池等待句柄。
       futures_.push_back(run(handler, i).scheduleOn(&executor.pickNext()).start());
@@ -108,7 +108,7 @@ class CoroutinesPool : public CoroutinesPoolBase {
       XLOGF(DBG, "coroutines pool {} is already stopped.", fmt::ptr(this));
       return;
     }
-    // 取消令牌作用于取件，已经进入的处理函数仍需自行返回。
+    // 取消只传给取件操作，若取件同时成功，run 仍会等待这项业务结束。
     cancel_.requestCancellation();
     // 对照启动时保存的句柄等待每一个消费者。
     for (auto &future : futures_) {
@@ -127,7 +127,7 @@ class CoroutinesPool : public CoroutinesPoolBase {
 
   // 同步提交会阻塞到选中队列有空位，不等待任务执行。
   void enqueueSync(Job job) { pickQueue().enqueue(std::move(job)); }
-  // 协程提交在满队时挂起，消费者取走一项即可腾出空间。
+  // 满队时挂起等空位，停池用的取消令牌不会传给等待入队的协程。
   CoTask<void> enqueue(Job job) { co_await pickQueue().co_enqueue(std::move(job)); }
 
  protected:
@@ -203,7 +203,7 @@ class CoroutinesPool : public CoroutinesPoolBase {
       // 同时保留睡眠和出队结果，便于检查计时结束时出队是否也已成功。
       auto [sleepResult, dequeueResult] =
           co_await folly::coro::collectAnyNoDiscard(folly::coro::sleep(timeout), queue.co_dequeue());
-      // 即使计时器先完成，也优先接收已经移出队列的任务。
+      // 先检查出队结果，即使计时结束或停池取消同时到达，也不能丢掉已取出的任务。
       if (dequeueResult.hasValue()) {
         co_return std::move(dequeueResult).value();
       }
@@ -253,7 +253,8 @@ class CoroutinesPool : public CoroutinesPoolBase {
         XLOGF(ERR, "a coroutine in pool {} is stopped (exception: {})", fmt::ptr(this), result.exception().what());
         break;
       }
-      // 等待处理函数完成再取下一项，其异常会离开循环并进入启动句柄。
+      // 业务重试由处理函数决定，例如 MetaClientImpl::runCloseTask 会将需重试的请求放回定时表。
+      // 处理函数的异常不在上面的取件检查范围内，会结束本循环并存入对应的 future。
       co_await handler(std::move(*result));
     }
   }

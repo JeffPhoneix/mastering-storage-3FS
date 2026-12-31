@@ -216,7 +216,7 @@ struct UidQosPolicy {
         }
       }
     }
-    // 未配置的用户可竞争全部可用容量，没有专属保留。
+    // 未命中规则的用户没有专属名额，实际可用并发还要扣除其他用户闲置的保留份额。
     return {coroutineCapacity, queueCapacity, 0};
   }
 
@@ -425,7 +425,7 @@ struct DynamicCoroutinesPool::KeyedQueue {
       // 旧策略随局部对象在锁外销毁。
       policy.swap(next);
       // A parent configuration update applies the rules before resizing the pool.
-      // 预估紧随其后的父配置调整能否让暂时为零的额度恢复。
+      // 按此刻读到的父配置估算扩容效果，尚未更新到的父节字段仍是旧值。
       const auto targetCapacity =
           // 线程不足以覆盖分片时调整会被拒绝，只能按现有容量判断。
           pool.config_.threads_num() >= pool.executors_.size() ? pool.config_.coroutines_num() : capacity;
@@ -461,7 +461,7 @@ struct DynamicCoroutinesPool::KeyedQueue {
     // Allocate and read the clock before taking the lock. A refused job is destroyed after releasing it.
     // 先用独占指针托管，任何早退都会在释放队列锁后销毁任务。
     auto job = std::make_unique<Job>(std::move(task), std::move(request));
-    // 本批准入和队首过期判断共用锁前采样的时刻。
+    // 准入和队首过期判断共用锁前时刻，等锁或等执行器期间耗尽的预算由 Processor::runPreparedRequest 复查。
     const auto now = RelativeTime::now();
     // 暂存本次提交引起的派发、过期和唤醒动作。
     Batch batch;
@@ -487,7 +487,7 @@ struct DynamicCoroutinesPool::KeyedQueue {
       const auto limits = flow ? flow->limits : policy->limits(uid, keyedCapacity, keyedQueueSize);
       // 尚未启动时允许普通用户排队，显式禁用即使容量为零也生效。
       if (limits.maxActive == 0 && (capacity != 0 || limits.disabled)) {
-        // 将永久禁用和当前容量折算不足分别交给 Processor 映射错误。
+        // 显式禁用映射为访问被拒，正比例取整为零则按请求被拒处理，扩容后可能恢复。
         return limits.disabled ? KeyedEnqueueResult::kUidDisabled : KeyedEnqueueResult::kUidFull;
       }
       // 本用户积压既限制排队长度，也决定能否绕过排队。
@@ -539,7 +539,7 @@ struct DynamicCoroutinesPool::KeyedQueue {
     }
     // 离锁后才启动已选任务并通知等待者。
     finish(batch);
-    // 已接收包括直接派发和暂时排队，最终应答仍由业务或丢弃回调负责。
+    // 此时另一线程可能已撤回刚排队的请求并执行回调，Processor 收到 kEnqueued 后无需再应答。
     return KeyedEnqueueResult::kEnqueued;
   }
 
@@ -676,7 +676,7 @@ struct DynamicCoroutinesPool::KeyedQueue {
           auto current = job++;
           // 以标记地址识别来源，全池关闭则无需区分。
           if (!ownerStopped || current->request.ownerStopped == ownerStopped) {
-            // 只转移等待节点，已授予运行名额的任务自行收尾。
+            // 只撤回等待节点，已获名额但尚未执行的请求由 Processor::runPreparedRequest 复查停止标记。
             discarded.splice(discarded.end(), flow.pending, current);
           }
         }
@@ -986,7 +986,7 @@ struct DynamicCoroutinesPool::KeyedQueue {
 
   // 对已从调度结构摘下的节点逐项执行同一种拒绝通知。
   static void discard(Jobs &discarded, KeyedDiscardReason reason) {
-    // 每个节点只从这条拥有它的链上清除一次。
+    // 从链上逐个摘下节点，回调返回后再释放协程持有的请求引用。
     discarded.clear_and_dispose([reason](Job *job) {
       // 回调期间保持任务和请求存活，返回后自动销毁节点。
       std::unique_ptr<Job> owner(job);
@@ -1124,7 +1124,7 @@ struct DynamicCoroutinesPool::KeyedQueue {
       // 先保存归还额度所需的地址，活跃计数防止流被清理。
       auto *flow = ready.flow;
       {
-        // 将任务限定在内层作用域，让请求引用先于名额归还释放。
+        // 归还调度名额前先销毁本节点，Processor 的在途计数另由 PreparedJob 的最后一个引用释放。
         auto job = std::move(ready.job);
         // 已进入执行路径，释放丢弃回调捕获的请求引用。
         job->request.onDiscard = nullptr;
@@ -1238,11 +1238,11 @@ struct DynamicCoroutinesPool::KeyedQueue {
   RelativeTime nextDeadline{kNoDeadline};
   // 下次插入新用户时触发空闲流回收的表大小。
   size_t flowTrimSize{kMinCachedFlows};
-  // 独立启动任务时轮选执行器所用的递增序号。
+  // 每次授权都推进分片序号，complete 交回的首项沿用当前协程，跳过这次选出的分片。
   size_t nextExecutor{};
   // 两类任务的运行名额总数，启动前为零。
   uint32_t capacity{};
-  // 扣除无 UID 运行预留后的用户并发上限。
+  // 所有带 UID 任务合计的并发上限，也是各用户并发比例的计算基数。
   uint32_t keyedCapacity{};
   // 已授权但尚未归还的任务总数，包括等待执行器调度的任务。
   uint32_t active{};
@@ -1298,7 +1298,7 @@ DynamicCoroutinesPool::DynamicCoroutinesPool(const Config &config,
   }
   // 调度模式只在构造时选择，规则热更新不会切换模式。
   if (config_.uid_qos().enabled()) {
-    // 传入无 UID 预留数，存储默认池在此为无 UID 工作预留一个名额。
+    // 存储默认池传入 1，并发和排队分别预留一个名额，各自容量不足两个时取消该项预留。
     keyedQueue_ = std::make_shared<KeyedQueue>(*this, reserveUnkeyed);
     // 子配置变更时替换用户策略并安排重新调度。
     uidQosGuard_ = config_.uid_qos().addCallbackGuard([this] { keyedQueue_->updatePolicy(config_.uid_qos()); });
@@ -1353,7 +1353,7 @@ void DynamicCoroutinesPool::enqueue(CoTask<void> &&task) {
   }
 }
 
-// 非阻塞提交供请求处理器在队满时立即给出拒绝应答。
+// 无 UID 请求即使进入启用策略的池也走此入口，Processor 将失败统一按池满处理。
 bool DynamicCoroutinesPool::tryEnqueue(CoTask<void> &&task) {
   // 启用策略时检查共享等待空间和完全停机标记。
   return keyedQueue_ ? keyedQueue_->tryPushUnkeyed(std::move(task))
@@ -1361,7 +1361,7 @@ bool DynamicCoroutinesPool::tryEnqueue(CoTask<void> &&task) {
                      : queue_.try_enqueue(std::make_unique<CoTask<void>>(std::move(task)));
 }
 
-// 提供可挂起的背压入口，供 GC 扫描和纠删码重同步等调用方等待。
+// 此处只等提交，纠删码重同步的 runResyncStep 另等任务写好结果并触发 done。
 CoTask<void> DynamicCoroutinesPool::coEnqueue(CoTask<void> &&task) {
   // 将队列共享引用保存在协程帧中，覆盖整个挂起过程。
   if (auto queue = keyedQueue_) {
@@ -1407,7 +1407,7 @@ Result<Void> DynamicCoroutinesPool::stopAndJoin() {
     // 撤回用户积压并等待在途、无 UID 队列和扫描线程收尾。
     queue->stopAndJoin();
   } else {
-    // 普通模式按目标数排入退出哨兵，调整失败时记录并返回错误。
+    // 普通模式只排入退出哨兵，提交接口仍可写入，调用方须先停投以免任务排在最后一个哨兵之后。
     RETURN_AND_LOG_ON_ERROR(setCoroutinesNum(0));
     // 释放池自身的计数，未启动过的池也能到达零。
     afterCoroutineStop();
@@ -1460,7 +1460,7 @@ Result<Void> DynamicCoroutinesPool::setCoroutinesNum(uint32_t num) {
     if (num != coroutinesNum_) {
       // 只有非零容量需要过期扫描线程。
       if (num != 0) {
-        // 若无法创建线程，保留原协程目标并向调用者返回错误。
+        // 创建失败保留原协程目标，前面已调整的执行器线程数不会回滚。
         RETURN_ON_ERROR(keyedQueue_->startExpiryTimer());
       }
       // 保存本次已接受的目标供下一次调整比较。

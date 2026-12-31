@@ -60,23 +60,23 @@ class DynamicCoroutinesPool {
     CONFIG_HOT_UPDATED_ITEM(threads_num, 8ul, ConfigCheckers::checkPositive);
     // 普通模式指定消费者数，按 UID 调度时限制同时获准执行的任务数。
     CONFIG_HOT_UPDATED_ITEM(coroutines_num, 64u, ConfigCheckers::checkPositive);
-    // 子配置另有规则变更回调，先于父配置调整并发数生效。
+    // 同次更新包含此子节时，先回调替换规则，父节回调再尝试调整并发数。
     CONFIG_OBJ(uid_qos, UidQosConfig);
   };
 
   // 已接收但尚未派发的请求通过回调区分过期、停机、禁用和配额不足。
   enum class KeyedDiscardReason { kExpired, kStopped, kUidDisabled, kUidFull };
-  // 立即拒绝由提交方处理，只有接收成功后才可能再收到丢弃通知。
+  // 立即拒绝由提交方处理，kEnqueued 表示池已接手，丢弃回调可能在提交返回前就已执行。
   enum class KeyedEnqueueResult { kEnqueued, kUidDisabled, kUidFull, kPoolFull, kExpired, kStopped };
   // Processor 将调度依据和拒绝应答入口随业务协程一起交给池。
   struct KeyedRequest {
     // 同一 UID 的待派发请求共享队列和运行计数。
     uint32_t uid;
-    // 可选的单调时钟截止时刻，空值不会被定时清理。
+    // 启用过期拒绝且换算和相加均不溢出时，Processor 将正数微秒预算加到接收时刻，空值跳过队列过期检查。
     std::optional<RelativeTime> deadline;
     // Called once for an accepted job discarded before dispatch. Can run on an enqueuing thread, a pool
     // executor or the timer thread.
-    // 丢弃时由移出队列的一方调用，开始执行后释放该回调。
+    // 派发前被摘除时在队列锁外调用，获准执行则在等待业务协程前释放回调。
     folly::Function<void(KeyedDiscardReason)> onDiscard;
     // The owner sets this before discarding its pending jobs and keeps it alive until they drain.
     // 借用所属处理器的停止标记，其地址还用于在共享池内区分请求来源。
@@ -93,7 +93,7 @@ class DynamicCoroutinesPool {
   // 销毁队列和执行器前统一收尾。
   ~DynamicCoroutinesPool();
 
-  // 应用初始并发配置，分片预算无效或过期线程创建失败时返回错误。
+  // 应用当前并发目标，若线程预算已低于分片数或无法启动过期扫描线程则返回错误。
   Result<Void> start();
 
   // 注销配置回调并等待调度路径退出，最后回收所有执行器线程。
@@ -106,25 +106,25 @@ class DynamicCoroutinesPool {
 
   // Processor 据此决定是否尝试预解析请求并提取 UID。
   bool keyedQueueEnabled() const { return keyedQueue_ != nullptr; }
-  // 只统计尚未派发的带 UID 请求，普通模式恒为零。
+  // 只统计仍挂在各 UID 等待链上的请求，已占名额但尚未开始执行的请求也不计入。
   uint32_t keyedPending() const;
   // StorageServer 可先关闭全池 UID 准入，无 UID 工作仍可继续。
   void stopKeyedAdmission();
   // 生成仅清理指定处理器积压的闭包，调用前由所有者设置停止标记。
   folly::Function<void()> makeKeyedOwnerStopper(const std::atomic<bool> &ownerStopped) const;
-  // 非阻塞提交，调用方根据结果即时拒绝或交由池后续派发和回调。
+  // 不等空位，能直接派发时不占排队额度，否则按用户和全池的等待上限决定是否接收。
   KeyedEnqueueResult tryEnqueueKeyed(CoTask<void> &&task, KeyedRequest request);
 
   // 同步等待无 UID 队列空位，按 UID 调度的池停机时可放弃提交。
   void enqueue(CoTask<void> &&task);
 
-  // 队满立即返回失败，调用方不能依赖传入的任务仍可复用。
+  // 两种模式都会先移走任务，队满或 UID 模式下全池停机时返回 false，重试须另建任务。
   bool tryEnqueue(CoTask<void> &&task);
 
   /// Enqueue with backpressure: when the bounded queue is full, suspend the
   /// caller until a slot frees up instead of dropping the task like
   /// tryEnqueue(). The wait honours the caller's cancellation token.
-  // 满队时挂起生产协程，返回不代表业务完成，取消等待可向上传播。
+  // 等空位时可被取消，UID 模式下若观察到全池停机也会正常返回，此时任务已销毁且不会执行。
   CoTask<void> coEnqueue(CoTask<void> &&task);
 
  protected:
