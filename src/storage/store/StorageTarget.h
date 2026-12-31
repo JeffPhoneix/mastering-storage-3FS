@@ -30,7 +30,7 @@ class StorageTarget : public enable_shared_from_this<StorageTarget> {
 
  public:
   // create storage target.
-  // 为新目录写入物理配置，已有正式配置时拒绝覆盖。
+  // 允许目录已存在，检查到正式配置时拒绝创建，检查和写入分两步执行。
   Result<Void> create(const PhysicalConfig &config);
 
   // load storage target.
@@ -73,7 +73,8 @@ class StorageTarget : public enable_shared_from_this<StorageTarget> {
 
   // A page starts at pageBegin (inclusive) in this target's metadata key order.
   // Administrative scans always supply a count. Internal full sync and dumps omit it.
-  // 指定数量时从给定块或前缀开头分页，省略数量时忽略起点并扫描整个目标。
+  // 省略数量时忽略起点并扫描整个目标，显式传零则在校验游标后返回空页。
+  // 全量扫描把仅有在写版本的块追加到末尾，不能用全量结果的顺序推算分页游标。
   Result<Void> getAllMetadata(ChunkMetaVector &metadataVec,
                               const ChunkId *pageBegin = nullptr,
                               std::optional<uint32_t> maxCount = std::nullopt);
@@ -81,7 +82,7 @@ class StorageTarget : public enable_shared_from_this<StorageTarget> {
   Result<std::optional<ChunkId>> nextMetadataChunkId(const ChunkId &lastId);
 
   // Fresh per-call metadata view; writing entries may increase the page size beyond maxCommitted.
-  // 同步分页每次重新读取视图，正数上限仅约束已提交条目。
+  // 本次视图只覆盖 [begin, coveredEnd)，重试或续页会重新取视图，边界可能变化。
   Result<SyncChunkPage> querySyncChunkPage(const SyncChunkBoundary &begin,
                                            const SyncChunkBoundary &upperBound,
                                            uint32_t maxCommitted);
@@ -89,14 +90,14 @@ class StorageTarget : public enable_shared_from_this<StorageTarget> {
   // lock chunk.
   // 同步和更新按目标内的块编号互斥，未立即获得锁时调用方须等待守卫。
   auto lockChunk(folly::coro::Baton &baton, const ChunkId &chunk, const std::string &tag) {
-    // 队列借用调用方的通知对象，标签用于让等待者识别当前持有者。
+    // 队列借用调用方的通知对象，守卫记录的是申请时的队首标签，等待期间不会刷新。
     return chunkLocks_.lock(baton, chunk.data(), tag);
   }
 
   // try lock chunk shared.
   // 只尝试取得共享锁，发生冲突时返回未持锁的守卫且不排队。
   auto tryLockChunkShared(folly::coro::Baton &baton, const ChunkId &chunk, const std::string &tag) {
-    // 同一块的共享请求可共存，独占请求与它们使用相同的键。
+    // 已有读者时也要检查等待队列，后来的读者不能越过已排队的写者。
     return chunkLocks_.tryLockShared(baton, chunk.data(), tag);
   }
 
@@ -133,7 +134,7 @@ class StorageTarget : public enable_shared_from_this<StorageTarget> {
   }
 
   // Lock a sorted batch with true for shared reads and false for exclusive updates.
-  // 混合批次按块号统一排序，每个键只按映射指定的模式申请一次。
+  // 更新入口已拒绝同批重复块，按块号取齐锁后还须复查路由和存储实例是否仍匹配。
   CoTask<std::pair<std::unique_ptr<folly::coro::Baton[]>, std::vector<CoLockManager<>::Guard>>> lockChunks(
       const std::map<ChunkId, bool> &chunkModes,
       const std::string &tag) {
@@ -147,7 +148,7 @@ class StorageTarget : public enable_shared_from_this<StorageTarget> {
     auto i = 0ul;
     // 共享和独占请求遵守相同的取锁次序，避免混合批次反序等待。
     for (const auto &[chunkId, shared] : chunkModes) {
-      // 真值排队申请共享读锁，假值申请排斥读写的更新锁。
+      // 真值申请共享锁，假值独占该键，互斥范围限于使用本锁表的操作。
       auto lockGuard = shared ? chunkLocks_.lockShared(batons[i], chunkId.data(), tag)
                               : chunkLocks_.lock(batons[i], chunkId.data(), tag);
       // 若队列尚未放行本项，先记录所等的锁模式和持有者。
@@ -175,7 +176,7 @@ class StorageTarget : public enable_shared_from_this<StorageTarget> {
   auto tryLockChannel(folly::coro::Baton &baton, const std::string &key) { return channelLocks_.tryLock(baton, key); }
 
   // prepare aio batch read. These jobs must belong to the same chain.
-  // 为同链任务准备块引用和读取长度，可选择读未提交版本及更新两类访问时间。
+  // 同批任务须全部已持有块引用或全部需要查表，调用方逐项检查 preparedResult。
   void aioPrepareBatchRead(std::span<AioReadJob *> jobs,
                            bool readUncommitted = false,
                            bool updateAccessTsPrimary = false,
@@ -185,7 +186,7 @@ class StorageTarget : public enable_shared_from_this<StorageTarget> {
   // 更新线程将本地更新结果写入任务并通知等待者，提交另由元数据队列执行。
   void updateChunk(UpdateJob &job);
 
-  // 交还上下文中尚持有的写入块，丢弃结果通过任务通知等待者。
+  // 丢弃已暂存的候选，保留已提交版本，调用方须持有对应块锁直到任务完成。
   void discardChunks(UpdateJob &job);
 
   // Process a batch of persist and commit jobs from the same disk.
@@ -203,21 +204,21 @@ class StorageTarget : public enable_shared_from_this<StorageTarget> {
   Result<std::vector<std::vector<std::pair<ChunkId, ChunkMetadata>>>> batchQueryChunks(
       const std::vector<ChunkIdRange> &chunkIdRanges);
 
-  // 按时间范围筛选本前缀下的块，并将数量限制交给引擎。
+  // 按微秒时间区间 [begin, end) 扫描，续页时跳过起始时间下已读到的 lastChunkId。
   Result<std::vector<ChunkMeta>> queryChunksByTimestamp(const TimestampRange &range, uint32_t maxCount);
 
   // query chunk.
   // 精确查找一个块，缺失时保留元数据未找到错误供上层区分。
   Result<ChunkMetadata> queryChunk(const ChunkId &chunkId);
 
-  // 按物理前缀查询已用字节数，底层查询出错只记日志并返回引擎给出的数值。
+  // 按前缀累计整段物理容量的字节数，读取计数失败时记日志并返回零，与没有用量无法区分。
   uint64_t usedSize() const { return ChunkEngine::chainUsedSize(engine_, prefixId()); }
 
   // 列举本前缀下尚未提交的块编号，查询失败与空集合分别返回。
   Result<std::vector<ChunkId>> uncommitted() const { return ChunkEngine::queryUncommittedChunks(engine_, prefixId()); }
 
   // Commit pending writes when recovering the last serving replica.
-  // 恢复最后服务副本时按传入链版本提交遗留写入。
+  // 恢复期间调用方须暂停该前缀的前台操作，引擎会提交在写表中的全部候选，包括待删除项。
   Result<Void> resetUncommitted(ChainVer chainVer);
 
   // record real read.
@@ -241,11 +242,11 @@ class StorageTarget : public enable_shared_from_this<StorageTarget> {
   auto &syncingTargetTag() const { return syncingTargetTag_; }
 
   // check alive or not.
-  // 离线表项只保存弱引用，等待旧对象释放后才允许重载或删除。
+  // 下线时把存活标记留给目标表，旧快照或在途作业仍持有本对象时，弱引用就不会过期。
   std::weak_ptr<bool> aliveWeakPtr() const { return alive_; }
 
   // global serial number.
-  // 可靠更新检查对象代次，避免重载后直接复用旧对象缓存的响应。
+  // 可靠更新先拒绝旧序号，同序号再核对实例代次，重载后不复用上代的成功响应。
   auto generationId() const { return generationId_; }
 
  private:
@@ -272,7 +273,7 @@ class StorageTarget : public enable_shared_from_this<StorageTarget> {
   monitor::TagSet syncingTargetTag_;
   // 保存目录身份、复制链、物理键前缀及容量阈值的内存副本。
   PhysicalConfig targetConfig_;
-  // 串行化链号和比例的整份配置改写，避免两个写者用旧副本互相覆盖。
+  // 只串行化本实例的两个配置写接口，链号和容量比例的读取接口不取此锁。
   std::mutex configMutex_;
   // 以块编号为键协调本目标的同步、校验和更新，作用域限于当前对象。
   CoLockManager<> chunkLocks_;

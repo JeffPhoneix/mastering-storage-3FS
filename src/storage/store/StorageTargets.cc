@@ -88,7 +88,7 @@ Result<Void> StorageTargets::init(CPUExecutorGroup &executor) {
     pathToDiskIndex_[path] = i++;
   }
 
-  // 总元数据缓存按路径数整除，每个引擎至少分得一个字节。
+  // 按路径数整除后每个引擎的条目上限至少为一，配置为零也不会启用 Rust 端的默认上限。
   const uint64_t meta_cache_max_size = std::max(1ul, config_.meta_cache_max_size() / targetPaths_.size());
   // 保存可选的独立元数据库根目录，供各盘派生自己的库路径。
   const auto metaRocksdbRoot = config_.meta_rocksdb_path();
@@ -121,7 +121,7 @@ Result<Void> StorageTargets::init(CPUExecutorGroup &executor) {
       auto targetPath = path.string();
       // 将全部分隔符替换为下划线，使绝对路径也能作为单个子目录名。
       std::replace(targetPath.begin(), targetPath.end(), '/', '_');
-      // 独立根目录只改变元数据库位置，块引擎数据目录仍在原盘。
+      // 数据目录仍在原盘，独立库目录在新建模式下必须不存在，重开时必须已存在。
       meta_rocksdb_path = (metaRocksdbRoot / targetPath).string();
     }
     // 按配置顺序收集绑定执行器的任务，之后统一等待并按原序接收结果。
@@ -153,7 +153,7 @@ Result<Void> StorageTargets::init(CPUExecutorGroup &executor) {
           option.max_background_jobs = rocksdb_threads_num;
           // 使用本盘分到的块缓存预算。
           option.block_cache_size = block_cache_size;
-          // 单独设置块元数据缓存容量。
+          // 元数据缓存按完整块键计条目，与上方按字节配置的 RocksDB 块缓存分开。
           option.meta_cache_max_size = meta_cache_max_size;
           // 传入派生库目录或代表默认布局的空串。
           option.meta_rocksdb_path = meta_rocksdb_path;
@@ -197,7 +197,8 @@ Result<Void> StorageTargets::init(CPUExecutorGroup &executor) {
           auto engine = rust::Box<chunk_engine::Engine>::from_raw(rawEngine);
           // 清空上一步的错误分类，接收恢复检查自己的失败原因。
           rawErrorKind = 0;
-          // 不强制全量校验，脏块的已提交和待提交版本共用位置时引擎仍强制验证。
+          // 脏块的两个版本只要共用一处位置，引擎仍会强制校验各自的非内联、非空数据。
+          // 检查通过后引擎同步数据并清理相应脏标记，待提交版本仍留给后续恢复流程。
           engine->raw_check_dirty_chunks_on_load(false, rawErrorKind, error);
           // 恢复检查报错的引擎不能交给目标使用。
           if (!error.empty()) {
@@ -254,7 +255,7 @@ Result<Void> StorageTargets::init(CPUExecutorGroup &executor) {
 
   // 全部引擎和采集器就绪后才注册捕获当前对象的热更新回调。
   onConfigUpdated_ = config_.addCallbackGuard([this]() {
-    // 按实际持有的引擎数重算每盘元数据缓存上限。
+    // 热更新按已打开的引擎数重算条目上限，沿用初始化时至少一条的下限。
     auto perEngineSize = std::max(1ul, config_.meta_cache_max_size() / engines_.size());
     // 本轮回调只取一次新的数据库统计级别。
     const auto rocksdbStatsLevel = config_.storage_target().kv_store().rocksdb_stats_level();
@@ -345,7 +346,7 @@ Result<Void> StorageTargets::create(const CreateTargetReq &req) {
 
   // 通知对象先于守卫构造，离开函数时守卫可先完成解锁。
   folly::coro::Baton baton;
-  // 用链号串行化同链创建，锁覆盖快照检查、文件操作和目标登记。
+  // 从取快照到登记目标都持有链号锁，不同链即使请求同一目标编号也不在此互斥。
   auto lock = targetLocks_.lock(baton, fmt::to_string(req.chainId));
   // 同链已有创建者时，本请求已在该键的队列中等待。
   if (!lock.locked()) {
@@ -354,7 +355,7 @@ Result<Void> StorageTargets::create(const CreateTargetReq &req) {
   }
   // 在获锁后取一次快照，使链号和目标编号检查基于同一版映射。
   auto snapshot = targetMap_.snapshot();
-  // 忽略链版本查询可用目标，离线或状态不合格也会使该查询失败。
+  // 只忽略链版本，仍要求本地未离线、有存储实例且公开状态为 SERVING、SYNCING 或 WAITING。
   if (auto existingTarget = snapshot->getByChainId(VersionedChainId{req.chainId, {}}, true)) {
     // 从已通过状态检查的链映射中取出本地目标编号。
     auto existingTargetId = (*existingTarget)->targetId;
@@ -373,7 +374,7 @@ Result<Void> StorageTargets::create(const CreateTargetReq &req) {
       // 配置保存失败立即退出，成功的比例变更不会等待后续复用判断。
       RETURN_AND_LOG_ON_ERROR((*existingTarget)->storageTarget->setMaxDiskSpaceUsageRatio(req.maxDiskSpaceUsageRatio));
     }
-  // 查不到可用链目标时，旧版扩容请求不能转成创建操作。
+  // 查链失败时只有旧版扩容请求在此退出，普通创建仍会按目标编号查表。
   } else if (req.addChunkSize) {
     // Legacy resize requests must never create a missing target.
     auto msg = fmt::format("target {} {} is not existing", req.chainId, req.targetId);
@@ -395,7 +396,7 @@ Result<Void> StorageTargets::create(const CreateTargetReq &req) {
         return makeError(StorageCode::kStorageInitFailed, std::move(msg));
       }
       XLOGF(INFO, "target {} is already existing, return succ", req.targetId);
-      // 已有路径只检查存在性，直接返回而不重新加载配置。
+      // 此处只要求请求路径存在，不核对表中路径，也不重读 target.toml 或恢复离线实例。
       return Void{};
     } else {
       auto msg = fmt::format("target {} is already existing", req.targetId);
@@ -443,18 +444,18 @@ Result<Void> StorageTargets::createTarget(uint32_t diskIndex, PhysicalConfig &co
     RETURN_AND_LOG_ON_ERROR(exists);
     // 已有配置携带真实物理前缀，可能早已与请求链号不同。
     if (*exists) {
-      // 重新读取并校验磁盘配置，不合并新请求中的候选字段。
+      // 按文件中的链号、前缀和容量阈值加载，在线请求的候选值不会覆盖这些字段。
       return loadTarget(config.path);
     }
   }
   // 创建仅绑定到盘引擎的对象，目标身份由下一步配置确定。
   auto storageTarget = makeTarget(diskIndex);
-  // 先在全节点前缀表中占位，避免其他创建者同时选中该编号。
+  // 先为该路径占用前缀，锁只保护前缀表，不覆盖后续建目录和写配置。
   initTargetEngineId(config);
   // 创建失败直接返回，此处不会撤销已经登记的前缀。
   RETURN_AND_LOG_ON_ERROR(storageTarget->create(config));
   XLOGF(INFO, "Create storage target {} at {}", storageTarget->targetId(), config.path.string());
-  // 配置已写入后才尝试发布，登记失败仍会留下可加载的磁盘配置。
+  // 登记失败会留下正式配置，重试若允许复用且表中仍无此编号，可从上方加载分支重新登记。
   return targetMap_.addStorageTarget(storageTarget);
 }
 
@@ -566,7 +567,7 @@ Result<Void> StorageTargets::loadTarget(const Path &targetPath) {
       return makeError(StorageCode::kStorageInitFailed, std::move(msg));
     }
   }
-  // 释放前缀锁后再更新目标表，登记失败不会自动删除先前的占位。
+  // 释放前缀锁后，目标表还会检查同号旧实例是否已退出，登记失败仍保留前缀占位。
   RETURN_AND_LOG_ON_ERROR(targetMap_.addStorageTarget(storageTarget));
   return Void{};
 }
@@ -641,7 +642,7 @@ Result<std::vector<SpaceInfo>> StorageTargets::spaceInfos(bool force) {
     auto usedSize = engines_[index]->raw_used_size();
     // 总容量直接使用文件系统报告的字节数。
     info.capacity = spaceInfo.capacity;
-    // 在文件系统空闲量上加回引擎内部预留字节，反映还能分配给块的空间。
+    // free 包含引擎已分配但可复用的空槽字节，具体规格的块未必能用上所有空槽。
     info.free = spaceInfo.free + usedSize.reserved_size;
     // 可用量保留文件系统原值，不加回引擎预留空间。
     info.available = spaceInfo.available;
@@ -662,7 +663,7 @@ Result<std::vector<SpaceInfo>> StorageTargets::spaceInfos(bool force) {
   return ret;
 }
 
-// 上层先确认目标不可恢复地离线且旧对象已释放，此处只负责清理物理资源。
+// 上层检查离线标志和旧实例的弱引用，force 只放宽仍有活动链信息时的删除限制。
 Result<Void> StorageTargets::removeTarget(const Target &target) {
   // 即使有盘号和前缀也拒绝删除尚无链号的目标。
   if (target.chainId == ChainId{}) {
@@ -673,7 +674,7 @@ Result<Void> StorageTargets::removeTarget(const Target &target) {
   }
   // 使用离线表项保存的盘号和物理前缀清理块，迁链后不能用当前链号代替。
   auto result = ChunkEngine::removeAllChunks(*engines_[target.diskIndex], target.prefixId);
-  // 批量清理失败时先报告引擎错误，后面会在删除目录前退出。
+  // 引擎遇到活跃的在写记录就拒绝删除，否则每批最多清理 4096 个键，后续失败不撤销已完成的批次。
   if (UNLIKELY(!result)) {
     // 同时记录目标目录和共享引擎路径，便于定位元数据清理故障。
     ImportantEvent::reportNoexcept(ImportantEvent::Type::RocksDBFailure, "storage_targets", [&](ImportantEvent &event) {
@@ -689,7 +690,7 @@ Result<Void> StorageTargets::removeTarget(const Target &target) {
           .addMetricTag(monitor::TagKey::kTag, "remove_target_metadata");
     });
   }
-  // 保留目录和前缀占位，调用方也不会继续删除目标表项。
+  // 清理失败保留目录、前缀和表项，再次请求删除时仍从该前缀开始扫描。
   RETURN_AND_LOG_ON_ERROR(result);
 
   boost::system::error_code ec{};

@@ -35,15 +35,15 @@ class StorageTargets {
     // the legacy layout `{target_path}/engine/meta`. if set, the meta RocksDB of the engine
     // on disk at `{target_path}` is placed at
     // `{meta_rocksdb_path}/{target_path with '/' replaced by '_'}`.
-    // 留空沿用引擎下的元数据库目录，指定时按转义后的根路径分库。
+    // 指定独立库根目录时，数据路径中的斜杠都换成下划线，配置时须避免转换后重名。
     CONFIG_ITEM(meta_rocksdb_path, Path{});
-    // 控制引擎预写日志是否使用直接输入输出。
+    // 启用预写日志直接写入时，引擎还会为暂存的非内联、非删除写入记录脏块。
     CONFIG_ITEM(use_direct_io_for_wal, false);
     // 将直接读选项传给元数据库，与目标读取块数据的缓冲开关分开。
     CONFIG_ITEM(use_direct_reads, false);
     // 正数按路径均分为各库的块缓存字节数，零值不显式指定缓存大小。
     CONFIG_ITEM(block_cache_size, 0_B);
-    // 热更新时按已打开的引擎数重新分配元数据缓存字节预算。
+    // 默认值虽用容量字面量，Rust 引擎把均分后的数值直接用作元数据缓存条目上限。
     CONFIG_HOT_UPDATED_ITEM(meta_cache_max_size, 400_MB);  // total meta-cache budget, split across target engines.
     // 空间快照在此时长内可复用，强制查询会跳过缓存命中。
     CONFIG_HOT_UPDATED_ITEM(space_info_cache_timeout, 5_s);
@@ -72,7 +72,7 @@ class StorageTargets {
       : config_(config),
         targetMap_(targetMap) {}
 
-  // 在给定执行器组上逐盘打开引擎并检查脏块，完成后才安装热更新回调。
+  // 各盘分别调度打开和脏块检查任务，按配置顺序接收结果，全部成功后才安装热更新回调。
   Result<Void> init(CPUExecutorGroup &executor);
 
   // create a batch of storage targets.
@@ -80,7 +80,7 @@ class StorageTargets {
   Result<Void> create(const CreateConfig &createConfig);
 
   // create new storage target.
-  // 在线请求需要有效盘号和非零链号，同链创建按链号串行执行。
+  // 在线请求需要有效盘号和非零链号，同链创建串行执行，成功应答不代表目标已经能服务。
   Result<Void> create(const CreateTargetReq &req);
 
   // open a batch of storage targets.
@@ -88,11 +88,11 @@ class StorageTargets {
   Result<Void> load(CPUExecutorGroup &executor);
 
   // load a target.
-  // 单独重载时按父目录定位已有引擎，校验身份和前缀后再发布。
+  // 启动扫描、复用已有目录和离线重载都按父目录定位引擎，校验身份和前缀后登记目标。
   Result<Void> loadTarget(const Path &targetPath);
 
   // get space info.
-  // 返回按配置顺序排列的整组空间信息，传入真值要求重新查询所有盘。
+  // 按配置顺序返回各盘空间和目标清单，创建或删除后若需跳过旧快照须指定 force。
   Result<std::vector<SpaceInfo>> spaceInfos(bool force);
 
   // get target paths.
@@ -111,7 +111,7 @@ class StorageTargets {
   auto &engines() const { return engines_; }
 
   // remove target.
-  // 调用方先确认目标离线且旧引用已释放，物理删除成功后再移除表项。
+  // 调用方先检查不可自动恢复的离线标志和旧实例的弱引用，物理清理成功后再移除表项。
   Result<Void> removeTarget(const Target &target);
 
  private:
@@ -119,7 +119,7 @@ class StorageTargets {
   std::shared_ptr<StorageTarget> makeTarget(uint32_t diskIndex);
   // 可复用已有配置，否则为新目标占用前缀并写配置后登记。
   Result<Void> createTarget(uint32_t diskIndex, PhysicalConfig &config, bool allowExisting);
-  // 在全节点前缀表内登记非零编号，冲突时把替代编号写回配置。
+  // 在本管理器的所有根目录间分配非零前缀，候选值已归其他路径时改用随机编号。
   void initTargetEngineId(PhysicalConfig &config);
 
   friend struct test::StorageTargetsHelper;

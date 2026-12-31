@@ -107,9 +107,9 @@ Result<std::string> getDeviceUUID(const Path &path) {
   return getDeviceUUIDResult->at(st.st_dev);
 }
 
-// 先写完整临时配置再同目录改名，避免读者打开正在写入的正式文件。
+// 先写临时文件再同目录改名，启动扫描只识别正式文件，不会接管失败后留下的临时文件。
 Result<Void> saveTargetConfig(const PhysicalConfig &newTargetConfig, uint32_t diskIndex) {
-  // 同一目标的改写共用临时文件名，运行期的两个设置接口共用一把锁。
+  // 同一路径共用临时文件名，两个设置接口在同一实例内互斥，创建路径不持这把锁。
   Path tempPath = newTargetConfig.path / fmt::format("{}.tmp", kPhysicalConfigFileName);
   // 清除先前操作遗留的错误号，以便定位打开文件阶段的失败。
   errno = 0;
@@ -364,7 +364,7 @@ Result<Void> StorageTarget::load(const Path &path) {
   }
 
   // Keep the original namespace if an older target later moves to another chain.
-  // 在内存中固定旧目标的原链号前缀，下次保存配置时一并写出。
+  // 旧配置仅有非零链号时先把它固定为引擎编号，重载后即使立即迁链也沿用原键空间。
   config.engine_id = config.prefix();
   // 校验完成后才接管配置，单纯加载不会重写磁盘文件。
   targetConfig_ = std::move(config);
@@ -379,7 +379,7 @@ Result<Void> StorageTarget::setChainId(ChainId chainId, bool force /* = false */
   std::lock_guard lock(configMutex_);
   // 已绑定且未要求强制迁链时，即使传入不同链号也保持原值。
   if (targetConfig_.chain_id != 0 && !force) {
-    // 无需写文件的重复绑定同样向调用者返回成功。
+    // 成功返回不保证链号等于入参，普通路由更新还会复查实际链号。
     return Void{};
   }
 
@@ -417,7 +417,7 @@ void StorageTarget::aioPrepareBatchRead(std::span<AioReadJob *> jobs,
                                         bool readUncommitted /* = false */,
                                         bool updateAccessTsPrimary /* = false */,
                                         bool updateAccessTsSecondary /* = false */) {
-  // 引擎按前缀取块并逐项填入准备结果，两类访问时间开关分别与单项标志合并。
+  // 转发读沿用已持有的块，需查表时才将主、次访问时间开关分别与单项标志取或。
   ChunkEngine::aioPrepareBatchRead(engine_,
                                    jobs,
                                    prefixId(),
@@ -426,9 +426,8 @@ void StorageTarget::aioPrepareBatchRead(std::span<AioReadJob *> jobs,
                                    updateAccessTsPrimary,
                                    updateAccessTsSecondary);
 
-  // 从零累计本批准备后的对齐字节数。
+  // 准备失败也会进入统计，不能用这项总量推算实际读盘字节数。
   auto length = 0ul;
-  // 遍历传入的全部任务，此处不按准备状态筛选。
   for (auto job : jobs) {
     // 使用对齐后的读取长度，实际返回的字节由读段完成路径另计。
     length += job->alignedLength();
@@ -522,15 +521,16 @@ void StorageTarget::updateChunk(UpdateJob &job) {
         break;
     }
   }
-  // 写入任务的长度结果并触发通知，等待方恢复后可能立即释放任务。
+  // 截断和扩展成功返回调整后的块长，其他成功操作返回请求长度，单位均为字节。
+  // 只更新首项 lengthInfo 并发出通知，等待方恢复后可立即取走结果并释放任务。
   job.setResult(std::move(result));
 }
 
-// 收集尚由提交上下文持有的写入块，交给引擎放弃这些待提交版本。
+// 转发因访问时间戳冲突或空间不足中止时，上层安排此任务删除本地已暂存的写入记录。
 void StorageTarget::discardChunks(UpdateJob &job) {
   // 数组临时保存从各上下文移出的裸指针，随后由 Rust 接管。
   std::vector<chunk_engine::WritingChunk *> chunks;
-  // 按链表项数预留上界，实际写入块数可以更少。
+  // 按提交链长度预留空间，读锁项没有写入块可移交。
   chunks.reserve(list_length(job.commitCtx()));
   // 遍历同一任务的整条提交链，逐项交出尚未转移的所有权。
   LIST_FOREACH(item, job.commitCtx()) {
@@ -552,7 +552,7 @@ void StorageTarget::discardChunks(UpdateJob &job) {
     // 用零长度表示丢弃完成，并唤醒该任务的等待方。
     job.setResult(0);
   } else {
-    // 将引擎错误转成元数据设置失败并通过同一通知路径返回。
+    // 丢弃失败时上层用此错误覆盖原转发错误，仍在表中的候选可能已标为中止。
     job.setResult(makeError(StorageCode::kChunkMetadataSetError, std::move(error)));
   }
 }
@@ -571,7 +571,7 @@ void StorageTarget::commitChunks(std::span<UpdateJob *> jobs) {
 
 // 根据区间编码和配置选择单键查询或范围扫描，并统一缺失键的返回语义。
 Result<std::vector<std::pair<ChunkId, ChunkMetadata>>> StorageTarget::queryChunks(const ChunkIdRange &chunkIdRange) {
-  // 先拒绝跨编码区间，避免无效请求被后面的空结果分支掩盖。
+  // 即使请求零条也先检查编码，旧编码区间允许用单字节 0x80 作排他上界。
   RETURN_ON_ERROR(validateChunkIdRangeEncoding(chunkIdRange));
   // 上限为零或半开区间为空时无需访问引擎。
   if (chunkIdRange.maxNumChunkIdsToProcess == 0 || chunkIdRange.begin >= chunkIdRange.end) {
@@ -632,7 +632,7 @@ Result<std::vector<std::vector<std::pair<ChunkId, ChunkMetadata>>>> StorageTarge
 
 // 在本目标的时间索引查询路径中限制返回的块数。
 Result<std::vector<ChunkMeta>> StorageTarget::queryChunksByTimestamp(const TimestampRange &range, uint32_t maxCount) {
-  // 同时传递时间范围、数量上限和目标前缀，避免混入同盘其他目标。
+  // 返回时间索引保存的访问统计，不合并批读另行更新的访问时间和次数。
   auto result = ChunkEngine::queryChunksByTimestamp(engine_, range, maxCount, prefixId());
   // 查询失败时保留原始状态供调用方判断。
   if (UNLIKELY(!result)) {
@@ -658,7 +658,7 @@ Result<ChunkMetadata> StorageTarget::queryChunk(const ChunkId &chunkId) {
 Result<Void> StorageTarget::getAllMetadata(ChunkMetaVector &metadataVec,
                                            const ChunkId *pageBegin,
                                            std::optional<uint32_t> maxCount) {
-  // 有数量上限才使用包含起点的分页接口，否则按整个前缀读取。
+  // 分页包含起点，全量和分页都会用同键在写记录覆盖已提交元数据。
   auto result = ChunkEngine::getAllMetadata(engine_, prefixId(), metadataVec, pageBegin, maxCount);
   // 读取失败时把错误与本次目标扫描关联。
   if (UNLIKELY(!result)) {
@@ -668,7 +668,7 @@ Result<Void> StorageTarget::getAllMetadata(ChunkMetaVector &metadataVec,
   return result;
 }
 
-// 为管理查询寻找下一页实际存在的首键，避免自行推算编码后继。
+// 管理查询达到单页上限、无法多读一项时，另取一次视图探测下一页首键。
 Result<std::optional<ChunkId>> StorageTarget::nextMetadataChunkId(const ChunkId &lastId) {
   // 用独立容器探测游标，不改动已返回的页内容。
   ChunkMetaVector tail;
@@ -688,7 +688,7 @@ Result<std::optional<ChunkId>> StorageTarget::nextMetadataChunkId(const ChunkId 
 Result<SyncChunkPage> StorageTarget::querySyncChunkPage(const SyncChunkBoundary &begin,
                                                         const SyncChunkBoundary &upperBound,
                                                         uint32_t maxCommitted) {
-  // 下层校验边界与正数上限，写入中条目不占已提交条目的配额。
+  // 正数上限只约束已提交键，覆盖区间内的在写项可增加页长，同键时优先返回在写版本。
   auto result = ChunkEngine::querySyncChunkPage(engine_, prefixId(), begin, upperBound, maxCommitted);
   // 同步页读取失败时不构造虚假的已覆盖范围。
   if (UNLIKELY(!result)) {
@@ -698,11 +698,11 @@ Result<SyncChunkPage> StorageTarget::querySyncChunkPage(const SyncChunkBoundary 
   return result;
 }
 
-// 恢复最后服务副本时处理该前缀下遗留的未提交版本。
+// 路由更新把仍有实例的目标从 LASTSRV 转到 SERVING、SYNCING 或 WAITING 时触发恢复。
 Result<Void> StorageTarget::resetUncommitted(ChainVer chainVer) {
-  // 传入恢复所用的链版本，由引擎处理待提交块。
+  // 引擎先改写候选的链版本，再释放在写表分片锁，以 sync=false 提交，保留原删除意图。
   auto result = ChunkEngine::resetUncommittedChunks(engine_, prefixId(), chainVer);
-  // 失败时把状态返回目标表，不能把恢复视作成功。
+  // 失败阻止本轮路由快照发布，已改写的链版本不会随快照一起回滚。
   if (UNLIKELY(!result)) {
     // 按恢复操作记录元数据异常，和普通查询故障区分。
     reportMetadataFailure(*this, "reset_uncommitted", result.error());

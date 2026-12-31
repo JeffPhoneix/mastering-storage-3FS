@@ -9,7 +9,7 @@ namespace hf3fs::storage {
 // 启动扫描以目标子目录里的这个文件识别候选目标。
 static inline constexpr auto kPhysicalConfigFileName = "target.toml";
 
-// 每个目标单独保存一份物理配置，同盘多个目标借助不同前缀共用引擎。
+// 每个目标目录保存一份配置，同一根目录下的目标按键前缀共用一个块引擎。
 class PhysicalConfig {
   // 保存含目标编号的目录路径，加载时必须与传入路径相等。
   SERDE_STRUCT_FIELD(path, Path{});
@@ -27,11 +27,11 @@ class PhysicalConfig {
   SERDE_STRUCT_FIELD(only_chunk_engine, false);
   // 非零值固定块键的命名空间，迁链时无需跟着改写已有键。
   SERDE_STRUCT_FIELD(engine_id, uint32_t{});
-  // 目标已用字节占整盘容量的比例达到此值时，巡检会标记拒绝新建块。
+  // 整盘容量非零时，巡检用本目标的物理段总字节数除以整盘容量，达到此阈值就标记拒绝新建块。
   SERDE_STRUCT_FIELD(max_disk_space_usage_ratio, 1.0);
 
  public:
-  // 兼容尚未分配独立引擎编号的目标，加载时会把回退结果填回内存配置。
+  // 旧配置的引擎编号为零时沿用原链号，加载时把结果填回内存，避免迁链后找不到原有块。
   uint32_t prefix() const { return engine_id == 0 ? chain_id : engine_id; }
 };
 
