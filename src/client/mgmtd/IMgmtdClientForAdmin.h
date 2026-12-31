@@ -8,7 +8,7 @@ namespace hf3fs::client {
 // 管理命令通过此接口修改集群状态，写请求携带操作者身份，由管理节点校验集群和管理员权限。
 class IMgmtdClientForAdmin : public ICommonMgmtdClient {
  public:
-  // 批量创建链，已有链只核对目标成员是否一致，不能靠重新提交列表更换成员。
+  // 批量建链时，已有链按排序后的目标编号逐项比对，成员相同就保留原顺序和首选顺序。
   virtual CoTryTask<mgmtd::SetChainsRsp> setChains(const flat::UserInfo &userInfo,
                                                    const std::vector<flat::ChainSetting> &chains) = 0;
 
@@ -18,13 +18,13 @@ class IMgmtdClientForAdmin : public ICommonMgmtdClient {
                                                            const std::vector<flat::ChainId> &chains,
                                                            const String &desc) = 0;
 
-  // 按节点类型提交配置正文和变更说明，返回管理节点保存的版本，各节点随后独立应用。
+  // 按节点类型发布配置，返回的是管理端保存的版本，不能据此判断各节点是否已应用。
   virtual CoTryTask<flat::ConfigVersion> setConfig(const flat::UserInfo &userInfo,
                                                    flat::NodeType nodeType,
                                                    const String &content,
                                                    const String &desc) = 0;
 
-  // 启用被禁用的节点会使其进入等待心跳连接的状态，成功返回时节点未必已上线。
+  // 管理节点拒绝启用自身，其他已禁用节点启用后进入 HEARTBEAT_CONNECTING，仍需等待心跳。
   virtual CoTryTask<void> enableNode(const flat::UserInfo &userInfo, flat::NodeId nodeId) = 0;
 
   // 把节点标为禁用并保留注册记录，管理主节点拒绝禁用自身。
@@ -51,13 +51,13 @@ class IMgmtdClientForAdmin : public ICommonMgmtdClient {
   // 按通用标识的前缀筛选标签条目，空前缀匹配全部标识。
   virtual CoTryTask<std::vector<mgmtd::UniversalTagsEntry>> listUniversalTags(const String &prefix) = 0;
 
-  // 链头为 LASTSRV 且有后继时将其移到末尾，由后继接替，强行切换可能丢失数据。
+  // 强行切换恢复来源可能丢失数据，仅当链头为 LASTSRV 且有后继时才轮转，否则成功返回原链。
   virtual CoTryTask<flat::ChainInfo> rotateLastSrv(const flat::UserInfo &userInfo, flat::ChainId chainId) = 0;
 
-  // 尝试向首选顺序推进一步，若首个错位位置期望的目标尚未服务则返回原链。
+  // 首个错位处的首选目标须为 SERVING 才会把当前占位者移到链尾，一次轮转后首选目标仍可能未到位。
   virtual CoTryTask<flat::ChainInfo> rotateAsPreferredOrder(const flat::UserInfo &userInfo, flat::ChainId chainId) = 0;
 
-  // 保存指定链的首选目标顺序，列表须非空、无重复且成员都在链内，实际轮转另行执行。
+  // 首选顺序可只指定链的前几位，列表须非空、无重复且成员都在链内，实际轮转另行执行。
   virtual CoTryTask<flat::ChainInfo> setPreferredTargetOrder(
       const flat::UserInfo &userInfo,
       flat::ChainId chainId,
@@ -75,7 +75,7 @@ class IMgmtdClientForAdmin : public ICommonMgmtdClient {
   // 仅删除已清空目标的链，调用方还需自行核对链表引用。
   virtual CoTryTask<void> removeChain(const flat::UserInfo &userInfo, flat::ChainId chainId) = 0;
 
-  // 以映射信息中的链表编号、版本和分组参数建立 CR 与 EC 链之间的对应关系。
+  // 建立映射时两侧链表须非空且能各自划分为相同数量的完整分组，EC 表中的每条链须恰有一个目标。
   virtual CoTryTask<void> addCrEcMapping(const flat::UserInfo &userInfo, const flat::CrEcMappingInfo &info) = 0;
 
   // 按映射编号解除关联，管理节点找不到该映射时返回错误。
@@ -87,7 +87,7 @@ class IMgmtdClientForAdmin : public ICommonMgmtdClient {
                                             flat::ChainTableVersion crChainTableVersion,
                                             flat::ChainTableVersion ecChainTableVersion) = 0;
 
-  // 等待目标被标为禁用、本次或更新的禁用时间戳已持久化且本地状态离线，超时不撤销请求。
+  // 须在同一快照中看到目标已禁用、本地状态为 OFFLINE，且禁用时间戳与持久化值相等并不早于本次请求。
   virtual CoTryTask<void> disableTarget(const flat::UserInfo &userInfo, const flat::TargetId targetId) = 0;
 };
 }  // namespace hf3fs::client

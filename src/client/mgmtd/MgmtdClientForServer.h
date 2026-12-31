@@ -32,19 +32,19 @@ class MgmtdClientForServer : public CommonMgmtdClient<IMgmtdClientForServer> {
       // 底层接管集群标识和桩工厂，后台执行器在随后调用 start 时绑定。
       : CommonMgmtdClient(std::make_shared<MgmtdClient>(std::move(clusterId), std::move(stubFactory), config)) {}
 
-  // 返回带等待句柄的心跳任务，底层遇到陈旧版本会校正序号并额外尝试一次。
+  // 心跳序号过旧时校正后最多重组一次心跳，每次组装的请求遇到 RPC 类错误或 kNotPrimary 还可重发一次。
   CoTryTask<mgmtd::HeartbeatRsp> heartbeat() final { return client_->heartbeat(); }
 
-  // 提交不带等待句柄的心跳，调用者只能获知入队结果。
+  // 队列项只记录发送意图，处理时才读取载荷，因此排队期间发布的新状态也可能随本次心跳上报。
   Result<Void> triggerHeartbeat() final { return client_->triggerHeartbeat(); }
 
   // 存储操作发现链版本落后时可请求条件刷新，无需在请求路径上等待管理节点应答。
   Result<Void> triggerRoutingInfoRefresh(std::string_view reason) final {
-    // 底层尝试加锁，锁忙或已有刷新未完成时直接返回成功，新建任务时复制原因字符串。
+    // 锁忙时直接返回成功，拿到锁后若尚未启动或正在停机则返回 kExit，已有异步刷新在途时不重复调度。
     return client_->triggerRoutingInfoRefresh(reason);
   }
 
-  // 移交应用信息供首次心跳读取，缺失时底层会在发送前报参数错误。
+  // 首次组装时缺少应用信息会报参数错误，一旦据此创建心跳对象，即使缺少载荷导致发送失败也会复用该身份。
   void setAppInfoForHeartbeat(flat::AppInfo info) final { client_->setAppInfoForHeartbeat(std::move(info)); }
 
   // 原子替换服务端监听器，正在处理应答的代码可持有原回调直到调用结束。
@@ -62,10 +62,10 @@ class MgmtdClientForServer : public CommonMgmtdClient<IMgmtdClientForServer> {
     client_->setHeartbeatFailureCallback(std::move(callback));
   }
 
-  // 原子发布新的载荷快照，发送心跳仍需等待定时任务或另行触发。
+  // 原子发布载荷并不触发发送，存储端另行比较目标列表，有变化时由巡检合并触发额外心跳。
   void updateHeartbeatPayload(HeartbeatPayload payload) final { client_->updateHeartbeatPayload(std::move(payload)); }
 
-  // 在给定总时限内校验存储管理员身份，超时或取消后即使收到成功应答也不能授权。
+  // 所有候选节点共用一份时间预算，仅指定的通信类错误允许换节点，收到应答后还要复查取消和超时。
   CoTryTask<mgmtd::ValidateStorageAdminRsp> validateStorageAdmin(const flat::UserInfo &userInfo,
                                                                  Duration timeout) final {
     // 底层复制用户信息并用独立的桩访问候选节点，绕开串行心跳队列，停机时等待在途校验结束。

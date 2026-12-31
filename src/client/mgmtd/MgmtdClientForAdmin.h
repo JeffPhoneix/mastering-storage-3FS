@@ -22,7 +22,7 @@ class MgmtdClientForAdmin : public CommonMgmtdClient<IMgmtdClientForAdmin> {
     }
   };
 
-  // 复用现有管理连接和路由，避免为另一组管理调用重新探测主节点。
+  // 文件系统客户端用此构造函数共享已有实例，原有的会话续期和路由刷新开关保持不变。
   explicit MgmtdClientForAdmin(std::shared_ptr<MgmtdClient> client)
       // 基类接管这份共享引用，其他持有者仍可访问同一个工作队列。
       : CommonMgmtdClient(std::move(client)) {}
@@ -37,7 +37,7 @@ class MgmtdClientForAdmin : public CommonMgmtdClient<IMgmtdClientForAdmin> {
   // 上传链定义时保留各目标的原始排列，供新链初始化服务顺序和可选的首选顺序。
   CoTryTask<mgmtd::SetChainsRsp> setChains(const flat::UserInfo &userInfo,
                                            const std::vector<flat::ChainSetting> &chains) final {
-    // 底层把整批设置和用户信息装入同一请求，返回管理节点的批量处理结果。
+    // 主节点先校验整批设置，若全部是成员相同的已有链，直接返回成功。
     return client_->setChains(userInfo, chains);
   }
 
@@ -46,7 +46,7 @@ class MgmtdClientForAdmin : public CommonMgmtdClient<IMgmtdClientForAdmin> {
                                                    flat::ChainTableId tableId,
                                                    const std::vector<flat::ChainId> &chains,
                                                    const String &desc) final {
-    // 将描述一并交给主节点比较，调用者从应答的 chainTableVersion 读取实际版本。
+    // 应答保留实际链表版本，文件系统的 ClientForAdmin::set_chain_table 只检查成败并丢弃版本号。
     return client_->setChainTable(userInfo, tableId, chains, desc);
   }
 
@@ -55,7 +55,7 @@ class MgmtdClientForAdmin : public CommonMgmtdClient<IMgmtdClientForAdmin> {
                                            flat::NodeType nodeType,
                                            const String &content,
                                            const String &desc) final {
-    // 底层从成功应答提取配置版本，失败则传播错误，调用方无需等待节点逐个应用。
+    // 主节点按该类型的最新版本递增，即使重复提交相同正文也会生成新版本。
     return client_->setConfig(userInfo, nodeType, content, desc);
   }
 
@@ -67,7 +67,7 @@ class MgmtdClientForAdmin : public CommonMgmtdClient<IMgmtdClientForAdmin> {
 
   // 请求禁用节点，保留其身份以便之后重新启用。
   CoTryTask<void> disableNode(const flat::UserInfo &userInfo, flat::NodeId nodeId) final {
-    // 底层等待状态变更应答，主节点拒绝操作或节点不存在时向调用者返回错误。
+    // 节点已禁用时主节点直接返回成功，首次禁用会写入禁用标签并将状态改为 DISABLED。
     return client_->disableNode(userInfo, nodeId);
   }
 
@@ -77,7 +77,7 @@ class MgmtdClientForAdmin : public CommonMgmtdClient<IMgmtdClientForAdmin> {
     return client_->registerNode(userInfo, nodeId, type);
   }
 
-  // 修改节点标签时还要读取变更后的节点状态，因为禁用标签会影响该状态。
+  // 增删禁用标签也会切换节点状态，调用方可从返回的节点信息核对结果。
   CoTryTask<flat::NodeInfo> setNodeTags(const flat::UserInfo &userInfo,
                                         flat::NodeId nodeId,
                                         const std::vector<flat::TagPair> &tags,
@@ -109,7 +109,7 @@ class MgmtdClientForAdmin : public CommonMgmtdClient<IMgmtdClientForAdmin> {
 
   // 请求由当前 LASTSRV 的后继接替链头。
   CoTryTask<flat::ChainInfo> rotateLastSrv(const flat::UserInfo &userInfo, flat::ChainId chainId) final {
-    // 选择未指定新链头的重载，底层以空的 first 发出请求并返回实际链状态。
+    // 此重载不指定接替者，轮转时第二个目标成为 LASTSRV，其余目标的公开状态改为 OFFLINE。
     return client_->rotateLastSrv(userInfo, chainId);
   }
 
@@ -132,7 +132,7 @@ class MgmtdClientForAdmin : public CommonMgmtdClient<IMgmtdClientForAdmin> {
                                          flat::ChainId cid,
                                          flat::TargetId tid,
                                          mgmtd::UpdateChainReq::Mode mode) final {
-    // 原样传递普通或强制模式，强制移除会保留目标记录供恢复时重新加入。
+    // FORCE_REMOVE 摘除成员但保留目标记录，重试时若成员已不在链中则返回原链。
     return client_->updateChain(userInfo, cid, tid, mode);
   }
 
@@ -147,7 +147,7 @@ class MgmtdClientForAdmin : public CommonMgmtdClient<IMgmtdClientForAdmin> {
 
   // 新增一组 CR 和 EC 链表之间的映射。
   CoTryTask<void> addCrEcMapping(const flat::UserInfo &userInfo, const flat::CrEcMappingInfo &info) final {
-    // 把完整映射交给主节点校验两侧版本、分组大小和链占用情况，成功时只返回完成状态。
+    // 主节点按指定版本查表，文件系统的 ClientForAdmin::add_cr_ec_mapping 将两侧版本都固定为 1。
     return client_->addCrEcMapping(userInfo, info);
   }
 
@@ -166,9 +166,10 @@ class MgmtdClientForAdmin : public CommonMgmtdClient<IMgmtdClientForAdmin> {
     return client_->updateCrEcMapping(userInfo, mappingId, crChainTableVersion, ecChainTableVersion);
   }
 
-  // 禁用单个目标时需等到路由快照反映禁用结果。
+  // 调用前应已有路由快照，主节点应答后底层即使刷新失败也会直接解引用缓存检查禁用进度。
   CoTryTask<void> disableTarget(const flat::UserInfo &userInfo, const flat::TargetId targetId) final {
-    // 底层发出带时间戳的请求后周期刷新路由并检查持久化和离线状态，目标消失或等待超限均报错。
+    // 从首轮起每十轮刷新一次，快照缺少目标立即报错，条件未齐则等待 100 毫秒。
+    // 等待轮数按配置时长除以 100 毫秒计算，至少 1000 轮，耗尽后返回超时且不撤销禁用。
     return client_->disableTarget(userInfo, targetId);
   }
 };

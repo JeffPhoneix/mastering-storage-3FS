@@ -9,13 +9,13 @@ class MgmtdClientForClient : public CommonMgmtdClient<IMgmtdClientForClient> {
  public:
   // 客户端角色通过周期续期接收配置，另行刷新供存储访问使用的路由。
   struct Config : MgmtdClient::Config {
-    // 设定启动后台任务时采用的默认开关。
+    // 以 startBackground=false 启动时只运行工作队列，之后可用 startBackgroundTasks 按这些开关启动周期任务。
     Config() {
       // 定时按当前版本查询路由变化，让后续请求能读到新快照。
       set_enable_auto_refresh(true);
       // 客户端没有服务节点的心跳载荷，关闭自动节点心跳。
       set_enable_auto_heartbeat(false);
-      // 启动后台任务后周期续期，手动建立会话成功后仍需持续上报。
+      // 自动续期和手动续期共用同一请求及序号，FUSE 在启动后台任务前就设置会话载荷。
       set_enable_auto_extend_client_session(true);
     }
   };
@@ -32,13 +32,13 @@ class MgmtdClientForClient : public CommonMgmtdClient<IMgmtdClientForClient> {
       // 移交集群标识和桩工厂的所有权，构造完成后仍需调用 start 启动工作队列。
       : CommonMgmtdClient(std::make_shared<MgmtdClient>(std::move(clusterId), std::move(stubFactory), config)) {}
 
-  // 返回由工作队列串行执行的续期任务，未设置会话快照时任务返回参数错误。
+  // 续期出队后若缺少载荷则返回参数错误，FUSE 启动时由 establishClientSession 最多调用 40 次。
   CoTryTask<void> extendClientSession() final { return client_->extendClientSession(); }
 
-  // 移动整份载荷供底层原子发布，已读取旧快照的续期仍可用完它。
+  // 原子发布载荷，工作队列串行处理续期，仅在尚无请求或 clientId、data 变化时用快照重建请求。
   void setClientSessionPayload(ClientSessionPayload payload) { client_->setClientSessionPayload(std::move(payload)); }
 
-  // 将回调移入客户端专用槽位，成功续期携带新配置时才会读取并调用它。
+  // 续期应答带配置时才读取此回调，与同一实例处理服务心跳的配置回调分开保存。
   void setConfigListener(ConfigListener listener) final { client_->setClientConfigListener(std::move(listener)); }
 };
 }  // namespace hf3fs::client
