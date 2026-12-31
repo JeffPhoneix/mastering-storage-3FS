@@ -37,7 +37,7 @@ void RDMABuf::Inner::deallocate(Inner *ptr) {
   if (ptr) {
     // 尝试取得强引用，让池在本次归还结束前保持存活。
     auto pool = ptr->pool_.lock();
-    // 池仍存在时，由它按当前容量决定缓存还是销毁。
+    // 能取得池引用才可归还，此时只知道本地引用已释放，无法判断对端是否读完。
     if (pool) {
       // 归还整块注册区，切片的起点和长度不参与回收。
       pool->deallocate(ptr);
@@ -45,7 +45,7 @@ void RDMABuf::Inner::deallocate(Inner *ptr) {
       return;
     }
   }
-  // 独立分配或池已销毁时就地注销，空指针也可直接删除。
+  // 独立块或原池已失效的块直接析构，例如存储层在 BufferPool::init 返回后仍持有的整块。
   delete ptr;
 }
 
@@ -81,7 +81,7 @@ RDMABuf RDMABuf::createFromUserBuffer(uint8_t *buf, size_t len) {
   RDMABuf::Inner inner(buf, len);
   // 跳过内部内存分配，直接用原地址向各设备申请注册。
   if (inner.registerMemory() != 0) {
-    // 部分注册成功时由临时对象撤销已有注册，原内存仍归调用方。
+    // 临时对象清理已有注册，StorageClient::registerIOBuffer 将空句柄转为 kMemoryError。
     return RDMABuf();
   }
   // 共享引用只延长注册的寿命，调用方仍需维持原始内存有效。
@@ -91,7 +91,7 @@ RDMABuf RDMABuf::createFromUserBuffer(uint8_t *buf, size_t len) {
 // 先逐设备撤销注册，再按内存归属决定是否交还分配器。
 RDMABuf::Inner::~Inner() {
   XLOGF(DBG, "RDMABuf free and deregister, ptr {}", (void *)ptr_);
-  // 按设备编号找回该设备保护域中的注册句柄。
+  // 按析构时的设备列表查槽，清理全部 MR 依赖注册时的设备仍在原编号上。
   for (auto &dev : IBDevice::all()) {
     // 设备编号越过固定槽位上限属于致命错误。
     XLOGF_IF(FATAL, UNLIKELY(dev->id() >= IBDevice::kMaxDeviceCnt), "{} > {}", dev->id(), IBDevice::kMaxDeviceCnt);
@@ -101,7 +101,7 @@ RDMABuf::Inner::~Inner() {
     if (mr) {
       // 通过原设备调用 ibv_dereg_mr，返回非零表示注销失败。
       auto ret = dev->deregMemory(mr);
-      // 失败触发 DFATAL 诊断，此处没有重试注销的分支。
+      // 注销失败只报 DFATAL，不重试，若进程继续执行仍会走下方的自有内存释放路径。
       XLOGF_IF(DFATAL, UNLIKELY(ret != 0), "RDMABuf failed to dereg buffer {} ({} bytes)", (void *)ptr_, capacity_);
     }
   }
@@ -218,7 +218,7 @@ int RDMABuf::Inner::registerMemory() {
         .devId = dev->id(),
     };
   }
-  // 遍历结束才允许直接复制缓存，设备列表为空时也会走到这里。
+  // 设备列表为空也会标记缓存就绪，此时导出的描述符没有可供 RDMAReqBatch::add 匹配的有效设备键。
   rkeysValid_ = true;
 
   XLOGF(DBG, "RDMABuf registered, ptr {}, capacity {}", (void *)ptr_, capacity_);
@@ -269,7 +269,7 @@ CoTask<RDMABuf> RDMABufPool::allocate(std::optional<folly::Duration> timeout) {
       auto result = co_await folly::coro::co_awaitTry(folly::coro::timeoutNoDiscard(sem_.co_wait(), timeout.value()));
       // 限时等待以异常结束时，本次没有进入借出记账阶段。
       if (result.hasException()) {
-        // 返回无效视图，调用方可按申请失败处理，无需扣减活动数。
+        // RDMAPullSender::send 将此处和新建失败返回的无效视图都转为 kRDMANoBuf。
         co_return RDMABuf();
       }
     } else {
@@ -291,7 +291,7 @@ CoTask<RDMABuf> RDMABufPool::allocate(std::optional<folly::Duration> timeout) {
       auto *buf = freeList_.back();
       // 在锁内摘下指针，避免其他借用者或清理线程再次取到它。
       freeList_.pop_back();
-      // 重新建立共享所有权并恢复全容量视图，返回时释放锁。
+      // 重新包装为全容量视图，原内容未清零，借用方需自行限定有效数据范围。
       co_return RDMABuf(buf);
     }
     // 先计入正在创建的块，让并发缩容能看到这次预留。
@@ -310,7 +310,7 @@ CoTask<RDMABuf> RDMABufPool::allocate(std::optional<folly::Duration> timeout) {
     activeCnt_ -= 1;
     // 删除创建预留，空闲队列中没有对应块可放回。
     createdCnt_--;
-    // 归还令牌，让等待者有机会重新申请。
+    // 即使锁外注册期间发生缩容，失败路径也直接补回令牌，不走正常归还的超额判断。
     sem_.signal();
   }
   // 成功时交付新块，失败时把无效视图传给上层。
@@ -319,9 +319,9 @@ CoTask<RDMABuf> RDMABufPool::allocate(std::optional<folly::Duration> timeout) {
 
 // 尝试立即取得借用名额，拿到名额后仍可能同步分配和注册内存。
 std::optional<RDMABuf> RDMABufPool::tryAllocate() {
-  // 信号量没有可用令牌时不排队，FUSE 写入可据此选择等待或复制到堆。
+  // WritePayload::copy 允许等待时可改用 allocate，若设了等待人数上限还须先取得等待名额。
   if (!sem_.try_wait()) {
-    // 空结果同时用于表示名额不足和后续新建失败。
+    // Blob KV 分轮补取时遇到空值就用本轮已取得的块执行。
     return std::nullopt;
   }
 
@@ -362,7 +362,7 @@ std::optional<RDMABuf> RDMABufPool::tryAllocate() {
     // 将无效句柄转换为空可选值，避免上层误判为借用成功。
     return std::nullopt;
   }
-  // 由返回值持有注册区，直到最后一个共享视图释放。
+  // 返回的整块与协程路径共用删除器，最后一个视图释放时才结算这次借用。
   return buf;
 }
 
@@ -377,7 +377,7 @@ void RDMABufPool::deallocate(RDMABuf::Inner *buf) {
     activeCnt_ -= 1;
     // 总数未超过目标时保留注册，避免下次申请重复注册。
     if (createdCnt_ <= bufCnt_) {
-      // 先把整块放回队尾，随后获取名额的请求才能复用它。
+      // 先入队再发令牌，已取得令牌但在等锁的申请也可能先取走这块。
       freeList_.push_back(buf);
       // 释放一个借用名额，可唤醒正在等待的分配协程。
       sem_.signal();
@@ -391,7 +391,7 @@ void RDMABufPool::deallocate(RDMABuf::Inner *buf) {
   delete buf;
 }
 
-// 配置回调通过此入口调整目标块数，不改变每块的字节容量。
+// RDMAPullReceiver 随配置增减块数，发送端只扩容，避免注销超时后对端可能仍在读取的源区。
 void RDMABufPool::setBufCnt(size_t newCnt) {
   // 暂存已摘除的空闲块，留到锁外统一注销。
   std::vector<RDMABuf::Inner *> vec;
@@ -416,7 +416,7 @@ void RDMABufPool::setBufCnt(size_t newCnt) {
       for (size_t i = 0; i < diff; ++i) {
         // 若已取到令牌但队列为空，该令牌仍被扣除，本轮调容也会停止。
         if (!sem_.try_wait() || freeList_.empty()) {
-          // 不在锁内等待在用块归还，后续归还会检查是否超额。
+          // 例如尚未借用的池从 4 块缩到 1 块，首轮扣掉一个令牌就退出，仍有 3 个令牌可借。
           break;
         }
         // 保存待销毁块的地址，释放期间无需再访问队列。
@@ -435,7 +435,7 @@ void RDMABufPool::setBufCnt(size_t newCnt) {
   }
 }
 
-// 按上个统计周期的需求峰值清理空闲注册区，保留原有借用配额。
+// 按两次调用之间的活动峰值淘汰多余空闲块，不调整目标块数或信号量。
 size_t RDMABufPool::releaseUnused(size_t extraCnt) {
   // 临时接管待释放的指针，使注销操作可以移到锁外。
   std::vector<RDMABuf::Inner *> vec;
@@ -444,7 +444,7 @@ size_t RDMABufPool::releaseUnused(size_t extraCnt) {
   {
     // 取峰值、摘除空闲块和开启新周期必须与借还记账互斥。
     std::lock_guard<std::mutex> lock(mutex_);
-    // 除已观察到的最高并发需求外，再保留 extraCnt 块余量。
+    // 创建失败也可能抬高峰值，本轮只按这个阈值裁减已有块。
     size_t targetCnt = peakActive_ + extraCnt;
     // 达到保留目标或不再有空闲块就停止，不能回收仍在使用的块。
     while (createdCnt_ > targetCnt && !freeList_.empty()) {

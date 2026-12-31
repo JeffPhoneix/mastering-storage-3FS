@@ -74,7 +74,7 @@ class RDMARemoteBuf {
 
   // 按连接记录的对端设备号取键，调用者应传入有效设备编号。
   std::optional<uint32_t> getRkey(int devId) const {
-    // 逐项匹配描述符携带的设备号，无需用本端设备号索引。
+    // 查找会遍历整张表，传入 -1 也可能匹配到未使用的槽。
     for (auto &rkey : rkeys_) {
       // 只有注册方设备与连接对端一致时才使用该项。
       if (rkey.devId == devId) {
@@ -90,7 +90,7 @@ class RDMARemoteBuf {
   bool advance(size_t len) {
     // 需要的字节数超过剩余范围时不能推进。
     if (UNLIKELY(length_ < len)) {
-      // 保留原地址和长度，组批方可据此拒绝本次请求。
+      // RDMAReqBatch::add 据此拒绝当前组，之前追加的组仍留在批次中。
       return false;
     }
     // 跳过已划给当前组的字节，设备注册键保持不变。
@@ -158,7 +158,7 @@ class RDMARemoteBuf {
     auto buf = last(len);
     // 超长时裁剪也会失败，原长度得以保留。
     subtract(len);
-    // 返回裁剪前的尾段描述，键表仍与前缀相同。
+    // 只有截取成功的尾段才携带原键表。
     return buf;
   }
 
@@ -202,9 +202,9 @@ class RDMABuf {
   RDMABuf()
       : RDMABuf(nullptr, nullptr, 0) {}
 
-  // IBSocket 批量请求可持有视图副本直至收齐已提交请求的终态完成通知。
+  // RDMAReqBatch 保存本地视图，post 借用批次数组，等待结束后才能清空批次。
   RDMABuf(const RDMABuf &) = default;
-  // 移动转交共享引用，移出后应通过 valid 判断能否使用。
+  // 移动后源视图失去共享引用，但仍保留原地址和长度，须用 valid 判断。
   RDMABuf(RDMABuf &&) = default;
 
   // 覆盖旧视图可能释放旧块的最后一个引用并触发归还。
@@ -221,7 +221,7 @@ class RDMABuf {
   // 由调用方明确指定传给每张设备的访问标志。
   static RDMABuf allocate(size_t size, int accessFlags);
 
-  // 是否持有底层对象与当前窗口是否还有数据是两个条件。
+  // 仅检查是否持有 Inner，零长度切片或未枚举到设备的块也可通过。
   bool valid() const { return buf_ != nullptr; }
   // 让分配调用方可以直接检查是否取得注册区。
   explicit operator bool() const { return valid(); }
@@ -240,7 +240,7 @@ class RDMABuf {
   // 有效视图也可能在取尽前缀后变为空区间。
   bool empty() const { return size() == 0; }
 
-  // 判断上界取当前起点加整块容量，偏移后的视图不能据此验证真实块尾。
+  // IOBuffer 按整块容量校验请求时应从基址算起，偏移后的 ptr() 加整块容量可能越过块尾。
   bool contains(const uint8_t *data, uint32_t len) const { return ptr() <= data && data + len <= ptr() + capacity(); }
 
   // 放弃当前切片限制，重新暴露整个共享注册区。
@@ -277,7 +277,7 @@ class RDMABuf {
     }
     // 调整本视图的长度，不释放底层内存。
     length_ -= n;
-    // 裁剪完成后原注册句柄仍然有效。
+    // 返回值只表示裁剪成功，空句柄裁去零字节也会成功。
     return true;
   }
 
@@ -288,7 +288,7 @@ class RDMABuf {
       // 超出当前视图时不把底层引用交给调用方。
       return RDMABuf();
     }
-    // 子视图共享同一个 Inner，保留它就能延后整块回收。
+    // 切片延长整块注册的寿命，存储层分片编号仍由 BufferPool::Allocation 单独归还。
     return RDMABuf(buf_, begin_ + offset, length);
   }
 
@@ -365,9 +365,9 @@ class RDMABuf {
 
   // Compute a remote buffer for a subrange without creating an intermediate RDMABuf
   // (avoids shared_ptr atomic refcount increment/decrement).
-  // RDMA Pull 发送方可直接发布本次分段，省去临时共享切片。
+  // RDMAPullSender::send 只发布本段有效前缀，由局部 source 持有整块直至 sendSegment 返回。
   RDMARemoteBuf toRemoteBuf(size_t offset, size_t length) const {
-    // 检查底层引用和子区间终点，偏移相对于当前视图。
+    // 偏移相对于当前视图起点，调用方须保证两个字节数相加不溢出。
     if (UNLIKELY(!buf_) || UNLIKELY(offset + length > size())) {
       // 无引用或终点超界时不导出任何设备键。
       return RDMARemoteBuf();
@@ -572,7 +572,7 @@ class RDMABufPool : public std::enable_shared_from_this<RDMABufPool>, folly::Mov
   // 销毁队列里的空闲块，已借出的块通过失效弱引用识别池已退出。
   ~RDMABufPool();
 
-  // 调用方持有工厂返回的共享引用，尤其要覆盖分配协程的等待期。
+  // 调用方须保持池存活到分配结束，借出的块只弱引用池，可以晚于池释放。
   static std::shared_ptr<RDMABufPool> create(size_t bufSize, size_t bufCnt) {
     // 通过私有标记构造共享对象，后续新块可以弱引用该池。
     return std::make_shared<RDMABufPool>(PrivateTag(), bufSize, bufCnt);
@@ -587,7 +587,7 @@ class RDMABufPool : public std::enable_shared_from_this<RDMABufPool>, folly::Mov
 
   // 上层据此限制单次写入或单个传输分段的最大字节数。
   size_t bufSize() const { return bufSize_; }
-  // 读取当前可用令牌快照，包含无需等待就能新建的名额。
+  // 可用令牌也包括尚未建块的名额，不能据此判断有多少块可直接复用。
   size_t freeCnt() const { return sem_.getAvailableTokens(); }
   // 查询最近一次配置的目标块数，缩容期间可能小于已创建数。
   size_t bufCnt() const {
@@ -604,10 +604,10 @@ class RDMABufPool : public std::enable_shared_from_this<RDMABufPool>, folly::Mov
     return createdCnt_;
   }
 
-  // 调整目标块数，已在使用的超额块留到归还时再销毁。
+  // 更新目标并尝试收回差额，缩容后可用令牌数仍可能超过新目标。
   void setBufCnt(size_t newCnt);
 
-  // 在周期峰值之上多留 extraCnt 块，返回清理后记录的剩余块数。
+  // 只清理超过峰值加 extraCnt 的空闲块，不补建缺额，返回剩余创建计数。
   size_t releaseUnused(size_t extraCnt);
 
  private:
@@ -623,7 +623,7 @@ class RDMABufPool : public std::enable_shared_from_this<RDMABufPool>, folly::Mov
   size_t bufCnt_;
   // 活动块与空闲块的合计，含创建中的预留，失败时回滚。
   size_t createdCnt_;
-  // 已记账且尚未归还的借用数，每块有多个视图也只记一次。
+  // 取得令牌后在锁内计入活动数，含正在创建的块，同一块的切片不另计。
   size_t activeCnt_;
   // 自上次清理以来记录的最大活动数，清理后重置为当时活动数。
   size_t peakActive_;
@@ -634,7 +634,7 @@ class RDMABufPool : public std::enable_shared_from_this<RDMABufPool>, folly::Mov
 // 为远端描述符定制传输格式，只编码寻址信息，不传输内存内容。
 template <>
 struct ::hf3fs::serde::SerdeMethod<::hf3fs::net::RDMARemoteBuf> {
-  // RPC 使用向前填充的 DownwardBytes，字段按解码顺序的逆序写入。
+  // DownwardBytes 从后往前填充，线上依次为地址、字节数、键对数量和各组键值与设备号。
   static constexpr auto serialize(const net::RDMARemoteBuf &buf, auto &out) {
     // 用一个字节记录实际发送的设备键数量。
     uint8_t len = 0;
@@ -677,14 +677,14 @@ struct ::hf3fs::serde::SerdeMethod<::hf3fs::net::RDMARemoteBuf> {
     // 继续读取长度，失败时不再尝试解析设备表。
     RETURN_AND_LOG_ON_ERROR(serde::deserialize(size, in));
 
-    // 解码用有符号单字节计数，只有正值才会读取键对。
+    // 编码写 uint8_t，解码按 int8_t 递减，正常键数最多为 kMaxDeviceCnt。
     int8_t len;
     // 先取得声明的项数，读取失败不更新输出对象。
     RETURN_AND_LOG_ON_ERROR(serde::deserialize(len, in));
 
     // 复制目标键表作临时存储，避免部分解码结果提前可见。
     auto rkeys = buf.rkeys();
-    // 循环上限为本地固定槽数，这里没有单独拒绝超长计数。
+    // 正数计数超过槽数时只读满本表，多出的键对留在输入中，可能影响后续字段解码。
     for (auto &rkey : rkeys) {
       // 每轮用递减前的计数决定本槽是否从输入读取。
       if (len-- > 0) {
@@ -693,7 +693,7 @@ struct ::hf3fs::serde::SerdeMethod<::hf3fs::net::RDMARemoteBuf> {
         // 再读配对的设备号，供 IBSocket 根据对端设备查键。
         RETURN_AND_LOG_ON_ERROR(serde::deserialize(rkey.devId, in));
       } else {
-        // 剩余槽只重置设备号，旧键值不参与有效前缀编码。
+        // 未用槽只重置设备号，复用目标时旧键值仍参与默认相等比较。
         rkey.devId = -1;
       }
     }
