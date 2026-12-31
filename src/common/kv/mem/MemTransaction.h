@@ -88,7 +88,7 @@ class MemTransaction : public IReadWriteTransaction {
     co_return getRangeImpl(begin, end, limit, true);
   }
 
-  // 取消阻止后续访问，待写缓冲留给重置或事务销毁时清理。
+  // 取消后读写和提交会检查取消标志，已记录的提交版本仍可查询，待写项留到重置或销毁时清理。
   CoTryTask<void> cancel() override {
     // 与实际读写和提交串行，已写入共享表的结果不会被取消撤销。
     std::scoped_lock<std::mutex> guard(mutex_);
@@ -110,7 +110,7 @@ class MemTransaction : public IReadWriteTransaction {
     if (canceled_) {
       co_return makeError(TransactionCode::kCanceled, "Canceled transaction!");
     }
-    // 已有普通写入或删除时该键从本地取值，无需再补读依赖。
+    // 先写或删除再登记会跳过这个键，若要检测并发覆盖，须在普通修改之前登记。
     if (changes_.contains(key)) {
       // 此处只跳过新增，先前读过该键所留下的依赖仍保留。
       co_return Void{};
@@ -222,7 +222,7 @@ class MemTransaction : public IReadWriteTransaction {
       co_return makeError(StatusCode::kInvalidArg,
                           fmt::format("setVersionstampedKey: {} + 10 > key.size {}", offset, key.size()));
     }
-    // 按调用顺序保存模板，提交时按该顺序分配批内序号。
+    // 键模板和值模板共用批内序号，顺序由持锁入队的先后决定。
     versionstampedChanges_.push_back(
         // 复制键和值并标明替换键，调用方无需让字符串视图存活到提交。
         mem::MemKV::VersionstampedKV::versionstampedKey(std::string(key), offset, std::string(value)));
@@ -242,7 +242,7 @@ class MemTransaction : public IReadWriteTransaction {
     }
     // 偏移相对值首字节，先检查起点再判断余量是否至少十字节。
     if (offset > value.size() || value.size() - offset < 10) {
-      // 非法偏移在调用共享表前返回，避免提交时越界覆盖。
+      // 偏移错误不会像元数据拒写那样封闭提交，调用方须检查返回值，避免只提交其余修改。
       co_return makeError(StatusCode::kInvalidArg,
                           fmt::format("setVersionstampedValue: {} + 10 > value.size {}", offset, value.size()));
     }
@@ -343,7 +343,7 @@ class MemTransaction : public IReadWriteTransaction {
       // 返回结果未知且不登记提交版本，上层须考虑写入已生效的可能。
       co_return makeError(TransactionCode::kMaybeCommitted, "Fault injection commit unknown result.");
     }
-    // 真实冲突等错误直接交给上层，本方法不清空缓冲或自动重试。
+    // 冲突原样返回，元数据驱动的 defaultBackoff 获准重试后才会重置事务并等待。
     CO_RETURN_ON_ERROR(result);
     // 确认成功后缓存底层返回值，无写入的成功提交仍为负一。
     commitVersion_ = *result;
@@ -364,7 +364,7 @@ class MemTransaction : public IReadWriteTransaction {
 
   // 供提交方取回已确认的版本，负值表示没有可用的提交版本。
   int64_t getCommittedVersion() override {
-    // 等待持锁的提交完成版本记录后再读取。
+    // 在提交取得事务锁之前查询仍可能读到负一，调用方应先等待 commit 成功返回。
     std::scoped_lock<std::mutex> guard(mutex_);
     // 基类的结果接口会把负值转换成取版本失败。
     return commitVersion_;
@@ -413,7 +413,7 @@ class MemTransaction : public IReadWriteTransaction {
     return false;
   }
 
-  // 跟踪层借此取得原表引用，在同一份历史上重新构造不可移动的事务。
+  // trackTransaction 只借走表引用，新建的跟踪事务重新取版，不继承原事务的读集或待写项。
   mem::MemKV &kv() { return mem_; }
 
  private:
@@ -442,7 +442,7 @@ class MemTransaction : public IReadWriteTransaction {
       // 直接返回本地值或删除标记，跳过底层查询和新增依赖。
       return changes_.at(String(key));
     }
-    // 普通读才要求提交时检查读后变化。
+    // Idempotent::load 用普通读查同一回执，两笔事务都读空时，先写入回执的一方会使另一方提交冲突。
     if (!snapshot) {
       // 在查询之前登记键，读到缺失也能检测随后发生的插入。
       readKeys_.insert(String(key));
@@ -460,7 +460,7 @@ class MemTransaction : public IReadWriteTransaction {
       return makeError(TransactionCode::kCanceled, "Canceled transaction!");
     }
     // always get all kvs in range
-    // 先按最大正页长读取底层候选项，避免本地删除使按请求页长预取的结果不足。
+    // 底层先取最多 INT32_MAX 个可见键，本地删除可能抵消整页，所以归并后才按请求条数截断。
     auto result = mem_.getRange(begin, end, std::numeric_limits<int32_t>::max(), readVersion());
     // 底层失败时不归并，也不留下本次范围读依赖。
     RETURN_ON_ERROR(result);
@@ -570,11 +570,11 @@ class MemTransaction : public IReadWriteTransaction {
     }
     // 快照扫描只返回数据，普通扫描才要求提交时验证区间。
     if (!snapshot) {
-      // 即使本次没有返回键，也登记扫描范围以检测后续插入。
+      // 没有匹配项也要检测并发插入，此处不筛掉换算后起止相等或逆序的区间。
       readRanges_.push_back({rangeBegin, rangeEnd});
     }
 
-    // 将有序页面和续页标志交给调用方，前缀遍历据此决定是否继续。
+    // listByPrefix 在仍有额度且 hasMore 为真时，用本页末键作为下一页的开区间起点。
     return result;
   }
 

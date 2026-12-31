@@ -12,7 +12,7 @@ class MemKVEngine : public IKVEngine {
   // 默认构造从空表和版本零开始，另建引擎会隔离数据和冲突记录。
   MemKVEngine() = default;
 
-  // 只读调用方拿到受接口限制的事务，底层仍沿用读写事务的选版和范围读取规则。
+  // 只读接口也构造 MemTransaction，普通读仍会登记依赖，但调用方无法通过该接口提交。
   std::unique_ptr<IReadOnlyTransaction> createReadonlyTransaction() override { return createReadWriteTransaction(); }
 
   // 每次创建都独立保存读集和待写项，由返回的独占指针管理事务生命期。
@@ -25,7 +25,7 @@ class MemKVEngine : public IKVEngine {
   mem::MemKV &getKV() { return mem_; }
 
  private:
-  // 业务写入与控制事务须共享此成员，控制键的更新才能使旧读集发生冲突。
+  // HybridKvEngine 的内存模式复用此引擎，Writer 登记的读键才能匹配控制事务发布的写屏障。
   mem::MemKV mem_;
 };
 

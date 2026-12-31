@@ -64,7 +64,7 @@ class MemKV : public folly::MoveOnly {
 
     // 按完整键定位版本链，未写过的键没有外层条目。
     auto it = map_.find(String(key));
-    // 没有历史时直接返回缺失，调用方仍可为该键登记读冲突。
+    // 没有历史时返回缺失，普通点读在进入这里之前就已登记该键。
     if (it == map_.end()) {
       return std::optional<String>();
     }
@@ -140,7 +140,7 @@ class MemKV : public folly::MoveOnly {
                          const std::vector<VersionstampedKV> versionstampedChanges,
                          const std::vector<std::pair<String, String>> writeRanges = {}) {
     // if transaction contains no updates, don't need commit.
-    // 仅声明写冲突区间也要分配版本，只有三类写入全空才跳过读集校验。
+    // 没有任何待发布项就跳过读集校验，ControlStore::fenceKey 单独声明的写区间也算待发布项。
     if (changes.empty() && versionstampedChanges.empty() && writeRanges.empty()) {
       // 无写入仍算成功，但没有可供上层取用的提交版本。
       return -1;  // return a invalid version
@@ -157,12 +157,12 @@ class MemKV : public folly::MoveOnly {
     // conservatively: the pruned fences it may have missed are unknown.
     // 读版本早于已丢弃屏障的最高版本时无法排除遗漏，相等则无需检查这些屏障。
     if (readVersion < prunedFenceVersion_) {
-      // 保守返回冲突，让调用方以新快照重做本次操作。
+      // 已无法逐条核对被裁掉的区间，因此即使读集为空也返回冲突。
       return makeError(TransactionCode::kConflict, "MemKV transaction conflicts!");
     }
 
     // check conflict
-    // 逐个检查普通点读和显式登记的键，包括曾经读到缺失的键。
+    // 只检查登记的读依赖，两个事务仅写同一个键不会因此互相冲突。
     for (auto &key : readKeys) {
       // 查找提交时的历史，才能发现读后新增的键。
       auto it = map_.find(key);
@@ -234,7 +234,7 @@ class MemKV : public folly::MoveOnly {
         map_[change.first][version] = std::nullopt;
       }
     }
-    // 返回时释放独占锁，其他事务可读到本批完整结果，此处没有磁盘写入。
+    // 解锁后，读版本不早于本批版本的事务才能看到这批修改，旧快照仍按原版本查表。
     return version;
   }
 
@@ -341,7 +341,7 @@ class MemKV : public folly::MoveOnly {
   bool fencedSince(int64_t readVersion, std::string_view begin, std::string_view end) const {
     // 按保留顺序检查每个声明，遇到首个匹配就能结束。
     for (const auto &fence : writeFences_) {
-      // 双方起点都严格小于对方终点才算相交，仅端点接触不冲突。
+      // 两个非空半开区间只接触端点时不冲突，这里没有另行排除空读区间。
       if (fence.version > readVersion && fence.begin < end && begin < fence.end) return true;
     }
     // 没有更晚且相交的屏障，继续验证其他读依赖。
