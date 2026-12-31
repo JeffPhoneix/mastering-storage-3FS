@@ -19,13 +19,13 @@ class UpdateWorker {
     // 更新池按正数总线程预算配置，分摊到每盘时向上取整。
     CONFIG_HOT_UPDATED_ITEM(num_threads, 32ul, ConfigCheckers::checkPositive);
 
-    // 一次合并的任务数还受本地数组容量限制，每个任务自身可包含多块。
+    // 按任务数限制每批规模，超过 256 按 256 取，设为零仍处理已出队的首项。
     CONFIG_HOT_UPDATED_ITEM(write_db_max_batch_size, 64ul);
     // 登记已废弃的配置名，当前持久化任务与提交任务共用写库线程。
     CONFIG_DEPRECATED(persist_threads_per_disk, bg_num_threads);
-    // 每盘独立配置写库消费者数，设为零会使该队列没有消费者。
+    // 所有磁盘采用相同的每盘写库线程数，设为零后执行器保留的线程不会主动消费队列。
     CONFIG_HOT_UPDATED_ITEM(commit_threads_per_disk, 2ul);
-    // 收集同批任务时遇到空队列可等待一次，零表示立即结束收集。
+    // 首项出队后每批至多等待一次，默认零时仍会收集队列里已有的任务。
     CONFIG_HOT_UPDATED_ITEM(batch_commit_delay_time, 0_ms);
   };
 
@@ -43,9 +43,9 @@ class UpdateWorker {
   // 外层未显式停机时由析构路径发出退出信号并回收线程。
   ~UpdateWorker() { stopAndJoin(); }
 
-  // 由存储操作层传入磁盘总数，完成两套队列初始化后才可投递任务。
+  // StorageOperator 初始化时调用一次，按磁盘数建齐两组队列后才可投递任务。
   Result<Void> start(uint32_t numberOfDisks);
-  // 首次调用负责停止两组消费者，重复调用直接返回。
+  // 调用方需先停止新投递，首次调用负责停止两组消费者，重复调用直接返回。
   void stopAndJoin();
 
   // 只等待队列接收借用的指针，调用协程还须等待任务完成才能释放它。
@@ -65,7 +65,7 @@ class UpdateWorker {
  protected:
   // 有界队列只保存任务地址，空指针专供缩容或停机时退出一个消费循环。
   using Queue = BoundedQueue<UpdateJob *>;
-  // 持续消费指定磁盘的更新队列，直到收到本循环的退出标记。
+  // 同盘多个循环可并发执行更新和丢弃，出队顺序不能用来推断完成顺序。
   void run(Queue &queue);
 
   // 从单盘队列收集一批持久化和提交任务，交由该盘引擎一起执行。
@@ -110,11 +110,11 @@ class UpdateWorker {
       current = target;
     } else {
       XLOGF(WARN, "decrease threads num per disk {} -> {}", current, target);
-      // 每轮让所有磁盘各退出一个循环，直到达到缩容目标。
+      // 按每盘要减少的循环数投递退出标记，此处不逐个等待退出确认。
       for (auto t = current; t > target; --t) {
         // 各盘队列互不消费对方的标记，必须逐盘投递。
         for (auto i = 0u; i < numberOfDisks_; ++i) {
-          // 满队列会阻塞投递，消费者取到空指针后自行退出且不再取下一项。
+          // 队满时持调节锁等空位，消费者出队归还槽位无需取得这把锁。
           queues[i]->enqueue(nullptr);
         }
       }
@@ -151,7 +151,7 @@ class UpdateWorker {
   // 同一磁盘的目标共用一个引擎，按盘分队列使批内任务能共用一次写库调用。
   std::vector<std::unique_ptr<Queue>> commitQueueVec_;
 
-  // 最后声明使守卫在其他成员析构前注销捕获工作器的配置回调。
+  // 守卫在析构函数体执行完后才注销回调，显式调用 stopAndJoin 不会解除订阅。
   std::unique_ptr<ConfigCallbackGuard> guard_;
 };
 

@@ -15,7 +15,7 @@ Result<Void> UpdateWorker::start(uint32_t numberOfDisks) {
     queueVec_.emplace_back(std::make_unique<Queue>(config_.queue_size()));
   }
 
-  // 为同一组磁盘另设写库队列，独立计算持久化和提交的可用槽位。
+  // 每盘另设写库队列，更新队列积压不会占用暂存和提交的槽位。
   commitQueueVec_.reserve(numberOfDisks);
   // 按与更新队列相同的顺序建立每盘的写库入口。
   for (auto i = 0u; i < numberOfDisks; ++i) {
@@ -41,7 +41,7 @@ void UpdateWorker::stopAndJoin() {
   setThreadsNum(true);
   // 等待更新池结束，避免仍有循环引用即将销毁的更新队列。
   executors_.join();
-  // 写库池已收到退出标记，此处调用执行器的停止接口结束线程。
+  // 写库池调用 stop，不能据此保证退出标记之后入队的任务也会收到通知。
   commitExecutors_.stop();
 }
 
@@ -54,13 +54,13 @@ void UpdateWorker::run(Queue &queue) {
     // 空指针代表退出请求，不能当成业务任务访问目标。
     if (UNLIKELY(job == nullptr)) {
       XLOGF(DBG, "Storage worker {} stop...", fmt::ptr(this));
-      // 只终止当前循环，同盘其他消费者各自等待自己的标记。
+      // 同盘消费者竞争同一队列，一个标记只结束取到它的循环。
       break;
     }
 
     // 后继因访问时间戳不匹配或空间不足拒绝批次时，上游会投递丢弃任务。
     if (job->metadataOp() == UpdateJob::MetadataOp::Discard) {
-      // 目标取走上下文链中的写块交给引擎丢弃，再以零或元数据错误唤醒调用方。
+      // 丢弃会消耗写块，失败时 handleUpdate 用元数据错误替换原转发错误，不再重投这些写块。
       job->target()->discardChunks(*job);
     } else {
       // 目标执行单块更新，成功时先把写块放入上下文，再发布本阶段结果。
@@ -79,14 +79,12 @@ void UpdateWorker::writeDB(Queue &queue) {
   while (!stop) {
     // 首项用阻塞出队，空闲时无需轮询或反复执行凑批延时。
     auto job = queue.dequeue();
-    // 首项就是退出标记时没有待写任务，可直接结束循环。
+    // 首项就是退出标记时没有待写任务，当前循环不再领取后续任务。
     if (UNLIKELY(job == nullptr)) {
-      // 标记此消费者停止，不把空指针计入批次。
       stop = true;
-      // 跳过本轮写库调用，避免通过空首项访问目标。
       break;
     }
-    // 保留首个有效任务，后面通过它的目标使用同盘共享引擎。
+    // 同盘目标共用引擎，整批通过首项的目标取得引擎和 sync_when_write 设置。
     jobs[0] = job;
 
     // 首项已经出队，即使配置上限为零也会处理这一项。
@@ -105,19 +103,17 @@ void UpdateWorker::writeDB(Queue &queue) {
       if (waitForNextItem && !item && waitTime != 0_ms) {
         // 暂停当前写库线程，让后续请求有机会加入已取出的这一批。
         std::this_thread::sleep_for(waitTime);
-        // 延时后再试一次，仍取不到就提交已有任务。
+        // 只重试出队，同盘其他消费者可能已取走新任务，此时仍取空就按已有数量写库。
         item = queue.try_dequeue();  // try one more time.
         // 即使重试取到了任务，本批后续遇到空队列也不再等待。
         waitForNextItem = false;
       }
       // 没有可取项只结束本次收集，写完后仍会等待下一批。
       if (!item) {
-        // 保留当前计数，未填充的数组尾部不会交给引擎。
         break;
       }
       // 有出队结果时还要检查指针本身，只有非空任务才能参加批写。
       if (auto job = item.value()) {
-        // 把有效指针紧接在前一项后面，交给循环递增批内计数。
         jobs[count] = job;
       } else {
         // 中途取到退出标记，记住写完本批后不能再阻塞取首项。
@@ -127,18 +123,18 @@ void UpdateWorker::writeDB(Queue &queue) {
       }
     }
 
-    // 只提交有效前缀，批写失败时引擎适配层给整批填入元数据错误，目标在结果就绪后逐项唤醒。
+    // 引擎写库后的收尾也可能报错，整批收到 kChunkMetadataSetError 并不表示写入已回滚。
+    // 目标填好所有结果再逐个唤醒，等待协程可能随即销毁任务，本轮不再访问这些指针。
     job->target()->commitChunks(std::span<UpdateJob *>(jobs.data(), count));
   }
 }
 
 // 把启动、热更新或停机要求一次应用到更新池和写库池。
 void UpdateWorker::setThreadsNum(bool stop /* = false */) {
-  // 持锁完成两组计数比较和调节，避免回调与停机交错投递重复的循环或退出标记。
+  // 锁只串行化两组消费者的增减，停机调到零后仍注册的配置回调不会检查 stopped_。
   auto lock = std::unique_lock(threadsNumMutex_);
   // 启动前配置回调可能先到，此时没有可供消费的磁盘队列。
   if (numberOfDisks_ == 0) {
-    // 不派发任何循环，返回时由局部锁释放互斥量。
     return;
   }
 

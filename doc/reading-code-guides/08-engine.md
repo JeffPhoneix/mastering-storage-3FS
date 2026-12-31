@@ -95,7 +95,7 @@ void StorageTarget::commitChunks(std::span<UpdateJob *> jobs) {
 
 </a>
 
-从 [按盘队列](../../src/storage/update/UpdateWorker.cc#L73) 到 [提交一组作业](../../src/storage/update/UpdateWorker.cc#L131)。StorageTarget 把配置中的同步选择传给引擎。wakeUp 只通知等待者可读取结果，不能代替等待者对错误的判断。
+从 [按盘队列](../../src/storage/update/UpdateWorker.cc#L73) 到 [提交一组作业](../../src/storage/update/UpdateWorker.cc#L128)。StorageTarget 把配置中的同步选择传给引擎。wakeUp 只通知等待者可读取结果，不能代替等待者对错误的判断。
 
 **[交给同一引擎的两组指针 · ChunkEngine.cc L978–986](../../src/storage/store/ChunkEngine.cc#L978)**
 
