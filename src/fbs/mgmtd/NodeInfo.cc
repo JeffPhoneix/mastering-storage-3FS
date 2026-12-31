@@ -4,11 +4,11 @@ namespace hf3fs::flat {
 // 在本节点的所有服务组中查找指定服务，调用方可以进一步限定地址类型。
 std::vector<net::Address> NodeInfo::extractAddresses(const String &serviceName,
                                                      std::optional<net::Address::Type> addressType) const {
-  // 公共函数按服务名和地址类型收集端点，再按已配置的远端子网过滤，可能返回空列表。
+  // 按服务名和地址类型汇总后，若 IB 管理器已初始化且配置了远端子网，零命中会清空候选。
   return flat::extractAddresses(app.serviceGroups, serviceName, addressType);
 }
 
-// 为路由客户端枚举服务，将按监听组组织的资料改为按服务名查找。
+// RoutingInfo::getServiceBy 先筛选节点，再用这张表为每个入选节点分别构造服务信息。
 std::map<String, std::vector<net::Address>> NodeInfo::getAllServices() const {
   // 每个服务名对应一个独立的地址列表，跨组同名服务合并在同一项。
   std::map<String, std::vector<net::Address>> res;

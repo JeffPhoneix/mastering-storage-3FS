@@ -14,7 +14,7 @@ namespace hf3fs::flat {
 
 // 路由快照中的节点视图，把进程上报的信息与管理端维护的状态和标签放在一起。
 struct NodeInfo : public serde::SerdeHelper<NodeInfo> {
-  // 按服务名取可用子网内的端点，未指定地址类型时允许多种传输方式。
+  // 按服务名取端点，省略地址类型仍会应用已启用的子网过滤，结果为空时元数据客户端跳过该节点选址。
   std::vector<net::Address> extractAddresses(const String &serviceName,
                                              std::optional<net::Address::Type> addressType = std::nullopt) const;
 
@@ -30,13 +30,13 @@ struct NodeInfo : public serde::SerdeHelper<NodeInfo> {
   SERDE_STRUCT_FIELD(type, NodeType(NodeType::MGMTD));
   // 新建节点默认等待心跳，活跃筛选只接受已连接节点和管理主节点。
   SERDE_STRUCT_FIELD(status, NodeStatus(NodeStatus::HEARTBEAT_CONNECTING));
-  // 对外提供的最近心跳 UTC 时间，管理端组装路由时可从热数据补入。
+  // 构造路由时从热表采样的心跳 UTC 时间，命中路由缓存时沿用旧值，超时检查另用单调时钟。
   SERDE_STRUCT_FIELD(lastHeartbeatTs, UtcTime{});
   // 管理端维护的节点标签，禁用和流量区域筛选分别读取不同的键。
   SERDE_STRUCT_FIELD(tags, std::vector<TagPair>{});
-  // 节点报告的配置版本，管理端据此决定响应中是否附带新配置。
+  // 记录节点上报的配置版本，即使本次心跳响应附带新配置，也要等节点后续上报才反映新版本。
   SERDE_STRUCT_FIELD(configVersion, ConfigVersion(0));
-  // 记录节点配置状态，已有节点的心跳可在版本号不变时单独更新此值。
+  // 已有节点即使配置版本未变，也能单独上报配置状态的变化。
   SERDE_STRUCT_FIELD(configStatus, ConfigStatus::NORMAL);
 };
 

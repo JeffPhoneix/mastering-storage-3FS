@@ -17,7 +17,7 @@ struct PersistentNodeInfo : public serde::SerdeHelper<PersistentNodeInfo> {
   SERDE_STRUCT_FIELD(type, NodeType(NodeType::MIN));
   // 保存服务名到监听端点的分组关系，恢复节点时可直接重建地址信息。
   SERDE_STRUCT_FIELD(serviceGroups, std::vector<ServiceGroupInfo>{});
-  // 保留管理员设置的标签，其中禁用键决定恢复时是否允许接收心跳。
+  // 禁用节点时写入值为空的禁用键，重新启用时移除该键，恢复时据此重建初始状态。
   SERDE_STRUCT_FIELD(tags, std::vector<TagPair>{});
   // 上报的主机名参与持久化比较，进程号则不跨重启保留。
   SERDE_STRUCT_FIELD(hostname, String{});

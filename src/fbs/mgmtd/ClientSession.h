@@ -37,15 +37,15 @@ inline bool isClientSessionType(NodeType type) {
   return false;
 }
 
-// 查询和列举接口返回这份快照，管理端包装类另存续期序号和单调时钟时间。
+// 单查和完整列举复制会话快照，列举时若指定 onlyHeartbeats 则仅填 clientId 和 lastExtend。
 struct ClientSession : public serde::SerdeHelper<ClientSession> {
   // 管理端用此非空字符串定位分片和会话，启用严格检查时必须是十六进制 UUID。
   SERDE_STRUCT_FIELD(clientId, String{});
   // 客户端最近上报的配置版本，落后时续期响应可携带该类型的最新配置。
   SERDE_STRUCT_FIELD(configVersion, ConfigVersion(0));
-  // 管理端首次建立这条记录的 UTC 时间，记录过期后重建会重新取值。
+  // 管理端首次建会的 UTC 时间，超时删除或新任期清表后重建时重新取值。
   SERDE_STRUCT_FIELD(start, UtcTime{});
-  // 最近一次接受续期的 UTC 时间，超时清理由包装类的单调时钟判断。
+  // 最近一次成功续期的 UTC 时间，清理任务另按单调时间筛选，拿到分片写锁后复查再删除。
   SERDE_STRUCT_FIELD(lastExtend, UtcTime{});
   // 管理端按此键查通用标签，多个客户端可以引用同一组标签。
   SERDE_STRUCT_FIELD(universalId, String{});
@@ -59,13 +59,13 @@ struct ClientSession : public serde::SerdeHelper<ClientSession> {
   SERDE_STRUCT_FIELD(configStatus, ConfigStatus::NORMAL);
   // 决定查哪一类配置，未显式指定时按普通客户端处理。
   SERDE_STRUCT_FIELD(type, flat::NodeType::CLIENT);
-  // 客户端记录的启动时刻，同一标识续期时必须与首报一致。
+  // MgmtdClient 实例创建时记录的 UTC 时间，同一会话续期时必须与首报一致。
   SERDE_STRUCT_FIELD(clientStart, UtcTime{});
 
  public:
   // 允许先按字段默认值构造，再由反序列化或分片插入路径填充。
   ClientSession() = default;
-  // 从请求复制会话字段，调用者可指定管理端建会时间，省略时读取当前 UTC 时间。
+  // 从请求复制会话字段，用同一个管理端 UTC 时刻初始化 start 和 lastExtend。
   explicit ClientSession(const mgmtd::ExtendClientSessionReq &req, UtcTime now = UtcClock::now());
 };
 }  // namespace hf3fs::flat

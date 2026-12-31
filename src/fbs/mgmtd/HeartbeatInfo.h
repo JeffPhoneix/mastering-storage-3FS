@@ -25,7 +25,7 @@ class StorageHeartbeatInfo : public serde::SerdeHelper<StorageHeartbeatInfo> {
   // 此类型码让管理端进入存储目标校验和更新分支。
   static constexpr auto kTypeCode = NodeType::STORAGE;
 
-  // 管理端逐项检查目标编号和本地状态，编号重复或状态无效会拒绝整次心跳。
+  // 同一次上报中目标编号重复或本地状态为 INVALID，管理端会在推进心跳序号前拒绝整次心跳。
   SERDE_STRUCT_FIELD(targets, std::vector<LocalTargetInfo>{});
 };
 
@@ -70,7 +70,7 @@ class MetaCacheDirectoryHeartbeatInfo : public serde::SerdeHelper<MetaCacheDirec
   SERDE_STRUCT_FIELD(dummy, Void{});
 };
 
-// 节点心跳请求的主体，外层请求另带集群标识和每次发送时的时间戳。
+// MgmtdClient 在同一轮 RPC 重试中复用心跳主体，每次发送前刷新外层请求的 UTC 时间戳。
 class HeartbeatInfo : public serde::SerdeHelper<HeartbeatInfo> {
  public:
   // 默认载荷取变体首项，非元数据节点在发送前必须换成自身角色。
@@ -208,14 +208,15 @@ class HeartbeatInfo : public serde::SerdeHelper<HeartbeatInfo> {
 
   // 节点编号用于查找登记信息，服务组和主机名的变化可能触发节点表写入。
   SERDE_STRUCT_FIELD(app, FbsAppInfo{});
-  // 管理端用原子比较交换推进序号，拒绝重复或倒序心跳，发送端可据返回值调整后重试。
+  // 快慢路径都用原子比较交换接受更大序号，慢路径后续写库失败也不会回退序号。
+  // 收到 kHeartbeatVersionStale 后，MgmtdClient 调整序号并最多立即补发一次，管理节点留待下轮发送。
   SERDE_STRUCT_FIELD(hbVersion,
                      HeartbeatVersion(1));  // HeartbeatVersion should be larger than server's so use 1 as default value
   // 从零开始报告配置进度，落后时可取得最新配置，超前时管理端拒绝请求。
   SERDE_STRUCT_FIELD(
       configVersion,
       ConfigVersion(0));  // ConfigVersion should be smaller than or equal to server's so use 0 as default value
-  // 发送前读取本机配置状态，已登记节点的状态变化会使心跳转入加写锁的更新路径。
+  // 自动登记新节点时管理端沿用 NORMAL，已有节点上报不同状态才会因该字段转入加写锁的更新路径。
   SERDE_STRUCT_FIELD(configStatus, ConfigStatus::NORMAL);
 };
 }  // namespace hf3fs::flat

@@ -6,9 +6,9 @@
 #include "common/serde/SerdeHelper.h"
 
 namespace hf3fs::flat {
-// 续期请求携带的固定资料，已存在的会话若改变其中任一项会被管理端拒绝。
+// 已有会话先检查续期序号，序号严格递增后才核对这些资料、节点类型和客户端启动时间。
 struct ClientSessionData : public serde::SerdeHelper<ClientSessionData> {
-  // 管理客户端逐字段比较缓存请求与当前资料，资料变化时重建请求。
+  // 管理客户端发现资料变化会重建请求，管理端核对不符则返回 kExtendClientSessionMismatch，保留旧会话。
   bool operator==(const ClientSessionData &other) const { return serde::equals(*this, other); }
 
   // 通用标签索引，挂载进程在此填写物理主机名。

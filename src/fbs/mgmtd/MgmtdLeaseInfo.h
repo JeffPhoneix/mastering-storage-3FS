@@ -22,18 +22,18 @@ struct MgmtdLeaseInfo : public serde::SerdeHelper<MgmtdLeaseInfo> {
   MgmtdLeaseInfo(PersistentNodeInfo primaryInfo, UtcTime leaseStart, UtcTime leaseEnd, ReleaseVersion rv)
       // 把候选主节点的标识与服务地址一同写入候选记录。
       : primary(std::move(primaryInfo)),
-        // 新租约从本次取样时间开始，同一主节点续租时存储层会沿用原起点。
+        // 原持有者延长有效租约时沿用原起点，过期后即使同一节点接任也从本次取样开始。
         leaseStart(leaseStart),
-        // 候选截止时刻通常为当前时间加租期，旧租约已覆盖该时刻时无需改写。
+        // extendLease 将微秒租期加到当前 UTC 时刻，旧租约已覆盖该截止时间时无需改写。
         leaseEnd(leaseEnd),
-        // 保留传入版本，开启防回退检查时低于已存版本的候选会被跳过。
+        // 启用防回退检查时先比较发布版本，候选版本较低就返回旧记录，即使旧租约已过期。
         releaseVersion(rv) {}
 
   // 查询主节点的接口返回这份持久化资料，其他管理节点据此寻找心跳目的端。
   SERDE_STRUCT_FIELD(primary, PersistentNodeInfo{});
-  // 任期起始的 UTC 时间，即使节点编号相同，起点变化也会被识别为租约变化。
+  // 任期起始的 UTC 时间，写事务可校验此值，防止同一节点重新接任后提交上一任期的变更。
   SERDE_STRUCT_FIELD(leaseStart, UtcTime{});
-  // 存储层在此 UTC 时刻严格早于当前时间时才走过期重建分支。
+  // 存储层在截止时刻早于当前时间时判过期，currentLease 还要求装载完成且剩余时间严格大于安全余量。
   SERDE_STRUCT_FIELD(leaseEnd, UtcTime{});
   // 租约持有者的程序版本，独立于该节点的配置版本。
   SERDE_STRUCT_FIELD(releaseVersion, ReleaseVersion());

@@ -13,13 +13,13 @@ enum class PublicTargetState : uint8_t {
   INVALID = 0,
   // 处于链的服务部分，存储客户端从这些目标中选择请求目的地。
   SERVING = 1,
-  // 没有服务副本时保留的恢复候选，重新上线后可恢复服务。
+  // generateNewChain 尚未选出服务副本时，首个本地为 ONLINE 或 UPTODATE 的旧 LASTSRV 可恢复服务。
   LASTSRV = 2,
   // 正在追赶服务副本，本地报告已追平后可转入服务状态。
   SYNCING = 4,
-  // 等待同步机会，有服务副本且没有其他同步目标时可选取在线目标开始同步。
+  // 已有服务副本且尚无同步目标时，仅本地为 ONLINE 的等待者可转入 SYNCING，UPTODATE 仍等待。
   WAITING = 8,
-  // 退出当前服务和同步队列，本地重新上线后再参与链状态计算。
+  // 排在等待者之后争取同步机会，本地恢复为 ONLINE 时也可直接从 OFFLINE 转入 SYNCING。
   OFFLINE = 16,
   // 公开状态的下界包含尚未初始化的值。
   MIN = INVALID,
@@ -94,17 +94,18 @@ enum class SetTagMode : uint8_t { REPLACE = 0, UPSERT = 1, REMOVE = 2, MIN = REP
 
 // 标识一个存储目标，管理端在同一份心跳内按此编号检查重复项。
 STRONG_TYPEDEF(uint64_t, TargetId);
-// 按节点递增的心跳序号，管理端用它识别重复或迟到的上报。
+// 按节点递增的心跳序号，同一管理进程重新装载租约时保留热表中的旧序号。
 STRONG_TYPEDEF(uint64_t, HeartbeatVersion);
 // 标识整份路由快照的版本，客户端已持有当前版本时无需返回完整路由。
 STRONG_TYPEDEF(uint64_t, RoutingInfoVersion);
 // 每类节点单独推进的配置版本，用于决定是否下发新正文。
 STRONG_TYPEDEF(uint64_t, ConfigVersion);
-// 同一客户端的续期序号，首次建会只填快照，管理端包装类从零开始比较后续请求。
+// 首次请求默认序号为 1，建会后服务端仍记 0，若期间没有其他续期，原样重发一次仍能通过序号检查。
+// 此后序号未递增会返回 kClientSessionVersionStale，管理客户端修正缓存序号，留待下次续期使用。
 STRONG_TYPEDEF(uint64_t, ClientSessionVersion);
 
 // ChainVersion is space sensitive and uint32 is enough for changes of one chain
-// 单条链的版本，启用过期目标过滤时用于识别落后于当前链的上报。
+// 启用过滤时，已入表目标上报的非零链版本若落后，管理端跳过本地状态等变更，仍刷新用量和活动时间。
 STRONG_TYPEDEF(uint32_t, ChainVersion);
 
 // 定位一张链表，表内按顺序保存链编号。
