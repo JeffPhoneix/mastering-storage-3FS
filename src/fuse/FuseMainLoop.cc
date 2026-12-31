@@ -19,9 +19,9 @@ int fuseMainLoop(const String &programName,
                  const std::vector<String> &extraArgs) {
   // 回调和主循环共享同一组客户端，在这里发布会话指针和挂载权限模式。
   auto &d = AsyncFuse::getFuseClientsInstance();
-  // 复制静态操作表，读写入口分别为 hf3fs_read 和 hf3fs_write，回调入队后由协程应答。
+  // 复制静态操作表，hf3fs_read 投递读协程，hf3fs_write 复制载荷失败时直接回复错误。
   auto ops = getFuseOps();
-  // 关闭轮询时只清除本次会话副本中的回调，保留原始操作表。
+  // 关闭轮询时只清除本次会话的 poll 回调，后续仍会创建共享轮询状态。
   if (!d.config->enable_fuse_poll()) ops.poll = nullptr;
 
   // 每取得一项资源才压入对应清理动作，避免失败时卸载尚未挂载的会话。
@@ -54,7 +54,7 @@ int fuseMainLoop(const String &programName,
   // 请求挂载辅助程序在文件系统进程退出时自动卸载。
   fuseArgs.push_back("auto_unmount");
   fuseArgs.push_back("-o");
-  // 将内核单次读取的字节上限与客户端缓冲池的单块容量对齐。
+  // 按缓冲池单块字节数请求 max_read，处理 FUSE_INIT 时 handleInit 还会设置连接的同名字段。
   fuseArgs.push_back(fmt::format("max_read={}", maxbufsize));
   // 把挂载目录作为位置参数，后续使用 libfuse 解析出的路径。
   fuseArgs.push_back(mountpoint);
@@ -75,17 +75,17 @@ int fuseMainLoop(const String &programName,
   // (FuseClients::checkBlobAcl): record whether default_permissions made it
   // into the final option set - the allow_other bundle above or an extra arg
   // (option values are comma-separated lists, so match whole tokens)
-  // 扫描整个参数数组，命中后普通身份可依赖内核检查，映射身份仍须复查 Blob 权限。
+  // 这里扫描所有参数，连程序名和挂载路径也参与匹配，标记反映的是解析前的文本。
+  // 标记为真时 checkBlobAcl 仅对映射身份复查权限，特殊文件的创建和可见性也受此标记约束。
   d.kernelChecksPermission = std::any_of(fuseArgs.begin(), fuseArgs.end(), [](const std::string &arg) {
     // 用视图逐段缩短待检查范围，保留原字符串供后续解析。
     std::string_view sv(arg);
     // 每轮检查一个逗号分隔项，命中即结束，否则一直检查到当前参数末尾。
     while (true) {
-      // 找不到逗号时，截取操作会取到剩余文本末尾。
+      // 同一项 -o 可携带多个选项，最后一段没有逗号也要检查。
       auto pos = sv.find(',');
       // 只接受完整选项名，避免带前后缀的值误开启内核检查标记。
       if (sv.substr(0, pos) == "default_permissions") {
-        // 命中后立即结束整个参数数组的搜索。
         return true;
       }
       // 末项也未命中时，当前参数已无剩余选项可检查。
@@ -116,9 +116,9 @@ int fuseMainLoop(const String &programName,
   // 此守卫后注册，退出时先释放已用完的循环配置，再执行清理栈。
   SCOPE_EXIT { fuse_loop_cfg_destroy(config); };
 
-  // 参数解析失败时尚未创建会话，也未登记成功解析后的清理动作。
+  // 解析失败时只登记了循环配置的释放动作，尚未创建会话。
   if (fuse_parse_cmdline(&args, &opts) != 0) {
-    // 用非零进程状态报告解析失败。
+    // 两种启动入口都会在收到失败码后停止已启动的请求池和客户端。
     return 1;
   }
 
@@ -155,16 +155,16 @@ int fuseMainLoop(const String &programName,
   }
   // 在通知器独占锁下发布会话，发送通知时持共享锁借用该指针。
   d.notifier.setSession(d.se);
-  // 为这次挂载创建共享轮询状态，订阅回调可持有它直到会话关闭后。
+  // 轮询订阅闭包持有共享状态，即使比内核会话活得更久，关闭后也会跳过发送。
   d.pollSession = std::make_shared<IoRingPollSession>();
   // 会话创建成功就登记销毁，覆盖信号安装失败和挂载失败等早退路径。
   onStopHooks.push([&] {
     // Also covers mount/INIT failures where libfuse never calls destroy.
-    // 先等请求池停下再关闭通知器，避免仍在等待通知的协程失去唤醒机会。
+    // 请求协程可能等待通知任务唤醒，stop 先等请求池退出，再停周期同步、排空通知并撤回会话指针。
     AsyncFuse::getInstance().stop();
-    // 获取独占锁时等待在途轮询通知完成，禁用发送后再唤醒并等待重试线程结束。
+    // 轮询另走独立通道，独占锁等在途发送结束并禁止新发送，解锁后停止重试线程并丢弃剩余重试。
     d.pollSession->close();
-    // 通知路径已停止，此时销毁会话，即使再次触发销毁回调也只执行一次停机。
+    // 若销毁触发 hf3fs_destroy，它与上面的显式停机共用 AsyncFuse::stop 的一次性守卫。
     fuse_session_destroy(d.se);
     // 清空客户端保存的裸指针，标明会话已失效。
     d.se = nullptr;
@@ -177,23 +177,23 @@ int fuseMainLoop(const String &programName,
   // 安装成功才登记移除动作，执行时会话指针仍然有效。
   onStopHooks.push([&] { fuse_remove_signal_handlers(d.se); });
 
-  // 挂载失败还没有对应的卸载动作，退出时先移除信号处理器再销毁会话。
+  // 挂载失败直接返回 1，不重试也不调用卸载，清理栈先移除信号处理器再拆除会话。
   if (fuse_session_mount(d.se, opts.mountpoint) != 0) {
     return 1;
   }
 
-  // 最后登记卸载动作，使其在清理栈中先于移除信号处理器执行。
+  // 挂载成功后退出时先卸载，再移除信号处理器，即使稍后无法进入收包循环也如此。
   onStopHooks.push([&] { fuse_session_unmount(d.se); });
-  // 挂载后通过挂载信息定位设备并尝试设置脏页下限，零值跳过，失败不阻断收包。
+  // 非零时尝试设置回写设备的 min_bytes，能读取 max_bytes 时最多取其一半，失败仍继续。
   setBdiMinDirtyBytes(opts.mountpoint, d.config->bdi_min_dirty_bytes());
 
   // 控制多线程循环是否为工作线程克隆 FUSE 设备描述符。
   fuse_loop_cfg_set_clone_fd(config, d.cloneFd);
   // 指定请求减少时多线程循环保留的空闲线程上限。
   fuse_loop_cfg_set_idle_threads(config, d.maxIdleThreads);
-  // 使用客户端按配置和可探测逻辑核数计算出的收包线程上限。
+  // 客户端取配置值与逻辑核数一半向上取整后的较小值，探测不到核数时只用配置值。
   fuse_loop_cfg_set_max_threads(config, d.maxThreads);
-  // 由解析结果决定单线程或多线程分发，返回退出码前会触发本地清理守卫。
+  // 挂载成功后才进入分发循环，收到 FUSE_INIT 时由 hf3fs_init 调用 handleInit 协商连接能力。
   return runFuseSessionLoop(d.se, config, opts.singlethread);
 }
 }  // namespace hf3fs::fuse

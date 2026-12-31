@@ -39,7 +39,7 @@ class FuseApplication : public ApplicationBase {
   // 解析启动和运行配置的命令行覆盖项，失败交给基类终止启动。
   Result<Void> parseFlags(int *argc, char ***argv) final;
 
-  // 返回成功后基类才将应用标记为已初始化并进入挂载循环。
+  // 成功后基类置位 initialized_，此时客户端和请求池已就绪，尚未向内核挂载。
   Result<Void> initApplication() final;
 
   // 基类在主循环返回后调用此钩子收回客户端和公共资源。
@@ -54,17 +54,17 @@ class FuseApplication : public ApplicationBase {
   // 为配置渲染提供与本次启动对应的集群及主机标签。
   const flat::AppInfo *info() const final;
 
-  // 由配置推送入口查询当前配置来源是否允许远端覆盖。
+  // 仅在使用远端模板时允许管理客户端推送，基类的局部热更新入口不检查此开关。
   bool configPushable() const final;
 
   // 配置管理器成功应用更新后才触发此钩子。
   void onConfigUpdated() final;
 
  private:
-  // 当前启动路径直接初始化挂载客户端，未调用这个服务初始化声明。
+  // 当前入口在 Impl::initFuseClients 中初始化客户端，未调用 initServer。
   Result<Void> initServer();
 
-  // 会话由主循环挂载，当前入口未调用这个服务启动声明。
+  // 挂载由 mainLoop 驱动，当前入口未调用 startServer。
   Result<Void> startServer();
 
   // 将启动期对象和跨越整个会话的状态集中在实现类型中。

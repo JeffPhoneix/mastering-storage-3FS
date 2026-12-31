@@ -9,12 +9,12 @@ namespace hf3fs::fuse {
 
 // Install before mounting, leaving SIGINT/SIGTERM blocked until the loop runs.
 // The caller must remove the handlers before destroying the session.
-// 挂载前在当前线程屏蔽中断和终止信号，成功后调用方负责在销毁会话前移除处理器。
+// 会话创建后、挂载前调用，成功时当前线程仍屏蔽 SIGINT 和 SIGTERM，调用方须在销毁会话前移除处理器。
 bool installFuseSignalHandlers(fuse_session *session);
 
 // Requires installFuseSignalHandlers(). Returns a process exit status, leaving
 // SIGINT/SIGTERM blocked during caller cleanup.
-// 安装处理器后才可进入分发循环，返回进程退出码前会尝试重新屏蔽两个停机信号。
+// 安装处理器并挂载成功后调用，解除屏蔽失败也返回 1，调用方仍须卸载。
 int runFuseSessionLoop(fuse_session *session, fuse_loop_config *config, bool singlethread);
 
 }  // namespace hf3fs::fuse

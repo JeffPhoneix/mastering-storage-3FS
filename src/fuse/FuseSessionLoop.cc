@@ -14,23 +14,23 @@ namespace hf3fs::fuse {
 
 // 在挂载前将停机信号交给 libfuse，使信号能够请求当前会话退出。
 bool installFuseSignalHandlers(fuse_session *session) {
-  // 这里修改调用线程的信号掩码，屏蔽失败就停止切换处理器。
+  // 只修改调用线程的掩码，框架入口在 run 开头已尝试屏蔽，这里再次检查操作结果。
   if (!Thread::blockInterruptSignals()) {
     XLOG(ERR, "Failed to block FUSE shutdown signals");
-    // 通知挂载入口放弃创建挂载，避免在信号处理尚未就绪时接收请求。
+    // 主循环已创建会话，返回失败会销毁会话并跳过挂载。
     return false;
   }
 
   // folly::init() installs a fatal SIGTERM handler. libfuse only replaces
   // SIG_DFL, so hand SIGTERM over while it is still blocked, including any
   // stop request that arrived during application initialization.
-  // 保持屏蔽时恢复默认处置，让 libfuse 能接管原先由 folly 处理的终止信号。
+  // 信号处置由进程共享，这里只重置 SIGTERM，之前的屏蔽操作不会改变其他已有线程的掩码。
   if (std::signal(SIGTERM, SIG_DFL) == SIG_ERR) {
     XLOG(ERR, "Failed to reset the SIGTERM handler for FUSE");
     // 重置失败时跳过后续安装，当前线程仍屏蔽中断和终止信号。
     return false;
   }
-  // 只有 libfuse 返回零才视为安装成功，调用方据此登记移除动作。
+  // 仅当 libfuse 返回零时主循环才登记移除动作，安装失败时本函数不会恢复原 SIGTERM 处理器。
   return fuse_set_signal_handlers(session) == 0;
 }
 
@@ -40,7 +40,7 @@ int runFuseSessionLoop(fuse_session *session, fuse_loop_config *config, bool sin
   SCOPE_EXIT {
     // Keep further stop requests from terminating the process between handler
     // removal, session destruction, and FuseApplication::stop().
-    // 返回调用方前尝试重新屏蔽中断和终止信号，此处不再据此修改退出码。
+    // 调用方卸载前重新屏蔽 SIGINT 和 SIGTERM，不恢复进入时的旧掩码，操作失败也不改退出码。
     Thread::blockInterruptSignals();
   };
 
@@ -51,10 +51,10 @@ int runFuseSessionLoop(fuse_session *session, fuse_loop_config *config, bool sin
     return 1;
   }
 
-  // 单线程直接分发，多线程使用调用方设置的描述符克隆策略和线程上限。
+  // 单线程只限制 libfuse 的收包分发，读写回调仍可向 AsyncFuse 的协程池投递任务。
   const int ret = singlethread ? fuse_session_loop(session) : fuse_session_loop_mt(session, config);
   // libfuse returns the positive signal number for an orderly signal exit.
-  // 正常返回或由中断、终止、挂断信号退出均记为成功，其余结果统一映射为失败。
+  // 只有零和这三个正信号编号映射为成功，负错误码和其他返回值一律转为 1。
   return ret == 0 || ret == SIGINT || ret == SIGTERM || ret == SIGHUP ? 0 : 1;
 }
 

@@ -49,7 +49,7 @@ struct FuseApplication::Impl {
   bool allowOther = false;
   // 持有挂载路径副本，避免启动器释放后继续引用其字符串。
   String configMountpoint;
-  // 初始化时用单个缓冲区的字节上限替换零值，供挂载选项 max_read 使用。
+  // 挂载前保存单块缓冲区的字节数，主循环据此生成 max_read 选项。
   size_t configMaxBufSize = 0;
   // 集群标识用于构造挂载源名称，区分不同集群的挂载。
   String configClusterId;
@@ -66,12 +66,12 @@ FuseApplication::~FuseApplication() = default;
 
 // 分开解析引导参数和运行参数，避免把两者应用到同一配置对象。
 Result<Void> FuseApplication::Impl::parseFlags(int *argc, char ***argv) {
-  // 先提取应用和启动器各自的覆盖项，任一解析失败就向基类返回错误。
+  // 启动器先从 argv 中依次取出 --app_config. 和 --launcher_config. 两组覆盖项。
   RETURN_ON_ERROR(launcher_->parseFlags(argc, argv));
 
   // 该前缀只选择最终 FuseConfig 的命令行覆盖项。
   static constexpr std::string_view dynamicConfigPrefix = "--config.";
-  // 将解析出的键值保留到配置渲染完成，非法参数阻止后续初始化。
+  // 此时只提取键值，缺值会立即返回错误，具体配置值留到模板渲染后校验。
   RETURN_ON_ERROR(ApplicationBase::parseFlags(dynamicConfigPrefix, argc, argv, configFlags_));
 
   // 在基类继续处理命令行之前复制程序名，挂载时会重建参数数组。
@@ -94,9 +94,10 @@ Result<Void> FuseApplication::Impl::initApplication() {
   // 引导失败按致命错误处理，后续不能依赖未就绪的配置获取器。
   XLOGF_IF(FATAL, !firstInitRes, "Failed to init launcher: {}", firstInitRes.error());
 
-  // 按主机名向管理服务查询标签以补全身份，加载失败最多尝试二十次。
+  // 即使选用本地模板也先向管理服务查询主机标签，加载身份累计失败 20 次就终止启动。
   app_detail::loadAppInfo([this] { return launcher_->loadAppInfo(); }, appInfo);
-  // 按文件、本地默认或远端来源选取模板，渲染后依次应用环境变量和命令行覆盖。
+  // 文件优先，其次是本地默认值，只有远端取模板才另有最多 20 次尝试。
+  // 模板渲染后先应用环境变量再应用命令行，渲染或应用失败都不会重取模板。
   app_detail::initConfig(hf3fsConfig, configFlags_, appInfo, [this] { return launcher_->loadConfigTemplate(); });
   if (FLAGS_dump_cfg) {
     fmt::print("{}\n", hf3fsConfig.toString());
@@ -124,7 +125,7 @@ Result<Void> FuseApplication::Impl::initApplication() {
   XLOGF_IF(FATAL, !initRes, "Init fuse clients failed: {}", initRes.error());
   XLOGF(INFO, "Init fuse clients finished");
 
-  // 客户端已建立且挂载参数已复制，释放引导阶段的配置获取器。
+  // 释放取标签和模板的临时客户端，挂载期间的续期由 FuseClients 自己的管理客户端负责。
   launcher_.reset();
 
   return Void{};
@@ -138,7 +139,7 @@ Result<Void> FuseApplication::Impl::initFuseClients() {
   allowOther = launcherConfig.allow_other();
   // 为稍后的挂载保留路径，客户端还会单独规范化自己的路径副本。
   configMountpoint = launcherConfig.mountpoint();
-  // 从运行配置读取缓冲区容量，限制内核单次读请求的字节数。
+  // 从运行配置取单块缓冲区的字节数，后续 handleInit 也用该值设置连接的读写上限。
   configMaxBufSize = hf3fsConfig.io_bufs().max_buf_size();
   // 保存启动配置中的集群名，供主循环拼接挂载源。
   configClusterId = launcherConfig.cluster_id();
@@ -147,7 +148,9 @@ Result<Void> FuseApplication::Impl::initFuseClients() {
 
   // 取得异步处理器内嵌的客户端集合，后续回调访问同一份状态。
   auto &d = AsyncFuse::getFuseClientsInstance();
-  // 初始化时优先读取环境令牌，否则读取令牌文件，失败直接返回且不启动请求池。
+  // 仅在未设置 HF3FS_FUSE_TOKEN 时才读令牌文件，环境变量为空串也会跳过文件。
+  // FuseClients::init 等待启动时的路由刷新但不检查其结果，随后单独检查管理会话是否建立。
+  // 建立会话最多调用 40 次 extendClientSession，全部失败后返回最后一次错误，请求池不会启动。
   RETURN_ON_ERROR(d.init(appInfo, launcherConfig.mountpoint(), launcherConfig.token_file(), hf3fsConfig));
   // 客户端可用后启动协程池，用于执行低层回调提交的任务。
   AsyncFuse::getInstance().init(hf3fsConfig);
@@ -159,7 +162,7 @@ Result<Void> FuseApplication::initApplication() { return impl_->initApplication(
 
 // 主循环已返回，按请求处理器、客户端、公共组件的顺序收尾。
 void FuseApplication::Impl::stop() {
-  // 会话销毁时可能已经停过请求池，内部只执行一次停机流程。
+  // 若在创建会话前就返回，这里负责停请求池，否则与会话清理共用一次 stop。
   AsyncFuse::getInstance().stop();
   // 停止并等待客户端的监视线程及工作协程，再拆除底层连接。
   AsyncFuse::getFuseClientsInstance().stop();
@@ -176,10 +179,10 @@ config::IConfig *FuseApplication::getConfig() { return &impl_->hf3fsConfig; }
 // 让后续推送与首次配置渲染使用相同的应用身份。
 const flat::AppInfo *FuseApplication::info() const { return &impl_->appInfo; }
 
-// 管理客户端的配置监听器经基类调用此处，指定文件或选择本地默认配置都会拒绝推送。
+// 指定文件或选用本地默认值时拒绝推送，管理客户端保留原配置版本，本次续期仍可成功。
 bool FuseApplication::configPushable() const { return FLAGS_cfg.empty() && !FLAGS_use_local_cfg; }
 
-// 基类在应用锁内确认更新成功后调用此处，按持久化前缀设置保存快照。
+// 更新成功后基类仍持有应用锁，按前缀配置尝试保存快照，写入结果不改变更新返回值。
 void FuseApplication::onConfigUpdated() { app_detail::persistConfig(impl_->hf3fsConfig); }
 
 // 启动器已释放，进入主循环只依赖保留的参数和已初始化的客户端。

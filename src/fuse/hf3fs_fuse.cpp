@@ -7,7 +7,7 @@ int main(int argc, char *argv[]) {
   // 允许后续解析阶段继续处理首次解析时尚未识别的命令行选项。
   gflags::AllowCommandLineReparsing();
   using namespace hf3fs;
-  // 临时应用对象存活到 run 完成停机，进程沿用主循环的退出码。
+  // run 在解析参数前尝试屏蔽 SIGINT 和 SIGTERM，正常路径在主循环返回后调用 stop 并沿用退出码。
   return fuse::FuseApplication().run(argc, argv);
 }
 #else
@@ -29,10 +29,10 @@ int main(int argc, char *argv[]) {
   gflags::AllowCommandLineReparsing();
   // 客户端会保存配置地址，因此配置对象必须活到客户端停止之后。
   FuseConfig hf3fsConfig;
-  // 解析命令行覆盖项并加载本地配置，失败时还没有启动 IB 设备。
+  // 先提取 --config. 参数，若指定了配置文件则先加载文件，再应用命令行覆盖。
   if (auto res = hf3fsConfig.init(&argc, &argv); !res) {
     XLOGF(ERR, "Init fuse config failed: {}", res.error());
-    // 保留配置错误日志并以失败状态结束进程。
+    // 配置错误直接返回失败，此时还没有启动 IB 设备。
     return EXIT_FAILURE;
   }
 
@@ -56,7 +56,7 @@ int main(int argc, char *argv[]) {
   // 监控启动失败会终止进程，后续不会创建挂载会话。
   XLOGF_IF(FATAL, !monitorResult, "Start monitor failed: {}", monitorResult.error());
 
-  // 单独获取物理主机名，供应用身份区分宿主机和容器。
+  // 这里的两个主机名写入 AppInfo，FuseClients 构造管理会话载荷时会重新查询。
   auto physicalHostnameRes = SysResource::hostname(/*physicalMachineName=*/true);
   // 缺少宿主机身份时终止启动，避免解引用失败结果。
   XLOGF_IF(FATAL, !physicalHostnameRes, "Get physical hostname failed: {}", physicalHostnameRes.error());
@@ -70,18 +70,16 @@ int main(int argc, char *argv[]) {
   flat::AppInfo appInfo;
   // 客户端用集群标识设置挂载名称并连接对应集群。
   appInfo.clusterId = hf3fsConfig.cluster_id();
-  // 将宿主机名写入物理节点身份字段。
+  // 分别记录宿主机和容器内可见的主机名。
   appInfo.hostname = *physicalHostnameRes;
-  // 容器名独立保存，避免覆盖宿主机身份。
   appInfo.podname = *containerHostnameRes;
-  // 记录挂载进程自身的进程号。
   appInfo.pid = SysResource::pid();
   // 客户端构造注册信息时会使用当前二进制的发布版本。
   appInfo.releaseVersion = flat::ReleaseVersion::fromVersionInfo();
 
   // 获取异步处理器持有的客户端集合，后续回调通过同一单例访问它。
   auto &d = AsyncFuse::getFuseClientsInstance();
-  // 在挂载前准备身份映射、令牌及各服务客户端，失败时尚未启动请求池。
+  // 此入口没有构造 ApplicationBase，若续期回包携带配置，监听器返回 kNoApplication，续期本身仍成功。
   if (auto res = d.init(appInfo, hf3fsConfig.mountpoint(), hf3fsConfig.token_file(), hf3fsConfig); !res) {
     // 客户端未就绪时终止进程，避免向内核暴露无法服务的挂载。
     XLOGF(FATAL, "Init fuse clients failed: {}", res.error());
@@ -94,7 +92,8 @@ int main(int argc, char *argv[]) {
   // 即使主循环在创建会话前失败也会停止请求池，重复停机由内部守卫合并。
   SCOPE_EXIT { AsyncFuse::getInstance().stop(); };
 
-  // 用本地配置进入共用挂载循环，返回进程状态前按逆序执行停机守卫。
+  // 直接入口到共用挂载流程才显式屏蔽停机信号，此时客户端和请求池已启动。
+  // 主循环返回后依次停止请求池、客户端和 IB 管理器，再把退出码交给系统。
   return fuseMainLoop(argv[0],
                       hf3fsConfig.allow_other(),
                       hf3fsConfig.mountpoint(),
