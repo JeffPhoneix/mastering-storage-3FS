@@ -81,7 +81,7 @@ if (remoteIndex == remoteEnd || (localIndex < local.entries.size() &&
 const auto decision = compareSyncChunks(target, vChainId, localMeta, remoteMeta, heavyFullSync, stats);
 // 严重冲突不能继续发送本子页已积累的动作。
 if (decision == SyncDecision::Fatal) {
-  // 下线前再次核对路由，避免针对已更换的后继发出请求。
+  // 发送前在源端复核路由，下线请求未带链版本，接收端只按目标号定位。
   CO_RETURN_ON_ERROR(checkTarget());
   // 构造针对本轮接收目标的管理请求。
   OfflineTargetReq offlineReq;
@@ -112,7 +112,7 @@ done.vChainId = vChainId;
 auto response = co_await components_.syncMessenger.syncDone(addresses, done);
 // 先检查通信和远端方法执行是否成功。
 CO_RETURN_ON_ERROR(response);
-// 再检查响应内的操作结果，成功值零也表示完成。
+// 后继发布成功后将 lengthInfo 置为零，这里检查的是结果是否成功。
 CO_RETURN_ON_ERROR(response->result.lengthInfo);
 ```
 
@@ -168,7 +168,7 @@ for (const auto &ti : oldTargetsByPs[PS::SYNCING]) {
 auto result = co_await run();
 // 非首次扫描产生的方法不存在错误不能泄漏为整表回退信号。
 if (!result && result.error().code() == RPCCode::kInvalidMethodID && !allowLegacyFallback) {
-  // 将未获授权的接口错误归为本轮同步失败。
+  // 复查、转发或完成通知报方法不存在时，本轮可能已有修复生效，不能再从整表开始。
   result = makeError(StorageCode::kSyncSendStartFailed, "unsupported RPC after starting paged sync");
 }
 ```

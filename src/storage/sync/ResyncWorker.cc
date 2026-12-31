@@ -45,7 +45,7 @@ monitor::OperationRecorder syncingWriteRecorder{"storage.syncing.write_count", s
 monitor::OperationRecorder syncingRemoveRecorder{"storage.syncing.remove_count",
                                                  std::nullopt,
                                                  /*recordErrorCode=*/true};
-// 记录同名块比较后未加入写队列的数量，包含复查通过的块。
+// 统计直接跳过和复查通过的同名块，复查失败或严重冲突不计入。
 monitor::CountRecorder syncingSkipCount{"storage.syncing.skip_count"};
 // 记录仅源端扫描到的块数，实际转发前还会重新查块。
 monitor::CountRecorder syncingRemoteMissCount{"storage.syncing.remote_miss_count"};
@@ -96,7 +96,7 @@ struct SyncCompareStats {
   uint64_t remoteFullSyncHeavyCount = 0;
   // 非当前链版本校验和不一致走严重错误分支的次数。
   uint64_t remoteFullSyncLightCount = 0;
-  // 同名块最终未排入写队列的次数，与部分原因计数重叠。
+  // 跳过总数包含本地未提交和疑似并发写入导致的跳过。
   uint64_t skipCount = 0;
 
   // 将本轮各项累计值按同一链版本标签分别加入计数器。
@@ -169,7 +169,7 @@ SyncDecision compareSyncChunks(const TargetPtr &target,
       ++stats.currentChainIsWritingCount;
       XLOGF(CRITICAL, "chain {} chain is writing, local {}, remote {}", vChainId, meta, remoteMeta);
     }
-  // 版本相符且启用强制重写时不再依据校验和筛选。
+  // HEAVY 只覆盖后续校验和判断，不能推翻前面因版本分歧作出的跳过或下线决定。
   } else if (heavyFullSync) {
     // 只统计由策略决定的补写，先前已判定落后的块不重复计入。
     ++stats.remoteFullSyncHeavyCount;
@@ -286,7 +286,7 @@ void ResyncWorker::setSyncingRemainingChunksCount(size_t count, const monitor::T
   syncingRemainingChunksCount.set(count, tag);
 }
 
-// 从本机服务链的同步中后继列表产生任务，按链号限制重复派发。
+// 遍历 TargetMap::updateChain 登记的带版本链号，同一链的不同版本共用一个占用标志。
 void ResyncWorker::loop() {
   // 每轮开始前检查停止信号，正在遍历的轮次还会逐链检查。
   while (!stopping_) {
@@ -301,7 +301,7 @@ void ResyncWorker::loop() {
     // only one worker is enabled.
     // 校验工作器已接管同步时，本循环不再向池中添加同类任务。
     if (components_.config.verify_worker().enable_resync()) {
-      // 留待下次轮询重新读取接管配置。
+      // 候选数也由 VerifyWorker 发布，避免两个循环覆盖同一指标。
       continue;
     }
 
@@ -336,7 +336,7 @@ void ResyncWorker::loop() {
           vChainId.chainId);
       // 只有取得占用的调度方才创建任务，此时分片锁已释放。
       if (succ) {
-        // 将链版本复制进协程帧，队列接管任务对象。
+        // 队列满时入队可能阻塞，分片锁已释放，正在退出的同分片任务仍可清除占用。
         pool_.enqueue(startHandle(this, vChainId));
       }
     }
@@ -348,7 +348,7 @@ void ResyncWorker::loop() {
 
 // 适配协程池的任务签名，实例由外层组件持有。
 CoTask<void> ResyncWorker::startHandle(ResyncWorker *self, VersionedChainId vChainId) {
-  // 等待同步完成，错误由协议路径记录，后续轮询负责再次选链。
+  // 等待链任务退出但不向池传递结果，重试取决于后续快照中的候选链和冷却时间。
   co_await self->handleSync(vChainId);
 }
 
@@ -439,7 +439,7 @@ CoTryTask<void> ResyncWorker::handlePagedSync(VersionedChainId vChainId, bool &r
     // A full resync can run for hours, so never hold it across waits or forwarding.
     // 释放整张目标表的引用，避免等待限流期间阻碍无关目标重载。
     target.reset();
-    // 每个可能经历等待的阶段重新读取路由，返回适合当前操作的短期快照。
+    // 各检查点重新核对身份，远端分页、下线和完成通知沿用初始地址，单块复查另取地址。
     auto checkTarget = [&]() -> Result<TargetPtr> {
       // 停止期间不再开启下一段扫描、转发或完成通知。
       if (stopping_) {
@@ -548,7 +548,7 @@ CoTryTask<void> ResyncWorker::handlePagedSync(VersionedChainId vChainId, bool &r
       req.begin = begin;
       // 允许扫描至整个键空间末尾，实际页尾由后继返回。
       req.upperBound = SyncChunkBoundary::end();
-      // 限定已提交记录数，块引擎合并写入中记录后可能返回更多条。
+      // 页长只限制已提交记录数，覆盖区间内的在写记录会替换同名项或额外占一项。
       req.maxCommitted = config_.metadata_page_size();
       // 等待后继完成单页采集和目标复核，不跨页持有远端一致性视图。
       auto remoteResult = co_await components_.syncMessenger.syncScan(addresses, req, &options);
@@ -597,7 +597,7 @@ CoTryTask<void> ResyncWorker::handlePagedSync(VersionedChainId vChainId, bool &r
         if (!localResult && localResult.error().code() == RPCCode::kInvalidMethodID && !firstLocalPage) {
           co_return makeError(StorageCode::kSyncSendStartFailed, "source no longer supports paged sync");
         }
-        // 仅首次本地查询报告方法不存在时允许整表兼容路径。
+        // 仅为首次本地查询保留兼容分支，当前块引擎把底层扫描错误映射为 kChunkMetadataGetError。
         if (!localResult && firstLocalPage && localResult.error().code() == RPCCode::kInvalidMethodID) {
           // 将探测结论带出内部协程，配合下方返回的错误使用。
           allowLegacyFallback = true;
@@ -654,7 +654,7 @@ CoTryTask<void> ResyncWorker::handlePagedSync(VersionedChainId vChainId, bool &r
             const auto decision = compareSyncChunks(target, vChainId, localMeta, remoteMeta, heavyFullSync, stats);
             // 严重冲突不能继续发送本子页已积累的动作。
             if (decision == SyncDecision::Fatal) {
-              // 下线前再次核对路由，避免针对已更换的后继发出请求。
+              // 发送前在源端复核路由，下线请求未带链版本，接收端只按目标号定位。
               CO_RETURN_ON_ERROR(checkTarget());
               // 构造针对本轮接收目标的管理请求。
               OfflineTargetReq offlineReq;
@@ -713,7 +713,7 @@ CoTryTask<void> ResyncWorker::handlePagedSync(VersionedChainId vChainId, bool &r
     auto response = co_await components_.syncMessenger.syncDone(addresses, done);
     // 先检查通信和远端方法执行是否成功。
     CO_RETURN_ON_ERROR(response);
-    // 再检查响应内的操作结果，成功值零也表示完成。
+    // 后继发布成功后将 lengthInfo 置为零，这里检查的是结果是否成功。
     CO_RETURN_ON_ERROR(response->result.lengthInfo);
     XLOGF(INFO, "paged sync done chain {} target {} update {} remove {}", vChainId, sourceId, writeCount, removeCount);
     co_return Void{};
@@ -723,7 +723,7 @@ CoTryTask<void> ResyncWorker::handlePagedSync(VersionedChainId vChainId, bool &r
   auto result = co_await run();
   // 非首次扫描产生的方法不存在错误不能泄漏为整表回退信号。
   if (!result && result.error().code() == RPCCode::kInvalidMethodID && !allowLegacyFallback) {
-    // 将未获授权的接口错误归为本轮同步失败。
+    // 复查、转发或完成通知报方法不存在时，本轮可能已有修复生效，不能再从整表开始。
     result = makeError(StorageCode::kSyncSendStartFailed, "unsupported RPC after starting paged sync");
   }
   // 完成通知也通过才记录整轮成功。
@@ -817,13 +817,13 @@ CoTryTask<void> ResyncWorker::handleLegacySync(VersionedChainId vChainId, bool &
   }
   // A single metadata phase holds complete snapshots from both replicas plus a lookup table. Keep its concurrency
   // independent from the much lighter forward phase so queued jobs do not multiply memory usage.
-  // 先取得全局元数据名额，用可选守卫在转发前主动归还。
+  // 等待名额时仍持有初始目标表快照，取得名额后用它限制同时驻留的整表份数。
   auto metadataGuard = std::make_optional(co_await metadataConcurrencyLimiter_.lock(0));
   // 两种传输方式最终都把后继记录交给此向量持有。
   std::vector<ChunkMeta> remoteMetas;
 
   {
-    // 票据随接收作用域销毁，提前返回时析构会取消未完成的接收。
+    // 提前返回时票据析构会取消登记，已在途的分段仍可持有接收状态直到退出。
     net::RDMAPullReceiver::Ticket ticket;
     // 构造整表请求，默认可直接接收响应内的元数据。
     SyncStartReq syncStartReq;
@@ -857,7 +857,7 @@ CoTryTask<void> ResyncWorker::handleLegacySync(VersionedChainId vChainId, bool &
       syncStartRpcGuard.reportWithCode(syncStartResult.error().code());
       // 保存错误码供分类，原错误对象仍可移交调用方。
       auto code = syncStartResult.error().code();
-      // 后继等候准入耗去过多超时预算时可返回资源忙。
+      // 后继取得准入名额时，若请求尚未过期但已用时间不少于剩余时间，可返回资源忙。
       if (code == StorageClientCode::kResourceBusy) {
         // 保留上次冷却时间，使下一轮轮询可重新申请该链。
         retryWithoutDelay = true;
@@ -1009,7 +1009,7 @@ CoTryTask<void> ResyncWorker::handleLegacySync(VersionedChainId vChainId, bool &
 
   // re-check current chain version.
   {
-    // 两端扫描和建表可能耗时较长，比较前再次核验排队时的链版本。
+    // 这里只验证原链版本仍可查到，成功后继续用原快照比较，不替换外层 target。
     auto targetResult = components_.targetMap.getByChainId(vChainId);
     // 当前路由查找失败时放弃已收集的两份记录。
     if (UNLIKELY(!targetResult)) {
@@ -1020,7 +1020,7 @@ CoTryTask<void> ResyncWorker::handleLegacySync(VersionedChainId vChainId, bool &
       co_return makeError(StorageCode::kSyncSendStartFailed, std::move(msg));
     }
   }
-  // 整表协议不保证后继支持扫描，首次复查允许探测并记住兼容查询方式。
+  // 扫描成功仍保留探测模式，后续复查若遇到方法不存在，仍可切换到旧查询。
   auto recheckMethod = RecheckMethod::ProbeSyncScan;
   // 标记是否需要在离开比较循环后请求强制下线。
   bool hasFatalEvents = false;
@@ -1046,7 +1046,7 @@ CoTryTask<void> ResyncWorker::handleLegacySync(VersionedChainId vChainId, bool &
     // 取出本地向量中的原记录，删除索引后该引用仍然有效。
     auto &meta = it->second;
 
-    // 与分页模式共用决策，回收状态另在转发前查验。
+    // 同名块按版本、状态和校验和决策，回收状态只用于转发前判断能否撤销删除。
     auto decision = compareSyncChunks(target, vChainId, meta, remoteMeta, heavyFullSync, stats);
     // 遇到不可接受的已提交版本或校验和冲突就停止构造动作列表。
     if (decision == SyncDecision::Fatal) {
@@ -1089,7 +1089,7 @@ CoTryTask<void> ResyncWorker::handleLegacySync(VersionedChainId vChainId, bool &
 
     // 准备向已选后继发送管理请求。
     OfflineTargetReq req;
-    // 使用当前持有快照中的后继编号，不能下线本地源目标。
+    // 请求只指定当前快照中的后继编号，仍发往启动时取得的地址，接收端不校验链版本。
     req.targetId = target->successor->targetInfo.targetId;
     // 允许接收方即使只剩最后一个在线目标也执行下线。
     req.force = true;
@@ -1290,7 +1290,7 @@ CoTryTask<void> ResyncWorker::forward(const TargetPtr &target,
   // 按最初计划的删除或补写分类，等到名额后才开始计时。
   auto recordGuard =
       updateType == UpdateType::REMOVE ? syncingRemoveRecorder.record(tag) : syncingWriteRecorder.record(tag);
-  // 由可靠转发器在拒绝、过期或带宽限流时退避并复核目标，停止信号可阻止下一次尝试。
+  // 仅请求被拒、过期或带宽限流触发外层退避，预算用尽返回原错误，重试前还须复核目标。
   auto result = co_await components_.reliableForwarding.retryResyncChunk(*target, stopping_, [&] {
     // 回调每次复制原块号重新尝试，上一次的块锁和通道已随协程退出释放。
     return forwardOnce(target, clientId, chunkId, updateType);
@@ -1355,7 +1355,7 @@ CoTryTask<void> ResyncWorker::forwardOnce(const TargetPtr &target,
   // 通道池耗尽时立即失败，避免持块锁等待可复用编号。
   if (UNLIKELY(!updateChannelAllocator_.allocate(channel))) {
     XLOGF(ERR, "no channel to forward sync write");
-    // 资源忙不属于单块退避重试的三类背压错误。
+    // 通道耗尽不重试单块，若整批返回此错误，分页路径免冷却，整表路径仍从退出时计时。
     co_return makeError(StorageClientCode::kResourceBusy);
   }
   // 后续任一路径退出时先归还通道再释放块锁，内层重试期间保持同一通道。
@@ -1400,7 +1400,7 @@ CoTryTask<void> ResyncWorker::forwardOnce(const TargetPtr &target,
   TargetPtr t = target;
   // 给本次内部转发建立独立的服务请求上下文。
   ServiceRequestContext requestCtx{"resync"};
-  // 禁止接受过期链版本，持锁等待内层重试，准入拒绝会返回外层释放资源。
+  // 传 false 要求链版本完全匹配，内层重试仍持锁和通道，准入拒绝则直接返回并释放两者。
   auto forwardResult = co_await components_.reliableForwarding.forwardWithRetry(requestCtx, req, t, commitCtx, false);
   // 以更新结果中的长度或错误判定成败，失败时由作用域守卫归还通道和锁。
   CO_RETURN_ON_ERROR(forwardResult.lengthInfo);
@@ -1548,7 +1548,7 @@ CoTryTask<void> ResyncWorker::recheckChunk(TargetPtr &target, const ChunkId &chu
   // 远端等待结束后再次核对身份，避免解释已过期的响应。
   CO_RETURN_ON_ERROR(refreshTarget());
 
-  // 两端均已删除时原冲突不再存在，无需恢复旧块。
+  // 两端复读都未命中时直接跳过，无需按初次扫描的记录补写或删除。
   if (!source && !remote) {
     co_return Void{};
   }
@@ -1566,7 +1566,7 @@ CoTryTask<void> ResyncWorker::recheckChunk(TargetPtr &target, const ChunkId &chu
                            chunkId,
                            target->vChainId);
   }
-  // 在相同已提交版本下校验和重新相符，原扫描差异已消失。
+  // 只要求复读时两端相符，即使都已推进到与初次扫描不同的版本也可通过。
   if (source->checksum == remote->checksum) {
     // 告知比较循环跳过此块，无需另发补写。
     co_return Void{};

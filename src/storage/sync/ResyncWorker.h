@@ -21,7 +21,7 @@ namespace hf3fs::storage {
 // 由存储服务组件持有同步器，构造时再把组件引用传回供任务访问。
 struct Components;
 
-// 在服务中的源副本上按链调度，把扫描发现的差异转发给正在同步的后继。
+// 从本机目标表选出紧邻后继为 SYNCING 的链，在源端比较元数据并向后继转发修复请求。
 class ResyncWorker {
  public:
   // 控制两端版本可比时是否仍要重写同名块。
@@ -33,18 +33,18 @@ class ResyncWorker {
   };
   // 同步器构造时绑定通道和限流配置，各轮扫描再读取可热更新的策略。
   struct Config : ConfigBase<Config> {
-    // 限定本同步器可同时借出的更新通道数，耗尽时单次转发返回资源忙。
+    // 通道池最多容纳 65535 个非零编号，配置为零时所有需要领号的转发都返回资源忙。
     CONFIG_ITEM(num_channels, 1024u);
-    // 每轮并发收集的块任务上限，正值保证批次游标能前进。
+    // 每条链每批最多发起的块任务数，整批返回后才会发起下一批。
     CONFIG_HOT_UPDATED_ITEM(batch_size, 16u, ConfigCheckers::checkPositive);
     // 开启后优先按键区间扫描，首次远端或本地扫描明确不支持时才可回退整表协议。
     CONFIG_HOT_UPDATED_ITEM(enable_paged_sync, false);
     // Limits committed records per scan; retained writing records can exceed this limit.
-    // 每次扫描限制已提交记录数，写入中的记录可能使返回条数超过此值。
+    // 每次分页扫描最多读取的已提交记录数，区间内的在写记录可覆盖同名项或增加返回条数。
     CONFIG_HOT_UPDATED_ITEM(metadata_page_size, 1u << 20, ConfigCheckers::checkPositive);
     // 仅在整表路径向后继提供拉取元数据的接收票据。
     CONFIG_HOT_UPDATED_ITEM(enable_rdma_pull, false);
-    // 为扫描、整表启动、复查和强制下线请求设置超时，完成通知另用默认选项。
+    // 分别约束远端扫描、整表启动、复查和下线请求的超时，整轮同步没有共用这份时间预算。
     CONFIG_HOT_UPDATED_ITEM(sync_start_timeout, 10_s);
     // 集合非空时仅对列出的链启用所选全量策略，空集表示不筛链。
     CONFIG_HOT_UPDATED_ITEM(full_sync_chains, std::set<uint32_t>{});  // full sync all chains if it is empty.
@@ -90,9 +90,9 @@ class ResyncWorker {
   // 在同一次链占用期内选择协议，退出时统一释放占用并决定是否冷却。
   CoTryTask<void> handleSync(VersionedChainId vChainId);
 
-  // 按远端区间和本地子页归并，资源忙时通过引用通知调度层免去本轮冷却。
+  // 按远端区间归并本地子页，任一阶段最终返回资源忙都免去本轮冷却。
   CoTryTask<void> handlePagedSync(VersionedChainId vChainId, bool &retryWithoutDelay);
-  // 获取双方完整元数据并先删后写，启动或复查遇到资源忙可请求免冷却。
+  // 整表比较后先删后写，仅 syncStart 或锁内复查返回资源忙时免冷却，转发失败仍需冷却。
   CoTryTask<void> handleLegacySync(VersionedChainId vChainId, bool &retryWithoutDelay);
 
   // forward sync request.
@@ -104,9 +104,9 @@ class ResyncWorker {
                           UpdateType updateType);
 
  private:
-  // 分页路径固定扫描，整表路径先探测扫描能力，遇到不支持才记住改用单块查询。
+  // 分页复查只用 SyncScan，整表复查保留探测模式，直到遇到方法不支持才改用 QueryChunk。
   enum class RecheckMethod { SyncScan, ProbeSyncScan, QueryChunk };
-  // 持源块锁复读两端，按引用刷新调用方快照并保留本轮选定的复查方式。
+  // 持源块锁复读两端，只有双方均缺块，或均已提交且链版本、提交版本和校验和分别相同，才可跳过。
   CoTryTask<void> recheckChunk(TargetPtr &target, const ChunkId &chunkId, RecheckMethod &method);
   // 成功的空值表示后继缺块，通信或身份校验失败通过外层错误返回。
   CoTryTask<std::optional<SyncChunkMeta>> fetchRecheckMetadata(const Target &target,
@@ -128,7 +128,7 @@ class ResyncWorker {
   folly::CPUThreadPoolExecutor executors_;
   // 接收按链排队的任务，停止派发后由停止流程等待其退出。
   DynamicCoroutinesPool pool_;
-  // 在并发块之间分配去重通道，同一次转发结束后才允许复用。
+  // 单次 forwardOnce 借用一个去重通道，外层退避前归还，重试时重新领号。
   client::UpdateChannelAllocator updateChannelAllocator_;
   // 以固定键零限制同时保留元数据的任务数，分页时持有到该远端区间修复结束。
   ConcurrencyLimiter<uint32_t> metadataConcurrencyLimiter_;
