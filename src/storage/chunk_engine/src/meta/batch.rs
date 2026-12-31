@@ -1,7 +1,7 @@
 // 从块引擎的重导出取得底层写批次、元数据键和哈希表类型。
 use super::super::*;
 
-// 一次提交同时携带位置映射、位图操作和按命名空间汇总的空间变化。
+// 块元数据和位置索引直接入批，位置容量先按命名空间抵消，再把净变化加入同一批次。
 /// One metadata batch: the RocksDB `WriteBatch` plus deferred per-namespace
 /// used-size deltas.
 ///
@@ -24,7 +24,7 @@ impl Default for MetaBatch {
         Self {
             // 先分配原生批次，后续映射和位图操作直接追加到这里。
             inner: RocksDB::new_write_batch(),
-            // 每批独立累计，避免把前一次提交的空间变化带到下一批。
+            // 只有登记非空物理位置的分配或释放时，才会向表中加入命名空间。
             used_size: FastHashMap::default(),
         }
     }
@@ -37,14 +37,14 @@ impl MetaBatch {
         Self::default()
     }
 
-    // 位置分配按容量加字节，释放按容量减字节，命名空间取块 ID 的指定长度前缀。
+    // acquire_pos 和 release_pos 按物理位置的容量增减字节数，即使只写了部分数据也计入整个位置。
     /// Folds one used-size delta into its namespace. A namespace emits at most
     /// one merge operand when the batch is finished; a namespace whose deltas
     /// cancel out writes no operand at all.
     pub(crate) fn add_used_size(&mut self, namespace: &[u8], diff: i64) {
         // Look up before allocating so repeated positions in one namespace do
         // not allocate a key per position on the write path.
-        // 用借来的前缀查已有项，同一命名空间的多个位置共用一个累加器。
+        // 调用方取块 ID 的前 prefix_len 字节，长度为零时所有块共用空前缀。
         if let Some(delta) = self.used_size.get_mut(namespace) {
             // 把本次变化计入净额，等容量换位的正负增量可在这里抵消。
             *delta += diff;
@@ -55,7 +55,7 @@ impl MetaBatch {
         self.used_size.insert(namespace.to_vec(), diff);
     }
 
-    // 把块元数据或位置到块 ID 的映射写入待提交批次。
+    // 主记录、非内联块的时间戳索引和物理位置到块 ID 的反向映射都通过此处入批。
     pub(crate) fn put<K: AsRef<[u8]>, V: AsRef<[u8]>>(&mut self, key: K, value: V) {
         // 原生批次保存键值字节，调用方返回后可复用序列化缓冲区。
         self.inner.put(key, value);
@@ -73,7 +73,7 @@ impl MetaBatch {
         self.inner.merge(key, value);
     }
 
-    // 仅借出原生批次给不改变用量的操作，调用方仍须通过外层批次结算增量。
+    // 删除在写记录或追加脏标记时直接借用原生批次，这些操作本身不改变位置用量。
     /// Escape hatch for raw operations that can never touch used size
     /// (writing-chunk WAL, access timestamps, dirty markers, persist prepare).
     pub(crate) fn as_write_batch_mut(&mut self) -> &mut WriteBatch {
@@ -81,7 +81,7 @@ impl MetaBatch {
         &mut self.inner
     }
 
-    // 统计即将提交的操作数，一个块可能产生多个键操作。
+    // Engine::commit_chunks 用此数填充 write_batch_len，一个块可对应多条键操作。
     pub(crate) fn len(&mut self) -> usize {
         // 先追加尚未计入的用量合并记录，避免提交指标漏算。
         self.flush_used_size();
@@ -91,7 +91,7 @@ impl MetaBatch {
 
     // 按原生批次编码后的字节数上报写入规模。
     pub(crate) fn size_in_bytes(&mut self) -> usize {
-        // 允许先取字节数再取条数，排空过的增量表不会重复贡献记录。
+        // commit_chunks 已先调用 len，期间没有新增用量时这次结算不会再追加记录。
         self.flush_used_size();
         // 该大小描述写批次本身，不包含后续刷表和压实的写入量。
         self.inner.size_in_bytes()
@@ -104,17 +104,17 @@ impl MetaBatch {
     pub(crate) fn finish(mut self) -> WriteBatch {
         // 即使调用方没有采集批次指标，也要补齐最后一轮空间变化。
         self.flush_used_size();
-        // 转移批次所有权，混合提交还可继续追加待持久化的写入中块记录。
+        // 混合提交在此后追加暂存记录和必要的脏标记，再从原生批次统计总条数和字节数。
         self.inner
     }
 
     // 把自上次结算以来每个命名空间的净额编码为至多一条合并记录。
     fn flush_used_size(&mut self) {
-        // 逐项移出前缀和净额，遍历后再调用统计或结束接口不会重放这些变化。
+        // 排空后再调用 add_used_size 会另起一轮，同一前缀的新净额不会改写已追加的操作数。
         for (namespace, diff) in self.used_size.drain() {
-            // 净额为零时省略用量键操作，已登记的位置映射和位图操作仍保留。
+            // 例如 move_chunk_mut 用等容量的新位置替换旧位置时，映射和位图仍要更新，用量可抵消。
             if diff != 0 {
-                // 用独立的用量键累加净额，避免直接覆盖其他批次已记入的容量。
+                // MetaMergeOp 将净额累加到用量键的旧值，重复提交同一非零净额会再次计入。
                 self.inner
                     // 按 MetaMergeOp 读取的八字节小端有符号格式编码，负数表示释放。
                     .merge(MetaKey::used_size_key(&namespace), diff.to_le_bytes());

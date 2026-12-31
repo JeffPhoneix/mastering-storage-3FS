@@ -13,7 +13,7 @@ use sfzhou_rocksdb::{
     statistics::{Histogram, StatsLevel as RocksdbStatsLevel, Ticker},
     BlockBasedOptions, Cache, DBRawIterator, Options, ReadOptions, WriteOptions, DB,
 };
-// 向引擎暴露固定值切片、写批次及遍历批次操作的回调接口。
+// 引擎可借助 DBPinnableSlice 直接读取点查结果，也可构造和遍历原生写批次。
 pub use sfzhou_rocksdb::{DBPinnableSlice, WriteBatch, WriteBatchIterator};
 
 // 汇集一次打开元数据库所需的路径、访问模式、缓存和统计策略。
@@ -76,7 +76,7 @@ pub enum StatsLevel {
     // 级别零关闭统计采集，仍保留统计对象供后续调整。
     /// Record nothing.
     DisableAll = 0,
-    // 默认级别二跳过计时器，点查与定位的耗时样本在此级别为空。
+    // 默认级别二跳过点查和定位计时，运行中调回此级别时封装层不会清空采样基线。
     #[default]
     ExceptTimers = 2,
     // 级别三启用常规计时，省去互斥锁内和压缩耗时的细粒度测量。
@@ -190,7 +190,7 @@ pub struct RocksDB {
     block_cache_hit_baseline: Mutex<u64>,
     // 保存上次未命中总次数，无法据此直接推断物理读次数。
     block_cache_miss_baseline: Mutex<u64>,
-    // 保存库已应用写批次的累计字节数，包含前台提交以外的写入。
+    // 保存上次采样时全库写批次的累计字节数，与单次提交的 write_batch_bytes 分开计量。
     db_write_bytes_baseline: Mutex<u64>,
     // 保存整次数据库写调用的累计次数和微秒数。
     db_write_baseline: Mutex<RocksDBHistogramCountMicros>,
@@ -210,14 +210,14 @@ pub struct RocksDB {
 
 // 由具体元数据格式解释合并操作数，RocksDB 在需要归并记录时调用。
 pub trait MergeOp {
-    // 把可缺省的旧值与同键操作数合成最终值，返回空表示无法完成合并。
+    // 旧值缺失时 MetaMergeOp 从空位图或用量为零开始合并，返回 None 表示无法生成最终值。
     fn full_merge<'a>(
         key: &[u8],
         value: Option<&[u8]>,
         operands: impl Iterator<Item = &'a [u8]>,
     ) -> Option<Vec<u8>>;
 
-    // 只把多个增量折成一个可继续合并的操作数，返回空表示本次不能折叠。
+    // 只合并同键增量，例如位图分支仍返回 MergeState，留待完整合并时更新 GroupState。
     fn partial_merge<'a>(key: &[u8], operands: impl Iterator<Item = &'a [u8]>) -> Option<Vec<u8>>;
 }
 
@@ -289,7 +289,7 @@ impl RocksDB {
 
         // 为要求同步的请求准备独立选项，避免并发写入时改动共享配置。
         let mut sync_write_options = WriteOptions::new();
-        // 要求写调用等待预写日志同步，数据刷成 SST 仍由后台调度。
+        // sync 为真时要求同步 RocksDB 的预写日志，此选项不负责同步引擎另存的块文件。
         sync_write_options.set_sync(true);
 
         // 仅在打开成功后建立该实例的采样基线和写选项表。
@@ -354,7 +354,7 @@ impl RocksDB {
         // Store the sample even when it moved backwards. Keeping the higher value would
         // avoid counting the recovery twice, but a real counter wrap or statistics reset
         // would then pin the baseline forever and silence the metric.
-        // 即使累计值变小也接受新基线，使统计重置后的后续样本能继续增长。
+        // 回退后也更新基线，统计重置后能继续取差，但短暂回退再恢复时可能重复计数。
         *previous = current;
         // 交回区间样本，离开函数时释放该直方图的基线锁。
         delta
@@ -417,7 +417,7 @@ impl RocksDB {
         delta
     }
 
-    // 取所有数据库写入的批次字节增量，范围包含后台写入。
+    // 统计全库写批次的字节增量，包括前台提交以外的写入，刷表和压实另计。
     /// `rocksdb.bytes.written` since the previous sample.
     ///
     /// The batch bytes of every write this DB applies, not only the commits. Divided by the
@@ -426,7 +426,7 @@ impl RocksDB {
     pub fn take_db_write_bytes(&self) -> u64 {
         // 锁住字节基线，避免并发采样把同一批写入量上报两次。
         let mut previous = self.db_write_bytes_baseline.lock().unwrap();
-        // 从数据库统计读取逻辑写入字节，刷表与压实另行采集。
+        // 此计数与写调用次数分别加锁，两次采样之间仍可插入新的写入。
         let current = self.db_options.get_ticker_count(Ticker::BytesWritten);
         // 对累计字节数做回绕减法，得到本轮写入量。
         let delta = current.wrapping_sub(*previous);
@@ -555,7 +555,7 @@ impl RocksDB {
     pub fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<DBPinnableSlice<'_>>> {
         // 请求固定结果，调用方可在句柄存活期间直接解析值字节。
         match self.db.get_pinned(key) {
-            // 保留可选值，键缺失仍是成功查询，由上层决定是否按零或缺块处理。
+            // 键缺失返回 Ok(None)，例如 query_used_size 会将缺失的用量键解释为零字节。
             Ok(v) => Ok(v),
             // 读取或合并失败单独返回数据库错误，避免把损坏记录当作缺失。
             Err(e) => Err(Error::RocksDBError(format!("RocksDB fail: {e:?}"))),
@@ -588,19 +588,19 @@ impl RocksDB {
         }
     }
 
-    // 为元数据组批或只涉及日志的操作提供空原生批次。
+    // MetaBatch 用它收集位置变更，单独暂存候选块时引擎也可直接使用原生批次。
     pub fn new_write_batch() -> WriteBatch {
         // 批次由调用方持有，构造时还未绑定一次数据库写入。
         WriteBatch::default()
     }
 
-    // 接管整个写批次并一次提交，调用者根据返回结果决定是否发布缓存变更。
+    // MetaStore::write 原样转交批次和同步标志，混合提交的两组操作共用一次 write_opt。
     pub fn write(&self, batch: WriteBatch, sync: bool) -> Result<()> {
-        // 混合提交在持有待提交块的元数据缓存条目时写库，是否等待日志同步由上层指定。
+        // 混合提交按块 ID 顺序锁住提交组的缓存条目，写库期间一直持锁，sync 为真时还要等待日志同步。
         match self.db.write_opt(batch, &self.write_options[sync as usize]) {
-            // 写入成功后引擎才继续发布位置，后台刷表和压实可以稍后发生。
+            // 混合提交随后才发布位置、更新缓存并登记暂存组，登记冲突仍可使整批返回错误。
             Ok(v) => Ok(v),
-            // 错误经 MetaStore 向上传播，原批次已移交，不能用同一对象再次提交。
+            // 本层不重试已移交的批次，混合提交收到错误后跳过两个收尾步骤。
             Err(e) => Err(Error::RocksDBError(format!("RocksDB fail: {e:?}"))),
         }
     }
@@ -621,7 +621,7 @@ impl RocksDB {
         const SMALL_SCAN_MAX_COUNT: u64 = 4096;
         // 每个迭代器单独设置读选项，避免扫描策略影响普通点查。
         let mut read_options = ReadOptions::default();
-        // 严格超过阈值才启用大块预读，等于阈值仍走小范围策略。
+        // 超过阈值才启用大块预读，实际条数仍由 query_chunks_by_timestamp 等调用方限制。
         if max_count > SMALL_SCAN_MAX_COUNT {
             // 大范围扫描为每个相关 SST 设置 4 MiB 的预读量。
             read_options.set_readahead_size(Size::mebibyte(4).into());
@@ -665,7 +665,7 @@ impl RocksDBIterator<'_> {
         let mut count = 0;
         // 先确认游标有效再解包键，遇到首个不同前缀或游标失效就停止。
         while it.valid() && it.key().unwrap().starts_with(prefix.as_ref()) {
-            // 缺值时传空切片，回调报错则停在当前项直接返回，之前的回调副作用保留。
+            // 缺值时传空切片，回调报错就停在当前键，回填任务等已分批写入的记录不会撤销。
             func(it.key().unwrap(), it.value().unwrap_or(&[]))?;
             // 回调成功后才前进，上一项键值切片不能跨这次移动继续使用。
             it.next();
