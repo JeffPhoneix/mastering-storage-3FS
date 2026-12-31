@@ -61,7 +61,7 @@ void collectFailedOps(const std::vector<Op *> &ops, std::vector<Op *> &failedOps
   OperationLogLevel maxLogLevel = OperationLogLevel::kDebug5;
   // 遍历所有输入，成功项也计入完成量和分类统计。
   for (size_t opIndex = 0; opIndex < ops.size(); opIndex++) {
-    // 保留原下标和对象地址，便于将日志对应回请求。
+    // 下标只表示本次收集列表中的位置，跨事务合并后可能与提交者的数组下标不同。
     const auto &op = ops[opIndex];
     // 先只取状态码，未启用详情时无需复制完整错误消息。
     const auto code = op->statusCode();
@@ -97,7 +97,7 @@ void collectFailedOps(const std::vector<Op *> &ops, std::vector<Op *> &failedOps
     }
     // 即使未输出详情也保留选定级别，供重试后的汇总使用。
     maxLogLevel = std::max(maxLogLevel, logLevel);
-    // 只以操作状态决定是否失败，诊断级别不改变结果。
+    // 例如缺块虽归入预期结果，读操作仍会按自身的失败状态进入列表。
     if (op->failure()) {
       // 追加原对象指针，不清空调用者已有的失败列表。
       failedOps.push_back(op);
@@ -128,7 +128,7 @@ void collectFailedOps(const std::vector<Op *> &ops, std::vector<Op *> &failedOps
   num_completed_ops_per_user.addSample(ops.size(), requestCtx.userTagSet);
 }
 
-// 按上次失败原因汇总即将重试的操作，区别于最终失败量。
+// 按失败原因统计进入待重试集合的操作，下一轮预算耗尽时这些操作可能没有再次发送。
 template <OpType Op>
 void reportNumRetriedOps(const std::vector<Op *> &ops, ClientRequestContext &requestCtx) {
   // 使用监控系统支持的状态码列细分重试原因。
@@ -163,7 +163,7 @@ void reportNumRetriedOps(const std::vector<Op *> &ops, ClientRequestContext &req
 // 重试结束后检查失败操作的通道归还情况，并统计最终错误分布。
 template <OpType Op>
 void reportNumFailedOps(std::vector<Op *> &failedOps, ClientRequestContext &requestCtx) {
-  // 对失败列表逐项检查操作自身的路由通道。
+  // 这里只查外层通道号，组合更新实际持有的子项通道须由 MultiIO::releaseChannel 逐个归还。
   for (auto op : failedOps) {
     // 非零编号说明操作仍占用通道，此处仅诊断，不替代释放路径。
     XLOGF_IF(DFATAL,
@@ -233,7 +233,7 @@ bool allocateChannelsForOps(UpdateChannelAllocator &chanAllocator, const std::ve
 
   // 遍历即将发送的操作，组合操作可继续展开为子项。
   for (auto &op : ops) {
-    // 允许重分配时已有编号换新序号，否则重试沿用原标签，零号始终申请。
+    // 重试默认沿用已有编号和序号，开启重分配才换序号，零号始终申请新编号。
     op->allocateChannel(chanBatch, reallocate);
   }
 
@@ -244,7 +244,7 @@ bool allocateChannelsForOps(UpdateChannelAllocator &chanAllocator, const std::ve
       // 将仍有效的编号登记归还，批次析构时提交。
       op->releaseChannel(chanBatch);
     }
-    // 调用方据此标记资源忙并跳过本次发送。
+    // 调用方将整批标为 kResourceBusy，本轮不发送，后续重试须重新取号。
     return false;
   }
 

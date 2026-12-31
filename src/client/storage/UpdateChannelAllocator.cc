@@ -68,7 +68,7 @@ UpdateChannelAllocator::Batch::~Batch() {
 void UpdateChannelAllocator::Batch::allocate(UpdateChannel &channel, uint32_t slots) {
   // 非零编号仍由该操作持有，不必再从池中领取。
   if (channel.id != ChannelId{0}) {
-    // 原子加返回区间起点，为一次可能处理多个块的更新留足序号。
+    // 旧编号立即取得新区间起点，即使同批新申请失败也不会恢复原序号。
     channel.seqnum = ChannelSeqNum{allocator_.nextSeqNum_.fetch_add(slots)};
     XLOGF(DBG7, "Reallocated a channel {}#{}", channel, slots);
     // 已就地换发序号，不计入提交时所需的新编号数。
@@ -146,7 +146,7 @@ bool UpdateChannelAllocator::Batch::commit() {
     XLOGF(WARN, "No available channel to allocate {} ids, numChannels: {}", numAllocs, allocator_.numChannels_);
     // 失败后丢弃待回填引用，再次尝试需要重新登记。
     stagedAllocs_.clear();
-    // 上层据此清理仍持有的旧通道并处理资源忙。
+    // 只报告新申请失败，仍由调用方决定何时归还已有编号。
     return false;
   }
 
@@ -154,9 +154,9 @@ bool UpdateChannelAllocator::Batch::commit() {
   if (numAllocs > 0) {
     // 用宽整数累计各通道需要的序号数。
     uint64_t totalSlots = 0;
-    // 按各操作最多可能处理的块数累加，范围删除可占多个序号。
+    // 范围删除按块数上限预留，服务端每删一块或遇到已被并发删除的块都会推进序号。
     for (const auto &[channel, slots] : stagedAllocs_) totalSlots += slots;
-    // 一次原子操作取得整段起点，其他批次从这段之后继续取号。
+    // 解锁后才原子预留整段，先从池中领到编号的批次未必先取得序号。
     uint64_t seqnum = allocator_.nextSeqNum_.fetch_add(totalSlots);
 
     // 按登记顺序为每个通道配对编号和序号区间。
@@ -167,7 +167,7 @@ bool UpdateChannelAllocator::Batch::commit() {
       XLOGF_IF(DFATAL, channel->id != ChannelId{0}, "Channel {} staged twice in one batch", *channel);
       // 将锁内摘下的对应编号交给操作持有。
       channel->id = grabbedIds[i];
-      // 写入区间首序号，服务端可据此识别重复更新。
+      // 通道只携带区间起点，后续操作的起点由下方累加的预留长度决定。
       channel->seqnum = ChannelSeqNum{seqnum};
       // 跨过本项的所有序号，下一项从区间末尾之后开始。
       seqnum += slots;

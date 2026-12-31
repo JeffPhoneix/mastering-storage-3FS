@@ -40,7 +40,7 @@ struct SlimChainInfo {
 
 // 将管理端路由压缩为按链查询的候选表。
 struct SlimRoutingInfo {
-  // 路由构建时会跳过信息不完整的链，查不到时操作报告路由错误。
+  // 链缺失时报 kRoutingError，链存在但服务中前缀为空时报 kChainUnavailable。
   robin_hood::unordered_map<ChainId, SlimChainInfo> chains;
 };
 
@@ -64,7 +64,7 @@ enum TargetSelectionMode {
   RandomTarget,
   // 取候选末项，不因失败冷却而换位。
   TailTarget,
-  // 取候选首项，更新路径默认使用此模式。
+  // 更新默认取区域筛选后的首项，即使该目标仍在冷却。
   HeadTarget,
   // 按调用方指定的零基下标选择，越界时报错。
   ManualMode,
@@ -110,7 +110,7 @@ struct TargetSelectionSnapshot {
 };
 
 // An instance of each TargetSelectionStrategy implementation is created for each batch read.
-// 每次批量选路共享一个策略实例，逐操作传入对应链的非空候选。
+// 每次 selectRoutingTargetForOps 共用一个实例，选定目标后才按节点拆发送批次。
 class TargetSelectionStrategy {
  public:
   // 缓存手动下标，区域筛选由调用者先完成。
@@ -121,11 +121,12 @@ class TargetSelectionStrategy {
   virtual ~TargetSelectionStrategy() = default;
 
   // selectTarget() is called for each read IO in the batch.
-  // 返回选中目标的副本或路由错误，调用方负责将版本和目标写回操作。
+  // 未指定 preferredTargetId 时从非空候选中选一个，指定时由调用方在同一列表中查找。
   virtual Result<SlimTargetInfo> selectTarget(const ChainId chainId,
                                               const std::vector<SlimTargetInfo> &servingTargets) = 0;
 
-  // 默认跳过冷却筛选，固定位置和手动下标不会因这一步改变。
+  // 返回真才按目标号、链号和链版本检查冷却，显式指定的目标也受此筛选约束。
+  // 全部候选都在冷却时通常探测上次失败最早的一项，开启链不可用快速失败的重试轮则保留空列表。
   virtual bool selectAnyTarget() { return false; }
 
   /// Reset global counters used by LoadBalance and RoundRobin strategies.

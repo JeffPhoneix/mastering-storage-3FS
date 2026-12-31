@@ -86,7 +86,7 @@ class IOWork : folly::MoveOnly {
   Payload payload;
   // 在入队前读取单调时钟，计时包含排队和等待同轮其他组的时间。
   hf3fs::SteadyClock::time_point startTime;
-  // 借用提交协程帧中的信号，纯状态事件保持为空。
+  // 每次提交借用独立的 Baton，同一事务的并发提交需要分别唤醒，状态事件不带信号。
   folly::coro::Baton *completed;
   // 读请求以此为分组下标，更新不按读策略拆分。
   TargetSelectionMode targetSelectionMode = TargetSelectionMode::Default;
@@ -125,7 +125,7 @@ class ExecutionContext : public folly::NonCopyableNonMovable {
                                  void *userCtx = nullptr,
                                  TargetSelectionMode targetSelectionMode = TargetSelectionMode::Default);
 
-  // 整组同链更新共享快速失败设置，提交者负责维持非空数组的生命周期。
+  // 提交者须保持非空同链数组有效至返回，组内块号重复会使整组被标为 kInvalidArg。
   virtual CoTask<void> multiUpdate(std::span<UpdateOp> updateOps,
                                    bool failFastIfChainUnavailable = false,
                                    std::string_view callerInfo = "",
@@ -141,7 +141,7 @@ class ExecutionContext : public folly::NonCopyableNonMovable {
   virtual CoTask<void> batchUpdate(std::span<UpdateOp> updateOps,
                                    bool failFastIfChainUnavailable = false,
                                    std::string_view callerInfo = "");
-  // 等待外部协程时向收集器报告暂时阻塞，结束后恢复可运行状态。
+  // 队列模式下等待外部任务要让收集器知道本事务暂时不会提交，否则可能拖住其他事务的派发。
   template <typename T>
   CoTask<T> wait(CoTask<T> task) {
     // 单独标记事务主动等待其他任务的时间。
@@ -157,7 +157,7 @@ class ExecutionContext : public folly::NonCopyableNonMovable {
       if (ok) ioQueue->enqueue(IOWork(this, ExecutionEvent::Blocked));
     }
 
-    // 用作用域守卫覆盖有返回值和无返回值两条退出路径。
+    // 守卫退出时总会尝试恢复队列上下文，即使进入等待时的状态检查失败。
     auto guard = folly::makeGuard([this]() {
       // 直接执行没有待恢复的队列状态。
       if (direct()) return;
@@ -375,9 +375,9 @@ class Transaction : public OpBase<Result<Void>> {
 
     XLOGF(DBG3, "Transaction #{} started, execution context: {}", requestId, fmt::ptr(executionCtx));
 
-    // 等待用户逻辑决定本次结果，外层重试时会再次调用同一回调。
+    // 子操作的错误由回调解释，例如 KV 缓存可保留原始业务错误并返回转换后的事务错误。
     auto res = co_await userFunc_(*executionCtx, *this);
-    // 将结果保存到事务对象，供通用重试循环和最终失败收集读取。
+    // 外层依据这里保存的状态决定是否重跑整个回调，已完成的子操作不会由调度器回滚。
     setResult(res);
 
     // 为全部存储耗时及四种提交类型分别准备指标标签。
@@ -433,7 +433,7 @@ class StorageClientTxn : public StorageClientImpl {
   // 为回调分配请求号并构造事务，实际执行延迟到批量入口。
   Transaction createTransaction(TransactionUDF userFunc, std::string description = "");
 
-  // 等待整批尝试结束，逐项结果保留在事务中，可选输出追加失败对象指针。
+  // 正常返回只表示调度结束，逐项检查事务结果，失败列表追加的是调用方数组中的对象地址。
   CoTryTask<void> batchTransaction(std::span<Transaction> transactions,
                                    const flat::UserInfo &userInfo,
                                    const TransactionOptions &options = TransactionOptions{},

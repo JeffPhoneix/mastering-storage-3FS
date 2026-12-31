@@ -13,7 +13,7 @@ namespace hf3fs::storage::client {
   Allocate a channel id, which is used to de-duplicate updates at storage service,
   for example, write, truncate, remove etc.
 */
-// 客户端为更新分配通道号和序号，服务端用它们区分重发与新操作。
+// 启用去重时，服务端按客户端、链和通道号查记录，再比较更新序号。
 class UpdateChannelAllocator {
  public:
   // 从协议整数类型推导通道编号位宽。
@@ -34,7 +34,7 @@ class UpdateChannelAllocator {
    public:
     // 禁止复制待回填指针，避免重复提交。
     Batch(const Batch &) = delete;
-    // 固定批次的析构位置，由它兜底归还编号。
+    // 待归还编号始终由登记它们的批次负责提交。
     Batch(Batch &&) = delete;
     // 禁止覆盖尚未处理的申请。
     Batch &operator=(const Batch &) = delete;
@@ -44,10 +44,10 @@ class UpdateChannelAllocator {
     // 析构检查遗漏的申请并提交遗留的归还。
     ~Batch();
 
-    // 通道对象须存活到提交完成，slots 指定所需连续序号数。
+    // 同一未分配通道只登记一次，地址须稳定到提交完成，slots 指定连续序号数。
     void allocate(UpdateChannel &channel, uint32_t slots = 1);
 
-    // 立即清空操作的通道，提交后编号才回到池中。
+    // 立即清空非零通道，编号在显式提交或析构时入池，可供同批申请复用。
     void release(UpdateChannel &channel);
 
     // 返回假表示新编号不足，已归还的编号和已换发的序号不会回滚。
@@ -92,7 +92,7 @@ class UpdateChannelAllocator {
   std::mutex availableChannelMutex_;
   // 从尾部领取编号，已交给操作的编号不会留在池中。
   std::vector<ChannelId> availableChannelIds_;
-  // 各批原子预留序号区间，首个有效序号为一。
+  // 全池从一开始分配序号，归还通道号不会退回已预留的序号。
   std::atomic_uint64_t nextSeqNum_ = 1;
 };
 

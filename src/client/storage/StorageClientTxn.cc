@@ -66,7 +66,7 @@ CoTryTask<void> dispatchAndRecord(Container &ios,
   co_await dispatchFn();
   XLOGF(DBG3, "[{}#{}] Done {} {}", userCallId, numLoops, ios.size(), ioType);
 
-  // 从零累加完成后的结果长度，统计实际返回量而非请求长度。
+  // 累加各项 resultLen()，无有效长度的子项计零，组合失败时仍可能计入成功子项的字节数。
   auto totalBytes = std::accumulate(ios.begin(), ios.end(), 0ULL, [](size_t sum, const auto &elem) {
     // 编译期识别普通读指针容器，组合读写则按对象访问。
     if constexpr (std::is_pointer_v<std::decay_t<decltype(elem)>>)
@@ -154,7 +154,7 @@ CoTask<void> ExecutionContext::enqueueWork(IOWork work) {
   work.completed = &baton;
   // 将工作项移入共享队列，交给收集器分组和派发。
   ioQueue->enqueue(std::move(work));
-  // 等到收集器完成本轮派发并通知本项，再让回调读取结果。
+  // 即使本组先返回，也要等收集器收齐本轮各组结果并通知本项，唤醒后仍须逐项检查成败。
   co_await baton;
 }
 
@@ -198,7 +198,7 @@ CoTask<void> ExecutionContext::batchRead(std::span<ReadIO> readIOs,
   for (auto &io : readIOs) {
     // 每个读项各自保留调用来源供后续错误日志使用。
     io.callerInfo = callerInfo;
-    // 为真时链不可用可被归为永久错误，影响后续重试选择。
+    // 开启后链不可用按永久错误分类，是否仍重试取决于 retry_permanent_error。
     io.failFastIfChainUnavailable = failFastIfChainUnavailable;
   }
   // 将数组视图与模式一起送入队列，原数组须保持到等待结束。
@@ -363,7 +363,7 @@ CoTryTask<void> StorageClientTxn::batchTransaction(std::span<Transaction> transa
 
   // 没有外部接收者时用局部容器承接失败项，便于统一统计。
   std::vector<Transaction *> failedTransactionVec;
-  // 调用方提供列表时沿用其容器，收集函数会向其中追加。
+  // 外部列表不会清空，后续统计会遍历旧条目，若只统计本批应传空列表。
   if (failedTransactions == nullptr) failedTransactions = &failedTransactionVec;
 
   // 合并客户端与事务重试选项，按回调写回的结果筛出下一轮事务。
@@ -385,7 +385,7 @@ CoTryTask<void> StorageClientTxn::batchTransactionWithoutRetry(ClientRequestCont
                                                                const std::vector<Transaction *> &transactions,
                                                                const flat::UserInfo &userInfo,
                                                                const TransactionOptions &options) {
-  // 仅当本轮恰有一个事务且配置开启时省去收集器。
+  // 按本轮剩余数判断，多事务首轮合批后若只剩一项重试，也可改为直接派发。
   if (transactions.size() == 1 && config_.direct_single_transaction()) {
     // A single transaction has no siblings to batch IO with, so skip the collector
     // coroutine: IOs dispatch inline and nothing goes through the queue or batons.
@@ -589,9 +589,10 @@ CoTask<void> StorageClientTxn::collectIOWorks(ClientRequestContext &requestCtx,
           completedCtx.size(),
           numCompleted);
 
-    // 每轮只接收一个事件，阻塞与非阻塞读取共用后续分类。
+    // 每次取一个事件，同一派发轮可连续消费多次。
     std::optional<IOWork> work;
-    // 当前既无可运行来源也无工作，或已见来源数不足上轮可运行数时继续等待。
+    // 尚无可运行来源和待派发工作时，即使全员已阻塞也要等新事件，避免空转。
+    // 其余情况只比较本轮三组计数之和与上轮可运行数，不要求逐一匹配上轮的来源。
     if ((runnableCtx.empty() && ioWorks.empty()) ||
         (runnableCtx.size() + suspendedCtx.size() + completedCtx.size() < numRunnable)) {
       // 挂起收集协程直到下一个工作项或状态事件入队。
@@ -739,7 +740,7 @@ CoTryTask<void> StorageClientTxn::groupAndDispatchIO(ClientRequestContext &reque
     if (readGroups[m].empty()) continue;
     // 从事务级读配置复制本组的重试、调试等设置。
     readOptsPerGroup[m] = options.read();
-    // 只替换选路模式，避免各组并行派发时互相覆盖。
+    // 提交 Default 也会覆盖事务配置中的模式，普通读和组合读随后都按 LoadBalance 补默认值。
     readOptsPerGroup[m].targetSelection().set_mode(static_cast<TargetSelectionMode>(m));
   }
 
@@ -807,7 +808,7 @@ CoTryTask<void> StorageClientTxn::groupAndDispatchIO(ClientRequestContext &reque
   if (!dispatchTasks.empty()) {
     // 等所有任务结束后才能释放被引用的分组容器和选项。
     auto results = co_await folly::coro::collectAllRange(std::move(dispatchTasks));
-    // 遍历的是派发包装协程的返回值，逐操作失败仍需查看原对象。
+    // dispatchAndRecord 正常结束时统一返回成功，子项错误留给被唤醒的事务回调检查。
     for (auto &r : results) {
       // 遇到包装层错误立即返回，此时其他组也已结束。
       CO_RETURN_ON_ERROR(r);

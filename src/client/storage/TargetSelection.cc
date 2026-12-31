@@ -7,7 +7,7 @@ namespace {
 
 // 各批策略共享按节点累计的分配计数，原子增量不代表实时在途数。
 folly::AtomicUnorderedInsertMap<NodeId, folly::MutableAtom<uint64_t>> numAccumIOs{32_KB};
-// 同一链跨批共享轮询游标，不同链各自从零开始。
+// 游标只按链号共享，同一链在不同流量区域选路也会推进同一个计数。
 folly::AtomicUnorderedInsertMap<ChainId, folly::MutableAtom<uint64_t>> nextTargetIndex{1_MB};
 
 }  // namespace
@@ -38,11 +38,10 @@ class LoadBalanceStrategy : public TargetSelectionStrategy {
         preferredTarget = target;
       // 不同节点的批内计数相等时才比较共享计数。
       } else if (target.nodeId != preferredTarget.nodeId && numIOs[target.nodeId] == numIOs[preferredTarget.nodeId]) {
-        // 为挑战者查找或创建跨批计数项。
+        // 取当前候选的共享计数，与迭代器所指节点比较，后者可能已不是优选目标的宿主。
         auto [currentIt, succ1] = numAccumIOs.emplace(target.nodeId, 0);
         // 共享计数严格更小时才替换，平局保留当前选择。
         if (currentIt->second.data < preferredIt->second.data) {
-          // 将本轮胜出的目标作为后续比较基准。
           preferredTarget = target;
           // 同步复制胜出节点的迭代器，供后续比较和最终累加使用。
           std::memcpy(&preferredIt, &currentIt, sizeof(preferredIt));
@@ -68,7 +67,7 @@ class LoadBalanceStrategy : public TargetSelectionStrategy {
 };
 
 // Select storage targets on the chain in a round-robin fashion
-// 按链轮询当前候选，候选集合变化后沿用原游标。
+// 区域或冷却筛选改变列表长度时，仍以同一链游标对新长度取余。
 class RoundRobinStrategy : public TargetSelectionStrategy {
  public:
   // 构造实例时不重置跨批共享的链游标。
@@ -178,14 +177,14 @@ class ManualModeStrategy : public TargetSelectionStrategy {
   }
 };
 
-// 逐项重置共享历史，未对两张表进行整体原子切换。
+// updateCurrentRoutingInfo 先发布新路由再逐项清零，使用新快照的选路仍可能读到旧计数。
 void TargetSelectionStrategy::resetGlobalState() {
   // 遍历已登记的节点，保留节点键。
   for (auto &[k, v] : numAccumIOs) {
     // 将该节点的跨批累计分配数归零。
     v.data = 0;
   }
-  // 遍历已有链的轮询记录。
+  // 链版本未变也会重置游标，目标冷却记录由客户端另行清理。
   for (auto &[k, v] : nextTargetIndex) {
     // 使该链下一次从候选首项开始轮询。
     v.data = 0;
