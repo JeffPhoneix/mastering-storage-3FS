@@ -9,7 +9,7 @@
 namespace hf3fs::fuse {
 
 // A reverse trie lets a lookup stop at the first matching suffix or missing byte.
-// 按文件名末尾的字节匹配无写会话配置，FuseClients 在配置更新时持写锁替换整棵树。
+// FuseClients 在配置更新时持写锁替换后缀树，已有 RcInode 的名称标记不会随这次替换重新计算。
 class SessionlessSuffixes {
  public:
   // 默认只有未标记的根节点，尚无任何文件名能命中。
@@ -37,19 +37,18 @@ class SessionlessSuffixes {
     }
   }
 
-  // AsyncFuse 在读锁内按原始字节匹配文件名，结果用于创建、登记或重命名时的无会话标记。
+  // 启用免会话写时，CREATE 将匹配结果传给 createV2，按编号 OPEN 则读取具名登记或重命名时缓存的标记。
   bool matches(std::string_view name) const {
     // 从根开始检查末尾，匹配不要求文件名带扩展名分隔符。
     std::size_t node = 0;
     // 逐字节向文件名开头回溯，不折叠大小写，也不做字符编码转换。
     for (auto byte = name.rbegin(); byte != name.rend(); ++byte) {
-      // 只考察与已匹配尾部相接的下一层候选。
+      // 例如规则为 .gz 时，依次匹配 z 和 g 后还须检查前一个字节是否为点号。
       const auto &children = nodes_[node].children;
       // 按当前字节查询已有边，读取路径不会向索引插入节点。
       auto edge = children.find(*byte);
       // 前面没有遇到终点且当前字节无边，所有更长的后缀也无法命中。
       if (edge == children.end()) return false;
-      // 沿边进入代表更长尾部的节点。
       node = edge->second;
       // 命中任意完整规则即可返回，无需继续寻找最长后缀。
       if (nodes_[node].matches) return true;

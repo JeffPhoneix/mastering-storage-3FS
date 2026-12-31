@@ -36,7 +36,7 @@ inline UtcTime explicitTime(const timespec &t) {
                                    : int64_t(t.tv_sec) * 1'000'000 + t.tv_nsec / 1000;
   // 元数据服务把负一微秒解释成当前时间，显式时间落在该值会改变请求含义。
   if (UtcTime::fromMicroseconds(us) == SETATTR_TIME_NOW) {
-    // 向过去再移一微秒，保留显式设时语义。
+    // 例如纪元前 1 纳秒向下取整后恰为 -1 微秒，改传 -2 微秒以免被当作当前时间。
     --us;
   }
   // 用已避开哨兵的微秒值构造 setattr 请求中的时间。
@@ -47,9 +47,9 @@ inline UtcTime explicitTime(const timespec &t) {
 // reply predates invalidated the cache. Only an inode this request created is unreachable until the
 // install, so only such a reply may be cached: O_EXCL, or O_TRUNC with write access that meta did not
 // have to truncate. Meta reports needTruncate only for write opens, so O_TRUNC|O_RDONLY proves nothing.
-// CREATE 成功后据此决定能否沿用属性缓存时长，无法确认新建时将属性有效期设为零。
+// CREATE 的旧属性可能在缓存失效后才装入内核，handleCreate 无法确认新建时将 attr_timeout 置零，保留 entry_timeout。
 inline bool createdByRequest(int flags, bool needTruncate) {
-  // 独占创建成功即可确认新建，否则须以可写模式请求截断，且服务端未要求客户端执行截断。
+  // 除独占创建成功外，只有可写打开请求了 O_TRUNC 且无需再截断才算新建，只读时不能据此推断。
   return (flags & O_EXCL) || ((flags & O_TRUNC) && (flags & O_ACCMODE) != O_RDONLY && !needTruncate);
 }
 

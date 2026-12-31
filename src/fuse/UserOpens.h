@@ -13,7 +13,7 @@ namespace hf3fs::fuse {
 // The opens of one file through this mount, by user. A usrbio ring names its files by inode id
 // rather than through a file descriptor, so the kernel checks nothing for it: IoRing::process()
 // asks here whether the ring's user holds the file open for the IO.
-// 按挂载内单个 inode 汇总各用户的打开模式，供按编号提交请求的 usrbio 队列检查。
+// usrbio 按编号提交请求，普通文件在自身的 RcInode 上登记，Blob 控制文件则在对应目录的 RcInode 上登记。
 class UserOpens {
  public:
   // Counts an open with `flags` by `uid` until the returned guard, which must not outlive this,
@@ -22,18 +22,18 @@ class UserOpens {
   std::shared_ptr<void> open(meta::Uid uid, int flags) {
     // 先增加对应方向的计数，让后续队列检查能够看到这次打开。
     count(uid, flags, 1);
-    // 空指针仍有共享控制块，最后一份销毁时按原参数扣回计数，所属 inode 须活到回调结束。
+    // 空指针仍有共享控制块，最后一份销毁时通过 this 扣回计数，句柄须先销毁 userOpen 再释放所属节点。
     return std::shared_ptr<void>(nullptr, [this, uid, flags](void *) { count(uid, flags, -1); });
   }
 
   // Whether `uid` holds an open that reads (or else writes) the file.
-  // 按队列用户查询当前是否持有对应方向的打开记录，调用方另行检查缓冲区归属或目录权限。
+  // read 为真查读资格，否则查写资格，Blob 请求缺少对应登记就返回 kNoPermission，通过后还要检查目录权限。
   bool allows(meta::Uid uid, bool read) const {
     // 读锁覆盖查找与计数判断，返回后不再阻止其他线程关闭文件。
     auto opens = opens_.rlock();
     // 只检查提交队列所属用户的记录，不能借用其他用户在同一文件上的打开权限。
     auto it = std::find_if(opens->begin(), opens->end(), [&](const Open &open) { return open.uid == uid; });
-    // 无记录或对应方向计数为零就返回假，普通队列是否拒绝请求取决于访问检查配置。
+    // 普通文件未通过检查时，IoRing 仅在 usrbio_enforce_access 开启时拒绝该项，否则记录告警后继续。
     return it != opens->end() && (read ? it->readers : it->writers) > 0;
   }
 

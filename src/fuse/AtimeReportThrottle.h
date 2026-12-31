@@ -31,7 +31,7 @@ class AtimeReportThrottle {
     return lastReadUs_.compare_exchange_strong(last, candidate, std::memory_order_relaxed);
   }
 
-  // 同步或关闭文件时可捎带最近的读样本，即使独立的访问时间收集器未启用。
+  // 同步或关闭可写句柄时可捎带最近的读样本，读取样本不会清零，收集器关闭时也可用。
   std::optional<UtcTime> latestRead() const {
     // 只取一次快照，避免判断有效后又读到显式改时清零的值。
     const auto last = lastReadUs_.load(std::memory_order_relaxed);
@@ -40,7 +40,7 @@ class AtimeReportThrottle {
   }
 
   // Discard the saved sample before explicit setattr/utimes.
-  // 显式设置访问时间前丢弃旧样本，保留上报窗口，后续读仍可重新采样。
+  // handleSetattr 在设置 atime 前清掉读样本，保留上报窗口，即使 utimes 失败也不恢复旧样本。
   void resetRead() { lastReadUs_.store(0, std::memory_order_relaxed); }
 
   // 上报凭据同时记录本次预留与回退目标，供收集器拒收时有条件地撤销。
@@ -53,7 +53,7 @@ class AtimeReportThrottle {
 
   // Reserve before calling the collector so delayed readers cannot bypass the
   // relatime window. Keep the old value so a rejected attempt can be cancelled.
-  // 采样成功且 inode 的时间条件满足后，再按完整的 relatime 阈值争取上报机会。
+  // 启用收集器且读样本距 atime、mtime、ctime 中的最新值已满阈值时，再用完整阈值检查上报间隔。
   std::optional<ReportClaim> tryReport(UtcTime accessedAt, Duration threshold) {
     // 沿用读发生时的微秒值，避免延迟执行的批次按当前时间抢占窗口。
     const auto candidate = accessedAt.toMicroseconds();
@@ -75,9 +75,9 @@ class AtimeReportThrottle {
 
   // Undo only this reservation, preserving any newer report and the read sample.
   // The next sampled read can retry without sending every IO to a full collector.
-  // 收集器关闭或分片已满时撤销预留，已去重的请求视为接收成功。
+  // 仅在 reportAtime 拒收时尝试回退，命中去重或入队后批量上报失败都不会触发回退。
   void cancelReport(ReportClaim claim) {
-    // 仅在当前值仍等于凭据时间时回退，避免覆盖更新的上报，也不撤销读样本。
+    // 当前值仍等于凭据时间才回退，读样本不变，后续读仍须通过采样间隔检查。
     lastReportUs_.compare_exchange_strong(claim.timeUs, claim.previousUs, std::memory_order_relaxed);
   }
 

@@ -19,12 +19,12 @@ namespace hf3fs::fuse {
 // Pins may outlive the registry during shutdown; their shared state has no RPCs.
 // 挂载端按 inode 汇总仍由文件句柄持有的引用，供周期上报使用，内核查找缓存的增减不参与计数。
 class ReadSessionRegistry {
-  // 同一 inode 从首次打开到最后一次关闭共用一条记录。
+  // 同一 inode 从首个 Pin 登记到最后一个 Pin 归还共用一条记录。
   struct Open {
     // 统计尚未释放的有效 Pin，最后一份归还时连同记录一起移除。
     size_t references = 0;
     // When the inode last went from closed to open; later handles do not move it.
-    // 用单调时钟记录本轮首个句柄的登记时刻，后续重叠打开沿用该起点。
+    // 从零增到一时保存该次 pin 传入的单调时刻，默认在等锁前取样，重叠打开沿用该起点。
     SteadyTime since;
   };
   // 登记表与仍在使用的 Pin 共享这组状态，挂载清理后也能在本地归还引用。
@@ -64,10 +64,9 @@ class ReadSessionRegistry {
         // 同步替换查表键，避免归还时误减原 inode 的计数。
         inode_ = other.inode_;
       }
-      // 返回已完成交接的目标凭据。
       return *this;
     }
-    // 正常释放或打开应答失败销毁句柄时，自动归还本地引用。
+    // 应答失败时先尝试归还写租约再销毁句柄，正常交付后即使 RELEASE 报错，销毁句柄也会归还登记。
     ~Pin() { reset(); }
 
     // 仅共享状态决定凭据是否有效，移动后残留的 inode 编号不代表持有引用。
@@ -106,7 +105,7 @@ class ReadSessionRegistry {
 
   // Every ordinary open is pinned, whatever its access mode: write handles are reported
   // too, so GC does not rely on a write session alone to see them.
-  // 启用读会话时，普通 OPEN 和 CREATE 都为句柄登记，写句柄也参与垃圾回收前的存活判断。
+  // 普通 OPEN 和 CREATE 在应答前按当时的读会话开关登记，写句柄即使免建写会话也参与上报。
   Pin pin(meta::InodeId inode, SteadyTime now = SteadyClock::now()) {
     // 虚拟 inode 无需向元数据服务报告，直接返回空凭据。
     if (inode.isVirt()) return {};
@@ -132,7 +131,7 @@ class ReadSessionRegistry {
   }
 
   // Lifetime high-water mark, including files opened and closed between reports.
-  // 向挂载监控提供登记表存续期间的最大同时打开文件数。
+  // 向挂载监控提供登记表存续期间同时持有 Pin 的不同 inode 数量峰值。
   size_t peakInodes() const {
     // 与登记路径写峰值共用互斥锁，避免并发读写普通整数。
     std::lock_guard lock(state_->mutex);
@@ -164,13 +163,13 @@ class ReadSessionRegistry {
       // 连续打开时长达到下限才入选，提前关闭的文件不会进入上报列表。
       if (now - open.since >= static_cast<std::chrono::nanoseconds>(minAge)) result.push_back(inode);
     }
-    // 将候选列表交给客户端，发送前的回调会剔除复查时已无句柄的文件。
+    // FuseClients 在快照返回后才检查上报开关，启用时把候选交给客户端分批复查。
     return result;
   }
 
   // Only look up this batch's candidates. Release the lock between small groups
   // so large report batches do not block OPEN/RELEASE for the whole scan.
-  // 客户端发送每批前原地过滤候选，返回的观察时间在该批重试时保持不变。
+  // MetaClientImpl 每批只调用一次，批内重试沿用过滤后的编号和观察时间，下一轮周期上报才重新取快照。
   UtcTime resample(std::vector<meta::InodeId> &candidates) const {
     // 首组查表前记录 UTC 时间，避免把扫描或重试耗时算成更晚的存活证据。
     const auto observedAt = UtcTime::now();
