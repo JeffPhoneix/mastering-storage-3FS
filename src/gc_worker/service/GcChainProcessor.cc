@@ -67,7 +67,6 @@ monitor::CountRecorder gcDeleteBoostTriggered{"gc_worker.delete_boost_triggered"
 /// Sort a GcTableStats vector by table name (for stable display ordering).
 // 消除哈希表迭代顺序对状态查询结果的影响。
 void sortTableStats(std::vector<gc_worker::GcTableStats> &stats) {
-  // 以映射后的表名作为各轮都能比较的排序键。
   std::sort(stats.begin(), stats.end(), [](const auto &a, const auto &b) { return a.table < b.table; });
 }
 
@@ -76,23 +75,21 @@ void sortTableStats(std::vector<gc_worker::GcTableStats> &stats) {
 // 将内部累计表转换为可发布的状态副本，保留原始热点键供内部使用。
 std::vector<gc_worker::GcTableStats> collectTableStats(
     const robin_hood::unordered_map<std::string, gc_worker::GcTableStats> &accum) {
-  // 用独立数组承接状态行，避免就地改变后续规则评估所用的数据。
   std::vector<gc_worker::GcTableStats> stats;
   // 每个有效表最终只占一行，预先分配对应空间。
   stats.reserve(accum.size());
   // 遍历各表累计值，表名已包含在统计对象内。
   for (const auto &[table, ts] : accum) {
-    // 先复制整行，后续缩写热点根键只修改副本。
+    // 只在副本上转换热点根键，规则仍按原始字节匹配。
     stats.push_back(ts);
     // 逐项处理当前表来自不同物理表的热点。
     for (auto &hotspot : stats.back().hotspots) {
-      // 用展示形式替换原始根键，避免在状态中输出完整长键。
+      // 可打印 ASCII 键原样保留，含其他字节的键整体转为十六进制，长键不会截短。
       hotspot.root = kvcache::displayKey(hotspot.root);  // display-friendly root (e.g. "abc...xyz") for UI and logging
     }
   }
   // 发布前按表名统一顺序。
   sortTableStats(stats);
-  // 返回独立快照，后续累计值变化不会改写这批行。
   return stats;
 }
 
@@ -112,7 +109,7 @@ std::vector<String> effectiveTablesForStatsAndRules(const std::vector<String> &t
   return std::vector<String>(effectiveTables.begin(), effectiveTables.end());
 }
 
-// 将原始用户标识映射到与外部配置一致的八千一百九十二个桶。
+// 将 uid 原始字节映射到 0 至 8191 号桶，供虚拟表规则按区间筛选。
 uint32_t rawUserIdBucket(const std::string &rawUserId) {
   // 为每次计算独立保存完整摘要。
   std::array<unsigned char, MD5_DIGEST_LENGTH> digest{};
@@ -151,7 +148,7 @@ bool anyPrefixMatches(const std::vector<String> &prefixes, const std::string &us
 // DeleteBoostPlan — adaptive delete batch size and concurrency
 // ---------------------------------------------------------------------------
 
-// 按规则淘汰的候选总字节估算积压，整轮只计算一次批次形态。
+// 用筛选出的候选总字节估算积压，本轮各波共用同一批量和并发度。
 DeleteBoostPlan DeleteBoostPlan::make(uint32_t baseBatchSize,
                                       uint64_t deleteCandidateSize,
                                       uint64_t evictSizeLimit,
@@ -184,7 +181,6 @@ DeleteBoostPlan DeleteBoostPlan::make(uint32_t baseBatchSize,
     // 扩大对象数时舍去小数，并保留原有批量下限。
     plan.batchSize = std::max(plan.batchSize, static_cast<size_t>(static_cast<double>(plan.batchSize) * ratio));
   }
-  // 后续调度复用该计划，无需随每波成败重新估算积压。
   return plan;
 }
 
@@ -231,7 +227,6 @@ DeleteBatchWindowPlan DeleteBatchWindowPlan::make(UtcTime now, const GcDeleteBat
   DeleteBatchWindowPlan plan;
   // 未启用时无需解析起止时间。
   if (!config.enable()) {
-    // 直接返回不加倍的计划。
     return plan;
   }
   // Both fields are validated when the config is loaded or hot-updated; a
@@ -242,7 +237,6 @@ DeleteBatchWindowPlan DeleteBatchWindowPlan::make(UtcTime now, const GcDeleteBat
   auto end = parseClockMinute(config.end_time(), /*allowEndOfDay=*/true);
   // 解析失败或两端重合均视作没有有效窗口。
   if (!start || !end || *start == *end) {
-    // 无效窗口不会意外启用全天放大。
     return plan;
   }
   // 将当前时刻和配置端点统一到当地分钟刻度。
@@ -255,7 +249,6 @@ DeleteBatchWindowPlan DeleteBatchWindowPlan::make(UtcTime now, const GcDeleteBat
     // 保存本次取样的倍率，后续计算不再访问配置。
     plan.multiplier = config.multiplier();
   }
-  // 一并返回命中标志和实际采用的倍率。
   return plan;
 }
 
@@ -292,14 +285,13 @@ void GcChainProcessor::reportStatus() {
   }
 }
 
-// 记录链级错误并在调用者切换阶段前使其可见。
+// 立即发布错误及调用点的状态，列举出错时仍为 LISTING，合并中止时已转为 IDLE。
 void GcChainProcessor::recordError(String message) {
   XLOGF(ERR, "GcChainProcessor: chain {} error: {}", current_.chainId, message);
   // 将错误消息移入草稿，覆盖上一次失败原因。
   current_.lastError = std::move(message);
   // 以发现错误的墙钟时间标记本次失败。
   current_.lastErrorTime = UtcClock::now();
-  // 立即发布，随后调用方还可更新耗时和空闲状态。
   reportStatus();
 }
 
@@ -318,7 +310,7 @@ CoTask<void> GcChainProcessor::processChain(flat::ChainId chainId, uint64_t capa
   // any access (read or check) after this point causes the delete to be rejected.
   // 存储协议以整秒记录访问，扫描起点也截到秒。
   auto scanSec = static_cast<uint32_t>(scanNow_.toSeconds());
-  // 高位限制读访问，低位限制检查访问，任一分量严格超界都能使普通条件更新失败。
+  // 非同步更新分别比较高位读时间和低位检查时间，任一超过扫描起始秒才触发时间冲突。
   scanAccessTimestamp_ = storage::AccessTimestamp((uint64_t{scanSec} << 32) | uint64_t{scanSec});
 
   // Inherit the previous round's summary so that fields like totalBlobs,
@@ -374,16 +366,15 @@ CoTask<void> GcChainProcessor::processChain(flat::ChainId chainId, uint64_t capa
 
   // 用相对时钟单独测量列举，不包含残留清理。
   listStart_ = RelativeTime::now();
-  // 保存异步列举的完整性判断，离开计时作用域后仍需分支。
+  // 这里判断分页流程是否正常结束，配置表中解码失败的对象可能已被客户端跳过。
   bool ok;
   {
     // 单独记录建立基准清单的操作结果。
     auto listGuard = gcListBlobsRecorder.record();
-    // 等待配置表和未配置范围都扫完，三个输出容器随页累积。
+    // 先扫配置表，再扫未配置范围，逐页累计条目、逻辑字节和分表统计。
     ok = co_await listBlobsFromHead(chainId, allBlobs, totalSize, tableAccum);
-    // 只有完整列举才把本阶段标为成功。
+    // 主动避让和页请求失败都会让列举计时器按失败收尾。
     if (ok) {
-      // 在离开局部作用域前确认列举完成。
       listGuard.succ();
     }
   }
@@ -398,7 +389,7 @@ CoTask<void> GcChainProcessor::processChain(flat::ChainId chainId, uint64_t capa
     current_.lastGcTime = UtcClock::now();
     // 发布空闲状态及列举期间可能记录的错误。
     reportStatus();
-    // 丢弃局部清单，下轮从头重新列举。
+    // 本次正常返回仍计入扫描器的 processedChains，下次认领该链时从头列举。
     co_return;
   }
 
@@ -458,9 +449,8 @@ CoTask<void> GcChainProcessor::processChain(flat::ChainId chainId, uint64_t capa
     current_.lastGcTime = UtcClock::now();
     // 发布合并失败原因，此时表统计尚未按本轮数据重算。
     recordError("Merge phase failed: unable to retrieve access time from non-head targets");
-    // 再次同步当前空闲摘要。
     reportStatus();
-    // 使用仍可见的表统计和本轮链总量更新指标。
+    // 表年龄取自继承的摘要，链使用率已按本轮列举总量计算。
     reportOldestAccessTime(chainId);
     // 外层操作按正常收尾计，合并阶段的失败仍保留。
     processChainGuard.succ();
@@ -470,9 +460,9 @@ CoTask<void> GcChainProcessor::processChain(flat::ChainId chainId, uint64_t capa
 
   // --- Phase 3: Compute merged statistics, then evaluate eviction rules. ---
   // Scan-only rounds need the same replica-aware statistics as eviction rounds.
-  // 按扫描起点判断次时间戳是否有效，利用已合并条目填充表和热点分布。
+  // 非零检查时间加有效期仍不早于扫描起点时，取它与读时间的较晚者计算访问年龄。
   computeAccessStats(allBlobs, scanNow_, config_.secondary_ts_valid_duration(), tableAccum);
-  // 保存淘汰前的完整表快照，无候选时也能直接使用。
+  // 将扫描统计写入本地摘要，未启用淘汰或没有候选时直接沿用这份结果。
   current_.tableStats = collectTableStats(tableAccum);
   // 禁用淘汰只跳过规则删除，前面的残留清理已运行。
   if (!config_.enable_evict()) {
@@ -487,7 +477,7 @@ CoTask<void> GcChainProcessor::processChain(flat::ChainId chainId, uint64_t capa
     current_.lastGcTime = UtcClock::now();
     // 发布本轮扫描统计，未重写的淘汰计数可能仍来自上轮。
     reportStatus();
-    // 以未淘汰的完整清单上报访问年龄和使用率。
+    // 按本轮扫描到的对象上报访问年龄和使用率。
     reportOldestAccessTime(chainId);
     // 将正常的仅扫描轮次计为完成。
     processChainGuard.succ();
@@ -529,7 +519,7 @@ CoTask<void> GcChainProcessor::processChain(flat::ChainId chainId, uint64_t capa
   reportStatus();
   // 用最终表行计算年龄，链使用率仍以扫描总量为准。
   reportOldestAccessTime(chainId);
-  // 结束整链计时，外层任务清除在途标记，待完成计数减至零时唤醒扫描器。
+  // 此处只结束整链计时，外层任务随后清除在途标记，待完成数从一减至零才发送通知。
   processChainGuard.succ();
 }
 
@@ -560,7 +550,7 @@ void GcChainProcessor::reportOldestAccessTime(flat::ChainId chainId) {
   }
   // 先覆盖配置表及虚拟表，包含本轮完全没有条目的表。
   auto knownTables = effectiveTablesForStatsAndRules(tables_, config_);
-  // 再纳入上轮出现过但可能已消失的物理表名。
+  // 旧摘要还可能包含已撤销的虚拟表名和本轮未再出现的未配置表名。
   knownTables.insert(knownTables.end(), previousTables_.begin(), previousTables_.end());
   // 逐个检查可能遗留旧指标的表名。
   for (const auto &table : knownTables) {
@@ -928,7 +918,7 @@ CoTask<bool> GcChainProcessor::listBlobsFromHead(
       for (size_t i = 0; i < k; i++) {
         // 先建立静态统计，访问分布等副本合并后补齐。
         gc_worker::HotspotEntry e;
-        // 保存完整根键，仅在发布快照时缩写。
+        // 保留原始根键，发布快照时才转换为可打印形式。
         e.root = sorted[i]->first;
         // 记录需要收集多少个访问样本。
         e.blobCount = sorted[i]->second.blobCount;
@@ -947,7 +937,7 @@ CoTask<bool> GcChainProcessor::listBlobsFromHead(
   auto canContinue = [&] {
     // 外层发出停止信号后不再请求下一页。
     if (ctx_.isStopping()) return false;
-    // 按最新路由判断回收归属，路由缺失也无法确认本机负责。
+    // 按当前缓存路由核对回收归属，负责节点由已追平的目标选出，未必是链头。
     if (!locator_.isGcOwnerLocal(chainId)) {
       XLOGF(INFO, "GcChainProcessor: chain {} GC ownership moved away during listing, aborting", chainId);
       // 让列举调用方放弃部分清单，避免继续按旧归属淘汰。
@@ -978,7 +968,7 @@ CoTask<bool> GcChainProcessor::listBlobsFromHead(
         // 不提交这份不完整清单给后续淘汰阶段。
         co_return false;
       }
-      // 页调用成功后再消费返回内容。
+      // 配置表允许跳过损坏项，整页都无法解码时即使后面还有块也可能没有续页游标。
       listRpcGuard.succ();
       // 在本页销毁前转移每个对象的必要元数据。
       for (auto &blob : page->blobs) collectBlob(blob);
@@ -1003,7 +993,7 @@ CoTask<bool> GcChainProcessor::listBlobsFromHead(
     auto listRpcGuard = gcListBlobsRpcRecorder.record();
     // 由客户端跳过已配置表的键区间，返回带物理表名的对象。
     auto page = co_await kvCacheClient_.listUnknownTableBlobs(chainId, cursor, batchSize);
-    // 补集页出错同样不能把已扫到的部分视为整链清单。
+    // 未配置表中任一元数据解码失败都会使整页报错，已收集的条目也不能用于淘汰。
     if (!page) {
       // 此请求跨表，错误用链号和补集接口标识。
       recordError(fmt::format("listUnknownTableBlobs({}) failed: {}", chainId, page.error()));
@@ -1169,7 +1159,7 @@ CoTask<EvictResult> GcChainProcessor::evictByRules(
   auto scanNowSec = scanNow_.toSeconds();
   // 在排序前为每个对象算好比较字段。
   for (auto &entry : allBlobs) {
-    // 取主时间和仍有效的次时间中较晚者，过期的检查时间不参与。
+    // 排序与空闲检查都使用有效访问时间，只有排序会再调整大对象年龄。
     auto accessTime = latestAccessTime(entry.accessTimestamp, scanNow_, config_.secondary_ts_valid_duration());
     // 将有效访问时间统一为纪元秒。
     auto accessSec = accessTime.toSeconds();
@@ -1177,7 +1167,7 @@ CoTask<EvictResult> GcChainProcessor::evictByRules(
     entry.evictAge = scanNowSec - accessSec;
     // 仅在有优先级计算器时覆盖默认优先级。
     if (priority_calculator) {
-      // 命中复用条件取访问次数，未命中保持最大值。
+      // 命中复用条件后以访问次数替代默认最大值，低次数对象靠后竞争保留预算。
       entry.priority = priority_calculator->calculate(entry);
     }
     // 阈值启用且对象达到指定大小时才享受年龄优惠。
@@ -1216,7 +1206,7 @@ CoTask<EvictResult> GcChainProcessor::evictByRules(
     bool canRetain = true;
     // 先只读检查全部约束，避免扣减一条规则的预算后才发现另一条拒绝保留。
     for (const auto &rule : applicableRules) {
-      // 表或用户不匹配会放行，匹配后容量不足或状态过期才否决。
+      // 表规则可因余额不足或 STATE 空闲超期而否决，根规则只检查同根对象的共享余额。
       if (!rule->canRetain(entry)) {
         // 任何一条适用规则拒绝就将本对象列为待删。
         canRetain = false;
@@ -1225,7 +1215,7 @@ CoTask<EvictResult> GcChainProcessor::evictByRules(
       }
     }
 
-    // 只有启用日志且创建时刻落在前后两次工作轮起点的左闭右开区间才记录新增。
+    // 新增日志按工作节点的两次扫描起点划分，包含前一次起点，排除本次起点。
     if (ctx_.blobChangeLog && entry.createTime >= ctx_.lastWorkerGcTime &&
         entry.createTime < ctx_.currentWorkerGcTime) {
       // newly added blob
@@ -1407,7 +1397,7 @@ CoTask<EvictResult> GcChainProcessor::evictByRules(
     result.skippedBlobs += wave.skippedBlobs;
   };
 
-  // 沿排序后的清单取候选，条目地址从此保持到最后一波结束。
+  // 仍按保留顺序收集候选，限额中止时排在后面的低优先级候选可能尚未派发。
   for (auto &entry : allBlobs) {
     // 停止收集后转入尾批和剩余波次的收尾。
     if (stopDispatching) break;
@@ -1430,7 +1420,7 @@ CoTask<EvictResult> GcChainProcessor::evictByRules(
 
     // 每个候选只进入一批，并发批次回写不同条目。
     pendingBatch.push_back(&entry);
-    // 累计候选长度，满批后据此判断本波能否再接收一批。
+    // 先累计逻辑字节，凑满一批再检查派发限额。
     pendingBytes += entry.size;
     // 未满批时继续收集，最后不足一批的部分另行处理。
     if (pendingBatch.size() < batchSize) continue;
@@ -1442,7 +1432,7 @@ CoTask<EvictResult> GcChainProcessor::evictByRules(
     // bound on actually evicted bytes, so this errs on the safe side.
     // 每次满批时重读基础限额，沿用本轮加速倍率。
     auto evictSizeLimit = boostPlan.effectiveEvictSizeLimit(config_.gc_evict_size_limit_per_chain());
-    // 仅限制同波追加批次，已删量加本波及待入批估值超限才停，每波首批允许越限。
+    // 每波首批可越限，追加满批时若历波成功字节加上本波全部候选字节超限就停止派发。
     if (evictSizeLimit > 0 && !inflight.empty() && result.evictedSize + inFlightBytes + pendingBytes > evictSizeLimit) {
       XLOGF(INFO,
             "GcChainProcessor: chain {} pausing delete dispatch: evicted={} + in_flight={} + pending={} > limit={}",
@@ -1610,7 +1600,7 @@ CoTask<EvictResult> GcChainProcessor::flushEvictBatch(flat::ChainId chainId, std
     // and the blob will be reconsidered in the next GC cycle.
     // 为本物理表构造独立请求数组，覆盖异步调用的整个借用期。
     std::vector<kvcache::KvBlobInfo> targets;
-    // 每个条目对应一个条件删除事务，预留等量位置。
+    // 请求与条目一一对应，客户端即使在事务启动前拒绝整组也按原长度返回错误。
     targets.reserve(tableEntries.size());
     // 按分组顺序构造请求以保持逐项对应关系。
     for (auto *e : tableEntries) {
@@ -1624,11 +1614,11 @@ CoTask<EvictResult> GcChainProcessor::flushEvictBatch(flat::ChainId chainId, std
       // rejects the delete if the blob was accessed after the scan started.
       // 只重建条件删除所需元数据，无需再次读取对象。
       kvcache::KvCacheBlobMeta meta;
-      // 用基准列举时的版本约束元数据删除，版本变化会被拒绝。
+      // 沿用基准列举的元数据标签，客户端将标签不匹配转为 kStaleVersion。
       meta.etag = e->etag;
       // 链式复制对象原子删除元数据和数据，纠删码对象原子删除元数据并新建清理记录。
       meta.storageType = e->storageType;
-      // 传递显式分组供清理记录定位分片，空组会走隐式布局。
+      // EC 清理记录从显式组生成 removingGroups，组列表为空时才按隐式映射找分片。
       meta.ec_groups = e->ecGroups;
       // 用扫描起点限制两类访问时间，避免用合并后的访问值放宽删除上界。
       meta.accessTimestamp = scanAccessTimestamp_;
@@ -1652,7 +1642,7 @@ CoTask<EvictResult> GcChainProcessor::flushEvictBatch(flat::ChainId chainId, std
       auto *e = tableEntries[i];
       // 删除分布按有效表归类，与规则筛选保持一致。
       auto tableTag = monitor::TagSet{{monitor::TagKey::kTag, e->table}};
-      // 纠删码对象即使分片清理未完成也可返回成功，残留由后续扫描接手。
+      // EC 元数据删除和 GcChunk 创建一同提交后，即使清理分片失败也按逻辑删除成功计数。
       if (removeResults[i]) {
         // Successfully removed.
         // 只有客户端确认成功才从本轮留存统计中排除。
@@ -1686,7 +1676,7 @@ CoTask<EvictResult> GcChainProcessor::flushEvictBatch(flat::ChainId chainId, std
         });
       } else {
         // CAS mismatch (kStaleVersion) or other error — blob was modified since scan, skip.
-        // 版本冲突、访问超界或其他最终错误均计为跳过，本层不重发也不标记删除。
+        // 已有 GcChunk 导致的 kTxnPermanentError 和其他最终错误均计为跳过，本层不重发。
         result.skippedBlobs++;
         // 按有效表记录单项失败，后续对象仍继续处理。
         gcRemoveFailedBlobCount.addSample(1, tableTag);
@@ -1744,7 +1734,7 @@ CoTask<EvictResult> GcChainProcessor::mergeEvictWaves(std::vector<CoTask<EvictRe
 
 // 在基准清单上原地合并其他服务目标的访问数据，保留基准版本和对象集合。
 CoTask<bool> GcChainProcessor::mergeAccessTimesFromOtherTargets(flat::ChainId chainId, BlobEntries &allBlobs) {
-  // 重新按当前路由顺序取服务目标，本阶段遍历这份列表。
+  // 从缓存重新取一次服务目标列表，后续合并和规则删除不再复查本机回收归属。
   auto servingTargets = locator_.getServingTargetIds(chainId);
   // 不足两个目标时无需建立物理键索引。
   if (servingTargets.size() <= 1) {
@@ -1764,7 +1754,7 @@ CoTask<bool> GcChainProcessor::mergeAccessTimesFromOtherTargets(flat::ChainId ch
 
   // 两类列举结果共用同一套按物理表和逻辑键合并的逻辑。
   auto mergeBlob = [&](const std::string &table, const kvcache::KvBlobInfo &blobInfo) {
-    // 使用物理名区分映射到同一虚拟表的同名对象。
+    // 只按物理表名和逻辑键配对，不校验副本的 etag 是否与基准版本一致。
     auto *found = blobIndex.find({table, blobInfo.key.key});
     // 其他副本独有的键没有本轮基准版本可供条件删除。
     if (!found) {
@@ -1936,7 +1926,7 @@ CoTask<void> GcChainProcessor::scanAndGcOnChain(flat::ChainId chainId) {
   // 按此刻时间窗确定页内每批处理量，不使用后续淘汰候选的积压倍率。
   uint32_t processBatchSize = effectiveDeleteBatchSize(UtcClock::now());
 
-  // 先在每张配置表自己的清理记录范围内分页。
+  // 配置表分页只检查停机，直到扫描未配置表的清理记录时才再次核对回收归属。
   for (const auto &table : tables_) {
     // 换表前检测停机请求。
     if (ctx_.isStopping()) {
@@ -1964,7 +1954,7 @@ CoTask<void> GcChainProcessor::scanAndGcOnChain(flat::ChainId chainId) {
         // 放弃当前表余下范围，其他表仍可清理。
         break;  // Skip this table, continue with next.
       }
-      // 收到正常页响应即标记调用成功，页内错误另计。
+      // 配置表中无法解码的 GcChunk 已被客户端跳过，不计入本页的三类事务结果。
       rpcGuard.succ();
 
       // 借用响应中的三类计数和下一页位置。
@@ -1973,7 +1963,7 @@ CoTask<void> GcChainProcessor::scanAndGcOnChain(flat::ChainId chainId) {
       auto tagSet = monitor::TagSet{{monitor::TagKey::kTag, table}};
       // 只有确实处理过记录时才增加处理计数。
       if (scanResult.processed > 0) {
-        // 客户端完成分片清理后会尝试移除清理记录，最后一步的错误可被忽略。
+        // 分片清理完成后客户端忽略删除 GcChunk 的返回值，计入 processed 的记录仍可能再次出现。
         gcScanAndGcProcessed.addSample(scanResult.processed, tagSet);
       }
       // 疑似写入仍在宽限期或并发接管等情况会返回跳过。
@@ -1983,7 +1973,7 @@ CoTask<void> GcChainProcessor::scanAndGcOnChain(flat::ChainId chainId) {
       }
       // 页内单项事务失败不等同于整页请求失败。
       if (scanResult.failed > 0) {
-        // 记录本页失败数，未清理项可由以后扫描再次发现。
+        // 客户端将单项清理错误转为永久事务错误，本页不重试，残留记录可由后续扫描重新发现。
         gcScanAndGcFailed.addSample(scanResult.failed, tagSet);
       }
 
@@ -2006,13 +1996,13 @@ CoTask<void> GcChainProcessor::scanAndGcOnChain(flat::ChainId chainId) {
   std::optional<kvcache::GcScanCursor> cursor;
   // 即使此前没有列出未配置对象也要请求首个补集页。
   do {
-    // 每页复查停机和最新回收归属，无法确认本机负责时结束本阶段。
+    // 每页复查停机标志和缓存路由，无法确认本机负责时只结束残留扫描。
     if (ctx_.isStopping() || !locator_.isGcOwnerLocal(chainId)) co_return;
     // 为跨表补集的一页请求单独计时。
     auto rpcGuard = gcScanAndGcRpcRecorder.record();
-    // 客户端按链和清理记录自带的布局处理分片，无需原表映射。
+    // 客户端按物理表分批清理，显式组沿用记录中的布局，隐式组仍需查询当前链映射。
     auto result = co_await kvCacheClient_.scanAndGCUnknownTables(chainId, cursor, batchSize, processBatchSize);
-    // 补集扫描或整页校验失败时无法继续使用此页。
+    // 补集先校验整页再清理，任一记录解码失败或分组非法都会阻止本页所有清理事务。
     if (!result) {
       XLOGF(WARN, "GcChainProcessor: chain {} scanAndGCUnknownTables failed: {}", chainId, result.error());
       // 结束残留扫描，不把错误提升为基准列举失败。

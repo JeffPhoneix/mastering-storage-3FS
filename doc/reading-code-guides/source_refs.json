@@ -509,10 +509,10 @@
     "223": "2:4c07e9b852e6db4a0d82"
   },
   "src/gc_worker/service/GcChainProcessor.cc": {
-    "1056": "2:94d453209b9994b1d51c",
-    "1626": "2:dcd3e9f95e35b52d0464",
-    "1650": "2:c70ce4ec82f0b847d24e",
-    "1781": "2:67dbe7ffcd035241d5a9"
+    "1046": "2:94d453209b9994b1d51c",
+    "1616": "2:dcd3e9f95e35b52d0464",
+    "1640": "2:c70ce4ec82f0b847d24e",
+    "1771": "2:67dbe7ffcd035241d5a9"
   },
   "src/gc_worker/service/GcScanner.cc": {
     "59": "2:ca15af4a4263af7786fd"

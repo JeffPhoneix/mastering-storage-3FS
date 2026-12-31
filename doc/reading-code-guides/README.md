@@ -286,7 +286,7 @@
 | 122 | ec_worker/background · 纠删任务执行 | 4 | [EcTask.cc](../../src/ec_worker/background/EcTask.cc#L31) |
 | 123 | ec_worker/utils | 3 | [ResyncUtils.cc](../../src/ec_worker/utils/ResyncUtils.cc#L126) |
 | 124 | gc_worker/service · 回收服务和扫描 | 13 | [GcChainLocator.cc](../../src/gc_worker/service/GcChainLocator.cc#L223) |
-| 125 | gc_worker/service · 链处理 | 2 | [GcChainProcessor.cc](../../src/gc_worker/service/GcChainProcessor.cc#L1056) |
+| 125 | gc_worker/service · 链处理 | 2 | [GcChainProcessor.cc](../../src/gc_worker/service/GcChainProcessor.cc#L1046) |
 | 126 | gc_worker/service · 访问统计与索引 | 5 | [GcAccessStats.cc](../../src/gc_worker/service/GcAccessStats.cc#L87) |
 | 127 | gc_worker/service · 扫描 | 2 | [GcScanner.cc](../../src/gc_worker/service/GcScanner.cc#L59) |
 | 169 | erasure_coding | 7 | [IsalErasureCodeHelper.cc](../../src/erasure_coding/IsalErasureCodeHelper.cc#L273) |

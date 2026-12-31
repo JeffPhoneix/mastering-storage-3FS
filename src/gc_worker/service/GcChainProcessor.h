@@ -18,7 +18,7 @@ namespace hf3fs::gc_worker::server {
  * conditional-remove batches in flight.  Without boost the plan is inactive and
  * exactly reproduces the serial gc_delete_batch_size loop.
  */
-// 按本链待删字节与单轮限额的比例决定一次组织多少删除任务。
+// 积压比例决定单批对象数，配置另行指定每波并发批数和字节限额倍率。
 struct DeleteBoostPlan {
   // 仅在启用加速且候选量严格超过非零限额时置位。
   bool active = false;
@@ -30,7 +30,7 @@ struct DeleteBoostPlan {
   // 限制积压比例对单批对象数的放大幅度。
   double maxBatchRatio = 1.0;
   /// Multiplier applied to gc_evict_size_limit_per_chain while active; 1 when inactive.
-  // 单独放宽本轮可删字节数，不改变表规则的保留预算。
+  // 只放大派发阈值，每波首批和不足一批的尾批仍可能使实际删除量超限。
   double evictSizeLimitMultiplier = 1.0;
 
   /// Build the plan for one round.
@@ -70,7 +70,7 @@ struct DeleteBatchWindowPlan {
 
   /// @param baseBatchSize gc_delete_batch_size; multiplied when active,
   /// saturating at the uint32 maximum and never below 1.
-  // 将配置批量换算为至少一个对象且能用无符号三十二位整数表示的批量。
+  // 每批至少处理一项，乘积超过 uint32_t 范围时取其最大值。
   uint32_t effectiveBatchSize(uint32_t baseBatchSize) const;
 };
 
@@ -96,7 +96,7 @@ class GcChainProcessor {
                    GcContext ctx)
       // 同一客户端负责列举、残留回收和带条件删除。
       : kvCacheClient_(kvCacheClient),
-        // 只借用该链表对应的物理表集合，空集合仍可扫描未配置表。
+        // 借用扫描器按链表 ID 查到的物理表列表，列表为空仍扫描未配置表。
         tables_(tables),
         // 分页期间通过定位器查询当前路由中的回收归属。
         locator_(locator),
@@ -111,7 +111,7 @@ class GcChainProcessor {
    * @param chainId The chain to process
    * @param capacityLimit Per-chain capacity limit in bytes
    */
-  // 在指定链上按分配的字节容量评估规则，正常返回也可能表示本轮提前结束。
+  // 按分配给本链的字节容量评估规则，提前返回也计入正常处理链数，摘要中的淘汰计数可能沿用上轮值。
   CoTask<void> processChain(flat::ChainId chainId, uint64_t capacityLimit);
 
   /// Zero out per-chain metrics (e.g. oldest_access_time) for a chain that is
@@ -131,12 +131,12 @@ class GcChainProcessor {
 
   /** Phase 2: Merge access timestamps and counts from non-head serving targets.
    *  Returns false if any listBlobs call to a non-head target fails. */
-  // 只补充已有物理键的访问数据，返回假时已合并的部分仍留在条目中。
+  // 无服务目标、分页出错或检测到停机时返回假，关闭 abort_on_merge_failure 后调用方仍使用已合并的数据。
   CoTask<bool> mergeAccessTimesFromOtherTargets(flat::ChainId chainId, BlobEntries &allBlobs);
 
   /** Phase 3: Single-pass rule-based eviction.  Oversized-root rules are derived
    *  from per-table hotspot data in tableAccum.  Final tableStats include hotspots. */
-  // 原地排序并按规则分配保留容量，等待已组织的删除批次完成后返回逐项统计。
+  // 按保留优先级分配字节预算，等待已派发批次返回后汇总成功数、逻辑字节和失败数。
   CoTask<EvictResult> evictByRules(flat::ChainId chainId,
                                    BlobEntries &allBlobs,
                                    uint64_t capacityLimit,
@@ -153,7 +153,7 @@ class GcChainProcessor {
   static CoTask<EvictResult> mergeEvictWaves(std::vector<CoTask<EvictResult>> tasks);
 
   /** Run scanAndGC on a chain for all tables, paginating until exhausted. */
-  // 分页处理此链上两类表的残留记录，单页失败不会作为链级错误返回。
+  // 独立扫描两类表的 GcChunk，提前返回也会把控制权交回副本合并流程。
   CoTask<void> scanAndGcOnChain(flat::ChainId chainId);
 
   /** gc_delete_batch_size with gc_delete_batch_window applied at @param now. */
@@ -184,11 +184,11 @@ class GcChainProcessor {
   GcContext ctx_;
 
   /// Accumulated status snapshot for the chain being processed.
-  // 仅在阶段边界或记录错误时将这份本地草稿复制到共享快照。
+  // 从共享摘要继承未重算的字段，只有调用 reportStatus 才向读者发布本地改动。
   GcChainSummary current_;
 
   /// Previously reported table names, retained so disappeared tables' metrics can be zeroed.
-  // 缓存上轮实际出现的表名，以便本轮也能清零已消失的未配置表。
+  // 保存旧摘要中的有效表名，以便清零本轮消失的虚拟表和未配置表的年龄指标。
   std::vector<String> previousTables_;
 
   /// Wall-clock time captured once at processChain() start, used for
