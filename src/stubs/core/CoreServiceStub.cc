@@ -5,8 +5,8 @@
 #include "fbs/core/service/CoreServiceClient.h"
 
 namespace hf3fs::core {
-// 将协议中的 svc 拼成桩和客户端类型，用字符串化的 name 与 req 类型匹配 CoreServiceBase 的方法。
-// send 将服务号 10001 和匹配到的方法号交给 ctx_.call，本层不覆盖上下文的请求选项。
+// send 在编译期按方法名和请求类型匹配 CoreServiceBase 中的声明，由声明确定响应类型和方法号。
+// 例如 renderConfig 以服务号 10001、方法号 3 调用 ctx_.call，桩不传单次请求选项。
 // 等待调用完成后原样返回结果，保留错误类别供 CoreClient 判断是否继续尝试其他地址。
 #define DEFINE_SERDE_SERVICE_METHOD_FULL(svc, name, Name, id, reqtype, rsptype) \
   template <typename Ctx>                                                       \
@@ -16,7 +16,8 @@ namespace hf3fs::core {
 // 先展开六个方法的模板定义，再为下面两种上下文实例化完整的桩。
 #include "fbs/core/service/CoreServiceDef.h"
 
-// 真实调用发送后由 Waiter 按请求编号匹配回包或超时，唤醒协程后再检查状态并解码响应。
+// 管理客户端每次尝试都在发包前登记新的 UUID，获取连接和交付后等待响应各用一次完整的超时预算。
+// 回包、超时或发送失败都能唤醒等待协程，只有等待状态成功才解码载荷中的 Result，业务错误也随之返回。
 template class CoreServiceStub<serde::ClientContext>;
 // 模拟调用从内部服务取监听地址，再经内部客户端的真实上下文发送同一协议请求。
 template class CoreServiceStub<serde::ClientMockContext>;

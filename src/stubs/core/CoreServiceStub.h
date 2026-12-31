@@ -7,7 +7,7 @@ namespace hf3fs::core {
 template <typename Ctx>
 class CoreServiceStub : public ICoreServiceStub {
  public:
-  // 构造参数和成员使用同一上下文类型，使发送时能直接选中该类型的 call 实现。
+  // 发送代码按上下文的具体类型调用 call，CoreClient 只依赖桩的虚接口。
   using ContextType = Ctx;
   // 真实工厂在构造桩之前已将目标地址交给上下文，后续方法无需再接收地址。
   explicit CoreServiceStub(ContextType ctx)
@@ -22,7 +22,7 @@ class CoreServiceStub : public ICoreServiceStub {
 #include "fbs/core/service/CoreServiceDef.h"
 
  private:
-  // 真实上下文保存目标地址，但借用网络客户端的 I/O 工作线程和请求选项，桩不负责关闭它们。
+  // 管理命令创建的上下文持有地址列表，借用网络客户端的 IOWorker 和选项，调用开始时才读取选项快照。
   ContextType ctx_;
 };
 }  // namespace hf3fs::core
