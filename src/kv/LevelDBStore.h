@@ -113,7 +113,7 @@ class LevelDBStore : public KVStore {
  private:
   // 保存外部配置引用以便写入和扫描时读取热更新值。
   const Config &config_;
-  // 接管成功打开的库，按成员逆序它晚于日志和私有缓存析构。
+  // 成员逆序析构时先释放日志适配器和私有缓存，关闭数据库时这两个借用指针可能已失效。
   std::unique_ptr<leveldb::DB> db_;
   // 仅非共享模式在实例内持有缓存，传给引擎的是裸指针。
   std::unique_ptr<leveldb::Cache> cache_;

@@ -49,7 +49,7 @@ Result<std::string> LevelDBStore::get(std::string_view key) {
   if (UNLIKELY(!status.ok())) {
     // 只有引擎明确报告不存在时才走缺键路径。
     if (status.IsNotFound()) {
-      // 调用方可据此决定是否需要新建记录。
+      // 缺键没有可返回的值，与成功读到空字符串分开表示。
       return makeError(StatusCode::kKVStoreNotFound);
     }
     // 把其他引擎故障的描述带入统一错误。
@@ -71,7 +71,7 @@ Result<Void> LevelDBStore::iterateKeysWithPrefix(std::string_view prefix,
   leveldb::ReadOptions options;
   // 在扫描开始时采样是否允许新读入的块占用缓存。
   options.fill_cache = config_.leveldb_iterator_fill_cache();
-  // 局部指针负责在正常结束和回调早退时释放游标。
+  // 扫描直接使用原生游标，未经过 createIterator 的判空和池化包装。
   std::unique_ptr<leveldb::Iterator> iterator{db_->NewIterator(options)};
   // 从大于等于前缀的首项开始，精确相等也应回调。
   iterator->Seek(slice(prefix));
@@ -113,11 +113,11 @@ Result<Void> LevelDBStore::iterateKeysWithPrefix(std::string_view prefix,
 Result<Void> LevelDBStore::put(std::string_view key, std::string_view value, bool sync /* = false */) {
   // 每次写入单独设置选项，避免同步要求影响下一次调用。
   leveldb::WriteOptions options;
-  // 任一同步要求成立就请求同步，传入假值不能关闭全局要求。
+  // 本次传入 false 仍沿用所属库的同步要求，传入 true 则强制同步。
   options.sync = config_.sync_when_write() || sync;
   // 在输入视图仍有效时调用引擎并等待本次写入返回。
   auto status = db_->Put(options, slice(key), slice(value));
-  // 引擎拒绝写入时保留原始状态供定位。
+  // 引擎报告失败时保留错误描述，这里不会回读该键确认最终值。
   if (UNLIKELY(!status.ok())) {
     auto msg = fmt::format("LevelDB put error: {}", status.ToString());
     XLOG(ERR, msg);
@@ -237,7 +237,7 @@ KVStore::IteratorPtr LevelDBStore::createIterator() {
 }
 
 // initialize leveldb.
-// 配置文件、缓存和日志后打开指定目录，成功才接管句柄。
+// 设置表文件大小、缓存和日志选项后打开指定目录，成功才接管句柄。
 Result<Void> LevelDBStore::init(const Options &optionsIn) {
   // 从引擎默认选项开始覆盖本库配置。
   leveldb::Options options;

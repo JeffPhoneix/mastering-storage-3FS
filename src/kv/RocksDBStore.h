@@ -51,7 +51,7 @@ class RocksDBStore : public KVStore {
     // 清除批次内的历史记录，不修改已写入的数据库。
     void clear() override { writeBatch_.Clear(); }
     // commit a batch of operations.
-    // 提交整个原生批次并向调用方报告 Write 的结果。
+    // 只报告 Write 的结果，无法据此确认此前每次 Put 和 Delete 都成功加入了批次。
     Result<Void> commit() override;
     // destroy self.
     // 将包装对象交回专用池，未提交的内容随析构丢弃。
@@ -73,7 +73,7 @@ class RocksDBStore : public KVStore {
     // 移入引擎创建的迭代器，外层对象承担释放责任。
     RocksDBIterator(std::unique_ptr<rocksdb_internal::Iterator> it)
         : iterator_(std::move(it)) {}
-    // 以给定键作为引擎定位的下界。
+    // 直接调用原生 Seek，创建游标时未显式要求跨前缀的全序查找。
     void seek(std::string_view key) override;
     // 请求从起点访问记录，定位后还需检查有效性。
     void seekToFirst() override;

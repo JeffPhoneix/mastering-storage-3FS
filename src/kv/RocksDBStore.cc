@@ -72,7 +72,8 @@ Result<Void> RocksDBStore::iterateKeysWithPrefix(std::string_view prefix,
   rocksdb_internal::ReadOptions options;
   // 从热更新配置取得连续读取的预读字节数。
   options.readahead_size = config_.rocksdb_readahead_size();
-  // 仅启用提取器且前缀至少有十二字节时才要求限制在起始前缀内。
+  // 启用提取器且查询前缀至少有 12 字节时，要求游标只遍历与起点前 12 字节相同的键。
+  // 短前缀只会让此标志为假，这里没有另外开启 total_order_seek。
   options.prefix_same_as_start = config_.rocksdb_enable_prefix_transform() && prefix.size() >= rocksdbPrefixLen;
   // 由局部独占指针托管本轮扫描，任何返回路径都会释放迭代器。
   std::unique_ptr<rocksdb_internal::Iterator> iterator{db_->NewIterator(options)};
@@ -86,7 +87,7 @@ Result<Void> RocksDBStore::iterateKeysWithPrefix(std::string_view prefix,
     auto key = iterator->key();
     // 固定长度提取不能代替完整匹配，尤其要排除只共享前十二字节的键。
     if (key.starts_with(slice(prefix))) {
-      // 回调在移动前消费键值，出错立即返回且不再计算下一键。
+      // 回调错误直接返回，跳过续读键赋值和末尾的引擎状态检查。
       RETURN_ON_ERROR(func(view(key), view(iterator->value())));
     } else {
       // 标记已离开匹配区间，禁止向调用方交出其他组的键。
@@ -136,7 +137,7 @@ Result<Void> RocksDBStore::put(std::string_view key, std::string_view value, boo
 Result<Void> RocksDBStore::remove(std::string_view key) {
   // 为删除独立准备写选项。
   rocksdb_internal::WriteOptions options;
-  // 删除没有额外的强制同步参数，沿用当前全局策略。
+  // 删除没有单次强制同步参数，直接读取所属库当前的同步配置。
   options.sync = config_.sync_when_write();
   // 引擎只返回删除请求的状态，接口不统计命中数量。
   auto status = db_->Delete(options, slice(key));
@@ -167,7 +168,7 @@ Result<Void> RocksDBStore::RocksDBBatchOperations::commit() {
   rocksdb_internal::WriteOptions options;
   // 提交时再读取所属实例的同步要求，允许追加后配置发生变化。
   options.sync = db_.config_.sync_when_write();
-  // 通过绑定的数据库一次写出当前列表，调用返回前批次保持存活。
+  // 这里不检查操作数，即使刚调用过 clear 也会把批次交给 Write。
   auto status = db_.db_->Write(options, &writeBatch_);
   // 整批写入失败时记录引擎错误，不在此拆分重试。
   if (UNLIKELY(!status.ok())) {

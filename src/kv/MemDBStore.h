@@ -72,13 +72,12 @@ class MemDBStore : public KVStore {
   }
 
   // remove a key-value pair.
-  // 删除按最终是否仍有该键处理，允许重复请求。
+  // 只在持锁期间删除当前记录，重复删除也会移除两次调用间重新写入的值。
   Result<Void> remove(std::string_view key) final {
     // 与持有节点视图的扫描互斥，避免提前销毁节点。
     auto lock = std::unique_lock(mutex_);
-    // 按完整键删除，不使用移除计数区分缺键。
+    // 忽略移除计数，缺键也返回成功。
     map_.erase(std::string{key});
-    // 即使此前没有该键也返回成功。
     return Void{};
   }
 
@@ -104,7 +103,7 @@ class MemDBStore : public KVStore {
     // commit a batch of operations.
     // 一次锁定目标表并顺序执行全部变更。
     Result<Void> commit() override {
-      // 与单键操作共用互斥量，其他读写无法插入批次中间。
+      // 表锁排除同库读写，调用方仍需避免在提交期间并发追加或清空本批次。
       auto lock = std::unique_lock(db_.mutex_);
       // 按追加顺序重放，后续同键操作可以覆盖前面的效果。
       for (auto &pair : writeBatch_) {
@@ -175,7 +174,7 @@ class MemDBStore : public KVStore {
     // 记录下次读取的节点，尾后位置不可解引用。
     std::map<std::string, std::string>::iterator iterator_;
   };
-  // 创建时就获取表锁，即使尚未定位也会阻塞其他访问。
+  // 从创建到销毁一直持有表锁，即使 valid() 已返回假，也要先释放游标才能重入同库读写。
   IteratorPtr createIterator() override { return IteratorPtr{std::make_unique<MemIterator>(*this).release()}; }
 
  private:

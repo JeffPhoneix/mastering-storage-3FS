@@ -195,7 +195,7 @@
 | 025 | storage/chunk_engine/src/core · 后台回填与写入 | 3 | [backfill.rs](../../src/storage/chunk_engine/src/core/backfill.rs#L127) |
 | 026 | storage/chunk_engine/src/alloc · 组分配与计数 | 3 | [group_allocator.rs](../../src/storage/chunk_engine/src/alloc/group_allocator.rs#L47) |
 | 027 | storage/chunk_engine/src/utils · 校验码 | 2 | [crc32c.rs](../../src/storage/chunk_engine/src/utils/crc32c.rs#L30) |
-| 160 | kv | 9 | [RocksDBStore.cc](../../src/kv/RocksDBStore.cc#L239) |
+| 160 | kv | 9 | [RocksDBStore.cc](../../src/kv/RocksDBStore.cc#L240) |
 
 ### [09 读取与空洞](09-read.md)
 

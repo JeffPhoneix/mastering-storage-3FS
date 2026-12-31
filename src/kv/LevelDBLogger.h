@@ -11,7 +11,7 @@ class LevelDBLogger final : public leveldb::Logger {
   // 允许经由引擎日志基类的虚析构入口释放适配器。
   ~LevelDBLogger() final;
 
-  // 按引擎提供的格式串和变参列表生成一条带来源标记的日志。
+  // 正常消息按 INFO 输出，若末尾有换行则去掉一个，首次格式化失败只记录 WARN。
   void Logv(const char *format, std::va_list ap) final;
 };
 }  // namespace hf3fs::kv

@@ -19,7 +19,7 @@ class KVStore {
  public:
   // 后端类型决定数据保存在磁盘数据库还是实例内的有序表中。
   enum class Type { LevelDB, RocksDB, MemDB };
-  // 实例借用的配置包含打开参数和后续操作会重新读取的热更新项。
+  // 本地库借用这份配置，块引擎的 kv_store 字段另用 ChunkEngine::RocksDBConfig。
   class Config : public ConfigBase<Config> {
     // 配置默认选择 LevelDB，调用方需显式把选择传给打开选项。
     CONFIG_ITEM(type, Type::LevelDB);
@@ -29,7 +29,7 @@ class KVStore {
     CONFIG_HOT_UPDATED_ITEM(sync_when_write, true);
 
     // for leveldb.
-    // 单个有序表文件的目标大小按字节配置，至少为 4 MB。
+    // 单个有序表文件的目标大小按字节配置，至少为 4 MiB。
     CONFIG_ITEM(leveldb_sst_file_size, 16_MB, ConfigCheckers::checkGE<size_t, 4_MB>);
     // 控制内存写缓冲的字节预算，独立于读块缓存。
     CONFIG_ITEM(leveldb_write_buffer_size, 16_MB, ConfigCheckers::checkGE<size_t, 4_MB>);
@@ -66,7 +66,7 @@ class KVStore {
     CONFIG_ITEM(rocksdb_avoid_unnecessary_blocking_io, false);
     // 指定引擎可使用的最低缓存层级。
     CONFIG_ITEM(rocksdb_lowest_used_cache_tier, rocksdb_internal::CacheTier::kNonVolatileBlockTier);
-    // 设置单个写缓冲区的字节大小，最小为 4 MB。
+    // 设置单个写缓冲区的字节大小，最小为 4 MiB。
     CONFIG_ITEM(rocksdb_write_buffer_size, 16_MB, ConfigCheckers::checkGE<size_t, 4_MB>);
     // 指定表文件的数据压缩算法，默认保留未压缩数据。
     CONFIG_ITEM(rocksdb_compression, rocksdb_internal::CompressionType::kNoCompression);
@@ -88,7 +88,7 @@ class KVStore {
     CONFIG_ITEM(rocksdb_block_cache_size, 8_GB, ConfigCheckers::checkGE<size_t, 4_MB>);
     // 开启时让多个 RocksDB 块表工厂持有同一缓存。
     CONFIG_ITEM(rocksdb_shared_block_cache, true);
-    // 设置块表中数据块的目标字节数，最小为 4 KB。
+    // 设置块表中数据块的目标字节数，最小为 4 KiB。
     CONFIG_ITEM(rocksdb_block_size, 4_KB, ConfigCheckers::checkGE<size_t, 4_KB>);
     // 决定生成表文件时是否预先填充块缓存，默认关闭。
     CONFIG_ITEM(rocksdb_prepopulate_block_cache,
@@ -123,7 +123,9 @@ class KVStore {
   // get the first key which is greater than input key.
   // 回调依次借用当前键和值，返回错误会立即中断扫描。
   using IterateFunc = std::function<Result<Void>(std::string_view, std::string_view)>;
-  // 从前缀下界起最多回调 limit 次，仅在还有匹配键时写出首个未处理键。
+  // 从前缀下界起最多回调 limit 次，限额为零时也可取到首个匹配键。
+  // nextValidKey 只接收首个尚未回调的匹配键，无匹配时保留原值，复用前应先重置。
+  // 续读时可用游标定位到返回的键并核对原前缀，改用更长的键作前缀会漏掉同组其他键。
   virtual Result<Void> iterateKeysWithPrefix(std::string_view prefix,
                                              uint32_t limit,
                                              IterateFunc func,
@@ -153,7 +155,7 @@ class KVStore {
     // 放弃当前操作列表，不撤销已经提交到库中的变更。
     virtual void clear() = 0;
     // commit a batch of operations.
-    // 应用当前列表并返回执行结果，复用批次前需显式清空旧操作。
+    // 提交后仍保留列表，直接重提会重放旧操作，可能覆盖两次提交之间的同键写入。
     virtual Result<Void> commit() = 0;
     // destroy self.
     // 让具体后端选择归还池内存或直接释放堆对象。
@@ -176,7 +178,7 @@ class KVStore {
    public:
     // 允许具体游标在析构时释放底层迭代器或持有的锁。
     virtual ~Iterator() = default;
-    // 寻找不小于目标键的位置，精确命中时保留该键。
+    // 以目标键为下界定位，启用 RocksDB 前缀提取时不能假定可跨前缀找到后继。
     virtual void seek(std::string_view key) = 0;
     // 定位最小键，空库需通过有效性检查识别。
     virtual void seekToFirst() = 0;
@@ -190,7 +192,7 @@ class KVStore {
     virtual bool valid() const = 0;
     // 借用当前键的字节，需要跨步使用时先复制。
     virtual std::string_view key() const = 0;
-    // 借用当前值的字节，需要跨游标生命周期保存时先复制。
+    // 值与键一样借自当前位置，移动或销毁游标前应复制要保留的内容。
     virtual std::string_view value() const = 0;
     // 由具体游标完成与其分配方式匹配的销毁。
     virtual void destroy() = 0;
