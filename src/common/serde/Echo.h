@@ -8,7 +8,7 @@ namespace hf3fs::serde::echo {
 
 // 连接探测在指定传输上往返同一种消息，借此检验这条连接能否收发 RPC。
 struct Message {
-  // 字符串随响应原样返回，ConnectionProbe 使用默认空串即可完成探测。
+  // probeOne 发送空串，按调用状态统计连续超时或发送失败，不比较回显内容。
   SERDE_STRUCT_FIELD(str, std::string{});
 };
 

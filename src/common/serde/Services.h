@@ -80,7 +80,7 @@ class Services {
       }
       // Services with `kAccessControl = false` bypass the peer-IP whitelist entirely
       // (see CallContext::ServiceWrapper::accessControl).
-      // 将协议的退出标记取反，供 Processor 判断是否检查对端白名单。
+      // 退出对端白名单只跳过 IP 检查，HTTP 入口仍按权限上限检查未分类服务。
       service.accessControl = !Service::kAccessControlDisabled;
       // Mount the method access table (admin / readonly / dynamic method id sets). A
       // declared-but-empty table still mounts the checker, so every method of such a
@@ -180,7 +180,7 @@ class Services {
       // 按目标方法的结果类型封装诊断，保留客户端预期的错误结构。
       Result<typename F::RspType> errResult =
           makeError(StatusCode::kInvalidArg, fmt::format("JSON deserialization failed: {}", r.error().describe()));
-      // 解析错误没有动态拒绝标记，Processor 将其作为普通 JSON 结果发送。
+      // Processor 对解析错误也返回 HTTP 200，调用方须从 JSON 的 error 分支读取 kInvalidArg。
       co_return HttpResult{serde::toJsonString(errResult, JsonMode::Rpc)};
     }
 
@@ -198,7 +198,7 @@ class Services {
     // 3. Call the service method.
     // 用注册时绑定的方法描述恢复正确的服务类型。
     auto *svc = reinterpret_cast<typename F::Object *>(obj);
-    // 等待成员协程完成，服务通过上下文的 HTTP 标志避开二进制直发。
+    // HTTP 直接等待成员协程，异常由 Processor 转成 500，正常返回的错误值仍交给下方编码。
     Result<typename F::RspType> result = co_await (svc->*F::method)(ctx, req);
 
     // 4. Serialize the entire Result<RspType> -> JSON.

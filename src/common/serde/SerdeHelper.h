@@ -31,7 +31,7 @@ struct SerdeHelper {
     co_return unpackFrom(co_await txn.get(key));
   }
 
-  // 由调用者选择快照读取，例如 MgmtdStore 查询链信息时可走此入口。
+  // MgmtdStore::loadChainInfo 在 snapshot 为真时走快照读，为假时用 load 让并发改链参与冲突检测。
   static CoTryTask<std::optional<T>> snapshotLoad(kv::IReadOnlyTransaction &txn, std::string_view key) {
     // 读取语义交给事务的 snapshotGet，字节格式与普通读取相同。
     co_return unpackFrom(co_await txn.snapshotGet(key));

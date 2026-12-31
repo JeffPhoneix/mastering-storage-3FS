@@ -84,7 +84,7 @@ struct Timestamp {
   auto inflightLatency() const { return Duration(std::chrono::microseconds{clientReceived - clientSerialized}); }
   // 扣除服务端耗时后得到剩余往返开销，其中仍可能包含本地等待。
   auto networkLatency() const { return inflightLatency() - serverLatency(); }
-  // 从服务端收包到进入方法分发，包含调度和可能的预解码。
+  // 排队耗时包含预解码，不含普通路径的解码，进入 call 前就被拒绝的请求没有采样 serverWaked。
   auto queueLatency() const { return Duration(std::chrono::microseconds{serverWaked - serverReceived}); }
   // 从客户端构造请求时间戳算到响应解码后补记唤醒时间。
   auto totalLatency() const { return Duration(std::chrono::microseconds{clientWaked - clientCalled}); }
@@ -97,11 +97,11 @@ struct Timestamp {
   SERDE_STRUCT_FIELD(serverReceived, int64_t{});
   // CallContext 进入具体方法的调用模板时记录，早于普通路径解码。
   SERDE_STRUCT_FIELD(serverWaked, int64_t{});
-  // 业务协程正常返回后更新，包括返回业务错误的情况。
+  // 业务协程返回 Result 后才更新，方法内直发的缓存响应已在此前封包。
   SERDE_STRUCT_FIELD(serverProcessed, int64_t{});
   // 响应编码后由 SerdeBuffer 回填，早于可选的整包压缩。
   SERDE_STRUCT_FIELD(serverSerialized, int64_t{});
-  // 客户端 Processor 在交给 Waiter 前标记响应到达时间。
+  // 异步客户端解完外层包后、通知 Waiter 前采样，同步调用不补这个时间点。
   SERDE_STRUCT_FIELD(clientReceived, int64_t{});
   // 调用方解码结果后在本地补齐最后一个时间点。
   SERDE_STRUCT_FIELD(clientWaked, int64_t{});
@@ -141,7 +141,7 @@ struct MessagePacket {
   SERDE_STRUCT_FIELD(version, Version{});
   // 收包后的视图依赖接收缓冲，Processor 或 Waiter 必须同时保留它。
   SERDE_STRUCT_FIELD(payload, Payload<T>{});
-  // 可选时间记录位于包尾，SerdeBuffer 从编码末尾定位并回填时间。
+  // SerdeBuffer 从正文末尾回退 sizeof(Timestamp) 原位写时间，依赖此字段位于包尾。
   SERDE_STRUCT_FIELD(timestamp, std::optional<Timestamp>{});
 };
 

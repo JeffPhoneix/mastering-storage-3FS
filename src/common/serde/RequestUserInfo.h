@@ -70,7 +70,7 @@ struct RequestUserInfo {
 // 为 Processor 的准入队列计算可选键，不改变业务请求里的用户身份。
 template <class Request>
 std::optional<uint32_t> requestUserUid(const Request &req) {
-  // 采用请求自己的特化，例如存储 UpdateReq 为复制流量指定统一调度键。
+  // 先查类型策略，例如 BatchCopyReq 即使带有 userInfo 也显式退出按用户调度。
   using UserInfo = RequestUserInfo<Request>;
   // 显式禁用调度的请求无需提供可调用的 UID 提取逻辑。
   if constexpr (UserInfo::kSupported) {
@@ -80,7 +80,7 @@ std::optional<uint32_t> requestUserUid(const Request &req) {
       if constexpr (requires { UserInfo::getUid(req, *user); }) {
         // 要求覆盖值与队列的无符号键类型完全一致。
         static_assert(std::is_same_v<decltype(UserInfo::getUid(req, *user)), uint32_t>);
-        // 返回特化计算的键，例如 UpdateReq 使用重同步工作者的 UID。
+        // UpdateReq 将普通复制和重同步都排到 UID 3，业务方法仍能读到原请求用户。
         return UserInfo::getUid(req, *user);
       } else {
         // 默认将强类型 UID 还原为队列接受的整数，零仍是有效键。

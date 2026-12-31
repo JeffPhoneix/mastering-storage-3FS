@@ -63,7 +63,7 @@ class CallContext {
     bool accessControl = true;
     // Method-level classification table; nullptr only for unknown service ids (treated
     // as Read; the kDenied check above still applies).
-    // 未安装分类器时二进制入口按读处理，HTTP 入口则要求管理权限。
+    // 未知服务在二进制入口按读检查，显式退出白名单的服务跳过该检查，但经 HTTP 仍需管理权限。
     AccessChecker access = nullptr;
     // Request-level checker for dynamic methods (optional, only used for Dynamic
     // methods called by non-admin peers): returns the access level the deserialized
@@ -102,7 +102,7 @@ class CallContext {
   auto &transport() const { return tr_; }
   // 允许 Processor 设置协商后的压缩参数，业务层还可选择大对象预分配。
   auto &responseOptions() { return responseOptions_; }
-  // 只借用 PreparedJob 持有的对象，由任务保证其存活到 handle 返回。
+  // 只借用解码对象，PreparedJob 同时保留对象和其字段可能引用的收包缓冲，直至 handle 返回。
   void setPreparedRequest(const PreparedRequest &request) { preparedRequest_ = request.request.get(); }
   // 诊断和业务对端信息使用连接 IP，缺少传输时提供占位文本。
   std::string peer() { return LIKELY(tr_ != nullptr) ? tr_->peerIP().str() : std::string{"null"}; }
@@ -117,7 +117,7 @@ class CallContext {
   void setHttp(bool v) { isHttp_ = v; }
 
   // Steady-clock time elapsed since the server received this request.
-  // 以本机单调时间计算从收包到现在的跨度，包含等候工作协程的时间。
+  // 二进制入口从 Processor 解完外层报文时开始计时，预解码和排队都消耗同一份预算。
   Duration elapsedSinceReceived() const { return RelativeTime::now() - receivedAt_; }
 
   // Whether the client-side timeout budget of this request already elapsed on the server.
@@ -166,7 +166,7 @@ class CallContext {
   Result<Void> checkDynamicRequest(uint16_t methodId, const void *req) const {
     // 管理员无需再细分请求，没有动态检查器时也跳过此阶段。
     if (peerAccessLevel_ == net::AccessLevel::kAdmin || service_.dynamicAccess == nullptr ||
-        // 缺少方法表或当前方法已静态分类时沿用入口结论。
+        // 没有权限分类器或方法已静态分类时沿用入口结论。
         service_.access == nullptr || service_.access(methodId) != MethodAccess::Dynamic) {
       // 返回成功表示这一步没有额外拒绝条件。
       return Void{};
@@ -223,7 +223,7 @@ class CallContext {
   static constexpr Method bindMethod() {
     // 将实际请求类型、实现类和成员指针固化在 call 的模板实例中。
     Method method{.handler = &CallContext::call<F>};
-    // 只有能识别用户信息的请求才允许调度器提前解码。
+    // 这里只登记能力，Processor 选中启用按用户排队的专用池时才调用准备函数。
     if constexpr (RequestUserInfo<typename F::ReqType>::kSupported) {
       // 准备函数与最终调用使用相同的 F，保证擦除后的对象类型一致。
       method.prepare = &CallContext::prepareRequest<F>;
@@ -265,9 +265,9 @@ class CallContext {
 
     // Request-level access control: for Dynamic methods called by non-admin peers,
     // decide the required access level after deserialization.
-    // 预解码请求也要在出队后按当前权限和服务配置重新判定。
+    // 预解码路径出队后先由 Processor 复查入口权限，再在这里用请求参数复查动态权限。
     if (auto res = checkDynamicRequest(F::id, &req); UNLIKELY(!res)) {
-      // 把拒绝状态转交服务错误钩子，保留具体拒绝原因。
+      // 由服务错误钩子决定最终回包状态，默认保留具体拒绝原因。
       onError(makeError(std::move(res.error())));
       // 拒绝后不调用业务成员，避免产生受限操作的副作用。
       co_return;
@@ -360,7 +360,7 @@ class CallContext {
       return batch_.add(remoteBuf, localBuf);
     }
 
-    // 将多个本地分段映射到给定远端区域，调用方仍负责底层内存寿命。
+    // 批次按 max_sge 分组并持有本地缓冲句柄，后续组校验失败不会撤销已加入的组。
     Result<Void> add(net::RDMARemoteBuf remoteBuf, std::span<net::RDMABuf> localBufs) {
       // 传递远端描述副本，让批次按分段推进远端位置。
       return batch_.add(std::move(remoteBuf), localBufs);
@@ -438,7 +438,7 @@ class CallContext {
       // 先生成内层对象字节，再按字节数判断是否值得压缩。
       makePayloadCompressedResponse(payload);
     } else {
-      // 直接编码完整报文，保留由网络层执行整包压缩的可能。
+      // 未协商仅压载荷时，SerdeBuffer 按分配容量判断是否整包压缩。
       sendResponse(payload, /*payloadCompressed=*/false);
     }
   }
@@ -464,7 +464,7 @@ class CallContext {
       // 普通对象直接取得序列化字节串。
       bytes = serde::serialize(payload);
     }
-    // 只有启用压缩且原始字节数达到阈值才调用 ZSTD。
+    // 按内层 Result 编码后的字节数判断阈值，外层包头和预留容量都不计入。
     if (responseOptions_.compression.enable(bytes.size())) {
       // 按输入长度计算输出上界，避免压缩过程中扩容。
       auto bound = ZSTD_compressBound(bytes.size());
@@ -589,7 +589,7 @@ class CallContext {
   void *preparedRequest_ = nullptr;
   // 默认不在框架调用前拒绝过期，业务仍可主动查询预算。
   bool rejectExpired_ = false;
-  // 记录业务是否已直发，防止通用路径重复回复。
+  // 置位只阻止框架再次应答，不能据此判断写项是否生成或对端是否收到。
   bool responded_ = false;
   // 默认走二进制协议，HTTP 入口会在调用实现前切换。
   bool isHttp_ = false;

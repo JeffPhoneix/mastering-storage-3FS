@@ -24,13 +24,13 @@ CoTask<void> CallContext::RDMATransmission::applyTransmission(Duration timeout) 
   auto recordGuard = applyRDMATransmission.record();
   // 为反向 RPC 单独指定等待预算，由 StorageOperator 传入。
   net::UserRequestOptions options{timeout};
-  // 携带原始请求的等待项编号和批次字节数，便于对端把许可挂到对应等待项。
+  // 载荷里的 UUID 指向原批读等待项，反向 RPC 的包头另分配 UUID 等待控制应答。
   net::RDMATransmissionReq req{ctx_.packet().uuid, batch_.totalBytes()};
   // 借用原传输发起反向调用，外层上下文在等待期间保持连接引用。
   serde::ClientContext clientCtx(ctx_.transport());
-  // 等待对端执行额度申请，原等待项已消失时对端也可能正常应答。
+  // 对端按本批字节数申请额度，若原等待项已消失，RDMAControlImpl::apply 仍可返回成功。
   auto applyResult = co_await net::RDMAControl<>::apply(clientCtx, req, &options);
-  // 申请错误仅在此记录，调用方仍会按自身流程等待信号量并复查过期。
+  // 控制调用失败也不阻断写回，batchRead 仍会等本地设备名额，取得后再检查原请求是否过期。
   if (UNLIKELY(!applyResult)) {
     XLOGF(DBG, "apply transmission error: {}", applyResult.error());
     // 对失败的控制调用累计一次，不在这里重试。
@@ -65,7 +65,7 @@ void CallContext::onExpired() {
   // Rate-limited: when a server is overloaded this fires for a large fraction of incoming
   // requests and logging becomes a hot path.
   XLOGF_EVERY_MS(WARN, 1000, "{}", msg);
-  // 返回服务端明确拒绝执行的状态，区别于客户端等待超时。
+  // 此处的 kRequestExpired 发生在调用方法前，业务方法自身也可能在执行中返回同一码。
   onError(makeError(RPCCode::kRequestExpired, std::move(msg)));
 }
 

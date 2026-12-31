@@ -76,7 +76,7 @@ class ClientContext {
     // 未提供外部输出时可用本地对象承接时间统计。
     Timestamp ts;
     // A UID-scheduled RPC needs its timeout on the wire even when timing metrics are disabled.
-    // 支持用户调度的请求即使关闭统计也需携带正超时预算。
+    // 只按请求类型和正超时决定是否强制带时间戳，无需知道服务端是否启用了按用户排队。
     const bool includeTimeout = RequestUserInfo<Req>::kSupported && options.timeout > 0_ns;
     // 调度、慢调用日志或指标任一需要时间字段时补齐缺省输出。
     if ((includeTimeout || options.logLongRunningThreshold != 0_ms || options.reportMetrics) && timestamp == nullptr) {
@@ -105,7 +105,7 @@ class ClientContext {
       if (options.compression.payloadOnly) {
         // Ask the server to compress only the response payload (and declare that we can decompress
         // it). Servers unaware of this flag fall back to whole-packet compression (UseCompress).
-        // 保留通用压缩位，让旧端仍可使用整包方式。
+        // 此位只协商响应格式，请求本身仍可由 SerdeBuffer 整包压缩。
         packet.flags |= EssentialFlags::CompressPayload;
       }
     }
@@ -167,14 +167,14 @@ class ClientContext {
       // even if send() returns a failure list. Never downgrade this observation.
       // 交付前保守置位，即使随后返回失败也无法据此断言对端未执行。
       if (mayHaveBeenSent) *mayHaveBeenSent = true;
-      // 转移写项所有权，返回的可选列表表示传输未能正常接纳写入。
+      // send 先入队再检查失效位，返回的列表只含当时还能取出的可重试项，可能为空。
       auto failList = transport->send(net::WriteList(std::move(writeItem)));
       // 获取成功后连接仍可能失效，必须检查发送返回值。
       if (UNLIKELY(failList.has_value())) {
         // Transport was invalidated right after acquire — send failed.
         // 让失败路径与并发响应竞争摘取等待项，已摘除时不会重复通知。
         net::Waiter::instance().sendFail(uuid);
-        // 返回交付阶段失败，保留可能已经发出的观察结果。
+        // 此处不把失败列表交给 retryAsync，返回 kSendFailed 时仍保留可能已发送的标记。
         co_return makeError(Status(RPCCode::kSendFailed, "transport invalidated after acquire"));
       }
     // 绑定已有传输的调用必须沿指定连接发出，不能另选地址。
@@ -193,7 +193,7 @@ class ClientContext {
                              MethodID);
     }
 
-    // 交付后才安排响应超时，已先到的响应会使定时任务找不到等待项。
+    // 从登记时另计响应期限，Waiter 将时长截到整毫秒，先到的响应可使到期查表落空。
     net::Waiter::instance().schedule(uuid, options.timeout);
     // 响应、超时或发送失败取得等待项后写入结果并唤醒，迟到响应按编号丢弃。
     co_await item.baton;
@@ -219,7 +219,7 @@ class ClientContext {
         // Since we acquire a ready connection before sending, a timeout here
         // means the server is genuinely unresponsive. Close the transport and
         // check connections to clean up any broken state.
-        // 通过原工作器更新端点健康状态并触发探测。
+        // 定时到期和断链清理都能产生 kTimeout，单凭状态码无法断定服务端没有执行。
         auto *ioWorker = std::get<net::IOWorker *>(connectionSource_);
         // 优先使用实际发送地址，没有传输记录时退回候选首地址。
         auto checkAddr = item.transport ? item.transport->serverAddr() : destAddrs_.front();
@@ -232,7 +232,7 @@ class ClientContext {
           // closeIB() invalidates the transport with reason kError, so tryToCleanUp
           // also marks the RDMA path (remote NIC) as failed and reconnects prefer
           // another NIC; no explicit path marking is needed here.
-          // 等待 IB 关闭流程结束后再让上层处理超时并复用相关缓冲。
+          // RDMA 路径等连接读写收尾及 IB 套接字关闭，TCP 路径的 closeIB 直接返回。
           co_await item.transport->closeIB();
           // Deprioritize this address so that subsequent acquires of a multi-address
           // endpoint prefer a sibling address of the same server.
@@ -245,7 +245,7 @@ class ClientContext {
         }
         // 有完整端点身份时按端点检查，保留连接的策略也会走到这里。
         if (item.transport && !item.transport->endpoint().empty()) {
-          // 请求工作器立即检查该端点下的连接。
+          // 零时长禁用空闲淘汰，仍检查该组 RDMA 连接的状态。
           ioWorker->checkConnections(item.transport->endpoint(), Duration::zero());
         } else {
           // Without an outgoing endpoint identity, retain address-based checking.
@@ -358,7 +358,7 @@ class ClientContext {
       timestamp = &ts;
     }
 
-    // 同步收发各阶段都传入这个起点，避免每次读写重新计算完整预算。
+    // 建连另有 tcp_connect_timeout，后续收发若需等待，都从构包前的同一起点扣减预算。
     auto startTime = RelativeTime::now();
 
     // 将请求对象借给同步编码器，无需注册异步等待项。
@@ -420,7 +420,7 @@ class ClientContext {
 
     // 接收形态只解析通用字段，载荷视图继续借用 rspBuff。
     MessagePacket recv;
-    // 先还原外层报文，失败时不能继续解释内部结果。
+    // 同步路径直接解码正文，未经过异步 Processor 的帧校验和整包解压。
     RETURN_AND_LOG_ON_ERROR(
         serde::deserialize(recv, std::string_view(reinterpret_cast<const char *>(rspBuff->buffer()), header.size)));
 
@@ -444,7 +444,7 @@ class ClientContext {
     if (timestamp != nullptr && recv.timestamp.has_value()) {
       // 复制响应带回的请求和服务端时间点。
       *timestamp = *recv.timestamp;
-      // 以本地解码完成时间补上同步调用结束点。
+      // 同步路径只补解码结束时间，没有经过 Processor 采样的 clientReceived。
       timestamp->clientWaked = UtcClock::now().time_since_epoch().count();
     }
     // 完整解析后按原地址把套接字交回池中，供下一笔调用借用。

@@ -43,7 +43,7 @@ template <class T>
 struct ReadonlyMethodIds<T, std::void_t<decltype(T::kReadonlyMethodIds)>> {
   // 即便表为空也表明服务选择参与权限检查。
   static constexpr bool declared = true;
-  // 登记服务时按这些编号放行只读对端。
+  // 注册器将这组编号绑定到分类函数，Processor 鉴权时才按方法号查询。
   static constexpr auto value = T::kReadonlyMethodIds;
 };
 
@@ -151,7 +151,7 @@ struct ServiceBase {
   static constexpr auto kServiceNameWrapper = NAME;
   // 字符串视图用于构造 HTTP 路径等可读标识。
   static constexpr std::string_view kServiceName = NAME;
-  // 运行时服务表下标和报文字段均使用十六位编号。
+  // 模板接收 32 位编号，但报文和注册表只使用低 16 位，高位不同的服务可能落入同一槽。
   static constexpr uint16_t kServiceID = ID;
 };
 
@@ -265,7 +265,7 @@ class MethodExtractor {
  protected:
   // 编译期为每个可能落入范围的编号生成入口。
   consteval MethodExtractor() {
-    // 从零遍历到最大方法号，包括协议没有声明的空槽。
+    // 逐个填充到最大方法号，若上界为 65535，十六位循环变量递增后会回绕，无法结束常量求值。
     for (uint16_t i = 0; i <= kMaxThreadId; ++i) {
       // 把当前编号匹配到的调用入口存入同号位置。
       table[i] = calc(i);

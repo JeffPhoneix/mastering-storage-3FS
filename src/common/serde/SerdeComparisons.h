@@ -27,7 +27,7 @@ bool equals(const T &a, const T &b) {
   return refl::Helper::iterate<T>(std::move(handler));
 }
 
-// 为 ChainTargetSetting 等结构提供字典序，默认返回弱序关系。
+// 按反射登记顺序比较字段，例如 ChainTargetSetting 只按 targetId 排序，默认返回弱序关系。
 template <SerdeType T, typename Ordering = std::weak_ordering>
 auto compare(const T &a, const T &b) {
   // 所有字段都比较为零时保留等价结果。

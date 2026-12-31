@@ -6,10 +6,10 @@
 namespace hf3fs::serde {
 namespace {
 
-// 记录异步调用从开始到恢复等待超出配置预算的部分。
+// 从构包前计到等待协程恢复，超过一次超时预算至少 100 毫秒才记录差值。
 monitor::LatencyRecorder clientStuckLatency("NetClient.client_stuck_latency");
 
-// 服务端收包至响应编码的耗时由同一进程内的记录器汇总。
+// 客户端用响应带回的两个服务端时间点统计服务端耗时。
 monitor::LatencyRecorder &getServerLatencyRecorder() {
   static monitor::LatencyRecorder recorder("NetClient.server_latency");
   return recorder;
@@ -33,13 +33,13 @@ monitor::LatencyRecorder &getQueueLatencyRecorder() {
   return recorder;
 }
 
-// 按发送缓冲长度累计请求字节数。
+// 请求按 SerdeBuffer 的帧长计数，包含固定帧头和实际发送的正文。
 monitor::CountRecorder &getRequestThroughputRecorder() {
   static monitor::CountRecorder recorder("NetClient.request_throughput");
   return recorder;
 }
 
-// 按等待项保留的接收缓冲长度累计响应字节数。
+// 响应按 Processor 交给等待项的正文长度计数，整包压缩已解开，单独压缩的载荷仍按压缩长度计。
 monitor::CountRecorder &getResponseThroughputRecorder() {
   static monitor::CountRecorder recorder("NetClient.response_throughput");
   return recorder;

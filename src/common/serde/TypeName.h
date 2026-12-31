@@ -42,7 +42,7 @@ inline uint8_t variantTypeNameToIndex(std::string_view in) {
     // 每个未命中的候选使下标前进一位。
     ++i;
   }
-  // 在可表示范围内，未命中返回候选数，由解码器回退到未知类型或报越界。
+  // 候选数能用八位表示时，未命中就返回该数量，AutoFallbackVariant 只保留未知标签，普通变体报越界。
   return i;
 }
 
