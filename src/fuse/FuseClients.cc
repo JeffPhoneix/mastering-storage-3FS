@@ -55,7 +55,7 @@ Result<Void> establishClientSession(client::IMgmtdClientForClient &mgmtdClient) 
     Result<Void> res = Void{};
     // 最多调用四十次续期接口，每次调用内部还可能重试远端请求。
     for (int i = 0; i < 40; ++i) {
-      // 用预先登记的客户端身份建立或延长会话，管理客户端负责更新会话版本。
+      // 管理客户端遇到会话版本过旧会修正下次请求的版本，本轮仍返回错误。
       res = co_await mgmtdClient.extendClientSession();
       // 收到成功确认就结束循环，不再等待下一轮。
       if (res) break;
@@ -159,11 +159,11 @@ Result<Void> FuseClients::init(const flat::AppInfo &appInfo,
     // 直接采用配置的最大线程数。
     maxThreads = fuseConfig.max_threads();
   }
-  // 用单块容量和共享块数创建注册内存池，供读取、小额写入和对象提交使用。
+  // 读请求和对象提交共用此池，直写的堆副本也要在 registeredPayload 中转入此池。
   bufPool = net::RDMABufPool::create(fuseConfig.io_bufs().max_buf_size(), fuseConfig.sharedPoolSize());
   // 为排队的大块写入单独分配缓冲池，避免挤占读缓冲。
   writeBufPool = net::RDMABufPool::create(fuseConfig.io_bufs().max_buf_size(), fuseConfig.io_bufs().write_pool_size());
-  // 最多让一半会话线程等待写池，其余线程仍可服务其他请求。
+  // 等待名额按线程上限的一半向下取整，只有一个线程时写池耗尽就直接回退到堆。
   writePoolWaitLimit = std::make_unique<folly::fibers::Semaphore>(maxThreads / 2);
 
   // 以重挂载前缀或实际挂载路径初始化共享内存登记表并限制槽位数。
@@ -224,7 +224,7 @@ Result<Void> FuseClients::init(const flat::AppInfo &appInfo,
 
   // 在网络后台执行器上启动管理客户端，等待启动协程结束。
   folly::coro::blockingWait(mgmtdClient->start(&client->tpg().bgThreadPool().randomPick()));
-  // 发起非强制路由刷新并等待返回，这里没有单独检查刷新结果。
+  // 等待非强制路由刷新，刷新返回错误也继续尝试建立会话。
   folly::coro::blockingWait(mgmtdClient->refreshRoutingInfo(/*force=*/false, "fuse_startup"));
   // 会话建立重试耗尽则返回错误，不再继续创建存储客户端。
   RETURN_ON_ERROR(establishClientSession(*mgmtdClient));
@@ -294,7 +294,7 @@ Result<Void> FuseClients::init(const flat::AppInfo &appInfo,
         co_withCancellation(cancelIos.getToken(), withIsolatedCancellation(ioRingWorker(i))).scheduleOn(exec).start());
   }
 
-  // 建立管道监听和停机唤醒描述符，失败时工作协程已经启动。
+  // 管道监听初始化失败会直接返回，已启动的工作协程留给 stop 取消并等待。
   RETURN_ON_ERROR(doorbells.init());
   // 启动等待共享提交信号量的线程。
   ioWatches.emplace_back(folly::partial(&FuseClients::watch, this));
@@ -308,7 +308,7 @@ Result<Void> FuseClients::init(const flat::AppInfo &appInfo,
 
   // 选取后台执行器承载周期任务，停机时通过同一个调度器等待它们退出。
   periodicSyncRunner = std::make_unique<BackgroundRunner>(&tp.pickNextFree());
-  // 注册脏集合扫描，每轮重新计算等待间隔。
+  // 调度器先执行首轮扫描，后续从本轮开始时刻算起，只等待扣除扫描耗时后的剩余间隔。
   periodicSyncRunner->start("PeriodSync", folly::partial(&FuseClients::periodicSyncScan, this), [&]() {
     // 在配置间隔的 0.7 到 1.3 倍之间随机取值，错开多个挂载点的扫描。
     return config->periodic_sync().interval() * folly::Random::randDouble(0.7, 1.3);
@@ -316,7 +316,7 @@ Result<Void> FuseClients::init(const flat::AppInfo &appInfo,
   // 读会话上报独立调度，不依赖普通周期同步开关。
   periodicSyncRunner->start("ReadSessions", folly::partial(&FuseClients::reportReadSessions, this), [this]() {
     // Capped so the longest gap at the largest interval stays within the protection budget.
-    // 抖动后最多等待两分钟，限制读会话保护信息的更新间隔。
+    // 两分钟只限制抖动后的目标周期，本轮分批上报和重试本身可能耗时更久。
     return std::min<Duration>(config->read_sessions().report_interval() * folly::Random::randDouble(0.7, 1.3), 2_min);
   });
 
@@ -337,7 +337,7 @@ Result<Void> FuseClients::init(const flat::AppInfo &appInfo,
   };
   // 保存回调注册凭据，停机时注销对配置和挂载对象的借用。
   onFuseConfigUpdated = fuseConfig.addCallbackGuard([&fuseConfig = fuseConfig, this, updateSuffixes] {
-    // 后续打开和重命名按新索引判断是否命中免会话策略。
+    // 重建索引不改已有节点的标记，后续按名称查找、创建或重命名时才有机会重新匹配。
     updateSuffixes();
     // attrTimeout = fuseConfig.attr_timeout();
     // entryTimeout = fuseConfig.entry_timeout();
@@ -376,7 +376,7 @@ void FuseClients::stopFuseNotifications() {
   }
   // 同步池可能已启动而定时任务尚未建立。
   if (periodicSyncWorker) {
-    // 请求取消并等待同步协程退出，此时通知执行器仍可处理它们的请求。
+    // 取消取件并等待正在处理的同步返回，期间仍可发通知，队列中剩余编号不保证逐个同步。
     periodicSyncWorker->stopAndJoin();
     // 释放已停止的协程池及其队列。
     periodicSyncWorker.reset();
@@ -429,7 +429,7 @@ void FuseClients::stop() {
     std::move(ioWorkerFutures[i]).wait();
   }
 
-  // 丢弃已等待的完成凭据，避免再次停机重复等待。
+  // 等待的是消费者退出，不能据此认定排队作业都已发布完成项。
   ioWorkerFutures.clear();
   XLOGF(INFO, "IO workers stopped");
 
@@ -521,7 +521,7 @@ CoTask<void> FuseClients::ioRingWorker(int i) {
 
       // 若后续作业已认领却无法重新入队，就在当前协程接着处理。
       while (true) {
-        // 开始处理时按条数和字节上限扩充允许合并的作业，固定批次保留原边界。
+        // 只有非严格且 ioDepth 为零的环能扩充最后认领的作业，还受完成槽、条数和可选字节上限约束。
         job.ior->startJob(job, config->io_job_extend_cap(), config->io_job_extend_max_bytes());
         // 开启积压合并且环上仍有未认领项时，监听方此前可能为本作业暂缓了认领。
         if (config->io_job_merge_min_backlog() > 0 && job.ior->hasUnclaimedSqes()) {
@@ -644,7 +644,7 @@ CoTask<void> FuseClients::ioRingWorker(int i) {
               }
             };
 
-        // 等待环完成逐项校验、批量读写和完成项发布，普通写在发布前结清在途计数。
+        // 普通写先结清在途计数，混合批次还要等对象分支结束，随后发布带原请求下标的完成项并通知轮询者。
         co_await job.ior->process(job,
                                   processState,
                                   *storageClient,
@@ -664,7 +664,7 @@ CoTask<void> FuseClients::ioRingWorker(int i) {
         } else if (job.ior->hasUnclaimedSqes()) {
           // 最多取一个作业，取消监听端的在途数与最小批量限制，仍按积压判断合并。
           auto jobs = job.ior->jobsToProc(1, 0, 0, shouldMergeJobs());
-          // 其他线程可能先认领或完成队列空间不足，只有实际取到作业才能继续。
+          // 即使先前看到了提交，其他线程抢先认领、批次未凑齐或完成槽不足都可能使结果为空。
           if (!jobs.empty()) {
             // 将下一批已认领的提交移入当前局部变量。
             job = std::move(jobs.front());
@@ -758,7 +758,7 @@ bool FuseClients::scanIoRings() {
 // after it, as a backlog of semaphore posts does.
 // 监听以管道通知提交的环，收到通知后与信号量线程共用扫描逻辑。
 void FuseClients::watchDoorbells(std::stop_token stop) {
-  // 每次唤醒最多补做一千零二十四轮，限制突发通知后的空转。
+  // 每次唤醒最多调用 scanIoRings 1024 次，每次调用内部仍会扫到整轮没有新作业为止。
   static constexpr size_t kMaxRoundsPerWakeup = 1024;
 
   folly::setThreadName("IoDoorbell");
@@ -809,7 +809,7 @@ void FuseClients::watch(std::stop_token stop) {
       ts.tv_sec += nsec / 1000000000;
       // 仅明确超时时跳过扫描，取得信号或其他等待错误都继续向下执行。
       if (sem_timedwait(iors.sem.get(), &ts) < 0 && errno == ETIMEDOUT) {
-        // 回到循环起点重新判断停机和轮询条件。
+        // 超时只让线程复查停机和轮询条件，本次不扫描环表。
         continue;
       }
     }
@@ -853,7 +853,7 @@ CoTask<void> FuseClients::expireMetadataObservation() {
 CoTask<void> FuseClients::reportReadSessions() {
   // 首次调用时固定指标使用的挂载路径，优先采用重挂载前缀。
   static const auto mountName = fuseRemountPref.value_or(fuseMountpoint).native();
-  // 按节点去重统计当前打开量，多次打开同一文件只算一个节点。
+  // 只统计打开或创建时登记了读会话的节点，同一节点的多个句柄只计一次。
   static monitor::ValueRecorder readSessionInodes("fuse.read_session_inodes",
                                                   monitor::TagSet{{monitor::TagKey::kMountName, mountName}},
                                                   false,
@@ -863,7 +863,7 @@ CoTask<void> FuseClients::reportReadSessions() {
                                                       monitor::TagSet{{monitor::TagKey::kMountName, mountName}},
                                                       false,
                                                       true);
-  // 先记录全部打开节点数，不受最短打开时长过滤。
+  // 先取登记节点总数，随后筛选候选时才应用最短打开时长。
   readSessionInodes.set(readSessions.openInodes());
   // 在注册表锁内筛出持续打开足够久的节点，返回独立列表供异步发送。
   auto inodes = readSessions.snapshot(config->read_sessions().min_open_age());
@@ -874,9 +874,9 @@ CoTask<void> FuseClients::reportReadSessions() {
 
   // Recheck each batch against live handles after earlier batches have finished.
   // MetaClient keeps this new observation time unchanged throughout its retries.
-  // 移交候选列表，由元数据客户端分批发送并对各批执行有界重试。
+  // 元数据客户端按批重试，某批 RPC 失败后仍可发送后续批次，遍历结束时返回首个错误。
   auto result = co_await metaClient->reportReadSessions(std::move(inodes),
-                                                        // 每批发送前剔除已关闭节点并取新的观察时间，同批重试沿用该时间。
+                                                        // 复查只看节点是否仍有登记，关闭后重开的节点不再核对时长，同批重试沿用采样时间。
                                                         [this](auto &batch) { return readSessions.resample(batch); });
   // 上报失败只限频记录，下一轮重新采样当前句柄。
   if (result.hasError()) {
@@ -892,7 +892,7 @@ CoTask<void> FuseClients::periodicSyncScan() {
   auto pending = *co_await pendingCommits.coLock();
   // 只读或关闭普通周期同步时仍需处理之前接管的关闭失败。
   if (config->readonly() || !config->periodic_sync().enable()) {
-    // 遍历待提交快照，工作协程会按当前写入者权限重新决定是否放弃。
+    // 工作协程会重查待提交标记，若记录的写入者已只读，则放弃补交并尝试释放节点。
     for (auto inode : pending) {
       // 异步等候队列容量，仅投递节点编号，不在扫描协程里访问存储。
       co_await periodicSyncWorker->enqueue(inode);
@@ -918,7 +918,7 @@ CoTask<void> FuseClients::periodicSyncScan() {
     // 超限时仅从共享集合移出本轮可处理的部分。
     } else {
       XLOGF(WARN, "dirty inodes {} > limit {}", guard->size(), limit);
-      // 精确查找上次取出的编号，若它没有再次变脏就会得到末尾迭代器。
+      // 从上次限量取出的编号本身找起，若它未重新入集合就从最小编号开始，不会直接找后继。
       auto iter = guard->find(lastSynced);
       // 持续取到本轮限额，限额为零时不移出普通脏项。
       while (dirty.size() < limit) {

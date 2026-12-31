@@ -89,7 +89,7 @@ inline bool shouldRetrySyncInBackground(const Status &error) {
     case StatusCode::kNotEnoughMemory:
     // 队列腾出位置后仍有机会提交。
     case StatusCode::kQueueFull:
-      // 调用方保留写入进度并登记下次扫描，本次错误仍返回前台。
+      // sync 将节点重新标脏并返回原错误，是否再扫描普通脏项取决于挂载配置。
       return true;
     // 存储参数错误需要修正请求。
     case StorageClientCode::kInvalidArg:
@@ -120,9 +120,9 @@ inline bool shouldRetrySyncInBackground(const Status &error) {
 
 // closeV2 hands every retryable failure to the background closer, which then only ends the session.
 // The mount owns the length and write time from then on, also for errors the sync rule rejects.
-// 判断关闭失败后挂载点是否仍需负责提交文件长度和写入时间。
+// 关闭请求需要更新长度时，用此规则决定失败后是否由挂载点补交长度和写时间。
 inline bool shouldOwnFailedClose(const Status &error) {
-  // 后台关闭只结束会话，因此还要接管关闭逻辑接受而普通同步排除的重试。
+  // 元数据客户端即使安排了后台关会话，也不会替挂载点重发这次属性更新。
   return shouldRetrySyncInBackground(error) || meta::ErrorHandling::retryable(error);
 }
 
@@ -146,7 +146,7 @@ struct InodeWriteBuf {
 // copy loop, where a full buffer ends with part of the write being copied (fullFlushAckedEnd).
 // 把一次刷写的应答范围和失败处置传给写完成路径。
 struct BufferFlush {
-  // 已向内核确认的文件末端，不含当前复制循环尚未应答的部分。
+  // 本批中已应答写的排他末端（字节），不含复制循环中尚未应答的当前写。
   uint64_t ackedEnd;
   // The caller drops the buffer if the flush fails, rather than keeping it for a retry.
   // 为真时失败也移除缓冲内容，否则保留数据供以后重刷。
@@ -155,7 +155,7 @@ struct BufferFlush {
   // 随这次刷写一起收尾的跨缓冲写请求数，保留缓冲重试时暂不结清。
   uint64_t pendingFinish = 0;
   // Set by flushBuf: the truncate version the data were written at.
-  // 刷写时记下写入凭据携带的截断版本，供完整写发布末端时使用。
+  // beginWrite 成功后从票据取截断版本，整笔写恰好刷空缓冲时用最后一批的版本发布末端。
   uint64_t truncateVer = 0;
 };
 
@@ -219,7 +219,7 @@ struct SmallAppendDetector {
 struct RcInode {
   // 在节点属性锁下维护本地写入与元数据确认之间的差距。
   struct DynamicAttr {
-    // 每次登记写完成时推进的代数，失败也可能已改变数据。
+    // 每次调用动态属性的 finishWrite 都推进一代，含失败和零字节写，单纯追加到缓冲时不推进。
     uint64_t written = 0;
     // 完整元数据确认到的代数，周期同步也能推进它。
     uint64_t synced = 0;      // complete metadata acknowledgement, including periodic sync
@@ -246,9 +246,9 @@ struct RcInode {
     // 供直接读补洞的已应答末端，刷写失败丢弃的数据也必须维持内核已见长度。
     meta::VersionedLength ackedEnd{0, 0};
     // End of the acknowledged writes copied into the write buffer.
-    // 供属性应答覆盖已接收的缓冲写，不能据此认定存储已写完。
+    // 保留最新截断版本内缓冲写的最大应答末端，刷空后不清零。
     meta::VersionedLength bufferedAckedEnd{0, 0};
-    // 尚未提交或被显式设置时间覆盖的本地写时间。
+    // 仍待提交的本地写时间，成功设置修改时间可吸收取样前的写事件。
     std::optional<UtcTime> mtime;  // local write time
     // 记录产生该时间的写代数，以区分时间值相同的先后两次写。
     uint64_t mtimeWritten = 0;     // generation that produced mtime; unchanged by zero-byte writes
@@ -320,7 +320,7 @@ struct RcInode {
       auto length = zeroFillBound();
       // 截断后不能用旧版本的缓冲末端重新撑大文件。
       if (bufferedAckedEnd.truncateVer == confirmedLength.truncateVer) {
-        // 同版本下额外覆盖仍在本地缓冲中的已应答字节。
+        // 尚未刷出的字节也计入属性长度，但不扩大直接读的补零范围。
         length = std::max(length, bufferedAckedEnd.length);
       }
       // 返回给内核的长度可以大于存储当前可读范围。
@@ -454,7 +454,7 @@ struct RcInode {
   // 记录本地显式开启的延迟长度策略，服务端是否实际采用由同步回包决定。
   std::atomic<bool> allowLazyEof{false};
   // The name last seen for this inode matches `sessionless_write.suffixes`.
-  // 最近观察到的文件名是否命中免会话后缀，打开时还要检查总开关。
+  // 缓存上次按名称判定的免会话资格，写打开时检查总开关并读取此标记，不重新匹配后缀。
   std::atomic<bool> sessionlessName{false};
   // 原子发布包含时间的共享快照，使布局读取者在换版后仍持有完整旧值。
   folly::atomic_shared_ptr<InodeWithTime> inode;
@@ -768,7 +768,7 @@ struct RcInode {
     guard->mergeTimes(out, timeGranularity);
   }
 
-  // 区分打开时已完成截断的结果和可能落后于并发同步的普通打开快照。
+  // 此接口仅接纳已截断的打开结果，生产路径 handleOpen 在需要截断时直接调用 truncate。
   CoTask<void> updateOnOpen(const Inode &snapshot, SteadyTime issuedAt, uint64_t writever, bool truncated) {
     // A later-issued ordinary open may observe metadata before an in-flight
     // sync commits. Publishing that snapshot would block the sync's confirmed
@@ -800,7 +800,7 @@ struct RcInode {
   }
 
   // The ticket carries the truncate version and is counted as a started write until finishWrite.
-  // 必要时先扩展动态条带，成功才返回持有截断版本并计入在途写的票据。
+  // 按 offset + length 的字节末端检查动态条带，必要时加锁复查并扩展，成功才登记在途写。
   CoTryTask<WriteTicket> beginWrite(flat::UserInfo userInfo,
                                     meta::client::MetaClient &meta,
                                     uint64_t offset,
@@ -826,13 +826,13 @@ struct FileHandle {
   std::shared_ptr<RcInode> rcinode;
   // 保存打开标志中的直接写选择，供写路径判断是否绕开本地缓冲。
   bool oDirect;
-  // 独占本次打开的写租约，关闭时移交给元数据客户端结束会话。
+  // 可选的写租约由 closeV2 消费，共享会话要等最后一份租约交回，免会话写则无会话可关。
   std::unique_ptr<meta::client::WriteLease> writeLease{};
   // engaged iff this open is on a virtual file (rcinode is null then): the
   // per-open state minted by the serving node's open/create hook
   // 虚拟文件的打开钩子创建私有句柄，后续操作按该状态分派。
   std::unique_ptr<VirtFileHandle> virt;
-  // 持有期间维持读会话登记，最后一个引用释放后该节点退出上报集合。
+  // 打开或创建时启用读会话才登记，最后一份登记释放后该节点退出候选集合。
   ReadSessionRegistry::Pin readSession{};
   // Opened with FOPEN_DIRECT_IO: reads skip the page cache even without O_DIRECT, and the kernel does not trim them
   // to i_size.
@@ -1016,7 +1016,7 @@ struct FuseClients {
   bool shouldMergeJobs() const {
     // 每次认领读取当前合并阈值，热更新可影响下一轮。
     auto backlog = config->io_job_merge_min_backlog();
-    // 非正阈值关闭合并，达到正阈值才向环请求延迟认领。
+    // 达到正阈值才请求自适应环为排队作业暂缓认领，出队时能否扩批另由 startJob 判断。
     return backlog > 0 && iojq->size() >= (size_t)backlog;
   }
 
@@ -1151,7 +1151,7 @@ struct FuseClients {
       {InodeId::root(), std::make_shared<RcInode>(Inode{}, 2, SteadyClock::now())}};
   // 共享锁允许并发查表和增加引用，新增表项、扣减引用及移除改用独占锁。
   folly::coro::SharedMutexFair inodesMutex;
-  // 按节点聚合仍在打开的句柄，向周期上报提供候选集合。
+  // 按节点聚合已登记的普通文件句柄，连续打开时长从引用数由零变一时算起。
   ReadSessionRegistry readSessions;
 
   // incremental listing state of open real directories, keyed by dir handle id
@@ -1179,13 +1179,13 @@ struct FuseClients {
   // 以进程号和启动时间联合计数，最后一个目录句柄关闭时才清理匹配的缓冲。
   std::map<std::pair<pid_t, uint64_t>, int> iovDirOpens;
 
-  // 共享注册内存池为常规请求及对象提交提供临时缓冲。
+  // 普通读、堆载荷转注册内存及对象提交共享此池，已在写池中的载荷可直接复用。
   std::shared_ptr<net::RDMABufPool> bufPool;
   // Large write payloads, apart from bufPool: payload buffers are held while their writes are queued.
   // 单独保留大块写入的载荷，排队期间不会占住共享池的全部空间。
   std::shared_ptr<net::RDMABufPool> writeBufPool;
   // At most half of the libfuse threads wait for a writeBufPool buffer, leaving the rest for reads and metadata.
-  // 限制等待写缓冲的会话线程数量，给读取和元数据请求留出线程。
+  // 写池满且允许等待时，拿不到名额的线程改用堆副本，避免所有会话线程都阻塞在写池上。
   std::unique_ptr<folly::fibers::Semaphore> writePoolWaitLimit;
 
   // blob directory support: the
@@ -1227,7 +1227,7 @@ struct FuseClients {
   // Inodes whose failed close left the length and write time to this mount. remove_entry keeps their
   // RcInode, and periodic sync retries them, also when disabled, until their writes are committed or
   // an error rules out every retry. Lock order: inodesMutex before pendingCommits.
-  // 关闭失败后仍由挂载点负责提交的节点，阻止遗忘路径提前移除写状态。
+  // 关闭失败后需补交属性的节点，即使查找引用归零也暂留在表中，普通周期同步关闭时仍单独扫描。
   CoroSynchronized<std::set<InodeId>> pendingCommits;
   // 记录限量扫描上次取出的编号，下轮在集合中按该编号精确查找。
   std::atomic<InodeId> lastSynced;

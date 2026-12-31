@@ -121,7 +121,7 @@ Meta 在同类失败处使用致命日志。随后看 [KV 引擎选择](../../sr
 
 ```cpp
 folly::coro::blockingWait(mgmtdClient->start(&client->tpg().bgThreadPool().randomPick()));
-// 发起非强制路由刷新并等待返回，这里没有单独检查刷新结果。
+// 等待非强制路由刷新，刷新返回错误也继续尝试建立会话。
 folly::coro::blockingWait(mgmtdClient->refreshRoutingInfo(/*force=*/false, "fuse_startup"));
 // 会话建立重试耗尽则返回错误，不再继续创建存储客户端。
 RETURN_ON_ERROR(establishClientSession(*mgmtdClient));
