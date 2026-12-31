@@ -23,25 +23,25 @@
 #include "fbs/storage/Common.h"
 
 namespace hf3fs::ec_worker::server {
-// 三个写入点都在调用批量存储接口前记录事件，同一对象重试时可能留下多条记录。
+// 工作节点在调用批量接口前逐对象记录尝试，客户端在一次调用内重试不会再次触发这里的埋点。
 enum class EventType {
-  // EcTask 取得 RDMA 缓冲区后记录编码尝试，退出时才通过已设置的完成回调报告成败。
+  // EcTask 在构造 EncodeIO 前记录，扫描器等任务结束后按退出回调写回的成败推进链上的时间戳。
   Encode,
-  // 协调器为列出的每个对象构造重建操作后记录，整批及各项结果随后由 batchReconstruct 的调用方检查。
+  // 协调器构造每项重建请求后记录，整条 CR 链各页各批均通过检查后才从待重建列表移除该链。
   Reconstruct,
-  // scanGc 将满足时间和链可用性条件的对象加入回收批次时记录，此时尚未调用 batchGC。
+  // scanGc 将已过等待期且通过链可用性检查的对象加入批次时记录，回收失败留下的标记可在后续扫描中再次入选。
   GC,
 };
 
-// appendTraceLog 将这四个字段交给 StructuredTraceLog，启用记录时由日志层补上主机名和秒级时间戳。
+// StructuredTraceLog::append 补入主机名和自纪元起的秒数，日志关闭或取不到写入器时直接返回，业务仍继续。
 struct EcWorkerEventTrace {
   // 三条路径都从本机 appInfo 取 EC 工作节点号，重建时的备用存储节点另记在重同步状态中。
   SERDE_STRUCT_FIELD(nodeId, flat::NodeId{});
-  // 默认值为编码，三个写入点都会显式指定操作类型，日志中没有操作结果字段。
+  // 三个写入点都显式指定操作类型，事件中没有批次或单项的执行结果。
   SERDE_STRUCT_FIELD(eventType, EventType::Encode);
-  // 编码取任务链，回收取扫描链，重建取当前枚举对象的 CR 链，区别于待恢复的 EC 链。
+  // 三类事件都记源 CR 链号，重建时这里指枚举元数据的链，缺片所在的 EC 链和接收写入的备用链均未记录。
   SERDE_STRUCT_FIELD(chainId, flat::ChainId{});
-  // 编码填入任务的 chunkId，重建和回收填入各自列表项的 blobId，可与链号一起定位本次操作的对象。
+  // 编码取任务的 chunkId，重建和回收取列表项的 blobId，同一对象的不同版本无法仅靠这两个标识区分。
   SERDE_STRUCT_FIELD(blobId, storage::ChunkId{});
 };
 }  // namespace hf3fs::ec_worker::server

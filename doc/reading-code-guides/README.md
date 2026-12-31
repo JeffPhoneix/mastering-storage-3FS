@@ -279,7 +279,7 @@
 | 037 | client/storage/blob · 纠删编解码及重建 | 5 | [Encode.cc](../../src/client/storage/blob/Encode.cc#L372) |
 | 039 | client/storage/blob · 枚举与回收 | 4 | [ListChunks.cc](../../src/client/storage/blob/ListChunks.cc#L245) |
 | 091 | fbs/gc_worker | 3 | [SerdeService.h](../../src/fbs/gc_worker/SerdeService.h#L134) |
-| 096 | fbs/ec_worker | 4 | [Constants.h](../../src/ec_worker/protocol/Constants.h#L23) |
+| 096 | fbs/ec_worker | 4 | [Constants.h](../../src/ec_worker/protocol/Constants.h#L24) |
 | 119 | ec_worker/service · 纠删操作 | 5 | [EcWorkerOperatorImpl.cc](../../src/ec_worker/service/EcWorkerOperatorImpl.cc#L778) |
 | 120 | ec_worker/background · 重同步编排 | 2 | [ResyncCoordinator.cc](../../src/ec_worker/background/ResyncCoordinator.cc#L829) |
 | 121 | ec_worker/service · 纠删服务运行态 | 8 | [EcWorkerServer.cc](../../src/ec_worker/service/EcWorkerServer.cc#L26) |
