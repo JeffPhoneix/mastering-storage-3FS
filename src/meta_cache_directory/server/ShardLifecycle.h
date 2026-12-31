@@ -105,18 +105,18 @@ class ShardLifecycle {
   RetirementReporter reporter_;
   // 固定候选描述符和首次观察的基线身份，结果未知时不得重置。
   ControlStore::Startup startup_;
-  // 首次确认只写后保存激活截止时间，跨轮重试不重新计时。
+  // 安装确认时可先创建空进度，tryActivate 另读到本实例只写后才固定激活期限。
   std::optional<ControlStore::Activation> activation_;
   // 绑定本候选的退役进度，包括未确认提交的屏障及排空等待。
   std::optional<ControlStore::Retirement> retirement_;
-  // 首次启动接管旧实例时保存对方的排空进度。
+  // 首次接管时跨轮保留旧实例的排空期限，停机转入自身退役时丢弃。
   std::optional<ControlStore::Deactivation> takeover_;
   // Initial startup has no retirement to cool down from.
   // 从开始退役而非退役完成时计算重新安装延迟，首次启动为空。
   std::optional<BootTime> retiredAt_;
   // Migration retries back off independently of the same loop's health reads.
   // Keep the failure time so hot updates apply without restarting the wait.
-  // 仅记录迁移失败的时刻，周期性控制读取不受它阻塞。
+  // 只限制下一次迁移尝试，轮首读库失败不会重置它，读到已激活则可直接解除退避。
   std::optional<BootTime> transitionFailedAt_;
   // Preserve one startup takeover at a fixed baseline. Later incarnations only
   // acquire an empty/BYPASS slot; they never preempt another serving process.

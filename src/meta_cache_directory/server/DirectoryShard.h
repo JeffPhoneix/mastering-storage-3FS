@@ -54,7 +54,7 @@ class DirectoryShard {
   Result<Void> checkInstance(uint32_t shard, const Uuid &instanceId) const;
   // The lifecycle must confirm the previous identity's safe retirement first.
   // Keep the MR, published words and all registrations, including in-flight recovery.
-  // 退役确认后只换本片实例标识，旧登记仍由原有年龄索引追踪。
+  // 退役确认后只换本片实例标识，旧登记仍可由正在执行或后续的扫描收尾。
   ShardDescriptor rearm(uint32_t shard);
   // New admissions use the latest limits; reducing them never evicts existing state.
   // 同步更新两项准入限制，不驱逐已有写者或保留关闭记录的客户端。
@@ -74,7 +74,7 @@ class DirectoryShard {
   // hold one registration per served shard. Distinct finishes with a bound
   // equal to the bucket's current upper bound raise it by one (saturating at
   // INT64_MAX); duplicate finishes are tombstones and never merge again.
-  // 按实例、分片和尝试查找登记，合并可选上界并释放写者，重复完成不再次合并。
+  // 先验证当前实例，再按客户端、序号和分片查登记，未命中时只记关闭键，不合并上界。
   Result<Void> finish(const Uuid &instanceId,
                       uint32_t shard,
                       const AttemptId &attempt,
@@ -135,7 +135,7 @@ class DirectoryShard {
   // either generation reject late begins; duplicate finishes do not renew them.
   // 每个客户端身份独立保存进行中的写入和两代已结束尝试。
   struct Client {
-    // 准入时刷新，只有登记和两代关闭记录都清空才按它淘汰身份。
+    // 最近一次 begin 或 finish 取得该身份的时间，后台恢复关闭登记不刷新它。
     BootTime lastActivity = BootClock::now();
     // 持有登记正文，恢复索引中的键需要回到这里确认仍有效。
     std::map<AttemptKey, Registration> active;
@@ -162,7 +162,7 @@ class DirectoryShard {
                               BootTime clientCutoff,
                               size_t batch,
                               const std::atomic<bool> *stopping);
-  // 在锁内摘取指定片截至截止时间的候选秒桶，将其所有权交给本轮扫描。
+  // 在锁内摘走本片截至边界秒的全部候选键，登记正文仍留在客户端的活动表中。
   ExpiryBuckets takeExpired(uint32_t shard, BootTime cutoff);
   // 按批重查活动表，只为尚未完成的登记恢复年龄索引。
   void requeueActive(const ExpiryBuckets &expired, size_t batch);
@@ -187,7 +187,7 @@ class DirectoryShard {
 
   // 调用者已持表锁，统一校验表布局、请求实例和客户端尝试身份。
   Result<Void> validateLocked(uint32_t shard, const Uuid &instanceId, const AttemptId &attempt) const;
-  // 规范化桶集，在同一临界区检查重试、预检全部桶并发布写入登记。
+  // 锁外规范化桶集，锁内检查重试、预检全部桶并逐个发布锁定标记。
   Result<Void> beginImpl(uint32_t shard,
                          const Uuid &instanceId,
                          const AttemptId &attempt,

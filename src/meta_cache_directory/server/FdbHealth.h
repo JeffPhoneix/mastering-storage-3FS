@@ -13,7 +13,7 @@ namespace hf3fs::meta_cache_directory::server {
 // One per directory server, updated only by shard lifecycle observations and
 // read by RPC probes. This is a snapshot, not an independent health worker.
 // Recovery, capacity and individual shard ownership do not affect this state.
-// 全节点共用一次最近成功观测，任一分片读通控制库都能更新探测依据。
+// 本机所有分片共用一个时间戳，单片持续读失败可能被其他分片的成功读取掩盖。
 class FdbHealth {
  public:
   // Grant one startup grace period before publishing any shard. Starting a
@@ -31,7 +31,7 @@ class FdbHealth {
     }
   }
 
-  // 生命周期读操作成功即刷新节点快照，即使对应控制键不存在。
+  // 正常控制轮次的首个分片读取成功即刷新快照，后续迁移事务和登记恢复不调用此入口。
   void recordSuccess(Duration cadence = 0_ns) {
     // 与探测共用锁，使时间戳和周期始终来自同一次更新。
     std::lock_guard lock(mutex_);
@@ -60,7 +60,7 @@ class FdbHealth {
     if (lastSuccess_ && BootClock::now() - *lastSuccess_ >= std::chrono::nanoseconds(validFor))
       // 返回请求拒绝供控制器判断失败持续时间，本地不直接修改分片模式。
       return makeError(RPCCode::kRequestRefused, "directory server cannot access FDB");
-    // 未过期只说明节点近期读通或仍处于启动宽限期。
+    // 监听已启动但 start 尚未设置基准时也放行，成功不代表目标分片已激活。
     return Void{};
   }
 

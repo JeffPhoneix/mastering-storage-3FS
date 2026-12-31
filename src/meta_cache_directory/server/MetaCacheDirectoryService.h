@@ -21,7 +21,7 @@ class MetaCacheDirectoryService : public serde::ServiceWrapper<MetaCacheDirector
   // 键为逻辑分片号，多个键可通过共享指针指向同一张物理表。
   using ShardMap = std::unordered_map<uint32_t, std::shared_ptr<DirectoryShard>>;
 
-  // 接管路由表及可选的健康回调、会话存储，后两者缺省时行为不同。
+  // 缺少健康回调时探测只核对本机身份，缺少会话存储时上报和查询逐项返回未实现。
   explicit MetaCacheDirectoryService(ShardMap shards,
                                      std::function<Result<Void>()> healthCheck = {},
                                      std::shared_ptr<ReadSessionStore> readSessions = {})
@@ -66,7 +66,7 @@ class MetaCacheDirectoryService : public serde::ServiceWrapper<MetaCacheDirector
       response.results.emplace_back(
           (*shard)->begin(item.shard, item.instanceId, item.attempt, item.buckets, item.commitFence));
     }
-    // 返回全部逐项状态，调用成功仍可能包含登记失败。
+    // 任一项失败都会使 Writer 放弃本次准备，并尝试关闭所有可能已发出的登记。
     co_return response;
   }
 
@@ -88,10 +88,10 @@ class MetaCacheDirectoryService : public serde::ServiceWrapper<MetaCacheDirector
         // 继续释放同批中仍能定位的登记。
         continue;
       }
-      // 有上界时合并版本，空上界只撤销写者计数，未知提交由服务端另行恢复。
+      // 空上界表示放弃或确定未提交，结果未知时 Writer 不发 finish，留给后台扫描。
       response.results.emplace_back((*shard)->finish(item.instanceId, item.shard, item.attempt, item.upperBound));
     }
-    // 等所有本地完成操作返回后再应答。
+    // Writer 统计失败项后结束前台清理，不重发 finish，也不据此更改业务提交结果。
     co_return response;
   }
 
@@ -124,7 +124,7 @@ class MetaCacheDirectoryService : public serde::ServiceWrapper<MetaCacheDirector
       // here would prevent an overloaded directory from recovering.
       // 仅当实例匹配时才用节点级故障替换成功结果。
       if (checked && !health) checked = makeError(health.error());
-      // 控制器据此记录该片首次失败时间，成功则清除持续失败窗口。
+      // 控制器只采纳描述符仍匹配的结果，连续失败达到阈值才发起排空，成功则清除失败起点。
       response.results.emplace_back(std::move(checked));
     }
     // 这里只反馈观测，后续是否排空由控制器决定。
@@ -167,7 +167,7 @@ class MetaCacheDirectoryService : public serde::ServiceWrapper<MetaCacheDirector
         // 后续分片仍可上报或查询。
         continue;
       }
-      // 目录表检查已释放锁，存储层另行同步实例收集窗口及条目访问。
+      // 身份检查后可能换代，存储层若发现传入实例与上次观测不同，就从本批采样时刻重计收集期。
       response.results.emplace_back((readSessions_.get()->*op)(item.shard, item.instanceId, item.inodes, now));
     }
     // 客户端按输入顺序关联回复，查询失败的项不能据此判为空闲。

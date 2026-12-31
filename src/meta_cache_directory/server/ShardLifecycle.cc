@@ -120,7 +120,7 @@ void ShardLifecycle::beginRetirement(const std::optional<Control> &current) {
 CoTryTask<void> ShardLifecycle::finishRetirement() {
   // 退避尚未结束时本轮不提交事务，保留退役进度。
   if (!transitionDue()) co_return Void{};
-  // 先隔离先前结果未知的安装或激活，再按控制记录判断是否需要排空。
+  // 控制键的写冲突屏障确认后，若记录已缺失、属于其他实例或已旁路，本候选即可完成退役。
   auto retired = co_await control_.tryRetire(*retirement_);
   // 用结果是否有效更新退避，成功结果中携带的假值只表示安全等待未结束。
   transitionFinished(bool(retired));
@@ -152,18 +152,18 @@ CoTryTask<void> ShardLifecycle::install() {
     // 把失败交回循环记录并安排下一轮。
     co_return makeError(result.error());
   }
-  // 成功且没有返回旧记录表示本候选已安装或被确认。
+  // 空结果既可能是刚写入只写模式，也可能是重读到同一描述符且尚未旁路。
   if (!*result) {
     // 安装确认后不再允许通过启动接管驱逐其他实例。
     initialTakeover_ = false;
     // 建立本候选的激活进度，安全等待由后续新鲜读取启动。
     activation_.emplace(startup_.descriptor);
-    // 本地先进入只写阶段，尚不能据此签发缓存读许可。
+    // 本地先记为只写，客户端能否读缓存取决于控制记录，下一轮还要核实实际模式。
     setPhase(Phase::WriteOnly);
     // 留待下一轮按实际控制模式继续核实。
     co_return Void{};
   }
-  // 非首次安装碰到仍在服务的基线时不得主动抢占。
+  // 重新安装时只要基线未旁路就让行，包括对方仍在排空的情形。
   if (!initialTakeover_) {
     // 转而隔离自己的候选，保留对方的控制状态。
     beginRetirement(*result);
@@ -245,13 +245,13 @@ CoTryTask<void> ShardLifecycle::reconcileOnce() {
     }
     // 对可能已发布的候选建立或复用退役上下文。
     beginRetirement(std::nullopt);
-    // 停机直接尝试隔离和排空，失败由循环重试。
+    // 停机跳过常规健康读取，直接推进退役，失败后仍按迁移间隔重试。
     co_return co_await finishRetirement();
   }
 
   // 正常轮次先读取本片的最新控制记录，待命和退避时也执行。
   auto current = co_await control_.read(shard_);
-  // 读取失败时不刷新健康时间，也不依据过期模式做决策。
+  // 读失败只结束本轮，不刷新健康时间或设置迁移退避，run 会用重试间隔限制下一次等待。
   CO_RETURN_ON_ERROR(current);
   // 控制键缺失仍说明读库成功，用当前检查周期刷新节点快照。
   health_.recordSuccess(config_.control_check_interval());
@@ -288,7 +288,7 @@ CoTryTask<void> ShardLifecycle::reconcileOnce() {
       if (!activation_) activation_.emplace(startup_.descriptor);
       // 激活失败的重试时间未到时继续保持只写。
       if (!transitionDue()) co_return Void{};
-      // 等旧旁路许可过期后重验身份，以激活事务提交版本建立缓存下限。
+      // tryActivate 另读确认只写后开始计时，满 7.5 秒才可重验身份并激活，提交后读回核对版本下限。
       auto active = co_await control_.tryActivate(*activation_);
       // 把事务失败和安全等待尚未结束区分开来。
       transitionFinished(bool(active));
@@ -299,7 +299,7 @@ CoTryTask<void> ShardLifecycle::reconcileOnce() {
       // 空结果仍保持只写，由后续轮次继续等待。
       co_return Void{};
     }
-    // 本实例已排空或旁路，停止一切安装激活尝试。
+    // 本实例处于排空中或已旁路，不能再用这个身份尝试激活。
     beginRetirement(*current);
     // 当轮即可推进自己的退役屏障。
     co_return co_await finishRetirement();
@@ -372,7 +372,7 @@ CoTask<void> ShardLifecycle::run() {
     if (transitionFailedAt_ && *transitionFailedAt_ + retryInterval > now)
       // 选择较早的截止点，退避不会阻断健康观测。
       next = std::min(next, *transitionFailedAt_ + retryInterval);
-    // 读取出错或正在停止时，额外限制从现在到下一轮的最长等待。
+    // 本轮返回任何错误或正在停机时，从现在起最多再等一个重试间隔。
     if (!result || stopping_.load(std::memory_order_relaxed)) next = std::min(next, now + retryInterval);
     // 扣除本轮已用时间，避免慢事务后再完整睡一个周期。
     const auto remaining = next - now;
@@ -411,7 +411,7 @@ CoTask<void> ShardLifecycle::recover() {
   if (stopping_.load(std::memory_order_relaxed)) co_return;
   // Keep reclaiming old registrations during standby: a retired shard must not
   // leave its active table siblings permanently locked.
-  // 按本片编号传入过期与轮换间隔、批量和并发限制，空客户端保留五分钟。
+  // 超龄登记按本片恢复，客户端按整表清理，登记和两代关闭键全空且距上次准入满五分钟才可删除。
   auto result = co_await table_->recover(control_,
                                          shard_,
                                          config_.scan_stale_for(),

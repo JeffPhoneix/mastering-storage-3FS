@@ -47,14 +47,14 @@ class MetaCacheDirectoryConfig : public ConfigBase<MetaCacheDirectoryConfig> {
   // 从每轮开始计时，探测端也把该间隔计入健康窗口。
   CONFIG_HOT_UPDATED_ITEM(control_check_interval, 1_s, [](Duration value) { return value > 0_s; });
   // Allowed delay beyond the check cadence without a successful health observation.
-  // 最近成功读取超过调度周期后允许的额外延迟，必须为正。
+  // 从启动或上次成功观测起，经过此超时加新旧检查周期中的较大值，探测即拒绝匹配的实例。
   CONFIG_HOT_UPDATED_ITEM(health_timeout, 30_s, [](Duration value) { return value > 0_s; });
   // Wait after retirement before reinstalling; initial startup does not wait.
   // Changes apply to elapsed standby time without restarting the timer or
   // revoking an issued install.
   // 从开始退役时计时，设为零仍需先确认退役且可占用控制记录。
   CONFIG_HOT_UPDATED_ITEM(reactivation_delay, 5_min, [](Duration value) { return value >= 0_s; });
-  // 后台执行器用此间隔安排每片下一轮登记恢复。
+  // 执行器从本轮开始计时，扣除扫描耗时后再等下一轮，间隔截为零微秒会结束周期任务。
   CONFIG_HOT_UPDATED_ITEM(scan_interval, 1_s, [](Duration value) { return value > 0_s; });
   // Clients checked per state-lock hold; cleanup releases the lock and yields
   // between batches without delaying registration recovery to another round.
@@ -78,7 +78,7 @@ class MetaCacheDirectoryConfig : public ConfigBase<MetaCacheDirectoryConfig> {
   // How long a read-session report protects an inode. Meta's read_sessions.ttl must
   // match: GC refuses answers with a different TTL. A new instance answers queries
   // only after collecting for one TTL.
-  // 会话保护期同时决定新实例的收集窗口，存储端向上取整为秒。
+  // 向上取整到秒，收集期从会话存储首次观测到该实例的上报或查询起算。
   CONFIG_ITEM(read_session_ttl, 6_min, [](Duration value) { return value >= 6_min && value < 1_s * (1ull << 31); });
   // Sweeps only reclaim memory; queries judge expiry themselves.
   // 按此间隔回收过期条目的空间，查询仍按接收时间自行判断。

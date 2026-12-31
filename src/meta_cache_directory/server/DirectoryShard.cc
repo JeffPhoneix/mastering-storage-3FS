@@ -231,7 +231,7 @@ Result<Void> DirectoryShard::checkInstance(uint32_t shard, const Uuid &instanceI
 
 // 生命周期已确认原候选退役，此处生成下一轮安装所用的描述符。
 ShardDescriptor DirectoryShard::rearm(uint32_t shard) {
-  // 与登记、完成及探测串行切换身份，避免在校验和修改之间换代。
+  // 与登记和完成共用表锁，换代后旧实例的 finish 会被拒绝，遗留登记由扫描收尾。
   std::lock_guard lock(mutex_);
   // 仅定位本次重新安装的逻辑分片。
   auto it = descriptors_.find(shard);
@@ -400,7 +400,7 @@ Result<Void> DirectoryShard::beginImpl(uint32_t shard,
       // 重发内容冲突时保留原登记，拒绝覆盖。
       return makeError(StatusCode::kInvalidArg, "attempt already binds another registration");
     // A retried begin re-confirms LOCKED visibility without recounting.
-    // 对每个原桶重发锁定标记，既不累加写者也不延长恢复时间。
+    // 重发锁定标记，保留原写者数和首次登记时间，即使客户端的空闲计时已刷新。
     for (auto bucket : buckets) publish(bucket, kLocked);
     // 已有登记在容量缩减后仍能幂等确认。
     return Void{};
@@ -452,7 +452,7 @@ Result<Void> DirectoryShard::beginImpl(uint32_t shard,
   expiry_[shard][expirySlot(registration.startedAt)].emplace(attempt.clientId, key);
   // 一次尝试在本片只占一个登记名额，与桶数无关。
   ++activeRegistrations_;
-  // 对去重后的每个桶先计入写者，再向远端发布锁定。
+  // 表锁串行化本地修改，远端可在逐桶发布期间读到部分桶已锁、其余桶尚未锁的状态。
   for (auto bucket : registration.buckets) {
     // 共表其他分片若占用同一位置，计数会在原值上继续增加。
     ++buckets_.at(Layout::localBucket(bucket)).writers;
@@ -461,7 +461,7 @@ Result<Void> DirectoryShard::beginImpl(uint32_t shard,
   }
   // 所有桶都完成发布后更新表级统计。
   reportState();
-  // 成功仅确认登记，写入方仍需检查许可并提交业务事务。
+  // 写端等各片登记成功后还会复查许可，过期则放弃提交并发送空上界的完成通知。
   return Void{};
 }
 
@@ -481,14 +481,14 @@ void DirectoryShard::finishLocked(const Uuid &clientId,
       if (*upperBound > current.upperBound) {
         // 先在私有状态中保存较大值，暂不让读者绕过其他写者。
         current.upperBound = *upperBound;
-      // 不同登记碰到同一上界时应排除该版本的单笔提交值，但不能越过最大合法版本。
+      // 上界相等且未达最大合法版本时再加一，同一屏障恢复同桶的两份登记也适用。
       } else if (*upperBound == current.upperBound && current.upperBound < kVersionLimit - 1) {
         // Different transactions can share one FDB commit version. Neither
         // mutation payload is a snapshot of their combined effects, so reject
         // candidates tagged with that version once both registrations finish.
         // Saturate at the largest legal word; direct commit-value candidates
         // at that version are forbidden, while real snapshots remain usable.
-        // 将门槛提高一版，防止同版本下只包含部分修改的候选通过校验。
+        // 例如两份登记都报 80，桶上界从 79 升到 80 再升到 81，读版本 80 就会被判旧。
         ++current.upperBound;
       }
     }
@@ -551,7 +551,7 @@ Result<Void> DirectoryShard::finishImpl(const Uuid &instanceId,
   if (it == (*client)->active.end()) {
     // Unknown or already closed: close the attempt so a late begin cannot
     // reopen it, and answer idempotently. A finish may overtake its begin.
-    // 建立或保留关闭标记，避免随后到达的同键请求发布锁定。
+    // 即使 finish 抢在 begin 前到达，只要关闭键还在任一代集合中，迟到的 begin 就会被拒绝。
     rememberClosed(**client, key);
     // 没有活动写者可释放时也幂等应答，不合并传来的上界。
     return Void{};
@@ -798,7 +798,7 @@ CoTryTask<void> DirectoryShard::recoverBatch(ControlStore &store,
       if (it == client->second.active.end() || it->second.startedAt > cutoff) continue;
       // 复制登记时绑定的恢复依据，释放登记后仍可安全使用该值。
       const auto fence = it->second.commitFence;
-      // 版本型登记已经约定提交上界，不需要额外的数据库屏障。
+      // 版本型上界来自事务读版本加配置的最大版本跨度，超龄本身不能证明事务未提交。
       if (fence.isVersion()) {
         // A future U is already safe: caches with readVersion < U are rejected.
         // 直接按约定上界关闭，即使上界在未来也会使较旧缓存校验失败。
@@ -808,7 +808,7 @@ CoTryTask<void> DirectoryShard::recoverBatch(ControlStore &store,
         // 标明本批锁内已改变活动登记数。
         changed = true;
       } else {
-        // 令牌型先保留身份、恢复依据和起始时刻，等待期间仍保持锁定。
+        // 只复制复核所需的字段，稍后在锁外等屏障时，正常 finish 仍可抢先关闭登记。
         pending.push_back({key, fence, it->second.startedAt});
         // 登记时已检查令牌范围，此处转换为屏障接口要求的编号。
         tokens.push_back(static_cast<uint32_t>(fence.value));
@@ -821,7 +821,7 @@ CoTryTask<void> DirectoryShard::recoverBatch(ControlStore &store,
   if (stopRequested(stopping)) co_return makeError(StatusCode::kInterrupted);
   // 本批没有待恢复令牌时无需创建控制事务。
   if (pending.empty()) co_return Void{};
-  // 锁外提交覆盖本批令牌的写冲突屏障，以其提交版本作为共同上界。
+  // 屏障的写冲突与写端在令牌键上声明的读冲突配对，屏障提交版本可作这批登记的共同上界。
   auto bound = co_await store.fenceTokens(tokens);
   // 屏障失败或结果未知时不猜测版本，保留仍活动的令牌登记等待重试。
   CO_RETURN_ON_ERROR(bound);

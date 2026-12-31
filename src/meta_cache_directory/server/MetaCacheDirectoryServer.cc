@@ -39,7 +39,7 @@ Result<Void> MetaCacheDirectoryServer::beforeStart() {
   const auto &service = config_.service();
   // 即使只想读取健康状态，分片安装和恢复仍需要可写控制库。
   if (service.fdb().clusterFile().empty() || service.fdb().readonly())
-    // 在分配大块表内存前报告集群文件缺失或只读配置。
+    // 这里只检查集群文件路径是否为空及只读标志，尚未验证文件或数据库是否可访问。
     return makeError(StatusCode::kInvalidArg, "directory requires writable FDB");
 
   // 统计声明目录服务的网络组数，用于排除缺失或重复绑定。
@@ -200,7 +200,7 @@ Result<Void> MetaCacheDirectoryServer::beforeStart() {
   RETURN_ON_ERROR(addSerdeService(std::make_unique<MetaCacheDirectoryService>(
                                       std::move(contexts),
                                       [this] {
-                                        // 探测时现读超时和检查周期，热更新无需重建服务。
+                                        // 每批按当前配置检查本机时间戳，探测本身不发起 FDB 事务。
                                         return fdbHealth_.check(config_.service().health_timeout(),
                                                                 config_.service().control_check_interval());
                                       },
@@ -254,7 +254,7 @@ Result<Void> MetaCacheDirectoryServer::beforeStop() {
   for (auto &shard : shards_) shard->stopping();
   // 启动未走到创建执行器时无需等待后台任务。
   if (backgroundRunner_) {
-    // 等待所有任务释放捕获对象，退役未获确认时本步骤可能持续等待。
+    // stopAll 取消周期等待，控制循环仍会重试未确认的退役，等待期间网络组尚未停止。
     folly::coro::blockingWait(backgroundRunner_->stopAll());
     // 所有后台任务退出后释放调度器，网络组随后才会停止。
     backgroundRunner_.reset();
@@ -270,7 +270,7 @@ Result<Void> MetaCacheDirectoryServer::afterStop() {
   // The RPC service has stopped; drain any read-session request still queued or running.
   // 兼容在会话池创建前就退出的启动流程。
   if (readSessionPool_) {
-    // 等待池内已接收的会话工作收尾。
+    // 请求会话池停止并等待工作协程退出，此处未向网络基类传播池的返回状态。
     readSessionPool_->stopAndJoin();
     // 此后网络组不会再通过回调取得池指针。
     readSessionPool_.reset();

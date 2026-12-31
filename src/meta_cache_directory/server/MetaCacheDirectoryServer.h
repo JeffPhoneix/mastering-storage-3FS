@@ -74,13 +74,13 @@ class MetaCacheDirectoryServer : public net::Server {
       config.groups(0).io_worker().set_read_write_rdma_in_event_thread(true);
       // 收到消息时在当前线程解包，再按方法选择执行路径。
       config.groups(0).processor().set_unpack_msg_in_current_thread(true);
-      // 目录监听端口将随实际端点写入分片描述符。
+      // 这里只设默认端口，分片描述符取自网络组准备完成后的实际地址列表。
       config.groups(0).listener().set_listen_port(8040);
       // 目录接口必须能为客户端提供远程读连接。
       config.groups(0).set_network_type(net::Address::RDMA);
       // 按序列化服务名绑定目录方法，启动阶段会核对唯一性。
       config.groups(0).set_services({"MetaCacheDirectorySerde"});
-      // 管理接口走独立的传输控制协议连接。
+      // 客户端通过独立的 TCP 监听端口访问 Core 服务。
       config.groups(1).set_network_type(net::Address::TCP);
       // 管理服务使用独立的默认监听端口。
       config.groups(1).listener().set_listen_port(9040);
@@ -109,7 +109,7 @@ class MetaCacheDirectoryServer : public net::Server {
   Result<Void> beforeStart() override;
   // 全部监听就绪后才允许后台任务向控制库发布分片。
   Result<Void> afterStart() override;
-  // 网络组停机前先等待每片确认退役及扫描任务退出。
+  // 网络组停机前等待已尝试安装的候选确认退役，并等待所有扫描任务退出。
   Result<Void> beforeStop() override;
   // 网络组停止后依次收回执行池和外部连接。
   Result<Void> afterStop() override;
