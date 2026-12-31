@@ -94,7 +94,7 @@
 | 081 | mgmtd | 7 | [MgmtdServer.cc](../../src/mgmtd/MgmtdServer.cc#L59) |
 | 082 | mgmtd/service · 管理服务与操作 | 4 | [MgmtdService.h](../../src/mgmtd/service/MgmtdService.h#L35) |
 | 087 | fbs/mgmtd · 会话与节点类型 | 13 | [ClientSession.h](../../src/fbs/mgmtd/ClientSession.h#L16) |
-| 088 | fbs/mgmtd · 服务消息和接口 | 4 | [Rpc.h](../../src/fbs/mgmtd/Rpc.h#L415) |
+| 088 | fbs/mgmtd · 服务消息和接口 | 4 | [Rpc.h](../../src/fbs/mgmtd/Rpc.h#L420) |
 | 089 | fbs/mgmtd · 链与路由结构 | 12 | [RoutingInfo.cc](../../src/fbs/mgmtd/RoutingInfo.cc#L34) |
 | 133 | client/mgmtd · 管理客户端主循环 | 2 | [MgmtdClient.cc](../../src/client/mgmtd/MgmtdClient.cc#L376) |
 | 187 | client/mgmtd · 分角色管理接口 | 6 | [MgmtdClientForAdmin.h](../../src/client/mgmtd/MgmtdClientForAdmin.h#L8) |

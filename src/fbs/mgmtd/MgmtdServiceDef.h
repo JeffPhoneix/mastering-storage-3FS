@@ -1,14 +1,14 @@
-// 客户端桩、服务实现和操作分发分别包含此清单，普通条目用大写方法名拼出 Req 和 Rsp 类型。
+// 客户端桩、服务实现和操作分发分别展开此清单，四参数条目在第三个参数后拼接 Req 和 Rsp 得到消息类型。
 #include "fbs/macros/SerdeDef.h"
 
 // 探测当前主节点，优先读可信租约，必要时通过只读事务查询持久化租约。
 DEFINE_SERDE_SERVICE_METHOD(Mgmtd, getPrimaryMgmtd, GetPrimaryMgmtd, 1)
 // 2 is deprecated
-// 服务节点以递增版本报活，无拓扑变化时可直接刷新热数据并取回配置。
+// 节点资料、连接状态和目标路由均无需改写时，心跳只更新热数据并检查配置更新。
 DEFINE_SERDE_SERVICE_METHOD(Mgmtd, heartbeat, Heartbeat, 3)
 // 注册未占用的非零节点号，节点记录与新路由版本在同一事务中写入。
 DEFINE_SERDE_SERVICE_METHOD(Mgmtd, registerNode, RegisterNode, 4)
-// 客户端携带已有版本查询路由，允许从节点回答时仍需主节点确认快照。
+// 客户端按版本查询路由，只有周期刷新会尝试让从节点用主节点确认过的快照回答。
 DEFINE_SERDE_SERVICE_METHOD(Mgmtd, getRoutingInfo, GetRoutingInfo, 5)
 // 按节点类型追加配置版本，提交成功后才发布到内存配置表。
 DEFINE_SERDE_SERVICE_METHOD(Mgmtd, setConfig, SetConfig, 6)
@@ -16,7 +16,7 @@ DEFINE_SERDE_SERVICE_METHOD(Mgmtd, setConfig, SetConfig, 6)
 DEFINE_SERDE_SERVICE_METHOD(Mgmtd, getConfig, GetConfig, 7)
 // 发布有序链表，链序列和有效描述均未变化时复用当前版本。
 DEFINE_SERDE_SERVICE_METHOD(Mgmtd, setChainTable, SetChainTable, 8)
-// 移除禁用标签后等待节点重新报活，已启用的节点无需重复写入。
+// 移除禁用标签后将节点置为 HEARTBEAT_CONNECTING，返回前无需等到下一次心跳。
 DEFINE_SERDE_SERVICE_METHOD(Mgmtd, enableNode, EnableNode, 9)
 // 为节点持久化禁用标签，后续心跳将被拒绝。
 DEFINE_SERDE_SERVICE_METHOD(Mgmtd, disableNode, DisableNode, 10)
@@ -46,7 +46,7 @@ DEFINE_SERDE_SERVICE_METHOD(Mgmtd, listOrphanTargets, ListOrphanTargets, 21)
 DEFINE_SERDE_SERVICE_METHOD(Mgmtd, setPreferredTargetOrder, SetPreferredTargetOrder, 22)
 // 尝试向已保存的偏好顺序轮换一步，返回本轮实际链状态。
 DEFINE_SERDE_SERVICE_METHOD(Mgmtd, rotateAsPreferredOrder, RotateAsPreferredOrder, 23)
-// 在指定链增删单个目标，普通模式和强制模式对目标记录的保留规则不同。
+// 在指定链增删单个目标，普通移除会删除目标记录，强制移除则保留记录供强制添加时复用。
 DEFINE_SERDE_SERVICE_METHOD(Mgmtd, updateChain, UpdateChain, 24)
 // 建立链式复制与纠删码链表之间的映射，先核对表版本、分组及占用情况。
 DEFINE_SERDE_SERVICE_METHOD(Mgmtd, addCrEcMapping, AddCrEcMapping, 25)
@@ -65,7 +65,7 @@ DEFINE_SERDE_SERVICE_METHOD(Mgmtd, listUniversalTags, ListUniversalTags, 31)
 DEFINE_SERDE_SERVICE_METHOD(Mgmtd, validateStorageAdmin, ValidateStorageAdmin, 32)
 // getRoutingInfo sent by a follower mgmtd to the primary (mgmtd::RoutingInfoRelay), under an id of its
 // own so that the primary admits it apart from the getRoutingInfo requests of clients (MgmtdServer).
-// 从节点用独立方法号向主节点确认路由，复用方法 5 的消息类型且不再转发给其他从节点。
+// 从节点用自己的缓存版本向主节点确认路由，接收方即使看到 allowFollower 也不会再次中继。
 DEFINE_SERDE_SERVICE_METHOD_FULL(Mgmtd,
                                  getRoutingInfoForRelay,
                                  GetRoutingInfoForRelay,

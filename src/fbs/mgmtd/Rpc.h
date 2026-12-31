@@ -22,7 +22,7 @@ DEFINE_SERDE_HELPER_STRUCT(ValidateStorageAdminReq) {
   SERDE_STRUCT_FIELD(user, flat::UserInfo{});
 };
 
-// 成功时 uid 来自用户存储中的令牌持有人，供存储服务确认操作身份。
+// 存储端复查取消状态、请求期限和鉴权预算后，才用令牌持有人的 uid 记录操作身份。
 DEFINE_SERDE_HELPER_STRUCT(ValidateStorageAdminRsp) { SERDE_STRUCT_FIELD(uid, flat::Uid{}); };
 
 // 客户端尚不知道主节点或需要重新探测时，可向候选管理节点查询租约。
@@ -33,9 +33,9 @@ DEFINE_SERDE_HELPER_STRUCT(GetPrimaryMgmtdReq) {
   SERDE_STRUCT_FIELD(user, flat::UserInfo{});
 };
 
-// 本地租约临近到期或仍在启动时改查持久化租约，读取失败通过 RPC 错误返回。
+// 本地租约缺失、剩余时间不足或本机仍在装载新任期数据时，改查持久化租约，读取失败则返回错误。
 DEFINE_SERDE_HELPER_STRUCT(GetPrimaryMgmtdRsp) {
-  // 有值时客户端据此识别主节点和服务地址，未读到租约记录时为空。
+  // 没有租约记录时为空，客户端能定位所报主节点且当前应答来自其他节点时，会继续向主节点探测。
   SERDE_STRUCT_FIELD(primary, std::optional<flat::PersistentNodeInfo>{});
 };
 
@@ -43,10 +43,11 @@ DEFINE_SERDE_HELPER_STRUCT(GetPrimaryMgmtdRsp) {
 DEFINE_SERDE_HELPER_STRUCT(HeartbeatReq) {
   // 在处理节点号和目标列表前排除发往错误集群的上报。
   SERDE_STRUCT_FIELD(clusterId, String{});
-  // 携带节点类型、配置版本和心跳序号，主节点原子推进序号以拦截并发旧包。
+  // 主节点按节点号原子推进心跳序号，慢路径先推进再写节点记录，事务失败也不回退序号。
+  // 收到 kHeartbeatVersionStale 时客户端校正序号，本轮最多为此重新组包一次。
   // 存储节点还上报本地目标，同一包中重复的目标号会使校验失败。
   SERDE_STRUCT_FIELD(info, flat::HeartbeatInfo{});
-  // 客户端每次重发都刷新 UTC 时间，启用有效窗口后过早或过晚的心跳均被拒绝。
+  // 换址重发沿用心跳序号并重取 UTC 时间，主节点按微秒比较双向偏差，窗口为零时跳过检查。
   SERDE_STRUCT_FIELD(timestamp, UtcTime{});
   // 心跳按来源白名单准入，处理器不依赖这里的用户令牌判断节点身份。
   SERDE_STRUCT_FIELD(user, flat::UserInfo{});
@@ -74,14 +75,16 @@ DEFINE_SERDE_HELPER_STRUCT(RegisterNodeRsp) { SERDE_STRUCT_FIELD(dummy, Void{});
 DEFINE_SERDE_HELPER_STRUCT(GetRoutingInfoReq) {
   // 中继使用本机所属集群的标识，接收端同样先核对集群。
   SERDE_STRUCT_FIELD(clusterId, String{});
-  // 首次拉取或强制刷新传零，普通刷新传已有版本，超过主节点版本会报 kInvalidRoutingInfoVersion。
+  // 普通刷新传客户端已有版本，首次拉取或强制刷新传零，主节点对零版本请求另查整图缓存的年龄。
+  // 方法 33 传中继自己缓存的版本，无缓存时传零，主节点拒绝超前版本并返回 kInvalidRoutingInfoVersion。
   SERDE_STRUCT_FIELD(routingInfoVersion, flat::RoutingInfoVersion(0));
   // 路由查询可使用默认用户，方法 33 的来源限制由服务权限表单独执行。
   SERDE_STRUCT_FIELD(user, flat::UserInfo{});
   // The requester accepts an answer from a follower mgmtd (see mgmtd::RoutingInfoRelay). Without it
   // only the primary answers, so requests from old binaries and mgmtd-to-mgmtd requests keep getting
   // kNotPrimary from followers.
-  // 仅方法 5 在中继已启用且版本非零时采纳此许可，确认失败或快照落后时客户端回到主节点。
+  // 仅方法 5 在此值为真、请求版本非零且上游超时非零时允许从节点应答。
+  // 从节点未取得确认或确认的版本落后于客户端时返回 kNotPrimary，客户端再向主节点查询。
   SERDE_STRUCT_FIELD(allowFollower, false);
 };
 
@@ -90,7 +93,8 @@ DEFINE_SERDE_HELPER_STRUCT(GetRoutingInfoRsp) {
   // A null shared_ptr means "no update". Serializes identically to the original
   // std::optional<flat::RoutingInfo> (a single Optional marker), so the wire format stays compatible;
   // do NOT wrap it in std::optional again (that would add a redundant Optional marker).
-  // 同版本返回空指针，客户端沿用旧快照并刷新时间，接受新快照后才通知路由监听器。
+  // 同版返回空指针，方法 33 据此确认中继已有的快照，若客户端版本更旧，从节点仍通过方法 5 返回整图。
+  // 客户端收到空指针时沿用原图并刷新时间，只有发布非空应答中的路由才通知监听器。
   SERDE_STRUCT_FIELD(info, std::shared_ptr<flat::RoutingInfo>{});
 };
 
@@ -108,7 +112,7 @@ DEFINE_SERDE_HELPER_STRUCT(SetConfigReq) {
   SERDE_STRUCT_FIELD(user, flat::UserInfo{});
 };
 
-// configVersion 是已发布的版本号，各节点应用该版本的进度仍须看后续上报。
+// configVersion 表示配置已发布，即使本机 MGMTD 的更新回调拒绝应用，仍返回新版本号。
 DEFINE_SERDE_HELPER_STRUCT(SetConfigRsp) { SERDE_STRUCT_FIELD(configVersion, flat::ConfigVersion(0)); };
 
 // 从主节点的配置快照读取历史版本或检查更新，两种模式都先校验版本上界。
@@ -180,7 +184,7 @@ DEFINE_SERDE_HELPER_STRUCT(ExtendClientSessionReq) {
   SERDE_STRUCT_FIELD(clientId, String{});
   // 客户端从 1 起报，首次建会话只填写基础信息，服务端另存的序号仍为零。
   // 已有会话只接受大于保存值的序号，核对会话属性通过后才记下本次序号。
-  // 收到 kClientSessionVersionStale 后客户端尝试从错误消息读出当前序号，下一次用其后继值。
+  // 收到 kClientSessionVersionStale 时本轮仍返回错误，下轮用服务端序号加一，解析失败则将本地序号加一。
   SERDE_STRUCT_FIELD(clientSessionVersion, flat::ClientSessionVersion(1));
   // 上报当前配置版本，落后时随响应补发最新配置，超前则在修改会话前失败。
   SERDE_STRUCT_FIELD(configVersion, flat::ConfigVersion(0));
@@ -192,7 +196,7 @@ DEFINE_SERDE_HELPER_STRUCT(ExtendClientSessionReq) {
   SERDE_STRUCT_FIELD(type, flat::NodeType::CLIENT);
   // 由客户端会话载荷填入，服务端按 clientId 查找记录，不以此用户作为分片键。
   SERDE_STRUCT_FIELD(user, flat::UserInfo{});
-  // 记录客户端自己的启动时刻，续期时改变该值会触发 kExtendClientSessionMismatch。
+  // 客户端重建续期请求时沿用管理客户端实例的创建时间，同一会话改变此值会触发 kExtendClientSessionMismatch。
   SERDE_STRUCT_FIELD(clientStart, UtcTime{});
 };
 
@@ -200,7 +204,7 @@ DEFINE_SERDE_HELPER_STRUCT(ExtendClientSessionReq) {
 DEFINE_SERDE_HELPER_STRUCT(ExtendClientSessionRsp) {
   // 无更新时为空，客户端在监听器接受或未注册监听器时推进下次上报的配置版本。
   SERDE_STRUCT_FIELD(config, std::optional<flat::ConfigInfo>{});
-  // 由会话的 universalId 查出，未配置标签时返回空数组。
+  // 服务端按 universalId 附带标签，MgmtdClient 的续期操作只消费配置，未向调用方转交标签。
   SERDE_STRUCT_FIELD(tags, std::vector<flat::TagPair>{});
 };
 
@@ -208,21 +212,21 @@ DEFINE_SERDE_HELPER_STRUCT(ExtendClientSessionRsp) {
 DEFINE_SERDE_HELPER_STRUCT(ListClientSessionsReq) {
   // 服务端核对集群后才允许遍历会话分片。
   SERDE_STRUCT_FIELD(clusterId, String{});
-  // 元数据和存储服务查询存活时间时传默认用户。
+  // 元数据和存储服务都以默认用户发起轻量查询。
   SERDE_STRUCT_FIELD(user, flat::UserInfo{});
   // When true, only return clientId + lastExtend (lightweight mode for meta/storage).
   // Avoids locking data_ and skips referencedTags population, reducing lock contention.
-  // 置真仅复制 clientId 和 lastExtend，跳过启动期计算及标签关联。
+  // 轻量查询中元数据服务按 clientId 更新最近续期时间，存储服务只收集活跃客户端标识。
   SERDE_STRUCT_FIELD(onlyHeartbeats, bool(false));
 };
 
 // 完整查询与轻量查询使用同一响应，调用方应按请求模式解释缺省字段。
 DEFINE_SERDE_HELPER_STRUCT(ListClientSessionsRsp) {
-  // 完整模式按主租约开始后的启动窗口计算，轻量模式始终保留默认假值。
+  // 完整模式按主租约开始后的启动窗口计算，轻量模式保留默认 false，无法据此判断引导是否结束。
   SERDE_STRUCT_FIELD(bootstrapping, bool(false));
   // 每条记录对应一个客户端，轻量模式下其余默认字段不能用来判断配置状态。
   SERDE_STRUCT_FIELD(sessions, std::vector<flat::ClientSession>{});
-  // 完整模式按 universalId 去重，同一标识的多个会话共用一份标签列表。
+  // 完整模式从遍历分片前取得的快照按 universalId 查标签，同一标识只返回一份。
   SERDE_STRUCT_FIELD(referencedTags, RHStringHashMap<std::vector<flat::TagPair>>{});
 };
 
@@ -260,8 +264,8 @@ DEFINE_SERDE_HELPER_STRUCT(UnregisterNodeRsp) { SERDE_STRUCT_FIELD(dummy, Void{}
 DEFINE_SERDE_HELPER_STRUCT(SetChainsReq) {
   // 限定新链及目标编号所属的集群，校验失败时不进入主节点写路径。
   SERDE_STRUCT_FIELD(clusterId, String{});
-  // 每条链须有非零编号和至少一个目标，新链目标不能与已有目标或本批其他新目标重复。
-  // 已有链按排序后的目标号比较成员，调换输入顺序不会改写原链。
+  // 批次不能为空，每条链须有非零编号和至少一个目标，新链目标号不能与已有目标或本批新目标重复。
+  // 新链按输入顺序从版本 1 建立，已有链只比较排序后的目标号，重报不会改写顺序或偏好。
   SERDE_STRUCT_FIELD(chains, std::vector<flat::ChainSetting>{});
   // 认证开启时批量登记使用同一份可写管理员凭据。
   SERDE_STRUCT_FIELD(user, flat::UserInfo{});
@@ -364,8 +368,8 @@ DEFINE_SERDE_HELPER_STRUCT(RotateLastSrvReq) {
   SERDE_STRUCT_FIELD(chainId, flat::ChainId(0));
   // 开启认证时先校验轮换权限，再检查链号和候选目标。
   SERDE_STRUCT_FIELD(user, flat::UserInfo{});
-  // 指定时须为链内目标，将其置为 LASTSRV 并让其余目标离线。
-  // 省略时只在至少有两个目标且原链头为 LASTSRV 时把原链头移至末尾。
+  // 指定链内目标时直接将其移到链首，省略时仅在原链头为 LASTSRV 且有后继时将原链头移到末尾。
+  // 轮换后新链头的公开状态为 LASTSRV，其余为 OFFLINE，各目标的本地上报状态保持不变。
   SERDE_STRUCT_FIELD(first, std::optional<flat::TargetId>{});
 };
 
@@ -383,11 +387,11 @@ DEFINE_SERDE_HELPER_STRUCT(ListOrphanTargetsReq) {
 // targets 收集按目标号索引的孤立记录，响应未额外按节点分组。
 DEFINE_SERDE_HELPER_STRUCT(ListOrphanTargetsRsp) { SERDE_STRUCT_FIELD(targets, std::vector<flat::TargetInfo>()); };
 
-// 先保存期望顺序，实际轮换由另一个操作触发。
+// 保存偏好后可显式请求轮换，开启自动调序时后台也会在重算后全链均为 SERVING 时尝试轮换。
 DEFINE_SERDE_HELPER_STRUCT(SetPreferredTargetOrderReq) {
   // 限定偏好设置作用的集群，校验成功后才处理目标列表。
   SERDE_STRUCT_FIELD(clusterId, String{});
-  // 链号不能为空，成员检查基于写锁内取得的当前链。
+  // 链号必须非零，成员检查基于写锁内取得的当前链。
   SERDE_STRUCT_FIELD(chainId, flat::ChainId{0});
   // 列表须非空、无重复且全部属于该链，允许只列出部分成员。
   SERDE_STRUCT_FIELD(preferredTargetOrder, std::vector<flat::TargetId>{});
@@ -408,7 +412,8 @@ DEFINE_SERDE_HELPER_STRUCT(RotateAsPreferredOrderReq) {
   SERDE_STRUCT_FIELD(user, flat::UserInfo{});
 };
 
-// 期望目标尚未处于 SERVING 时返回原链，否则可将错位位置的原目标移到末尾并置为离线。
+// 首个错位处的期望目标尚未服务时返回原链，否则将原占位目标移到链尾并把公开状态改为 OFFLINE。
+// 每次至多移走一个成员，返回的顺序可能仍未满足偏好。
 DEFINE_SERDE_HELPER_STRUCT(RotateAsPreferredOrderRsp) { SERDE_STRUCT_FIELD(chain, flat::ChainInfo{}); };
 
 // 在主节点写锁内修改一条链的成员，事务提交成功后才同步内存链和相关目标。
@@ -417,7 +422,7 @@ DEFINE_SERDE_HELPER_STRUCT(UpdateChainReq) {
   enum class Mode : uint8_t {
     // 新增尚未登记的目标，初始公开状态为 OFFLINE，并追加到链尾。
     ADD = 0,
-    // 只移除链内已离线的目标，同时清除持久化目标信息及内存目标记录。
+    // 仅当链内目标的公开状态为 OFFLINE 时才移除，同时清除持久化目标信息及内存目标记录。
     REMOVE = 1,
     // 无需等待离线即可解除成员关系，保留目标记录，已不在链内时直接成功。
     FORCE_REMOVE = 2,
@@ -445,7 +450,7 @@ DEFINE_SERDE_HELPER_STRUCT(AddCrEcMappingReq) {
   SERDE_STRUCT_FIELD(clusterId, String{});
   // 方法按默认写权限准入，启用认证时仍须另行通过管理员令牌校验。
   SERDE_STRUCT_FIELD(user, flat::UserInfo{});
-  // 携带映射号、两端表号与版本及分组参数，两边须能整分且组数相等。
+  // 复制表按 crGroupSize 分组，纠删码表按数据分片数与校验分片数之和分组，两表都须整分且组数相等。
   // 创建时还会逐条检查纠删码表中的链是否只有一个目标。
   SERDE_STRUCT_FIELD(crEcMapping, flat::CrEcMappingInfo{});
 };
@@ -476,7 +481,8 @@ DEFINE_SERDE_HELPER_STRUCT(UpdateCrEcMappingReq) {
   SERDE_STRUCT_FIELD(mappingId, flat::CrEcMappingId{});
   // 复制表的新版本必须存在、链数增加且逐项保留旧链序列前缀。
   SERDE_STRUCT_FIELD(crChainTableVersion, flat::ChainTableVersion{});
-  // 纠删码表也须保留原前缀并扩展，新增后两端完整分组数必须一致。
+  // 纠删码表也须保留原前缀并扩展，扩展后两端完整分组数必须一致。
+  // 两端追加的链号都不能已被现有映射占用，扩容时未对新增纠删码链重复执行单目标检查。
   SERDE_STRUCT_FIELD(ecChainTableVersion, flat::ChainTableVersion{});
 };
 
@@ -513,14 +519,16 @@ DEFINE_SERDE_HELPER_STRUCT(DisableTargetReq) {
   SERDE_STRUCT_FIELD(clusterId, String{});
   // 来源通过写权限检查后，认证开启时还需校验可写管理员令牌。
   SERDE_STRUCT_FIELD(user, flat::UserInfo{});
-  // 从路由目标表定位待禁用对象，缺失时返回 kTargetNotFound。
+  // 主节点查不到正式目标时返回 StorageCode::kTargetNotFound，孤立目标不参与禁用。
   SERDE_STRUCT_FIELD(targetId, flat::TargetId{});
   // 客户端以本次 UTC 时间作为等待下界，零值由服务端补齐，已禁用目标只接受更新的时间。
   SERDE_STRUCT_FIELD(timestamp, UtcTime{});
 };
 
 // 空响应仅确认内存已满足请求，后台持久化后再回填 disabledPersistTimestamp。
-// 客户端轮询路由，要求禁用标记有效、两时间戳相等且不早于请求、目标本地已离线，逾期返回超时。
+// 客户端等到禁用标记有效、两时间戳相等且不早于请求、目标本地已离线才返回成功。
+// 轮询时目标缺失即返回 MgmtdCode::kTargetNotFound，条件未齐则等待 100 毫秒再查。
+// 轮数上限取配置时长除以 100 毫秒与 1000 中的较大值，耗尽后返回 kTimeout，不撤销禁用。
 DEFINE_SERDE_HELPER_STRUCT(DisableTargetRsp) { SERDE_STRUCT_FIELD(dummy, Void{}); };
 
 }  // namespace hf3fs::mgmtd
