@@ -18,7 +18,7 @@
 
 namespace hf3fs::blob_kv {
 
-// 表标识按 UUID 原始字节宽度存储，文本中的连字符不占空间。
+// 表 UUID 占 16 字节，与前两个类型字节一起构成扫描前缀。
 inline constexpr size_t kTableIdSize = sizeof(Uuid);
 // 两个前缀字节后依次放表和块的 UUID，编码和解析共用这一定长约束。
 inline constexpr size_t kChunkStoreBlobIdByteSize = 2 + kTableIdSize + sizeof(Uuid);
@@ -28,7 +28,7 @@ inline constexpr size_t kChunkStoreBlobIdByteSize = 2 + kTableIdSize + sizeof(Uu
 struct ChunkStoreRoute {
   // 指向管理服务的链表，零值会在启动时被拒绝。
   flat::ChainTableId chainTableId{0};
-  // 写入时固定链表版本，扩容后读旧块仍需按原版本选链。
+  // 零在路由查询中表示最新版本，ChunkStore 启动时拒绝它，以便扩容后按记录重算原链。
   flat::ChainTableVersion chainTableVersion{0};
   // 映射器名称决定完整块标识如何换算为链表下标。
   std::string chainMapper;
@@ -68,7 +68,7 @@ inline std::array<char, kChunkStoreBlobIdByteSize> encodeChunkStoreBlobIdBytes(s
   bytes[1] = static_cast<char>(subtype);
   // 紧跟类型写入表身份，使同表的块在字典序上形成连续区间。
   std::memcpy(bytes.data() + 2, tableId.data, kTableIdSize);
-  // 最后写入块 UUID，使同表不同块拥有不同的完整键。
+  // 块 UUID 占最后 16 字节，同一封块内的多个键共用这个标识。
   std::memcpy(bytes.data() + 2 + kTableIdSize, chunkUuid.data, sizeof(chunkUuid.data));
   // 按值返回数组，选链时可直接借用它的存储。
   return bytes;
@@ -90,7 +90,7 @@ inline storage::ChunkId makeChunkStoreBlobId(storage::DataChunkSubtype subtype,
 }
 
 /// Strictly parse a ChunkStore data blobId for `expectedSubtype`.
-// 只接受指定子类型的定长数据键，所属表由批次调用方继续核对。
+// 解析只验证格式和非零表 UUID，读和精确删除还要将解析出的表与批次表比对。
 inline Result<ParsedChunkStoreBlobId> parseChunkStoreBlobId(storage::DataChunkSubtype expectedSubtype,
                                                             const storage::ChunkId &blobId) {
   // 借用原键的二进制内容，后续按固定偏移取字段。
@@ -125,9 +125,8 @@ inline Result<ParsedChunkStoreBlobId> parseChunkStoreBlobId(storage::DataChunkSu
   // 即使长度和前缀正确，也拒绝全零表身份。
   RETURN_ON_ERROR(validateTableId(tableId));
 
-  // 为剩余的块标识保留独立存储。
+  // 表 UUID 必须非零，块 UUID 即使全为零也能通过解析。
   Uuid chunkUuid;
-  // 从表字段末端复制最后一个 UUID。
   std::memcpy(chunkUuid.data, data.data() + 2 + kTableIdSize, sizeof(chunkUuid.data));
   // 两个字段均已脱离输入键的生命周期。
   return ParsedChunkStoreBlobId{.tableId = tableId, .chunkUuid = chunkUuid};
@@ -141,7 +140,7 @@ inline std::pair<storage::ChunkId, storage::ChunkId> chunkStoreBlobIdRange(stora
   auto validation = validateTableId(tableId);
   // 此接口直接返回边界，调用方漏检的无效表会触发致命日志。
   XLOGF_IF(FATAL, validation.hasError(), "chunkStoreBlobIdRange called with invalid table: {}", validation.error());
-  // 只拼接所有目标块共有的前缀，省去变化的块 UUID。
+  // 上下界都按 18 字节前缀构造，连块 UUID 全为 0xff 的完整键也落在范围内。
   std::string prefix;
   // 预留两个类型字节和完整表身份所需空间。
   prefix.reserve(2 + kTableIdSize);
@@ -153,12 +152,12 @@ inline std::pair<storage::ChunkId, storage::ChunkId> chunkStoreBlobIdRange(stora
   prefix.append(tableId.asStringView());
   // 转交前缀的存储，供列表和删除请求作为包含端点使用。
   storage::ChunkId begin(std::move(prefix));
-  // 从末字节向前进位得到排他上界，覆盖该前缀下所有块后缀。
+  // 按大端整数递增整个前缀，若只在前缀后追加零字节，就会把该表的完整键排除在外。
   return {begin, begin.incrementedAsBigEndian()};
 }
 
 /// Shared storage-layer transient error predicate.
-// 向库接口提供错误分类，是否再次发起请求由调用方决定。
+// 供库接口 isRetryable 查询暂时性错误，ChunkStore 不据此重放已分派的批次。
 [[nodiscard]] constexpr bool isRetryableStorageError(status_code_t code) noexcept {
   // 仅按状态码归类，不检查当前请求剩余时间。
   switch (code) {
@@ -181,11 +180,10 @@ inline std::pair<storage::ChunkId, storage::ChunkId> chunkStoreBlobIdRange(stora
     case StorageClientCode::kConnectTimeout:
     case StorageClientCode::kBandwidthThrottled:
     case StorageClientCode::kTargetOffline:
-      // 命中任一列举项只表示允许重试，不代表本次操作成功。
+      // 例如通信超时无法说明写入是否已生效，调用方还须判断能否安全重放。
       return true;
-    // 未列出的错误码不自动推定为暂时故障。
+    // 参数错误和读长不符产生的数据损坏等未列出的状态都归为不可重试。
     default:
-      // 例如参数错误需要先修正请求。
       return false;
   }
 }

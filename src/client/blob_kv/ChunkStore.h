@@ -65,7 +65,7 @@ class ChunkStore {
 
   // 使用调用方执行器启动底层服务，成功后才能选链和分配块标识。
   Result<Void> start(folly::Executor::KeepAlive<> executor);
-  // 同步停止放置采样，随后关闭采样依赖的存储客户端。
+  // 调用方先等前台操作结束，stop 只负责先停后台采样，再关闭采样依赖的客户端。
   void stop();
 
   /// Assigns headroom-weighted chunk UUIDs for `tableId`.
@@ -74,7 +74,7 @@ class ChunkStore {
 
   /// Assigns final chunk UUIDs across `writeGroups` in a single batch (PlacementConfig / ChunkPlacement.h).
   /// Writers call this before writing Pending records and keep those UUIDs on retries.
-  // 在写入待处理记录前一次填好所有物理块，后续重试沿用原计划。
+  // 写 Pending 前调用一次，重试同一计划须复用已登记的 UUID，再次调用会覆盖它们。
   void assignChunkUuids(const Uuid &tableId, std::span<WriteGroupPlan> writeGroups);
 
   // 返回实例内部的固定路由，引用的有效期受实例限制。
@@ -86,7 +86,7 @@ class ChunkStore {
   flat::ChainId chainFor(const Uuid &tableId, const Uuid &chunkUuid, std::span<const flat::ChainId> chains) const {
     // 将表和块按本实例子类型编码，保证候选评估与实际写入使用同一份键内容。
     const auto bytes = encodeChunkStoreBlobIdBytes(route_.subtype, tableId, chunkUuid);
-    // 用表身份参与映射，再按下标取出真正交给存储层的链编号。
+    // hash_v1 还用表 UUID 生成散列种子，对完整键求散列后按该版本的链数取模。
     return chains[chainMapper_->mapBytesToIndex(tableId, std::string_view(bytes.data(), bytes.size()), chains.size())];
   }
 
@@ -114,9 +114,9 @@ class ChunkStore {
     Uuid chunkUuid;      // ChunkStore combines this with the batch table
     // 持有打包后的注册内存或其子区间，底层从区间起点发送。
     net::RDMABuf buf;    // RDMA buffer (or subrange) containing payload data
-    // 从缓冲区起点实际提交的字节数，常规封块写包含尾部记录。
+    // 从缓冲区起点发送的字节数，批量写和流式写都填封块总长，包含填充和尾目录。
     uint32_t dataLen;    // actual data length within buf
-    // 计划中的完整块大小，按字节计入填充和尾部记录。
+    // 向存储层声明的块大小（字节），由写计划确定，不能用注册缓冲区容量代替。
     uint32_t chunkSize;  // planned sealed Blob length, including padding and Footer
     // 顶层调用成功后逐项检查，初始值不能作为完成信号。
     Status result;       // set after batchWrite completes
@@ -125,7 +125,7 @@ class ChunkStore {
   /// WriteOp.chunkUuid, making a cross-table write unrepresentable.
   /// The deadline gates HDD dispatch and caps this Blob Client call's retry policy.
   /// A top-level error means the batch was not dispatched.
-  // 用调用方身份在剩余预算内提交整批，操作数组须保留至协程返回。
+  // 期限用于分派前检查和限制下层重试，调用方须保留操作数组和源数据直到协程返回。
   CoTryTask<void> batchWrite(Uuid table, std::span<WriteOp> ops, const flat::UserInfo &userInfo, Deadline deadline);
 
   // 描述一次逻辑块区间读，也支持只探测已提交块的总长。
@@ -138,11 +138,11 @@ class ChunkStore {
     uint32_t length;
     // 指向目标子区间首字节，只有零长度探测允许传空指针。
     uint8_t *data;          // points into RDMA buffer sub-region
-    // 指定承载该子区间的注册缓冲区，多个读项可共用同一块内存。
+    // 多项可共用同一缓冲区，但非空接收区间不得重叠，只有零长度且地址为空时才忽略下标。
     size_t ioBufIndex;      // which IOBuffer in the ioBuffers span
     // 由上层按写入时的链表版本解析，分派时直接使用。
     flat::ChainId chainId;  // target chain (caller must resolve before calling)
-    // 整批已决后按此状态决定是否接收数据和校验值。
+    // 仅在批次返回 resolved 后检查，单项失败时不能使用该项的接收数据和校验值。
     Status result;
     // 成功时报告整个块的字节数，零长度探测也可取得该值。
     uint32_t blobLength = 0;  // Full committed Blob length, including on successful zero-length reads.
@@ -161,7 +161,7 @@ class ChunkStore {
   /// resolved() means every op has a terminal result in ReadOpBuf.result.
   /// notDispatched(error) means no op was submitted and describes why.
   /// Outcome-unknown execution is deliberately not representable by this API.
-  // 借用操作和注册缓冲区直到返回，未分派时由上层统一标记本轮失败。
+  // 操作数组和接收区须保留到协程返回，未分派时只读取批次错误，不能沿用各项的初始状态。
   CoTask<DispatchResult> batchReadBuf(Uuid table,
                                       std::span<ReadOpBuf> ops,
                                       std::span<IOBuffer> ioBuffers,
@@ -191,7 +191,7 @@ class ChunkStore {
   struct RemoveResult {
     // 本次实际删除的逻辑块数，空范围可以成功返回零。
     uint32_t numRemoved = 0;
-    // 为真时继续在同一链上提交该表的完整范围。
+    // 为真且本页确有删除时，清理方在同一链上重新提交完整表范围。
     bool more = false;
   };
 
@@ -210,7 +210,7 @@ class ChunkStore {
   /// Remove only these logical Blobs, preserving the storage CR/EC lifecycle.
   /// Caller must establish no current/future references and reader safety.
   /// Top-level errors mean not dispatched; inspect each op after dispatch.
-  // 分派前核对整批归属，分派后逐项返回状态和删除数量。
+  // 这里只核对键格式和表归属，调用方须先排除仍有引用或仍可能被读者访问的块。
   CoTryTask<void> batchRemove(Uuid table, std::span<RemoveOp> ops, const flat::UserInfo &userInfo, Deadline deadline);
 
   /// Remove one page from a table's complete blob-id range on one chain.

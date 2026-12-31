@@ -133,7 +133,7 @@ Result<std::vector<flat::ChainId>> ChunkStore::allVersionChains(const flat::Rout
   for (const auto &[version, route] : history->second)
     // 先追加每个版本的完整链序列，跨版本共享的链稍后统一去重。
     chains.insert(chains.end(), route.chains.begin(), route.chains.end());
-  // 按编号排序，让重复链相邻并为扫描游标提供稳定顺序。
+  // 按链号排序便于去重，不能用这个顺序替代某一版本的选链顺序。
   std::sort(chains.begin(), chains.end());
   // 同一链上的范围查询覆盖多个版本，只需保留一个扫描任务。
   chains.erase(std::unique(chains.begin(), chains.end()), chains.end());
@@ -176,7 +176,7 @@ Result<Void> ChunkStore::start(folly::Executor::KeepAlive<> executor) {
   // 将成功创建的映射器保存在实例中，供后续放置和读取共享。
   chainMapper_ = std::move(*mapper);
 
-  // 先启动事务客户端、内存池和路由监听，失败时不再创建放置器。
+  // 底层启动返回错误时直接退出，此时映射器已保存，放置器尚未创建。
   RETURN_ON_ERROR(blobClient_->start(executor));
 
   // Cache the chain table — (chain_table_id, chain_table_version) are immutable,
@@ -185,7 +185,7 @@ Result<Void> ChunkStore::start(folly::Executor::KeepAlive<> executor) {
   auto routing = mgmtdClient_.getRoutingInfo();
   // 此时底层已启动，缺少快照仍无法接受写入。
   if (!routing) {
-    // 返回路由错误，此分支没有就地关闭客户端，后续由停止路径收尾。
+    // 这里不回滚已启动的底层客户端，调用方仍需通过 stop 收尾。
     return makeError(StorageClientCode::kRoutingError, "HDD routing info not available at start");
   }
   // 按配置中的编号和固定版本取表，保留原始下标顺序。
@@ -242,7 +242,7 @@ void ChunkStore::stop() {
 void ChunkStore::allocateChunkUuids(const Uuid &tableId, std::span<Uuid> chunkUuids) {
   // 调用前应已成功启动，断言检查放置器是否就绪。
   assert(chunkPlacer_ != nullptr);
-  // 按策略随机分配或比较候选链余量，缺失或过期的样本会退回随机分配。
+  // 余量策略首次分配时启动后台采样循环，不等首轮完成，无可用快照就随机分配。
   chunkPlacer_->allocateChunkUuids(tableId, chunkUuids);
 }
 
@@ -294,7 +294,7 @@ CoTryTask<void> ChunkStore::batchWrite(Uuid table,
   CO_RETURN_ON_ERROR(validateChunkStoreTable(table, "HDD write"));
   // 合法空批次无需检查重试预算或访问存储。
   if (ops.empty()) co_return Void{};
-  // 将初始等待、最大等待和总重试时间限制在剩余毫秒数内。
+  // 有限期限按此刻剩余的整毫秒数裁剪退避和重试窗口，期限到达不会在这里取消在途写。
   auto options =
       makeRetryOptionsForDispatch<WriteOptions>(deadline, storageConfig_.retry(), "HDD batch write dispatch");
   // 重试时长配置为零或可用时间不足一毫秒时整批尚未分派。
@@ -303,7 +303,7 @@ CoTryTask<void> ChunkStore::batchWrite(Uuid table,
   // No memcpy here — PackEngine already packed data directly into the RDMABuf.
   // 协程持有注册内存的包装对象，直到下层写入返回。
   std::vector<IOBuffer> ioBuffers;
-  // 一次预留每个写项所需的包装空间。
+  // 每项一个包装对象，后面交给 WriteIO 的地址须保持到批写返回。
   ioBuffers.reserve(ops.size());
   // 按输入顺序建立缓冲区与写项的对应关系。
   for (size_t i = 0; i < ops.size(); i++) {
@@ -338,7 +338,7 @@ CoTryTask<void> ChunkStore::batchWrite(Uuid table,
                                                   /*offset=*/0,
                                                   // 发送长度取调用方给出的有效字节数。
                                                   /*length=*/ops[i].dataLen,
-                                                  // 将计划块大小作为范围校验边界传给下层。
+                                                  // 从零写满该长度才算整块覆盖，底层据此判断能否尝试直写 EC。
                                                   ops[i].chunkSize,
                                                   // 数据起点对应打包使用的注册内存子区间。
                                                   /*data=*/ioBuffers[i].data(),
@@ -349,7 +349,7 @@ CoTryTask<void> ChunkStore::batchWrite(Uuid table,
   // Execute batch write via StorageClientBlobImpl.
   // 接收底层收集的失败项指针，最终状态仍从原数组读取。
   std::vector<WriteIO *> failedIOs;
-  // 携带用户身份和重试预算等待写事务结束，此时上层尚未发布键记录。
+  // 等待下层校验源区间并完成事务处理，源区间重叠会使整批逐项收到参数错误。
   co_await blobClient_->batchWrite(std::span<WriteIO>(writeIOs), userInfo, *options, &failedIOs);
 
   // Mark per-op results by checking individual IO lengthInfo
@@ -357,7 +357,7 @@ CoTryTask<void> ChunkStore::batchWrite(Uuid table,
   for (size_t i = 0; i < ops.size(); i++) {
     // 写路径以长度结果是否有值判断成功，此处不再比对返回字节数。
     if (writeIOs[i].result.lengthInfo) {
-      // 本块写入成功，写组能否发布由上层汇总决定。
+      // 同组其他块仍可能失败，batchPut 只为整组写完的键生成待发布记录。
       ops[i].result = Status::OK;
     } else {
       // 转移本项错误，上层可据此阻止该组发布键记录。
@@ -365,7 +365,7 @@ CoTryTask<void> ChunkStore::batchWrite(Uuid table,
     }
   }
 
-  // 顶层成功表示逐项状态已就绪，调用方仍须检查每个写项。
+  // writeHddChunks 按原序取走状态，某块失败不会撤销同轮已写成的块。
   co_return Void{};
 }
 
@@ -380,7 +380,7 @@ CoTask<DispatchResult> ChunkStore::batchReadBuf(Uuid table,
   // 空批次没有待决项，直接报告本轮已完成。
   if (ops.empty()) co_return DispatchResult::resolved();
 
-  // 分派前检查全部接收区间，避免部分提交后才发现参数错误。
+  // 这里只逐项检查缓冲区归属，下层 validateDataRange 还会检查非空区间是否重叠。
   for (size_t i = 0; i < ops.size(); ++i) {
     // 保留本项原下标，便于定位读计划中的错误。
     const auto &op = ops[i];
@@ -389,7 +389,7 @@ CoTask<DispatchResult> ChunkStore::batchReadBuf(Uuid table,
       // 跳过内存检查，稍后仍要下发请求取得整块长度。
       continue;
     }
-    // 先核对缓冲区下标，避免随后越界访问。
+    // batchReadFooters 的零字节探测也传入槽位地址，因此仍需有效的缓冲区下标。
     if (op.ioBufIndex >= ioBuffers.size()) {
       // 整批未分派，上层可用同一个参数错误结束本轮所有读项。
       co_return DispatchResult::notDispatched(
@@ -434,12 +434,12 @@ CoTask<DispatchResult> ChunkStore::batchReadBuf(Uuid table,
   if (testBeforeBatchRead_) [[unlikely]] {
     testBeforeBatchRead_(ops);
   }
-  // 等待下层按用户身份执行读取，期间调用方须保留操作数组与接收区。
+  // 下层若发现接收区间重叠，会给每项写入参数错误，本轮仍按 resolved 返回。
   co_await blobClient_->batchRead(std::span<ReadIO>(readIOs), userInfo, *options, &failedIOs);
 
   // 逐项区分存储错误、长度不符和足长读取。
   for (size_t i = 0; i < ops.size(); i++) {
-    // 先回填整块长度，成功的零字节探测也可据此定位尾部。
+    // 失败项也会写入此字段，读尾目录前须先确认本项成功，再用整块长度计算偏移。
     ops[i].blobLength = readIOs[i].result.chunkTotalLen;
     // 长度结果无值说明底层已给出该项失败原因。
     if (!readIOs[i].result.lengthInfo) {
@@ -452,14 +452,14 @@ CoTask<DispatchResult> ChunkStore::batchReadBuf(Uuid table,
           Status(StatusCode::kDataCorruption,
                  fmt::format("read returned {} bytes, expected {}", *readIOs[i].result.lengthInfo, ops[i].length));
     } else {
-      // 足长结果可由上层复制到最终输出。
+      // ReadRound::commit 只把同一逻辑请求尚未报错的成功片段复制到输出。
       ops[i].result = Status::OK;
       // 回填本段最终校验值，供上层按逻辑顺序合并多段结果。
       ops[i].crc32c = verifiedReadCrc32c(readIOs[i], ops[i].data, ops[i].length);
     }
   }
 
-  // 所有项均有终态，上层可按项提交数据或标记失败。
+  // 即使所有项都失败，executeReadRound 也会走逐项处理路径，保留各请求的首个错误。
   co_return DispatchResult::resolved();
 }
 
@@ -486,7 +486,7 @@ CoTryTask<storage::ListChunksResult> ChunkStore::listTableBlobs(Uuid table,
     // 缩小排他上界，上一页末键不会在本页重复出现。
     end = *cursor;
   }
-  // 按当前剩余预算生成读选项，跨页不会重置截止时间。
+  // 按本页传入的期限裁剪重试窗口，countTableBlobs 翻页时沿用同一截止时间。
   auto options = makeRetryOptionsForDispatch<ReadOptions>(deadline, storageConfig_.retry(), "HDD list blobs dispatch");
   // 无法取得有效重试选项时不发起本页查询。
   CO_RETURN_ON_ERROR(options);
@@ -560,11 +560,11 @@ CoTryTask<void> ChunkStore::batchRemove(Uuid table,
   }
   // 等待逻辑块删除事务结束，副本和纠删码相关清理由下层负责。
   co_await blobClient_->removeChunks(removes, userInfo, *options);
-  // 按项回传结果，让回收方只清除删除成功的候选记录。
+  // CandidatePass::reclaimPrepared 只将删除成功的项送入下一批，按标签条件删除 SSD 候选。
   for (size_t i = 0; i < ops.size(); ++i) {
     // 保留单项错误，失败的候选可留待后续轮次再处理。
     ops[i].result = removes[i].status();
-    // 失败时计数置零，成功但目标已不存在也可为零，须结合状态区分。
+    // 重放时块已不存在也可成功返回零，此时仍可清理候选，但不重复扣减容量。
     ops[i].numRemoved = ops[i].result.isOK() ? removes[i].result.numChunksRemoved : 0;
   }
   if (testAfterBatchRemove_) [[unlikely]]
@@ -597,7 +597,7 @@ CoTryTask<ChunkStore::RemoveResult> ChunkStore::removeTableBlobs(Uuid table,
   co_await blobClient_->removeChunks({&op, 1}, userInfo, *options);
   // 失败时传播操作状态，不能据此认定该链已经清空。
   if (!op.status()) co_return makeError(op.status());
-  // 将实际删除数和是否仍有剩余分别交给清理循环累计和判断。
+  // processHddChain 遇到仍有后续却删掉零块时会报错，避免反复提交同一范围。
   co_return RemoveResult{.numRemoved = op.result.numChunksRemoved, .more = op.result.moreChunksInRange};
 }
 
