@@ -17,7 +17,7 @@ struct BeginItem {
   SERDE_STRUCT_FIELD(shard, uint32_t(0));
   // 取自写许可的实例标识使旧请求无法登记到接替者名下。
   SERDE_STRUCT_FIELD(instanceId, Uuid::zero());
-  // 服务端按客户端、尝试序号和分片定位登记，重复请求不会重复增加写者数。
+  // 命中活动登记时，桶集和恢复依据都一致才算重发，目录重新发布锁定标记但不增加写者数。
   SERDE_STRUCT_FIELD(attempt, AttemptId{});
   // 传递非空的全局桶号集合，目录排序去重后才修改写者计数。
   SERDE_STRUCT_FIELD(buckets, std::vector<uint64_t>{});
@@ -25,7 +25,7 @@ struct BeginItem {
   SERDE_STRUCT_FIELD(commitFence, CommitFence{});
 };
 
-// RpcDirectory 将同一服务器上的登记合成一次调用。
+// RpcDirectory 按完整地址列表分组，列表内容和顺序都相同的登记合成一次调用。
 struct BeginReq {
   // 空批次整批报错，非空批次按输入顺序逐项执行。
   SERDE_STRUCT_FIELD(items, std::vector<BeginItem>{});
@@ -34,7 +34,7 @@ struct BeginReq {
 // 调用成功只说明拿到批量响应，Writer 还须判断每项是否登记成功。
 struct BeginRsp {
   // Aligned with BeginReq::items.
-  // 回包项数必须匹配请求，丢失应答时客户端仍须收尾可能已登记的项。
+  // 回包项数不符时整组报错，Writer 放弃提交并对可能已发出的登记尝试发送空上界的 finish。
   SERDE_STRUCT_FIELD(results, std::vector<Result<Void>>{});
 };
 
@@ -46,9 +46,9 @@ struct FinishItem {
   SERDE_STRUCT_FIELD(shard, uint32_t(0));
   // 沿用开始时的实例，避免迟到的完成请求修改新实例的桶。
   SERDE_STRUCT_FIELD(instanceId, Uuid::zero());
-  // 未找到活动登记时也会记下已关闭身份，以拒绝随后到达的登记。
+  // 若 finish 先于 begin 到达，目录也会记下关闭标记，在标记保留期间拒绝迟到的 begin。
   SERDE_STRUCT_FIELD(attempt, AttemptId{});
-  // 空值只释放写者计数，有值还要先合并版本上界，结果未知时 Writer 暂不发送此项。
+  // 空值表示确定未提交，结算时保留原上界，结果未知时 Writer 不发 finish，由目录恢复。
   SERDE_STRUCT_FIELD(upperBound, std::optional<uint64_t>{});
 };
 
@@ -58,7 +58,7 @@ struct FinishReq {
   SERDE_STRUCT_FIELD(items, std::vector<FinishItem>{});
 };
 
-// Writer 按响应统计未能正常结束的登记，后续由目录恢复任务检查。
+// Writer 只尝试一次前台通知，失败不会改变业务提交结果，仍活动的登记留给目录恢复。
 struct FinishRsp {
   // Aligned with FinishReq::items.
   // 各项保留原顺序，客户端按发送前的下标还原跨节点结果。
@@ -90,7 +90,7 @@ struct ProbeBatchReq {
   SERDE_STRUCT_FIELD(items, std::vector<ProbeItem>{});
 };
 
-// 控制器逐片消费探测结果，持续失败才会驱动退出流程。
+// 控制器从该实例首次失败起计时，成功则清零，连续失败达到阈值才提交排空请求。
 struct ProbeBatchRsp {
   // Aligned with ProbeBatchReq::items.
   // 分片未托管、身份失配或控制库健康检查失败都能单独返回。
@@ -104,7 +104,7 @@ static_assert(serde::Serializable<ProbeBatchRsp>);
 
 // Read sessions of one shard, sent to the instance named by its control record.
 // Inode ids must not exceed ReadSessionLayout::kMaxId and must map to `shard`.
-// 上报和查询共用一组按 inode 归属划分的请求项。
+// 上报和查询都按有效许可的写目标分组，只写和排空阶段仍可收发会话请求。
 struct ReadSessionItem {
   // 服务端重新计算每个 inode 的分片，任一错投都会拒绝整项。
   SERDE_STRUCT_FIELD(shard, uint32_t(0));
@@ -117,14 +117,14 @@ struct ReadSessionItem {
 // Records the receipt time of every inode. Items are independent.
 // Meta 代挂载端向目录续报打开的 inode，接收时间由目录侧确定。
 struct ReportReadSessionsReq {
-  // 同一批各组共用一次取到的本机启动时钟时间，发送方无需传时间戳。
+  // 服务端每批只读一次启动时钟，将接收时刻向上取整到秒后记入各 inode。
   SERDE_STRUCT_FIELD(items, std::vector<ReadSessionItem>{});
 };
 
 // 逐项返回续报结果，成功项已记入内存表，可再次上报。
 struct ReportReadSessionsRsp {
   // Aligned with ReportReadSessionsReq::items.
-  // 客户端汇总首个失败并向上返回会话未就绪，允许发送端稍后重报。
+  // 客户端跳过旁路分片，缺许可或上报失败才返回会话未就绪，已成功的组不会回滚。
   SERDE_STRUCT_FIELD(results, std::vector<Result<Void>>{});
 };
 
@@ -133,7 +133,7 @@ struct ReportReadSessionsRsp {
 // One byte on the wire; receivers treat any other value as a malformed reply.
 // 只有成功查询才产生这两种状态，查询失败不能解释为空闲。
 enum class ReadSessionState : uint8_t {
-  // 没有匹配记录或最后一次报告已过期，读会话不再阻止普通回收。
+  // 无记录或接收时间戳加有效期已到，普通回收仍须检查写会话等条件。
   kIdle = 0,
   // 有效报告仍保护该 inode，普通回收应推迟并在以后重新判断。
   kHeld = 1,
@@ -141,9 +141,9 @@ enum class ReadSessionState : uint8_t {
 
 // The state of every inode. An item fails with kReadSessionNotReady until its
 // instance has collected reports for a full TTL.
-// Meta 向负责分片查询读会话，目录须先为当前实例积累完整的报告窗口。
+// 目录首次在上报或查询中观察到新实例才开始计时，满一个有效期前查询返回会话未就绪。
 struct QueryReadSessionsReq {
-  // 分组沿用上报时的定位规则，未取得可用目标的编号由客户端保留为未回答。
+  // 缺许可和旁路都使对应编号保持未回答，启用读会话保护的普通回收会保留其待处理键。
   SERDE_STRUCT_FIELD(items, std::vector<ReadSessionItem>{});
 };
 

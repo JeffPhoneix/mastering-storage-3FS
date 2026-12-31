@@ -26,11 +26,11 @@ void reportObserved(const std::vector<std::optional<Control>> &controls) {
   }
 }
 
-// 生命周期操作必须锁定原目标，不能把另一个实例的状态当成本次确认。
+// 只核对本次读到的完整描述符，后续写回还要靠同一事务的读冲突防止覆盖接替者。
 Result<Void> sameInstance(const std::optional<Control> &control, const ShardDescriptor &descriptor) {
   // 缺记录或任一描述符字段变化都意味着原请求的前提不再成立。
   if (!control || control->descriptor != descriptor) {
-    // 向轮询方报告目标变化，阻止后续状态写入。
+    // 即使分片号相同，也不能沿用原实例的等待期限。
     return makeError(StatusCode::kInvalidArg, "Cache control instance or descriptor changed");
   }
   // 通过检查后调用者可以安全解引用本次读取的记录。
@@ -63,7 +63,7 @@ CoTryTask<std::vector<std::optional<Control>>> ControlStore::readAll(kv::IReadOn
     // 将键中分片号交给解码器核对，防止错误描述符被放入有效槽位。
     controls[shard] = Control::decode(shard, kv.value);
   }
-  // 完整扫描后再按同一份结果记录本节点观察到的各片模式。
+  // 这里统计扫描所见的模式，即使稍后因快照较旧而未发布也会计入。
   reportObserved(controls);
   // 刷新方在发布锁内比较读版本和刷新起点，避免迟到的旧快照覆盖新许可。
   co_return controls;
@@ -126,7 +126,7 @@ CoTryTask<void> ControlStore::write(Txn &txn, uint32_t shard, const Control &con
       static_cast<uint32_t>(encoded.size() - Control::kVersionstampSize));
 }
 
-// 即使不改键值，也能通过写冲突范围阻止旧读版本的事务越过屏障提交。
+// 屏障提交后，读版本早于屏障且在此键上有读冲突的写事务不能再提交。
 CoTryTask<void> ControlStore::fenceKey(Txn &txn, const String &key) {
   // 不能按纯读跳过提交，否则声明的冲突范围不会生效。
   txn.dirty = true;
@@ -134,7 +134,7 @@ CoTryTask<void> ControlStore::fenceKey(Txn &txn, const String &key) {
   co_return co_await txn.native.addWriteConflictRange(key, kv::TransactionHelper::keyAfter(key));
 }
 
-// ShardLifecycle 在多轮安装中保留同一候选及基线，返回旧记录时由调用方决定是否接管。
+// 若返回仍占用分片的旧记录，ShardLifecycle::install 仅在初次接管时排空旧实例，否则退役本候选。
 CoTryTask<std::optional<Control>> ControlStore::tryInstall(Startup &startup) {
   // 整次尝试都引用启动上下文中的候选，不能随当前控制记录改变身份。
   const auto &descriptor = startup.descriptor;
@@ -183,7 +183,7 @@ CoTryTask<std::optional<Control>> ControlStore::tryInstall(Startup &startup) {
     // The baseline is the instance observed first. Any other instance means a
     // competing candidate installed since: it owns the shard now, or it was
     // retired after serving, and either way this candidate stands down.
-    // 若调用者尚未预置基线，只在第一次有效观察时保存原实例标识。
+    // reconcileOnce 通常已在进入 Installing 前记下基线，缺省时才用本次观察补齐。
     if (!startup.baseInstance) startup.baseInstance = current.descriptor.instanceId;
     // 与基线不同且又非本候选，说明竞争者已安装过，即便现在旁路也不能抢回。
     if (current.descriptor.instanceId != *startup.baseInstance) {
@@ -197,7 +197,7 @@ CoTryTask<std::optional<Control>> ControlStore::tryInstall(Startup &startup) {
     // 原实例仍占用分片时返回其记录，不在安装事务中等待排空。
     if (current.mode != Control::Mode::Bypass) co_return current;
 
-    // 先要求新业务写登记，等旧旁路许可失效后才能开放缓存读。
+    // 刷新到只写模式的客户端开始登记，仍持旁路许可的写者可以暂时跳过登记。
     current.mode = Control::Mode::WriteOnly;
     // 一并发布候选的身份和可访问区域，供下一次许可刷新使用。
     current.descriptor = descriptor;
@@ -224,7 +224,7 @@ CoTryTask<Control> ControlStore::activate(ShardDescriptor descriptor) {
   }
 }
 
-// 生命周期每轮尝试推进一次激活，等待期间让出执行机会且不持有事务。
+// 生命周期轮询只推进一步，安全期内直接返回空值，不跨轮保留事务。
 CoTryTask<std::optional<Control>> ControlStore::tryActivate(Activation &activation) {
   // 跨等待复用同一份候选描述符，防止用旧期限激活另一个实例。
   const auto &descriptor = activation.descriptor_;
@@ -303,7 +303,7 @@ CoTryTask<std::optional<Control>> ControlStore::tryActivate(Activation &activati
 
 // 将允许退役的记录转为旁路，保留旧身份以拒绝同一实例再次安装。
 CoTryTask<Control> ControlStore::retireToBypass(Txn &txn, Control next, uint32_t shard) {
-  // 只改模式，后续许可不再把写请求发往该目标。
+  // 读到旁路记录的新许可不再要求登记，已发出的许可仍按原截止时刻失效。
   next.mode = Control::Mode::Bypass;
   // 用普通写保留版本下限，同时以控制键隔离旧许可下的业务写。
   CO_RETURN_ON_ERROR(co_await write(txn, shard, next));
@@ -407,7 +407,7 @@ CoTryTask<std::optional<Control>> ControlStore::tryDeactivate(Deactivation &deac
   if (retired.error().code() != TransactionCode::kConflict) co_return makeError(std::move(retired.error()));
   // Several helpers (meta controllers, the directory itself) may complete the
   // same retirement; the one that lost the race confirms the other's result.
-  // 冲突后用独立快照读取胜出事务留下的状态。
+  // 冲突本身不能证明别人已完成退役，另开事务确认当前模式。
   auto after = co_await read(descriptor.shard);
   // 无法回读就无法确认并发退出是否完成。
   CO_RETURN_ON_ERROR(after);
@@ -544,13 +544,13 @@ CoTryTask<uint64_t> ControlStore::fenceTokens(std::span<const uint32_t> tokens) 
     // 所有冲突已暂存，外层仍须等待引擎确认提交。
     co_return Void{};
   });
-  // 屏障失败不返回推测上界，恢复方不会据此减少写者计数。
+  // 屏障失败不结算令牌登记，recover 退出时会把仍活动的登记放回过期索引。
   CO_RETURN_ON_ERROR(barrier);
   // 非空批次应当标脏并提交，缺少版本说明事务结果不符合预期。
   if (!barrier->second)
     // 将缺失的提交版本报告为数据损坏，禁止以零值替代。
     co_return makeError(StatusCode::kDataCorruption, "token fence barrier has no committed version");
-  // 返回合法提交上界，恢复方重新加表锁并复查登记身份、时间和屏障后才结算。
+  // recoverBatch 重新加表锁，只对仍活动且起始时刻、恢复依据均未变的登记应用此上界。
   co_return requireCacheVersion(*barrier->second);
 }
 

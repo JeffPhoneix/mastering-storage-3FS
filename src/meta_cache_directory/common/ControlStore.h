@@ -46,12 +46,12 @@ struct Control : serde::SerdeHelper<Control> {
   SERDE_STRUCT_FIELD(descriptor, ShardDescriptor{});
 
  public:
-  // 尾部固定包含八字节提交版本与两字节事务次序。
+  // 尾部十字节中只有前八字节参与下限比较，普通写会把末两字节清零。
   static constexpr size_t kVersionstampSize = 10;
 
   // The cache floor is a commit version, so it lives in the versionstamp
   // rather than in a serde field.
-  // Validator 对早于此下限的缓存值直接判旧，无须访问远端桶。
+  // Validator 校验已有读版本时可据此提前判旧，单独观察未锁桶时则取下限与公开字的较大值。
   uint64_t floorVersion = 0;
 
   // Value for SET; the trailing ten bytes are the versionstamp placeholder.
@@ -215,7 +215,7 @@ class ControlStore final {
   // this install cannot be invalidated any other way. A record naming a third
   // instance retires this candidate, and so does a BYPASS record that names
   // this instance: a retired instance can never install again.
-  // 返回旧记录表示尚待让出分片，空结果交给生命周期继续核实本实例状态。
+  // 返回记录表示基线实例仍占用分片，空值表示已安装或已认出本候选，不能据此判定已激活。
   CoTryTask<std::optional<Control>> tryInstall(Startup &startup);
   // Waiting convenience wrapper for tests/setup; lifecycle polling uses
   // tryActivate(). WRITE_ONLY -> ACTIVE after the full transition wait. The
@@ -323,7 +323,7 @@ class ControlStore final {
   // a shared write-conflict barrier. Tokens are deduplicated and must be nonempty.
   // The barrier is independent of shard lifecycle state. Errors leave the
   // affected registrations locked so callers can retry later.
-  // 对一批恢复令牌提交同一事务，返回可供所有匹配登记使用的提交版本上界。
+  // 返回令牌屏障的提交版本作为整批上界，不要求分片进入排空，也不直接释放桶上的写者。
   CoTryTask<uint64_t> fenceTokens(std::span<const uint32_t> tokens);
 
  private:
@@ -403,7 +403,7 @@ class ControlStore final {
   // shard's lifecycle fence: it conflicts with every business write that
   // declared its read conflict at an older version. The versionstamped form
   // lets the engine replace the floor with this attempt's commit version.
-  // 默认保留已有版本下限，只有激活时才启用版本戳写入，让引擎填入提交版本。
+  // 普通写照存传入的下限，安装时为零，排空和旁路时沿用旧值，只有激活才由引擎填入提交版本。
   static CoTryTask<void> write(Txn &txn, uint32_t shard, const Control &control, bool versionstamped = false);
   // Declares the exact-key write conflict that turns the commit of the attempt
   // into a barrier for `key`: every transaction that read it (or declared a

@@ -46,12 +46,12 @@ static_assert(kControlPrefix.size() == 4 && kFencePrefix.size() == 4, "cache key
 // one token only disturbs the in-flight attempts that drew the same token, so
 // the count trades key-space size against that collision probability; 1e5
 // keeps it negligible at realistic write concurrency while the key stays small.
-// Writer 在此半开区间内抽取令牌，零也是有效选择。
+// 令牌模式下 Writer 每次准备从 [0, 100000) 抽取一个编号，所有目标分片共用。
 inline constexpr uint32_t kFenceTokenCount = 100000;
 // 许可从控制刷新发起时起算五秒，重试耗时也占用有效期。
 inline constexpr Duration kPermitTTL = 5_s;
 // Covers clock-rate ratio beta/alpha <= 1.5. CLOCK_BOOTTIME includes suspend.
-// 从确认过渡状态起等待七点五秒，覆盖不同节点上旧许可的剩余寿命。
+// 在节点时钟速率之比不超过 1.5 的前提下，确认只写或排空后等 7.5 秒可覆盖旧许可的 5 秒寿命。
 inline constexpr Duration kTransitionWait = 7500_ms;
 
 // Waits until `wait` has elapsed since `confirmedAt`.
@@ -112,7 +112,7 @@ struct Layout {
   static constexpr uint32_t shardCount() { return uint32_t{1} << shardBits; }
   // 高位直接给出分片下标，调用方须先保证桶号在全局范围内。
   static constexpr uint32_t shardFor(uint64_t bucket) { return bucket >> (bucketBits - shardBits); }
-  // 屏蔽分片位取得片内下标，服务端发布和远端读取使用同一偏移。
+  // 共用一张目录表的分片若片内下标相同，就共享公开字和写者计数。
   static constexpr uint64_t localBucket(uint64_t bucket) { return bucket & (bucketsPerShard() - 1); }
   // 每个公开字占八字节，描述符校验要求远端区域恰好覆盖整片。
   static constexpr uint64_t shardBytes() { return bucketsPerShard() * sizeof(uint64_t); }
@@ -130,7 +130,7 @@ static_assert(kBucketBits > 0 && kBucketBits <= 33 && kShardBits <= 8 && kShardB
 // Commit fence tokens are drawn per business attempt, independently of buckets.
 // 业务事务声明读冲突和控制事务声明写冲突必须构造完全相同的二进制键。
 struct ControlKeys {
-  // 分片状态写入此键，正常写路径即使绕过缓存也会登记该键的读冲突。
+  // 除非显式跳过旁路写栅栏，Writer 在取许可前就为每个涉及的分片登记此键的读冲突。
   static String control(uint32_t shard) {
     // 先检查布局范围再缩窄为单字节，避免错误分片别名。
     XLOGF_IF(FATAL, shard >= Layout::shardCount(), "cache shard {} is out of range", shard);
@@ -166,7 +166,7 @@ struct Dependency {
   std::string key;
   // 点依赖保留完整键，用于单条 inode 或目录项的失效判断。
   static Dependency point(std::string_view key) { return {Kind::Point, std::string(key)}; }
-  // 目录项变更还记录父目录前缀，使列举结果也接受版本校验。
+  // MetaKeyPolicy 对目录项写入和父目录列举使用相同的 12 字节前缀。
   static Dependency prefix(std::string_view key) { return {Kind::Prefix, std::string(key)}; }
 
   // Format 1: SpookyHashV2 over the key bytes, using kind as the fixed seed
@@ -214,7 +214,7 @@ struct Dependency {
 // One identity per Writer lifetime and an attempt number unique within it. The
 // server only rejects attempts it has actually closed, so begin/finish may
 // arrive out of order without relying on sequence ordering.
-// 一次登记的身份由写者和序号组成，目录还用分片号区分同一身份下的登记。
+// 同一事务跨片登记时，Writer 给每个非旁路分片单独分配序号，目录在该客户端名下按序号和分片查找。
 struct AttemptId : serde::SerdeHelper<AttemptId> {
   // 每个 Writer 生命周期使用同一标识，零值表示尚未分配。
   SERDE_STRUCT_FIELD(clientId, Uuid::zero());
@@ -248,7 +248,7 @@ struct AttemptId : serde::SerdeHelper<AttemptId> {
 //            caches with readVersion < value cannot pass validation.
 // Neither the Directory nor elapsed wall time can establish the Version
 // guarantee; it is a deployment contract.
-// 业务提交结果未知时，目录按登记时固定的方案取得安全版本上界。
+// 提交结果未知或完成通知未送达时，目录按登记时固定的方案恢复超时登记。
 struct CommitFence : serde::SerdeHelper<CommitFence> {
   // 未设置方案不能登记，令牌需另做事务，版本方案可直接使用上界。
   enum class Kind : uint8_t { Invalid = 0, Token = 1, Version = 2 };
@@ -258,7 +258,7 @@ struct CommitFence : serde::SerdeHelper<CommitFence> {
   SERDE_STRUCT_FIELD(value, uint64_t(0));
 
  public:
-  // Writer 未配置事务版本跨度时使用随机令牌建立恢复依据。
+  // 启用写栅栏且最大版本跨度为零时，Writer 选用令牌，有依赖桶才在令牌键上声明读冲突。
   static CommitFence token(uint32_t token) {
     // 从无效状态构造，随后的两个字段共同确定令牌方案。
     CommitFence fence;
@@ -341,17 +341,17 @@ struct ShardDescriptor : serde::SerdeHelper<ShardDescriptor> {
   // This directory raises equal-version finishes above that version, so a
   // validated committed mutation may be cached without rereading its snapshot.
   // Missing on old directory descriptors: only snapshot-derived values are safe.
-  // 缺省关闭直接缓存提交值的能力，Writer 要求所有相关许可均支持且可读。
+  // 目录合并相等上界时会在可编码范围内加一，所有涉及的分片都声明此能力且可读才允许直接回填提交值。
   SERDE_STRUCT_FIELD(commitValueCache, false);
 
  public:
   // Descriptors only come from this process or from a control record that
   // Control::decode has already checked, so an invalid one is a bug.
-  // 检查记录是否足以路由请求并按八字节边界远读整片数据。
+  // 只检查描述符的静态条件，地址列表非空并不代表已有可用的 RDMA 连接。
   bool valid() const {
     // 先排除不兼容格式、未分配身份以及布局之外的分片。
     return formatVersion == kFormatVersion && instanceId != Uuid::zero() && shard < Layout::shardCount() &&
-           // 内存须有效、对齐且长度准确，同时至少有一个服务地址。
+           // 远端基址须非零且按八字节对齐，区域长度必须恰好为一片的 512 MiB。
            memory.valid() && memory.addr() % 8 == 0 && memory.size() == Layout::shardBytes() && !addresses.empty();
   }
   // 内部生命周期操作要求描述符事先已校验，违反约定时触发致命检查。

@@ -39,9 +39,9 @@ struct ReadSessionLayout {
   struct Location {
     // 客户端用此下标从同一份控制快照取目标实例。
     uint32_t shard = 0;
-    // 服务端用片内桶号选取分段锁，续报、查询和清扫在同一段内互斥。
+    // ReadSessionTable 将桶号右移 8 位选锁，每 256 个相邻桶共用一把锁，整批续报不会一次锁住所有桶。
     uint32_t bucket = 0;  // within the shard
-    // 桶内按此键查找接收时间，重复报告只向后推进时间戳。
+    // 桶内按原编号的高 32 位查找接收时间，乱序写入时保留较大的启动时钟秒数。
     uint32_t key = 0;
   };
 
@@ -50,7 +50,7 @@ struct ReadSessionLayout {
   static constexpr uint32_t permute(uint32_t x) {
     // 每轮乘法仅保留低 25 位，使结果始终可拆为分片号和片内桶号。
     constexpr uint64_t mask = (uint64_t{1} << kPartitionBits) - 1;
-    // 先排除桶内键的影响，相同低位的 inode 才会进入同一个桶。
+    // 例如编号 1 和 33554433 只有第 25 位不同（从零计），分片和桶相同，桶内键分别为 0 和 1。
     uint64_t v = x & mask;
     // 右移异或把分区高位混入低位，且可从高位逐步还原。
     v ^= v >> 12;
