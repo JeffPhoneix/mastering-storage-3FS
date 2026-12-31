@@ -14,7 +14,7 @@ use crate::{
 /// This is used to report progress to external monitoring or management tools.
 #[derive(Clone, Debug, Default)]
 pub struct BackfillStatus {
-    // 运行标志来自工作线程自身，剩余数为零时线程也可能尚未退出。
+    // Worker 在线程启动前置位、正常退出循环后清零，运行中也可能尚未统计待办键。
     /// Whether the backfill worker is currently running.
     pub is_running: bool,
     // 总数按本轮开始时扫描到的回填键计算，只包含已排队的块。
@@ -26,10 +26,10 @@ pub struct BackfillStatus {
     // 仅统计写批提交成功且已替换缓存条目的块。
     /// Number of chunks successfully upgraded with fragment checksums.
     pub processed: u64,
-    // 已删除、已具备校验和、内联或复查时对象改变的条目都计入跳过数。
+    // 跳过只表示已清理待办键，不能据此断定当前块已有分片校验和。
     /// Number of chunks skipped (already upgraded, deleted, or in-flight).
     pub skipped: u64,
-    // 保存本轮任务返回的错误文本，主动停止不会设置该字段。
+    // 只记录任务返回的错误，主动停止和线程 panic 都不会在这里生成错误文本。
     /// Fatal error message if the worker crashed.
     pub error: Option<String>,
 }
@@ -65,7 +65,7 @@ pub struct BackfillState {
 
 // 将线程运行标志与共享的扫描进度汇总为可独立持有的查询结果。
 impl BackfillState {
-    // 引擎先在工作线程锁下读取运行标志，再调用这里采集进度，各字段可能来自不同时刻。
+    // 引擎读取运行标志后已释放句柄锁，采集进度期间可能切换到下一轮。
     /// Captures a snapshot of the current backfill progress.
     pub fn status(&self, is_running: bool) -> BackfillStatus {
         // 读取本轮计数扫描的结果，不为查询重新遍历数据库。
@@ -106,7 +106,7 @@ impl BackfillWorker {
         // 在写锁下取走旧错误，释放锁后才开始可能耗时的数据库扫描。
         self.backfill_state.error.write().unwrap().take();
 
-        // 将工作线程的停止标志传入逐键扫描，保留返回结果供查询路径使用。
+        // 计数阶段不检查停止标志，停机方可能要等到第二次扫描才被响应。
         let result = self.backfill_worker_task_inner(stopping);
         // 主动中断已在内层转换为成功，只有返回的错误需要公布。
         if let Err(e) = &result {
@@ -115,7 +115,7 @@ impl BackfillWorker {
             // 保存可跨线程查询的错误说明，CheckWorker 会通过状态接口读取。
             *error_guard = Some(e.to_string());
         }
-        // 成功、停止和失败都结束本轮，Worker 不会自动重试。
+        // 完成、中断或出错都不自动重试，CheckWorker 只在回填开关切到启用时请求启动。
         WorkerState::Stop
     }
 
@@ -125,7 +125,7 @@ impl BackfillWorker {
     /// It processes chunks in batches, reading their data, regenerating checksums,
     /// and updating the metadata store.
     fn backfill_worker_task_inner(&self, stopping: &AtomicBool) -> Result<()> {
-        // 旧格式升级时将已有块加入回填队列，计数扫描失败会直接返回错误。
+        // 从低于第 3 版的格式升级时已按主键登记任务，这里只统计库中尚存的回填键。
         let total = self.meta_store.count_backfill()?;
         // 发布本轮待办总数，后续删除队列键时只更新成功数或跳过数。
         self.backfill_state.total.store(total, Ordering::Relaxed);
@@ -159,7 +159,7 @@ impl BackfillWorker {
             // 2. Lock the chunk in the cache.
             // 按块标识锁住缓存条目，使查找和缺失时的装载不会与同键替换交错。
             let mut entry = self.meta_cache.entry_by_ref(chunk_id);
-            // 命中时核对归属，未命中则查库并引用物理块，出错时释放条目锁并终止扫描。
+            // 命中时核对归属，未命中只装载已提交记录，不叠加在写表中的候选版本。
             Engine::get_with_entry(chunk_id, &mut entry, &self.meta_store, &self.allocators)?;
 
             // 装载后条目仍为空表示查不到块元数据，队列中的旧键已失去对应块。
@@ -191,9 +191,9 @@ impl BackfillWorker {
             }
 
             // 4. Read the full chunk data.
-            // 克隆块元数据并共享底层物理块引用，在副本上计算以免提前改变读者所见内容。
+            // 克隆 Chunk 时复制元数据并逐槽取得共享引用，重算只改副本。
             let mut new_chunk = old_chunk.as_ref().clone();
-            // 对齐读取整块后按有效长度重算，读失败或总校验和不符时保留待办键并退出。
+            // 读取长度向上对齐到 4 KiB，只校验有效字节，读失败或整块校验不符就保留任务并结束本轮。
             new_chunk.regenerate_fragment_checksums(chunk_id)?;
 
             // 5. lock chunk and write the updated meta and remove from backfill queue.
@@ -201,20 +201,20 @@ impl BackfillWorker {
             let mut entry = self.meta_cache.entry_by_ref(chunk_id);
             // 直接检查当前缓存对象，条目为空时这里不会再次从数据库装载。
             match entry.get() {
-                // 仅当缓存仍指向原分配的对象才发布结果，同块标识或相同内容都不足以通过检查。
+                // 缓存里的 Arc 必须仍指向解锁前的对象，块标识和物理位置相同也不足以通过复查。
                 Some(chunk) if Arc::ptr_eq(chunk, &old_chunk) => {
                     // 把本块的队列删除和元数据更新放进同一写批，避免只提交其中一项。
                     let mut write_batch = RocksDB::new_write_batch();
                     // 先把删除回填键的操作追加到批中，此时数据库仍保留该键。
                     self.meta_store
                         .remove_backfill_mut(chunk_id, &mut write_batch);
-                    // 序列化副本的完整块元数据并追加写入，失败时未提交的删除操作也随批丢弃。
+                    // 只改写块主记录，不刷新时间索引副本，序列化失败时同批删除也不会提交。
                     self.meta_store.update_fragment_checksums_mut(
                         chunk_id,
                         new_chunk.meta(),
                         &mut write_batch,
                     )?;
-                    // 持锁直接提交非同步写批，返回错误时不替换缓存，也不增加成功数。
+                    // 持锁等待写库返回但不要求同步 WAL，写失败时不替换缓存，也不增加成功数。
                     self.meta_store.write(write_batch, false)?;
 
                     // 数据库接受写批后再发布新对象，已持有旧引用的读者仍可使用原对象。
@@ -224,10 +224,10 @@ impl BackfillWorker {
                         .processed
                         .fetch_add(1, Ordering::Relaxed);
                 }
-                // 条目消失或引用改变都放弃副本，单独更新访问统计也可能替换缓存对象。
+                // 条目消失或对象改变都放弃副本，例如 batch_get 仅更新访问次数也会换入新的 Arc。
                 _ => {
                     // chunk is updated or deleted by other thread. the fragment checksums must have been handled already.
-                    // 只删除待办键，不覆盖当前元数据，也不复查新对象是否已有分片校验和。
+                    // 不检查新对象是否已有分片校验和，删键成功后下轮扫描也不会重试这一项。
                     self.meta_store.remove_backfill(chunk_id, false)?;
                     // 清理成功后记为跳过，离开回调时释放未发布副本持有的块引用。
                     self.backfill_state.skipped.fetch_add(1, Ordering::Relaxed);

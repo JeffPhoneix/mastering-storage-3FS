@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::{MetaStore, WriteBatch, WriteBatchIterator};
 
-// 将后续写批的操作按遍历顺序追加到本轮收到的第一批。
+// 将后续写批依次追加到首批，同键的访问次数已由批读累计，合批时无需再相加。
 struct WriteBatchMerger<'a> {
     // 独占借用首批，合并期间无需另建目标写批或共享锁。
     target: &'a mut WriteBatch,
@@ -24,7 +24,7 @@ impl WriteBatchIterator for WriteBatchMerger<'_> {
     }
 }
 
-// 引擎用一个后台线程合并访问统计写批，读请求无需等待数据库写完。
+// 批读只等发送操作返回，队列满时仍可能持有整批条目锁等待写线程腾出位置。
 /// Asynchronous RocksDB write batch writer backed by a single background thread.
 ///
 /// `submit()` sends batches through a bounded channel; the background thread
@@ -43,7 +43,7 @@ pub struct BackgroundWriter {
 impl BackgroundWriter {
     // 创建有界队列并启动唯一的消费者，线程持有元数据存储的共享引用。
     pub fn new(meta_store: Arc<MetaStore>, capacity: usize) -> Self {
-        // 容量按写批计，引擎传入 4096，队列满时提交方可能阻塞。
+        // 引擎的队列最多缓存 4096 条消息，一个写批可含多个块的访问记录。
         let (tx, rx) = sync_channel::<Option<WriteBatch>>(capacity);
         // 单独命名写线程，便于定位执行合批和数据库写入的线程。
         let handle = std::thread::Builder::new()
@@ -78,7 +78,7 @@ impl BackgroundWriter {
             let mut stopped = false;
             // 复用首批已有的操作，后续批次通过回调追加到末尾。
             let mut merger = WriteBatchMerger { target: &mut batch };
-            // 非阻塞地连续取消息，队列暂空或断开就提交本轮合并结果。
+            // 一直取到队列暂空或断开，期间新入队的写批也能并入，单轮批数不受队列容量限制。
             while let Ok(msg) = rx.try_recv() {
                 // 普通消息携带独立写批，必须在它离开作用域前重放其中的操作。
                 if let Some(wb) = msg {
@@ -90,7 +90,7 @@ impl BackgroundWriter {
                     stopped = true;
                 }
             }
-            // 使用非同步写选项提交合并批，失败仅记日志，不重试也不回调读请求。
+            // 写库不要求同步 WAL，失败只记日志，不重试也不撤回批读发布的缓存更新。
             if let Err(e) = meta_store.write(batch, false) {
                 tracing::error!("BackgroundWriter flush error: {:?}", e);
             }
@@ -102,7 +102,7 @@ impl BackgroundWriter {
         }
     }
 
-    // 返回值只区分是否立即入队，批量读将其取反作为提交受阻的标志。
+    // batch_get 将返回值取反传给 C++，用于按批统计首次发送受阻，不能据此判断写库结果。
     /// Submit a write batch to the background writer.
     ///
     /// Returns `true` if the batch was enqueued without blocking,
@@ -112,7 +112,7 @@ impl BackgroundWriter {
         match self.tx.try_send(Some(write_batch)) {
             // 立即入队即可返回，调用方随后更新缓存，无需等待 RocksDB。
             Ok(()) => true,
-            // 发送失败会交还原消息，转入共用的发送路径。
+            // 两种失败都交还原消息，只有队列满时再次发送才有机会成功。
             Err(e) => {
                 // 从错误中取回写批，避免为再次发送复制整批数据。
                 let batch = match e {
@@ -125,13 +125,13 @@ impl BackgroundWriter {
                 if let Err(e) = self.tx.send(batch) {
                     tracing::error!("BackgroundWriter submit error: {e}");
                 }
-                // 再次发送成功和失败都返回假，调用方无法据此判断更新是否送达。
+                // 再次发送无论成败都返回假，batch_get 仍会将新的访问统计写入缓存。
                 false
             }
         }
     }
 
-    // 引擎停止其他工作线程后调用此处，等待写线程结束最后一轮提交。
+    // 停机只发送队内标记，并未禁止并发提交，标记之后入队的写批可能来不及处理。
     /// Signal the background thread to flush remaining batches and exit,
     /// then wait for it to finish.
     pub fn stop_and_join(&self) {
