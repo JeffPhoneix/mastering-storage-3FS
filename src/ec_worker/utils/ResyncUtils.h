@@ -29,27 +29,40 @@
 #include "fdb/FDBRetryStrategy.h"
 
 namespace hf3fs::ec_worker::server {
+// 为重同步协调器和管理命令读取共享 KV 中的链状态，状态及活跃索引由 persistTargetData 在同一事务中维护。
 class ResyncUtils {
  public:
+  // 查询端可独立连接 FDB，也可沿用工作进程的引擎和事务重试配置。
   struct Options {
+    // list-ec-resync 传入的集群文件路径，注入已有引擎时可以留空。
     std::string fdbClusterFile;
+    // 每次只读事务复制这份策略，分别计算重试次数和退避时间。
     kv::FDBRetryStrategy retryStrategy;
   };
 
+  // 优先共享传入的引擎，缺省时要求 options 提供集群文件以启动 FDB 网络。
   ResyncUtils(Options options, std::shared_ptr<kv::IKVEngine> kvEngine = {});
+  // 仅独立连接模式负责停止并等待网络线程，调用方应让查询协程在析构前结束。
   ~ResyncUtils();
 
+  // 列出所有已保存的链及其状态，包括 NORMAL，跨批结果不保证来自同一读版本。
   CoTryTask<std::vector<std::pair<flat::ChainId, ResyncChainStatus>>> listResync();
   // List chain ids currently in a non-NORMAL (resyncing) state via the small active index
   // prefix, avoiding a full scan of the status prefix.
+  // 返回活跃索引中的链号供协调器统计故障盘，核算备用盘预留空间还需逐链读取状态。
   CoTryTask<std::vector<flat::ChainId>> listActiveResync();
+  // 按链号查询持久化状态，成功但无记录时返回空值，读取或解码失败则返回错误。
   CoTryTask<std::optional<ResyncChainStatus>> getResync(flat::ChainId chainId);
 
  private:
+  // 已有引擎时直接复用，否则为独立查询建立只读 FDB 连接。
   void createKVEngine();
 
+  // 保留构造时的配置副本，后续查询无需引用调用方的临时选项。
   Options options_;
+  // 仅自建网络时持有线程，析构时据此区分网络的停止责任。
   std::optional<std::jthread> fdbNetwork_;
+  // 共享持有查询所用的引擎，协调器注入的引擎还会被工作进程的其他事务使用。
   std::shared_ptr<kv::IKVEngine> kvEngine_;
 };
 }  // namespace hf3fs::ec_worker::server
