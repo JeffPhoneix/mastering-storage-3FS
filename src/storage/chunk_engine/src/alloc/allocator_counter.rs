@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct AllocatorCounter {
     // 一个物理槽位对应的字节数，同一分配器内所有组共用。
     pub chunk_size: Size,
-    // 已分配文件空间涵盖的总槽数，包含仍空闲的槽位。
+    // 按已登记的组数折算总槽数，后台已申请空间但尚未写成空位图的组不计入。
     pub allocated_chunks: AtomicU64,
     // 已分配组内未占用的槽数，包含空组的全部槽和冻结组中的空槽。
     pub reserved_chunks: AtomicU64,
@@ -39,7 +39,7 @@ pub struct UsedSize {
     // 按物理位置去重后的引用表条目数，与持久化位图的置位数可以不同。
     /// Distinct positions with live in-memory Chunk objects.
     pub position_count: u64,
-    // 按位置累加的引用次数，同一位置被多个块版本持有时会重复计入。
+    // 每个非空物理段各计一次引用，一个多段 Chunk 可贡献多次，内联块不贡献引用。
     /// Number of live Chunk objects, independent of their Arc strong counts.
     pub position_rc: u64,
     // 已满组的个数，跨规格求和后各组对应的字节数可以不同。
@@ -60,21 +60,17 @@ impl std::ops::Add for UsedSize {
 
     // 按值合并两份统计，不修改分配器中的原子计数。
     fn add(self, rhs: Self) -> Self {
-        // 容量、位置和组别各自求和，保留每项原有的计量单位。
         UsedSize {
-            // 直接合并两边已换算好的字节容量。
+            // 两项容量都以字节计，预留量已包含在分配量中。
             allocated_size: self.allocated_size + rhs.allocated_size,
-            // 预留量单独累计，避免再次计入总容量。
             reserved_size: self.reserved_size + rhs.reserved_size,
             // 不同规格的物理位置分属各自的分配器，可直接累加条目数。
             position_count: self.position_count + rhs.position_count,
             // 累加各位置的引用次数，保留同一位置被多次引用的贡献。
             position_rc: self.position_rc + rhs.position_rc,
-            // 按组累加满组数量，不按块大小加权。
+            // 三类组都按个数累加，冻结组仍算活动组。
             full_groups: self.full_groups + rhs.full_groups,
-            // 两边冻结中的组也随活动组计入总数。
             active_groups: self.active_groups + rhs.active_groups,
-            // 汇总尚未使用的整组数量，部分空闲的组不在此项。
             empty_groups: self.empty_groups + rhs.empty_groups,
         }
     }
@@ -86,12 +82,10 @@ impl std::iter::Sum for UsedSize {
     fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
         // 用全零统计作起点，空迭代器也能返回有效结果。
         let mut s = UsedSize::default();
-        // 逐个取出规格统计，每轮只合并当前一份。
+        // 逐档累加已换算的统计，调用方随后再加上精确档。
         for i in iter {
-            // 复用逐字段加法，将本轮结果带到下一轮。
             s = s + i;
         }
-        // 返回本次遍历已收集的总量。
         s
     }
 }
@@ -122,7 +116,7 @@ impl AllocatorCounter {
 
     // 将预留槽数换算为字节，压缩选组时用它与预留上限比较。
     pub(crate) fn reserved_size(&self) -> Size {
-        // 按本规格单槽大小计算，冻结组的空槽也参与阈值判断。
+        // 空组和冻结组的空槽都计入，超过上限后仍须有可冻结的活动组才能开始迁移。
         self.reserved_chunks() * self.chunk_size
     }
 
@@ -170,7 +164,7 @@ impl AllocatorCounter {
         self.empty_groups.store(empty_groups, Ordering::Release);
     }
 
-    // 整组预分配成功时先按空组记账，即便前台马上要用掉首槽。
+    // 前台申请文件空间成功即可记账，后台还要等 MetaStore::allocate_group 写入空位图成功。
     /// Called when a new group is fallocated and added to the empty pool.
     pub fn on_group_fallocated(&self) {
         // 一张位图由四个 64 位整数构成，每新增一组总容量增加 256 个槽位。
@@ -202,7 +196,7 @@ impl AllocatorCounter {
     pub fn on_group_empty_to_active(&self) {
         // 该组不再作为整组空闲空间统计。
         self.empty_groups.fetch_sub(1, Ordering::SeqCst);
-        // 首槽占用后仍有余位，将其归入活动组。
+        // ChunkAllocator 先将该组计为活动组，再扣一个预留槽并在新位图中置位。
         self.active_groups.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -242,7 +236,7 @@ impl AllocatorCounter {
         self.reserved_chunks.fetch_sub(1, Ordering::SeqCst);
     }
 
-    // 槽位真正释放时归还预留容量，持久化位置仅失去最后一个内存引用时仍占槽。
+    // 只有位置已无提交归属且引用数为零才归还空槽，仍标记为 alive 时最后一次解引用只移除引用表项。
     pub fn deallocate_chunk(&self) {
         // 位图释放一位后增加一个空槽，整组归还文件系统时再另行扣除。
         self.reserved_chunks.fetch_add(1, Ordering::SeqCst);

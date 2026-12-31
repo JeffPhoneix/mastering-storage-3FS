@@ -8,7 +8,7 @@ use super::super::*;
 pub struct GroupAllocator {
     // 只收纳已预分配且可立即领取的空组，部分占用和已满的组由 ChunkAllocator 跟踪。
     pub(super) allocated_groups: ShardsSet<GroupId>,
-    // 保存加载位图时发现的编号空洞、回收成功或预分配失败的组号，复用前仍要申请空间。
+    // 保存加载位图时发现的缺号及回收成功或补组失败的编号，复用前一律重新申请文件空间。
     pub(super) unallocated_groups: ShardsSet<GroupId>,
     // 没有可复用编号时从此处发号，加载时从最后一个位图键的后继继续。
     pub(super) next_group_id: GroupId,
@@ -36,14 +36,14 @@ impl GroupAllocator {
             allocated_groups: Default::default(),
             // 尚未扫描到编号空洞，也没有回收的旧组号。
             unallocated_groups: Default::default(),
-            // 默认组号从普通块大小的第零个文件、第零组开始。
+            // 默认组号固定从 512 KiB 档的零号文件、零号组开始，不从 counter 推导槽宽。
             next_group_id: Default::default(),
             // 接管调用方传入的共享计数句柄。
             counter,
         }
     }
 
-    // 活动组无槽可分时领取整组，开关只控制池空时能否在此同步申请空间。
+    // ChunkAllocator 找不到可分配的活动组时才来领空组，冻结组即使有余位也不参与分配。
     pub fn allocate(&mut self, clusters: &Clusters, allow_to_allocate: bool) -> Result<GroupId> {
         // 取分片哈希集合遍历到的首个空组，遍历顺序不保证组号最小。
         if let Some(&group_id) = self.allocated_groups.iter().next() {
@@ -51,7 +51,7 @@ impl GroupAllocator {
             self.allocated_groups.remove(&group_id);
             // 调用方负责把空组转为活动组并扣除首个槽位。
             Ok(group_id)
-        // 仅在允许直接扩容时走此分支，Allocator 的常规写入先传 false 探测库存。
+        // 只有传 true 才在此同步扩组，Allocator 前台初次分配和补组后重试都传 false。
         } else if allow_to_allocate {
             // 为这次同步申请独占一个待分配组号。
             let group_id = self.get_unallocated_group_id();
@@ -69,9 +69,9 @@ impl GroupAllocator {
             self.counter.on_group_fallocated();
             // 新组直接交给当前请求，无需先插入空组集合。
             Ok(group_id)
-        // 池空且禁止在此同步扩容时，外层若发现前台补组在途就释放锁等待，醒来后重新探测。
+        // 若已有前台补组在途，即使本请求无权扩组，外层也会释放锁等待，醒来后重新查找槽位。
         } else {
-            // 这里的 NoSpace 仅说明没有现成空组，尚未向文件系统申请空间。
+            // 此处的 NoSpace 只表示没有现成空组，若无前台补组在途，外层才按扩组权限决定是否申请空间。
             Err(Error::NoSpace)
         }
     }
@@ -102,7 +102,7 @@ impl GroupAllocator {
         }
     }
 
-    // 在锁内按可领取空组数决定单次增减，前台缺组时用下限一和最大上限只请求补组。
+    // 按可领取的空组数选一个任务，前台缺组时传入 (1, usize::MAX)，后台按各档的上下限调节。
     pub fn get_allocate_task(&mut self, min_remain: usize, max_remain: usize) -> AllocateTask {
         // 低于下限才补充，正在申请但尚未回填的组不计入集合长度。
         if self.allocated_groups.len() < min_remain {
@@ -112,13 +112,13 @@ impl GroupAllocator {
         } else if self.allocated_groups.len() > max_remain {
             // 集合长度大于非负上限，且持有独占借用，因此一定能取到一个空组。
             let group_id = *self.allocated_groups.iter().next().unwrap();
-            // 在释放外层锁前撤下该组，期间计数仍保留这组空间直至操作成功。
+            // 锁内摘组后其他请求已领不到它，但打洞成功前 empty_groups 仍包含它。
             self.allocated_groups.remove(&group_id);
             // 交由后台先删除组位图，再对文件中的整组区间打洞。
             AllocateTask::Deallocate(group_id)
         // 上下限都未触发时不取走任何编号。
         } else {
-            // 通知调用方本轮无需文件操作。
+            // Allocators::allocate_groups 收到 None 就结束当前规格的循环，继续检查其他规格。
             AllocateTask::None
         }
     }
@@ -127,21 +127,21 @@ impl GroupAllocator {
     pub fn finish_allocate_task(&mut self, task: AllocateTask, succ: bool) {
         // 按操作方向和成败确定编号去向，集合插入返回值不作为任务结果。
         match (task, succ) {
-            // 前台以文件申请结果为准，后台还要求空位图写入成功。
+            // 前台以文件申请成功为准，后台还要求空位图写入成功。
             (AllocateTask::Allocate(group_id), true) => {
                 // 整组空间可用后再增加总槽数、空闲槽数和空组数。
                 self.counter.on_group_fallocated();
-                // 发布空组，前台补组者唤醒等待者后仍持锁重试分配，等待者无法抢先取组。
+                // 前台补组者通知等待者后仍持锁重试，若此时有可分配的活动组，刚补的空组会留在池中。
                 self.allocated_groups.insert(group_id)
             }
             // 后台删除位图和文件打洞都成功后才确认空间已归还。
             (AllocateTask::Deallocate(group_id), true) => {
-                // 从总容量和预留容量中同时扣掉这一整组。
+                // 总槽数和预留槽数各扣 256，采样者可能在两次扣减之间读数。
                 self.counter.on_group_deallocated();
                 // 保留编号供将来重新申请，不能再直接领取该组。
                 self.unallocated_groups.insert(group_id)
             }
-            // 补组失败退回编号，前台仍会清除在途标志并唤醒等待者，后台写位图失败也不增加计数。
+            // 失败只退编号，前台清除在途标志并通知等待者后返回错误，后台写空位图失败也不打洞撤销申请。
             (AllocateTask::Allocate(group_id), false) => self.unallocated_groups.insert(group_id),
             // 回收失败恢复空组可领状态，即使打洞前已删除位图也不会在此补写。
             (AllocateTask::Deallocate(group_id), false) => self.allocated_groups.insert(group_id),
