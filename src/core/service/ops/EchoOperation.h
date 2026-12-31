@@ -5,14 +5,19 @@
 
 namespace hf3fs::core {
 
+// CoreService 为每次回显创建一个操作，按 Echo 标签统计调用耗时和结果。
 struct EchoOperation : ServiceOperationWithMetric<"CoreService", "Echo", "op"> {
+  // 请求和响应共用 EchoMessage，保存整条消息即可原样回传其中的 str。
   EchoMessage req;
 
+  // 服务入口传入请求副本，操作接管字符串直到回显协程返回。
   explicit EchoOperation(EchoMessage r)
       : req(std::move(r)) {}
 
+  // 基类将此名称与请求编号拼入日志，日志标识中不展开回显内容。
   String toStringImpl() const final { return "Echo"; }
 
+  // 直接把请求作为成功响应交回服务协程，无需访问应用配置。
   CoTryTask<EchoMessage> handle() { co_return req; }
 };
 
