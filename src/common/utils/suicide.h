@@ -3,6 +3,6 @@
 #include "Result.h"
 
 namespace hf3fs {
-// 向本进程发送终止信号，graceful 为真时允许信号处理程序参与收尾。
+// 向本进程发信号，graceful 为真时发 SIGTERM，否则发 SIGKILL，调用方不等待停服完成。
 Result<Void> suicide(bool graceful);
 }

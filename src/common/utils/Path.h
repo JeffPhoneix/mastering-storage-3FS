@@ -11,7 +11,7 @@ using Path = boost::filesystem::path;
 
 }  // namespace hf3fs
 
-// 让以路径为键的哈希容器能直接使用项目的 Path 类型。
+// CheckWorker 按目标完整路径汇总空间状态，TargetMap 用相同的路径键查回每个目标的限制。
 template <>
 struct std::hash<hf3fs::Path> {
   // 按路径字符串计算散列，调用方若要合并不同写法需先统一路径。

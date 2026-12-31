@@ -13,7 +13,7 @@ Result<std::conditional_t<std::is_void_v<R>, Void, R>> callBoostFsFunc(Func &&fu
     func(ec);
     // 无返回值时只能依据错误码决定是否返回失败。
     if (ec.failed()) {
-      // 把操作描述和系统消息合并，保留末尾原文供上层识别路径缺失。
+      // 改名和建链接失败都返回 kIOError，消息中保留操作路径和系统原因。
       return makeError(StatusCode::kIOError, fmt::format("{}: {}", desc, ec.message()));
     }
     // 用项目的空成功值表示操作已返回且没有报告错误。
@@ -23,7 +23,7 @@ Result<std::conditional_t<std::is_void_v<R>, Void, R>> callBoostFsFunc(Func &&fu
     auto res = func(ec);
     // 即使回调返回了布尔值，也要先排除查询本身失败的情况。
     if (ec.failed()) {
-      // 统一映射为输入输出错误，原系统原因只保留在消息中。
+      // 不单独返回系统错误号，exists 和 remove 的缺失判断依赖消息末尾的原文。
       return makeError(StatusCode::kIOError, fmt::format("{}: {}", desc, ec.message()));
     }
     // 保留正常的假值或零计数，让调用方据此选择后续分支。
@@ -33,7 +33,7 @@ Result<std::conditional_t<std::is_void_v<R>, Void, R>> callBoostFsFunc(Func &&fu
 
 }  // namespace
 
-// 目标创建流程用此结果区分已有配置、需要新建和无法检查三种情况。
+// 正式配置已存在时，允许复用的 createTarget 转去加载，直接调用 StorageTarget::create 则拒绝覆盖。
 Result<bool> boostFilesystemExists(const Path &path) {
   // TODO: how to handle not exists?
   // 用带错误码的 exists 查询目标，路径也写入失败描述。
@@ -64,7 +64,7 @@ Result<boost::filesystem::directory_iterator> boostFilesystemDirIter(const Path 
 
 // 按 recursive 选择创建范围，RDMA 控制初始化会要求补全共享目录。
 Result<bool> boostFilesystemCreateDir(const Path &path, bool recursive) {
-  // 统一检查所选创建操作的错误码，返回值仍可表示目录已经存在。
+  // RDMA 控制只检查错误，目录已存在时即使返回 false 也会继续打开节点共享计数器。
   return callBoostFsFunc(
       [&](auto &ec) {
         // 允许递归时，缺失的父级也在本次操作范围内。

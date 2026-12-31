@@ -4,9 +4,9 @@
 #include <unistd.h>
 
 namespace hf3fs {
-// 两条核心服务关闭入口都将请求中的 graceful 原样传入。
+// ShutdownOperation 和 NewCoreService 都在尝试构造关闭响应前向自身发信号。
 Result<Void> suicide(bool graceful) {
-  // 对当前进程发信号，正常关闭走 SIGTERM，强制关闭用无法捕获的 SIGKILL。
+  // 默认主循环装好处理函数后，SIGTERM 会请求退出循环，SIGKILL 则无法被捕获。
   if (::kill(getpid(), graceful ? SIGTERM : SIGKILL) != 0) {
     // 发送失败时保留信号名和系统错误，关闭协程据此提前返回。
     return MAKE_ERROR_F(StatusCode::kUnknown,

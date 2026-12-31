@@ -6,10 +6,10 @@
 #include "common/utils/Result.h"
 
 namespace hf3fs {
-// 按原内容读取本地文件，空结果也可能来自打开失败，调用方需自行区分。
+// 返回已读到的内容，仅凭成功返回的空串无法区分空文件和打开失败。
 Result<std::string> loadFile(const Path &path);
 
-// 以覆盖方式写入完整字符串，成功结果不保证数据已持久化。
+// 尝试覆盖写入，打开或写入失败若只设置流状态位，仍会返回成功。
 Result<Void> storeToFile(const Path &path, const std::string &content);
 
 }  // namespace hf3fs

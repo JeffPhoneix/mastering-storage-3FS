@@ -80,7 +80,7 @@ std::string readSysfsLine(const std::filesystem::path &path) {
 Result<std::string> SysResource::hostname(bool physicalMachineName) {
   // 环境变量都不适用时才需要这块系统调用缓冲区。
   char buffer[1024];
-  // 请求容器名时跳过物理节点变量。
+  // 只有请求物理节点名时才查 NODE_NAME。
   if (physicalMachineName) {
     // 先查询部署环境注入的节点名称。
     const char *nodename = std::getenv("NODE_NAME");
@@ -131,7 +131,7 @@ Result<Void> SysResource::increaseProcessFDLimit(uint64_t limit) {
 
   // 以原限制为起点构造一次提交的软硬限制对。
   struct rlimit newLimit = oldLimit;
-  // 将生效的软限制提高到请求值。
+  // 先填入期望的软限制，待 setrlimit 成功后才生效。
   newLimit.rlim_cur = std::max(limit, oldLimit.rlim_cur);
   // 仅当请求超过原硬限制时才申请提升硬限制。
   newLimit.rlim_max = std::max(limit, oldLimit.rlim_max);
@@ -160,11 +160,11 @@ Result<std::string> SysResource::exec(std::string_view cmd) {
   }
   // 跨多次读取累积标准输出。
   std::string result;
-  // 每次最多接收 127 个字符，另留一个字节存放结束符。
+  // 每次最多接收 127 字节，另留一个字节存放结束符。
   std::array<char, 128> buffer;
   // 反复读取直到文件结束或读取出错，长行会分多次取回。
   while (::fgets(buffer.data(), buffer.size(), pipe.get()) != nullptr) {
-    // 顺序拼回每段文本，保留读到的换行符。
+    // 按空字符结尾的字符串追加，保留换行，段内若有零字节则只追加它之前的内容。
     result += buffer.data();
   }
   // 返回已收集的文本，未区分读错与正常结束，也未检查 pclose 状态。
@@ -184,18 +184,18 @@ static Result<std::map<unsigned long, std::string>> getFileSystemUUIDOnce() {
     // 同一设备有多个挂载点时，后出现的记录覆盖前一个值。
     deviceIdToDevicePath[info.deviceId] = info.uuid;
   }
-  // 交回按设备号索引的结果，找不到目标设备由上层判错。
+  // getDeviceUUID 查不到 st_dev 时返回 kStorageUUIDMismatch，允许无 UUID 的目标可将查询失败转为空串。
   return deviceIdToDevicePath;
 }
 
-// 为频繁的目标创建与加载复用进程内首次扫描结果。
+// StorageTargets::init 直接扫描磁盘，不会填充这里供目标创建和加载复用的 UUID 表。
 Result<std::map<unsigned long, std::string>> SysResource::fileSystemUUID(bool force) {
   // 强制模式绕过下方静态对象，既不读取也不刷新缓存。
   if (force) {
     // 本次重新扫描的成功或失败只返回给当前调用者。
     return getFileSystemUUIDOnce();
   }
-  // 函数局部静态初始化只执行一次，并发首次调用等待初始化，错误结果也会保留。
+  // 并发的普通查询等待首次初始化完成，即使得到错误，后续普通查询也不会重扫。
   static auto result = getFileSystemUUIDOnce();
   // 按值返回缓存快照，调用方修改副本不会改变后续查询。
   return result;
@@ -218,7 +218,7 @@ SysResource::DiskMediaType SysResource::blockDeviceMediaType(dev_t deviceId) {
   // Software block devices can report a queue attribute without identifying a physical disk.
   // 要求路径可解析且存在设备目录，避免只凭软件队列标志推断介质。
   if (path.empty() || !std::filesystem::is_directory(path / "device", error)) {
-    // 无法确认时保留未知类型，目标初始化仍能继续。
+    // 即便队列报告非旋转，只要缺少 device 目录就返回未知，避免误用 SSD 限流规则。
     return DiskMediaType::UNKNOWN;
   }
   // 读取整盘请求队列的旋转属性并去掉换行。
@@ -282,7 +282,7 @@ Result<std::vector<SysResource::DiskInfo>> SysResource::scanDiskInfo() {
     std::string mountPath;
     // 保存按固定列取到的挂载源，供设备路径表精确查找。
     std::string devicePath;
-    // 固定读取第十列作为设备路径，挂载可选字段数量变化时可能错位。
+    // 固定取第十列，只有一个可选字段时这里才是挂载源，没有可选字段时会读到超级块选项。
     if (is >> dummy >> dummy >> deviceIdStr >> dummy >> mountPath >> dummy >> dummy >> dummy >> dummy >> devicePath) {
       // 分别存放主设备号和次设备号，供后续合成索引。
       unsigned long maj, min;
@@ -299,7 +299,7 @@ Result<std::vector<SysResource::DiskInfo>> SysResource::scanDiskInfo() {
       if (deviceToUUID.count(devicePath)) {
         // 为当前挂载追加独立记录，同一设备可对应多行。
         infos.emplace_back();
-        // 按这里的固定倍率合成设备键，上层将用 st_dev 查找，未调用 makedev。
+        // 这里没有按系统规则编码高位次设备号，例如 8:256 和 9:0 都会得到键 2304。
         infos.back().deviceId = maj * 256 + min;
         // 保存文件系统标识，用于创建目标时记录和加载时校验。
         infos.back().uuid = deviceToUUID[devicePath];
@@ -332,7 +332,7 @@ Result<std::vector<SysResource::DiskInfo>> SysResource::scanDiskInfo() {
   }
   // 逐条回填前面保留的挂载记录，不新增缺少 UUID 的设备。
   for (auto &info : infos) {
-    // 未命中时下标访问得到空串，StorageTargets 初始化可再按设备号补查。
+    // 未命中时写入空串，StorageTargets::init 再用目标目录的 st_dev 从 sysfs 补查型号。
     info.manufacturer = mountPathToManufacturer[info.mountPath.string()];
   }
 
@@ -382,7 +382,7 @@ Result<std::vector<SysResource::DiskInfo>> SysResource::scanDiskInfo() {
   } else {
     XLOGF(WARNING, "Execute `nvme list -o json` failed, firmware version is unavailable");
   }
-  // 返回通过挂载筛选的记录，列表为空也属于成功结果。
+  // 空表也算扫描成功，StorageTargets::init 会为未命中的路径保留默认资料并单独探测介质。
   return infos;
 }
 

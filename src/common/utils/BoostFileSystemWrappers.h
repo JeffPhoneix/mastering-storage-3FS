@@ -4,7 +4,7 @@
 #include "Result.h"
 
 namespace hf3fs {
-// 查询路径是否存在，调用方须先排除查询错误再判断布尔值。
+// 查询时路径不存在可返回 false，查询本身失败则返回错误，结果不保证后续创建时路径仍空闲。
 Result<bool> boostFilesystemExists(const Path &path);
 
 // 检查路径指向的对象是否为目录，保留 Boost 报告的访问错误。

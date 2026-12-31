@@ -22,7 +22,7 @@ class FdWrapper {
   // 移动构造同时清空来源，来源退出作用域时不会再关闭该描述符。
   FdWrapper(FdWrapper &&o)
       : fd_(o.release()) {}
-  // 即使初始化中途返回，已经接管的描述符也随对象销毁而关闭。
+  // EventLoop 启动失败返回时成员仍持有已打开的描述符，直到重新赋值、显式关闭或析构。
   ~FdWrapper() { close(); }
 
   // convert to fd implicit.
@@ -34,7 +34,7 @@ class FdWrapper {
   // get the ownership of other fd.
   // 禁止通过赋值复制关闭责任。
   FdWrapper &operator=(const FdWrapper &) = delete;
-  // 移动赋值会先释放当前资源，调用方应传入不同的对象。
+  // 先关闭再接管，若对自身做移动赋值，原描述符会被关闭且对象变空。
   FdWrapper &operator=(FdWrapper &&o) {
     // 覆盖成员前先关闭原编号，以免丢失清理入口。
     close();

@@ -62,11 +62,9 @@ struct Address {
     // Normalize address type to TCP (0) for comparison purposes
     // This allows comparing addresses regardless of their transport type
     // Used for detecting invalid addresses (0.0.0.0:0) across different protocols
-    // 复制后再改写，调用方持有的原地址仍保留协议。
+    // 只清除副本的协议位，AddressList 去重时仍要比较原地址的协议。
     auto v = *this;
-    // 把类型字段归零，其他字节保持原样。
     v.type = TCP;
-    // 借助整数转换交回可直接与零比较的编码。
     return v;
   }
   // 生成带协议名和数值端口的可读地址。
@@ -84,7 +82,6 @@ struct Address {
   std::string ipStr() const {
     // 借用 IP 字段的四个字节，避免把整型数值直接当作十进制地址。
     auto &arr = *reinterpret_cast<const std::array<uint8_t, 4> *>(this);
-    // 逐段输出四个字节，顺序与完整地址一致。
     return fmt::format("{}.{}.{}.{}", arr[0], arr[1], arr[2], arr[3]);
   }
   // 将 UNIX 端点还原为监听和连接双方约定的本地路径。
@@ -96,7 +93,7 @@ struct Address {
     }
     // 排除空槽和越界编号，保证所选前缀可供格式化。
     if (UNLIKELY(ip == 0 || ip >= sizeof(kUnixDomainSocketPrefix) / sizeof(kUnixDomainSocketPrefix[0]))) {
-      // 把无效下标交给直接调用方，便于定位错误的端点配置。
+      // Listener 停机时跳过无效路径，sync::ConnectionPool::acquire 则直接解引用结果，要求下标有效。
       return makeError(StatusCode::kInvalidFormat, "invalid ip: {}", ip);
     }
     // 在固定前缀后拼入端口号，生成双方使用的同一文件名。
@@ -107,16 +104,12 @@ struct Address {
   folly::SocketAddress toFollyAddress() const {
     // UNIX 地址按路径初始化，跳过 IPv4 转换。
     if (UNLIKELY(type == Type::UNIX)) {
-      // 先保留默认地址，路径无效时本接口没有独立的错误返回通道。
+      // 路径构造失败时返回默认对象，调用方拿不到 domainSocketPath 的错误码。
       folly::SocketAddress ret;
-      // 复用前缀校验和文件名拼接规则。
       auto result = domainSocketPath();
-      // 仅在路径构造成功后设置套接字地址。
       if (LIKELY(bool(result))) {
-        // 让 Folly 按本地套接字路径解释字符串。
         ret.setFromPath(*result);
       }
-      // 路径错误时交回未设置路径的默认对象。
       return ret;
     }
     // 其余类型均用 IPv4 字节和端口构造套接字地址，协议仍由外层持有。
@@ -139,7 +132,7 @@ struct Address {
     Address addr(0, 0, type);
     // 把四段数字直接写到地址对象起始的四个字节中。
     auto &arr = *reinterpret_cast<std::array<uint8_t, 4> *>(&addr);
-    // 按四段八位数和一个十六位端口扫描，此处不另查尾部剩余文本。
+    // 四段地址各占一个字节，端口占两个字节，扫描成功后不再检查是否耗尽输入。
     auto r = scn::scan(sv, "{}.{}.{}.{}:{}", arr[0], arr[1], arr[2], arr[3], addr.port);
     // 扫描失败就丢弃可能已写入的部分字段，统一返回全零地址。
     return r ? addr : Address{};
@@ -153,13 +146,11 @@ struct Address {
     auto pos = sv.find(delimiter);
     // 找到分隔串才尝试解析协议枚举。
     if (pos != sv.npos) {
-      // 只截取分隔串之前的名称，保留原输入用于回退。
+      // 只对协议名做忽略大小写的枚举匹配，保留原输入用于回退。
       auto addressType = sv.substr(0, pos);
-      // 忽略大小写匹配枚举，允许不同大小写的协议写法。
       auto opt = magic_enum::enum_cast<Type>(addressType, magic_enum::case_insensitive);
       // 仅识别出协议时才剥离前缀。
       if (opt) {
-        // 将剩余的数字地址交给指定类型的扫描入口。
         return fromString(sv.substr(pos + delimiter.size()), *opt);
       }
     }
@@ -171,12 +162,11 @@ struct Address {
   static Result<Address> from(std::string_view sv) {
     // 先按可选协议规则生成八字节端点。
     auto addr = fromString(sv);
-    // 这里检查完整编码，协议非零的零 IP 零端口仍可能通过。
+    // 判空包含协议位，因此 RDMA://0.0.0.0:0 能通过这里，却会被 AddressList::push 过滤。
     if (UNLIKELY(!addr)) {
       // 全零结果转成格式错误并带回原始输入。
       return makeError(StatusCode::kInvalidFormat, "invalid address: {}", sv);
     }
-    // 返回解析所得端点，后续加入地址列表时还会独立判空。
     return addr;
   }
 
@@ -242,7 +232,7 @@ struct AddressList {
   // 返回去重后的候选数，连接管理器据此识别多地址端点。
   size_t size() const { return addrs_.size(); }
   // Return the first address in canonical order, or an invalid address if empty.
-  // 连接管理器可从规范顺序的首项读取协议，空集合返回全零值。
+  // connectLoop 按排序后的首项选择初始单地址建连超时，插入时并未校验各地址协议一致。
   Address front() const { return addrs_.empty() ? Address{} : addrs_.front(); }
   // 按规范顺序取副本，调用方负责保证下标小于集合大小。
   Address operator[](size_t idx) const { return addrs_[idx]; }
@@ -272,7 +262,6 @@ struct AddressList {
   std::string str() const {
     // 只有一个地址时沿用单地址的显示格式。
     if (addrs_.size() == 1) {
-      // 直接返回完整地址，不加列表括号。
       return addrs_.front().str();
     }
     // 空集合和多个地址都用方括号包围。
@@ -286,7 +275,6 @@ struct AddressList {
       // 每个成员都保留协议和端口以区分不同传输路径。
       out += addrs_[i].str();
     }
-    // 补齐右括号，空集合得到一对空括号。
     out += "]";
     return out;
   }
@@ -319,7 +307,6 @@ struct std::hash<hf3fs::net::AddressList> {
       // 把前缀散列和当前地址的完整编码一起混合。
       hash = folly::hash::hash_combine(hash, uint64_t(addr));
     }
-    // 返回整个地址集合的散列值。
     return hash;
   }
 };

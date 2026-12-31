@@ -7,7 +7,7 @@ namespace hf3fs {
 // 供配置加载和 FUSE 令牌读取共用，保留换行和首尾空白。
 Result<std::string> loadFile(const Path &path) {
   try {
-    // 输入流默认用状态位报告打开失败，此处没有单独检查。
+    // 这里不检查打开状态，KvCacheLib 首次加载配置时会先单独检查文件是否存在。
     std::ifstream file(path);
     // 用内存流收集内容，返回值无需依赖文件流的生命周期。
     std::stringstream buffer;
@@ -29,7 +29,7 @@ Result<Void> storeToFile(const Path &path, const std::string &content) {
     std::ofstream file(path);
     // 按字符串长度写入，不额外补换行，也不检查流状态位。
     file << content;
-    // 此处仅构造成功结果，退出作用域时由文件流析构关闭，未核验刷新结果。
+    // persistConfig 据此记录成功日志，但文件流析构时的刷新和关闭结果都未检查。
     return Void{};
   // 打开或写入仅设置失败位时不会进入此分支。
   } catch (const std::exception &e) {
