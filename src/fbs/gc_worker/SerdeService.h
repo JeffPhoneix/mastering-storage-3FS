@@ -21,13 +21,13 @@ struct GcWorkerRsp {
 };
 
 /// A TDigest-based distribution: min, percentiles, and max.
-// fillDistribution 将摘要各项四舍五入到一位小数，单位随采样字段取秒或次数，无样本时保留全零。
+// computeAccessStats 只为有样本的分布调用 fillDistribution，秒数和访问次数都保留一位小数。
 struct Distribution {
-  // 样本下界可能来自一次也未访问的对象，单看零值无法区分空分布。
+  // 空分布各项均为零，访问次数的最小值为零也可能表示确有对象从未被访问。
   SERDE_STRUCT_FIELD(min, float{0});
   // 从摘要估计下四分位数，表示样本低端四分之一处的取值。
   SERDE_STRUCT_FIELD(p25, float{0});
-  // 中位数描述排序后居中的样本水平，极大值对它的影响小于对均值的影响。
+  // 与其他分位数一样，中位数由摘要估算，未必等于某个对象的实际采样值。
   SERDE_STRUCT_FIELD(p50, float{0});
   // 上四分位数与 p25 一起界定中间约一半样本的取值范围。
   SERDE_STRUCT_FIELD(p75, float{0});
@@ -35,7 +35,7 @@ struct Distribution {
   SERDE_STRUCT_FIELD(p90, float{0});
   // 第九十九分位数用于观察高端约百分之一的样本，与单个最大值分开返回。
   SERDE_STRUCT_FIELD(p99, float{0});
-  // 保留摘要中的样本上界，便于判断最老对象或最高访问次数偏离 p99 的程度。
+  // 取实际样本最大值再舍入，便于和估算的 p99 比较。
   SERDE_STRUCT_FIELD(max, float{0});
 };
 
@@ -49,7 +49,7 @@ struct HotspotEntry {
   SERDE_STRUCT_FIELD(totalSize, uint64_t{0});
   // 取该组首个对象的 user 属性，缺失时留空，后续对象不会改写它。
   SERDE_STRUCT_FIELD(user, String{});
-  // 用扫描起点减去各对象的有效访问时间，得到距上次访问的秒数分布。
+  // 用扫描起点的整秒值减去有效访问秒数，访问时间晚于扫描起点时差值可为负。
   SERDE_STRUCT_FIELD(ageDistribution, Distribution{});
   // 每个热点对象贡献一次副本间取最大值后的访问次数，零次也参与分位数估计。
   SERDE_STRUCT_FIELD(accessCountDistribution, Distribution{});
@@ -64,9 +64,9 @@ struct HotspotEntry {
 enum class GcChainState : uint8_t {
   // 初始、正常收尾和列举失败后均可处于空闲态，判断结果还要查看时间和错误字段。
   IDLE = 0,      // waiting for the next scan cycle
-  // 开始从链头列举对象并清除上轮错误，此时数量和表统计仍可能来自上轮。
+  // 开始列举时清除上轮错误，列举成功后仍在此状态下扫描残留的 GcChunk。
   LISTING = 1,   // Phase 1: listing blobs from the head target
-  // 向其他正在提供服务的副本补查访问记录，合并失败且启用中止策略时直接回到空闲态。
+  // 从第二个 SERVING 目标起补查访问记录，按配置避开同步盘时跳过该目标不算合并失败。
   MERGING = 2,   // Phase 2: merging access timestamps from other serving targets
   // 启用淘汰后先发布此状态再评估规则，即使最终没有候选对象也会进入该阶段。
   EVICTING = 3,  // Phase 3: evicting LRU blobs
@@ -75,7 +75,7 @@ enum class GcChainState : uint8_t {
 /// Per-table blob count and size within a chain.
 // 同一行同时保留扫描时的访问分布和淘汰后的存量，即便本轮删空该表也保留这一行。
 struct GcTableStats {
-  // 按用户属性映射后的有效表名汇总，实际条件删除仍要按物理表分组。
+  // 已配置表以最后一条匹配的虚拟表映射为准，未命中或未配置的表保留物理表名。
   SERDE_STRUCT_FIELD(table, String{});
   // 起初计入扫描到的全部对象，淘汰收尾重算时只排除确认删除成功的条目。
   SERDE_STRUCT_FIELD(blobCount, uint64_t{0});
@@ -94,13 +94,13 @@ struct GcTableStats {
   SERDE_STRUCT_FIELD(blobCountBySize, (robin_hood::unordered_map<uint64_t, uint64_t>{}));
   /// Top-K hotspot root keys for this table, ranked by blob count.
   /// Controlled by gc_worker.hotspot_topk config; empty when topk=0.
-  // 实现按总字节数选取各物理表内的前 K 项再追加，K 为零时跳过根键统计。
+  // 各物理表按根键总字节数分别取前 K 项，合入同一虚拟表后可超过 K 项，K 为零时不采集。
   SERDE_STRUCT_FIELD(hotspots, std::vector<HotspotEntry>{});
   /// Distribution (seconds) of each blob's (accessTime - createTime) for this
   /// table.  This represents how long a blob had already existed at the moment
   /// it was last reused (accessed), i.e. the blob's "reuse age".
   /// MIN/P25/P50/P75/P90/P99/MAX, seconds, 1 decimal.
-  // 仅合并访问次数大于零的对象参与，创建时间缺失或不早于有效访问时间时按零秒采样。
+  // 仅对合并访问次数大于零的对象计算有效访问秒数减创建秒数，创建时间缺失或差值为负时记零。
   SERDE_STRUCT_FIELD(reuseAgeDistribution, Distribution{});
   /// Reuse age for STATE blobs with merged accessCount > 0, using only the
   /// merged primary timestamp: max(primaryAccessTime - createTime, 0).
@@ -117,7 +117,7 @@ struct GcTableStats {
   /// Fraction in [0, 1] of this table's scanned blobs whose merged accessCount
   /// is zero. Zero when the table has no scanned blobs. Unlike percentiles this
   /// is an exact count ratio, so it does not lose the never-accessed share.
-  // 用合并次数为零的对象数除以全表扫描样本数，分母为零时返回零。
+  // 分母为本链该表的扫描对象数，未参与合并的副本上即使有访问也不会改变此占比。
   SERDE_STRUCT_FIELD(zeroAccessCountRatio, float{0});
   /// Number of scanned blobs that contributed to accessCountDistribution and
   /// zeroAccessCountRatio, i.e. the ratio's denominator. Unlike blobCount it is
@@ -130,7 +130,7 @@ struct GcTableStats {
 /// Per-chain summary within a disk, exposed via the getDiskStatus RPC.
 /// For local-head chains, all fields are populated from the GC status map;
 /// for non-head chains, only chainId and isLocalHead are meaningful.
-// 查询按链号复制最新发布的单链状态，再用磁盘快照恢复链号、归属和容量，未找到状态时保留快照原值。
+// 查询按链号补入已发布的状态，链号、归属和配额沿用磁盘快照，归属迁出后仍可能读到本机旧进度。
 struct GcChainSummary {
   // 同一条链可能出现在多块盘上，扫描器按此编号去重，查询也用它查找共享状态。
   SERDE_STRUCT_FIELD(chainId, flat::ChainId{});
@@ -144,19 +144,19 @@ struct GcChainSummary {
   // 查询读取最近发布的阶段，无对应处理记录时沿用磁盘快照中的空闲初值。
   SERDE_STRUCT_FIELD(state, GcChainState{GcChainState::IDLE});
   /// Wall-clock time when the current (or last) scan started (Phase 1 begins).
-  // 条件删除用扫描起点的秒值作为主、辅访问时间上限，访问时间超过上限时拒绝删除。
+  // 条件删除把扫描起点的整秒值同时写入主、辅上限，任一分量超过上限才触发时间冲突，同秒访问可通过。
   SERDE_STRUCT_FIELD(scanStartTime, UtcTime{});
   /// Number of blobs on this chain found during the last Phase 1 scan.
-  // 列举完成后以已配置表和未知表的条目总数覆盖旧值，中途退出不会发布半轮计数。
+  // 基准列举成功且残留清理协程返回后才发布已配置表和未知表的对象总数，列举中断时沿用旧值。
   SERDE_STRUCT_FIELD(totalBlobs, uint64_t{0});
   /// Total blob size in bytes found during the last Phase 1 scan.
   // 全链扫描到的对象长度之和以字节计，淘汰成功后仍保留扫描时的总量。
   SERDE_STRUCT_FIELD(totalSize, uint64_t{0});
   /// Per-table statistics, populated in Phase 3 after merging replica access metadata.
-  // 合并后按表名排序发布，合并失败且要求中止时仍可看到上一轮的表统计。
+  // 合并失败且配置要求中止时，链总量已更新而表统计仍沿用上轮，否则按已取得的访问记录统计并按表名排序。
   SERDE_STRUCT_FIELD(tableStats, std::vector<GcTableStats>{});
   /// Per-chain capacity limit in bytes (computed from disk space and EC scaling).
-  // 按链的目标顺序取首个已算出的字节配额，找不到则留零，查询时以磁盘快照值为准。
+  // 按目标顺序取首个已有的字节配额，缺失时为零，同链跨盘调度只采用首次入选的摘要值。
   SERDE_STRUCT_FIELD(capacityLimit, uint64_t{0});
   /// How long Phase 1 (list blobs from head target) took, in milliseconds.
   // 从列举开始计到协程返回的毫秒数，失败也更新，不含随后清理残留 GcChunk 的时间。
@@ -172,7 +172,7 @@ struct GcChainSummary {
   // 统计 evictByRules 从规则评估到返回的毫秒数，未执行该阶段时不会重置。
   SERDE_STRUCT_FIELD(lastGcDurationMs, int64_t{0});
   /// Number of blobs evicted (deleted) in the last eviction round.
-  // 淘汰阶段结束时汇总逐项返回成功的条件删除次数，仅选为候选的对象不计入。
+  // 淘汰结束回到 IDLE 时才发布成功删除数，本轮未进入淘汰阶段时三项淘汰计数均沿用旧值。
   SERDE_STRUCT_FIELD(evictedBlobs, uint64_t{0});
   /// Bytes evicted in the last eviction round.
   // 按删除成功条目的扫描长度累加字节数，EC 分片可能仍待清理，磁盘可用空间未必同步增加。
@@ -184,14 +184,14 @@ struct GcChainSummary {
   // 列举中断、合并失败中止和仅扫描也会在回到空闲时更新时间，不能用它证明淘汰成功。
   SERDE_STRUCT_FIELD(lastGcTime, UtcTime{});
   /// Most recent error message encountered during this chain's processing.
-  // 保存列举请求失败或合并中止的原因，新一轮开始时清空，单项删除错误只计入跳过数并记录日志。
+  // 只记录基准列举请求失败或因合并失败中止的原因，避让同步盘、停机或归属变化导致列举退出时仍为空。
   SERDE_STRUCT_FIELD(lastError, String{});
   /// When the most recent error occurred.
   // recordError 在发布错误时取当前时间，下一轮与错误文本一起清零。
   SERDE_STRUCT_FIELD(lastErrorTime, UtcTime{});
   /// Whether boost mode engaged in the last round because the bytes marked for
   /// eviction exceeded gc_evict_size_limit_per_chain.
-  // 每轮先清除此标志，仅在启用加速且待删字节数严格超过非零单链预算时置真。
+  // 每轮先清零加速字段，启用加速且候选字节数超过非零单链预算时生成加速计划，回到 IDLE 时才发布。
   SERDE_STRUCT_FIELD(deleteBoostActive, bool{false});
   /// Effective delete batch size used by boost mode (base batch scaled by the
   /// capped backlog ratio); 0 when not boosted.
@@ -199,11 +199,11 @@ struct GcChainSummary {
   SERDE_STRUCT_FIELD(deleteBoostBatchSize, uint32_t{0});
   /// Number of concurrent conditional-remove batches used by boost mode;
   /// 0 when not boosted.
-  // 加速计划允许同时执行的删除批次数至少为一，零表示本轮未启用加速。
+  // 加速时每波最多并发的批次数至少为一，处于 EVICTING 时查询仍会读到轮初的零值。
   SERDE_STRUCT_FIELD(deleteBoostConcurrency, uint32_t{0});
   /// Per-round eviction budget used by boost mode after applying
   /// evict_size_limit_multiplier; 0 when not boosted.
-  // 按加速倍率放大单链字节预算，超过无符号 64 位范围时取最大值。
+  // 记录制定计划时放大后的字节预算，调度时会重读基础限额，实际删除量也可能因整批提交而超出预算。
   SERDE_STRUCT_FIELD(deleteBoostEvictSizeLimit, uint64_t{0});
   /// Backlog-ratio cap applied to the base delete batch size by boost mode
   /// (gc_delete_boost.max_batch_ratio); 0 when not boosted.
@@ -250,16 +250,16 @@ struct GcDiskStatus {
   SERDE_STRUCT_FIELD(lastUpdateTime, UtcTime{});
 };
 
-// gc-status 先按工作节点选择服务地址，再用此请求读取该服务已有的磁盘快照。
+// 请求发往选定的 GC 工作节点，过滤条件只作用于该节点已发布的磁盘快照。
 struct GetDiskStatusReq {
   // Optional filter: if non-empty, only return status for these node IDs.
   // 空列表返回快照中的全部磁盘，非空时按存储节点号集合筛选，重复编号不会重复返回磁盘。
   SERDE_STRUCT_FIELD(nodeIds, std::vector<flat::NodeId>{});
 };
 
-// 操作器分别在读锁内复制磁盘列表和链状态指针，再逐链加读锁取值，各链进度可能来自不同时刻。
+// getDiskStatus 分别复制磁盘列表和链状态指针，再逐项加读锁取值，同一条链在不同盘上的进度也可能不同。
 struct GetDiskStatusRsp {
-  // 尚未发布快照或没有匹配节点时可成功返回空列表，命令行收到响应后再按链号筛选。
+  // 尚未发布快照或没有匹配节点时成功返回空列表，读取状态不会触发空间查询或新一轮扫描。
   SERDE_STRUCT_FIELD(disks, std::vector<GcDiskStatus>{});
 };
 
