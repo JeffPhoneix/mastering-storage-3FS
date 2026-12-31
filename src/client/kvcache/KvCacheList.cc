@@ -59,7 +59,7 @@ CoTryTask<KvBlobList> KvCacheClient::listBlobs(const std::string &table,
 
   // 请求按值进入子协程，表名和配置借用到父协程收齐结果为止。
   auto listOneTarget = [this, &table, &config, timeout_us](ListReq req) -> CoTask<Result<KvBlobList>> {
-    // 每个目标独立执行事务，按列举策略应用重试及微秒超时限制。
+    // 每个目标单独启动事务，底层读重试和整页事务重试各有预算。
     auto results = co_await startTransactions<ListReq, KvBlobList>(
         // 用单元素视图把协程内的请求交给批量事务框架。
         std::span<ListReq>{&req, 1},
@@ -74,7 +74,7 @@ CoTryTask<KvBlobList> KvCacheClient::listBlobs(const std::string &table,
         config,
         // 列举已指定链，事务策略跳过按键解析 CR 链表。
         KvApiType::kListBlobs,
-        // 透传可选超时，限制本目标的重试时间。
+        // 正值按微秒收紧各层重试时限，零或未指定时沿用配置。
         timeout_us);
     // 单请求对应唯一结果，保留最后一次尝试的错误或整页对象。
     co_return std::move(results[0]);
@@ -83,7 +83,7 @@ CoTryTask<KvBlobList> KvCacheClient::listBlobs(const std::string &table,
   // --- Single target (0 or 1 targetIds) ---
   // 无指定副本或只指定一个时，无需建立并行任务或合并时间。
   if (targetIds.size() <= 1) {
-    // 空列表让路由策略选取目标，单元素列表固定副本。
+    // GC 首轮列举不指定目标，存储客户端默认选链头，补查访问时间时则逐次指定一个副本。
     auto targetId = targetIds.empty() ? std::nullopt : std::optional(targetIds[0]);
     // 此分支只有一个消费者，可以移交原游标。
     auto r = co_await listOneTarget(ListReq{chainId, std::move(cursor), maxResults, targetId});
@@ -139,16 +139,16 @@ CoTryTask<KvBlobList> KvCacheClient::listBlobs(const std::string &table,
     }
     // 借用成功页，稍后还需读取其中的对象时间。
     auto &blobList = *results[ti];
-    // 有游标表示该副本报告还有剩余区间。
+    // 只比较实际返回的游标，缺少游标也可能是整页都未能解码。
     if (blobList.nextCursor) {
-      // 下扫时取最大的排他上界，相同边界保留先遇到的目标。
+      // 按原始块号取最大值，相等时保留输入靠前的目标，与各任务完成先后无关。
       if (!maxCursor || blobList.nextCursor->chunkIdEnd > maxCursor->chunkIdEnd) {
-        // 保存较保守的继续位置，避免按另一个副本更远的进度跳页。
+        // 若一个边界是另一个的前缀，较长的块号更大，但短键在存储扫描中反而先出现。
         maxCursor = blobList.nextCursor;
         // 基准键集合始终来自提供该边界的同一页。
         primaryIdx = ti;
       }
-    // 尚无候选时，首个已扫完的副本也可以作为基准。
+    // 暂以首个无游标的成功页为基准，即使该页为空也不按对象数另选。
     } else if (primaryIdx == results.size()) {
       // No cursor (full scan completed) — use as fallback primary
       // 后面若出现带游标的成功页，仍会替换这一候选。
@@ -169,9 +169,9 @@ CoTryTask<KvBlobList> KvCacheClient::listBlobs(const std::string &table,
   // key → (max primaryTs, max secondaryTs, max createTime)
   // 分开保存两个访问时间分量和创建时间，三者可能来自不同副本。
   struct MergedTs {
-    // 高三十二位为主访问时间，零表示未访问。
+    // 高三十二位记录读操作的 UTC 纪元秒数，零表示没有记录该时间。
     uint32_t primaryTs = 0;
-    // 低三十二位为次访问时间，按秒独立取最大值。
+    // 低三十二位记录检查操作的 UTC 纪元秒数，可来自另一个副本。
     uint32_t secondaryTs = 0;
     // 记录同键对象在其他成功页上的最晚创建时间。
     UtcTime createTime;
@@ -209,11 +209,11 @@ CoTryTask<KvBlobList> KvCacheClient::listBlobs(const std::string &table,
   // 只在其他副本出现的键不会扩充结果。
   merged.blobs.reserve(primaryBlobs.size());
 
-  // 按基准页原有顺序交付，保持游标和页尾一致。
+  // 按基准页顺序输出，即使其他副本上的同键创建时间更晚也不替换基准版本。
   for (auto &blob : primaryBlobs) {
     // 查找同键在其他副本上的时间观测。
     auto it = tsMap.find(blob.key.key);
-    // 没有匹配时完整保留当前对象的元数据。
+    // 只有其他成功页也包含此键时才更新三个时间字段。
     if (it != tsMap.end()) {
       // 取出其他副本分别累积的三个最大值。
       auto &ts = it->second;
@@ -282,7 +282,7 @@ CoTryTask<KvBlobList> KvCacheClient::listBlobsImpl(KvExecutionContextWrapper &co
   ChunkId metaEnd(endStr);
 
   // Validate cursor: chunkIdEnd must be within the table-scoped MetaChunk range.
-  // 已配置表只按排他上界解释游标。
+  // 此入口忽略 inclusive，不能借用未知表扫描返回的包含式游标。
   if (cursor) {
     // 游标必须高于下界且不得超过本表的初始上界。
     if (cursor->chunkIdEnd <= metaBegin || cursor->chunkIdEnd > metaEnd) {
@@ -294,11 +294,11 @@ CoTryTask<KvBlobList> KvCacheClient::listBlobsImpl(KvExecutionContextWrapper &co
   // 首次从表末端下扫，后续从上页留下的边界继续。
   ChunkId chunkIdEnd = cursor ? cursor->chunkIdEnd : metaEnd;
 
-  // 构造单链范围查询，页长限制作用于原始块记录。
+  // 页长限制的是原始块数，传零会被存储客户端的范围校验拒绝。
   auto op = context.createListChunksOp(chainId, metaBegin, chunkIdEnd, maxResults);
   // 显式目标若不在服务副本中，存储路由会返回错误。
   op.preferredTargetId = targetId;
-  // 经事务上下文挂起等待，恢复后操作对象中才有响应。
+  // 包装器通过事务上下文等待整批结束，批调用本身失败会触发致命检查。
   co_await context.listChunks({&op, 1});
 
   // 等待结束还需判断这一项是否查询成功。
@@ -312,7 +312,7 @@ CoTryTask<KvBlobList> KvCacheClient::listBlobsImpl(KvExecutionContextWrapper &co
   // 原始块数是成功解码对象数的上限。
   blobList.blobs.reserve(op.result.chunkMetaVec.size());
 
-  // 依存储返回顺序处理元数据，不按逻辑键重新排序。
+  // 旧格式块号逐字节取反后排序，首个不同字节较大的先返回，短键则排在它的扩展键之前。
   for (auto &chunkMeta : op.result.chunkMetaVec) {
     // Extract blobId from the MetaChunk's chunkId (replace 0x11 prefix with 0x10).
     // 保留物理键后缀，仅将类型字节换成对象数据标识。
@@ -365,7 +365,7 @@ CoTryTask<KvBlobList> KvCacheClient::listBlobsImpl(KvExecutionContextWrapper &co
     auto smallestBlobId = blobKeyToChunkId(smallestPhysicalKey);
     // 换回元数据类型，确保续扫上界与查询区间一致。
     auto smallestMetaChunkId = getKvChunkId(smallestBlobId, KvMetaChunk);
-    // 排他上界也会跳过以该标识为前缀的扩展键，本路径没有未知表扫描的预读补偿。
+    // 例如页尾为 a 时，排他上界会跳过排在 a 之后的 ab，已配置表没有预读补偿。
     blobList.nextCursor = ListCursor{std::move(smallestMetaChunkId)};
   }
 

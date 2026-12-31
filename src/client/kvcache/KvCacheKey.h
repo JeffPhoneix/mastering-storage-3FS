@@ -64,13 +64,13 @@ struct BinaryKey {
 /// Unique key identifying a blob in the KvCache tree.
 // 把对象标识与树内位置一起交给客户端，不同映射策略会使用其中不同字段。
 struct KvBlobKey {
-  // 逻辑键与表名拼成物理键，块标识不另存树深度。
+  // 表名和逻辑键决定块号后缀，根键和深度即使参与选链，也无法区分同链同表下的同名对象。
   std::string key;                  // Blob unique identifier
   // 同树节点共用的逻辑根键，用于确定链窗口或分区。
   std::string root;                 // Root key of the tree
   // 根深度为零，文件布局按深度在分区内逐链推进。
   uint32_t depth = 0;               // Depth in the tree (root node depth=0)
-  // 可选条件版本不参与物理寻址，提供时要求非空且由调用方保证全局唯一。
+  // 此字段只校验非空，写入重试用 BlobWriteCtx 的标签，条件删除用 KvBlobInfo.meta.etag。
   std::optional<std::string> etag;  // Optional ETag for conditional read/write. Must be globally unique (UUID).
 
   // 空对象可先构造再填充，默认键值无法通过校验。
@@ -100,9 +100,8 @@ struct KvBlobKey {
       // 拒绝把其他节点描述成根的输入。
       return makeError(StorageClientCode::kInvalidArg, "depth=0 but key != root");
     }
-    // 未指定版本可以通过，显式传入空字符串则不可以。
+    // 省略标签合法，显式传入时不检查 UUID 格式或全局唯一性。
     if (etag.has_value() && etag->empty()) {
-      // 不将空条件悄悄降级成无条件操作。
       return makeError(StorageClientCode::kInvalidArg, "etag must not be empty when provided");
     }
     // 字段一致只表示参数通过检查，不代表对象已经存在。
@@ -132,7 +131,7 @@ inline Result<Void> validateTableName(const std::string &table) {
     // 在拼出歧义前缀前返回参数错误。
     return makeError(StorageClientCode::kInvalidArg, "table name must not contain ':'");
   }
-  // 这里只检查命名规则，配置是否存在由客户端另查。
+  // 这里只检查命名规则，validateAndGetConfig 还会查表，未知表扫描只按键格式拆分。
   return Void{};
 }
 
@@ -158,7 +157,7 @@ inline BinaryKey makePhysicalKey(const std::string &table, const std::string &lo
 inline BinaryKey parsePhysicalKey(const std::string &physicalKey, const std::string &table) {
   // 前缀长度包含表名之后的一个分隔字节。
   auto prefixLen = table.size() + 1;  // table + ':'
-  // 原样保留后缀，即使逻辑键中还包含冒号。
+  // 保留后缀中的冒号和零字节，恰好只有表名前缀时会得到空键，此处不调用 KvBlobKey::validate。
   return BinaryKey(physicalKey.substr(prefixLen));
 }
 

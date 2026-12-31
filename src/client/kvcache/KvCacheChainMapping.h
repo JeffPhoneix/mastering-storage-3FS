@@ -29,7 +29,7 @@ inline constexpr uint64_t kPerBlobEcSpreadSeed = 0x6b7663616365ec03ull;
 /// Select within a fixed pool of adjacent partitions, preserving the group offset.
 /// The caller validates the routing-dependent partition count before using this layout.
 /// Keep the hash/seed stable: overwrites and CLI inspection must agree on the target.
-// 把 CR 链表下标映射为显式 EC 组号，调用方再按实际 EC 链表容量检查。
+// 按 CR 链在表中的下标选组，allocatePerBlobEcGroup 另查 EC 表，组号越界时返回路由错误。
 inline Result<uint32_t> selectPerBlobEcGroup(const std::string &table,
                                              const std::string &key,
                                              uint32_t crChainIdx,
@@ -52,11 +52,11 @@ inline Result<uint32_t> selectPerBlobEcGroup(const std::string &table,
   auto partition = crChainIdx / chainsPerTree;
   // 保留分区内的组序号，扩散只改变目标分区。
   auto localGroup = (crChainIdx % chainsPerTree) / crGroupSize;
-  // 将分区号向下对齐到相邻分区池的首个分区。
+  // 对齐到这批相邻分区的起点，rebuildResolvedTableConfigs 已要求分区总数是扩散倍数的整数倍。
   auto poolBegin = partition / spreadFactor * spreadFactor;
   // 将表名与逻辑键共同纳入扩散选择。
   auto physicalKey = makePhysicalKey(table, key);
-  // 按完整物理键散列，覆盖写可复现同一池内的选择。
+  // 同一批分区内按物理键选择目标，因此同一条 CR 链上的不同键也可能落到不同 EC 组。
   auto hash = folly::hash::SpookyHashV2::Hash64(physicalKey.data(), physicalKey.size(), kPerBlobEcSpreadSeed);
   // 先选池内分区，再乘每分区组数并加回局部组号，使用宽整数计算。
   uint64_t group = (uint64_t(poolBegin) + hash % spreadFactor) * (chainsPerTree / crGroupSize) + localGroup;
@@ -84,14 +84,14 @@ inline double perBlobEcFraction(const std::string &s, uint64_t seed) {
 /// A write uses a per-blob group iff BOTH levels pass. Deterministic on (root, key), so the choice
 /// is stable across retries and overwrites of the same blob. The caller is responsible for first
 /// checking that a per-blob allocator is configured.
-// 写入和迁移按相同的逻辑根键、节点键及比例决定是否选用显式组。
+// 配有分配器时，写入和迁移按逻辑根键和节点键筛选显式组，读已有对象则以元数据为准。
 inline bool shouldUsePerBlobEc(const std::string &key, const std::string &root, double rootRatio, double keyRatio) {
   // 根比例达到一时跳过整树筛选，否则同根节点一起通过或被排除。
   if (rootRatio < 1.0 && perBlobEcFraction(root, kPerBlobEcRootSeed) >= rootRatio) {
     // 树未入选时无需再计算单键采样值。
     return false;
   }
-  // 仅严格低于单键比例的节点入选，此处的逻辑键未拼表名前缀。
+  // 单键采样始终严格比较，表名不参与两级采样，跨表同根同键在相同比例下结果相同。
   return perBlobEcFraction(key, kPerBlobEcKeySeed) < keyRatio;
 }
 
@@ -108,7 +108,7 @@ inline bool shouldUsePerBlobEc(const std::string &key, const std::string &root, 
 struct CrChainSelection {
   // 零基下标供显式 EC 分配器按连续 CR 链分组。
   uint32_t index;
-  // 实际链号用于向存储客户端提交该对象的操作。
+  // 实际链号用于访问元数据和回收块，也是 buildImplicitEcGroup 查询全局映射的键。
   flat::ChainId chainId;
 };
 
@@ -219,7 +219,7 @@ class FileLayoutV1ChainMapper : public KvChainMapper {
     }
     // 获取有序链表的实际长度用于检查分区完整性。
     auto tableSize = static_cast<uint32_t>(chains.size());
-    // 尾部分区不足一整组时，深度推进可能越过表尾。
+    // 分区数按整数除法计算，若允许余数，表尾的链就永远不会被选中。
     if (tableSize % chainsPerTree != 0) {
       // 同时报告总链数和分区宽度，便于核对布局配置。
       return MAKE_ERROR_F(StorageClientCode::kInvalidArg,
@@ -238,7 +238,7 @@ class FileLayoutV1ChainMapper : public KvChainMapper {
     // 种子一另选根在分区中的起点，避免直接复用分区散列值。
     auto rootOffset = static_cast<uint32_t>(
         folly::hash::SpookyHashV2::Hash64(physicalRoot.data(), physicalRoot.size(), 1) % chainsPerTree);
-    // 从根起点按深度推进，取模后仍落在本分区内。
+    // 根偏移与深度先按三十二位无符号数相加，和溢出时先回绕再对分区宽度取模。
     auto offset = (rootOffset + key.depth) % chainsPerTree;
     // 分区首链下标加上层级偏移，得到全表位置。
     auto chainIdx = partitionIdx * chainsPerTree + offset;
@@ -304,7 +304,7 @@ class HashV2ChainMapper : public KvChainMapper {
     // 根散列对分区总数取模，结果是分区号而非链下标。
     auto partitionIdx = static_cast<uint32_t>(
         folly::hash::SpookyHashV2::Hash64(physicalRoot.data(), physicalRoot.size(), 0) % numPartitions);
-    // 沿用种子零，根节点的两个模数有公因子时可选偏移会受限。
+    // 根节点两次散列相同，例如分区数和分区宽度都是四时，分区号为二的根只能取区内偏移二。
     auto blobOffset = static_cast<uint32_t>(
         folly::hash::SpookyHashV2::Hash64(physicalKey.data(), physicalKey.size(), 0) % chainsPerTree);
     // 把局部偏移加到对齐的分区首链位置。

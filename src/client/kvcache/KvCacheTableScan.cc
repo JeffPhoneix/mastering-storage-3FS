@@ -106,7 +106,7 @@ CoTryTask<KvCacheClient::UnknownTableChunkList> KvCacheClient::listUnknownTableC
     // 拒绝截断计数，否则可能把缺少预读记录误判为区间结束。
     co_return makeError(StorageClientCode::kInvalidArg, "maxResults leaves no room for scan lookahead");
   }
-  // 原子读取共享配置，跨越异步等待时仍持有本页采用的表集合。
+  // 每页重新取得配置快照，游标只保留键位置，跨页热更新可能改变要排除的表。
   auto snapshot = getEffectiveConfig();
   // 缺少配置时不能把所有表都当作未知表。
   if (!snapshot) co_return makeError(StorageClientCode::kNotInitialized, "effective config not initialized");
@@ -133,7 +133,7 @@ CoTryTask<KvCacheClient::UnknownTableChunkList> KvCacheClient::listUnknownTableC
     // 将用户号传给本次存储查询。
     userInfo.uid = *snapshot->uid;
   }
-  // 关闭普通读校验，内联内容由各自的解码器校验，正微秒超时限制读重试。
+  // 此处直接调用存储列举，正超时按微秒收紧读重试预算，外层没有整页事务重试。
   auto options = buildReadOptions(false, timeout_us);
   // 直接等待批量列举调用完成，调用本身失败时立即返回。
   CO_RETURN_ON_ERROR(co_await txnClient_->listChunks({&op, 1}, userInfo, options));
@@ -144,7 +144,7 @@ CoTryTask<KvCacheClient::UnknownTableChunkList> KvCacheClient::listUnknownTableC
   auto &chunks = op.result.chunkMetaVec;
   // 首条记录没有前驱，后续只需保留上一条标识的地址。
   const ChunkId *previous = nullptr;
-  // 预读和可能丢弃的重放项也参与整页验证。
+  // 预读和重放项也要验证范围、顺序和键格式，上层只校验并解码本页保留的内联内容。
   for (const auto &chunk : chunks) {
     // 按原始块标识检查半开区间，防止混入被排除的表。
     if (chunk.chunkId < begin || chunk.chunkId >= end) {
@@ -177,7 +177,7 @@ CoTryTask<KvCacheClient::UnknownTableChunkList> KvCacheClient::listUnknownTableC
     }
   }
 
-  // 只统计页首已交付的祖先键，不要求游标指向的记录仍存在。
+  // 只按键位置识别重放，即使页间删除了预读记录，仍可从它之后的第一条继续。
   size_t replayed = 0;
   // 排他跨段游标不需要去重。
   if (cursor && cursor->inclusive) {
@@ -203,7 +203,7 @@ CoTryTask<KvCacheClient::UnknownTableChunkList> KvCacheClient::listUnknownTableC
 
   // 组装本页记录、配置和下一次调用的位置。
   UnknownTableChunkList result;
-  // 让未知表 GC 在扫描结束后仍能使用同一份配置。
+  // scanAndGCUnknownTables 用本页快照取得全局用户和接管宽限期，避免清理时再查配置。
   result.config = std::move(snapshot);
   // 去重后超过页长才有可用的下一条未读键。
   if (chunks.size() > maxResults) {
@@ -211,7 +211,7 @@ CoTryTask<KvCacheClient::UnknownTableChunkList> KvCacheClient::listUnknownTableC
     // before the next call. No metadata is cached across pages.
     // 保存首条未交付记录的标识并标为包含式，下次重新读取其内容。
     result.nextCursor = ListCursor{chunks[maxResults].chunkId, true};
-    // 移除预读项和多余的重放预算所带回的记录。
+    // 只交付页长以内的记录，下一页会从预读键重新取值。
     chunks.resize(maxResults);
   // 没拿到下一条未读键时，本段应已耗尽。
   } else {

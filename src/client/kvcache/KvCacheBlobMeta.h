@@ -60,7 +60,7 @@ namespace detail {
 enum KvChunkType : uint8_t {
   // 对象标识采用数据块前缀，零长度 CR 对象可以没有实际数据块。
   KvDataChunk = 0x10,        // Small data storage (CR state)
-  // 元数据块是列举可见对象的入口，记录数据布局和树位置。
+  // 列举以元数据块为入口，即使回滚策略让点读返回未命中，块仍可能被列出。
   KvMetaChunk = 0x11,        // Blob metadata (always exists)
   // 回收块既跟踪在写分片，也可在提交后保留待删旧组。
   KvGcChunk = 0x12,          // GC tracking info (during EC transitions)
@@ -286,7 +286,7 @@ struct KvCacheBlobMeta {
   // --- Core fields ---
   // 原始对象字节数，不含纠删码分片补齐部分。
   SERDE_STRUCT_FIELD(length, uint64_t(0));
-  // 保存对象数据校验值，区别于列举时验证内联元数据的块校验值。
+  // 保存原文的 CRC32C，写入重试时与长度一起核对同标签的已提交版本，列举另验内联负载。
   SERDE_STRUCT_FIELD(checksum, uint32_t(0));
   // 默认按 CR 解释，只有 EC 布局才需进一步分辨分组方式。
   SERDE_STRUCT_FIELD(storageType, StorageType::CR);
@@ -323,7 +323,7 @@ struct KvCacheBlobMeta {
 
   // An EC blob with empty ec_groups uses the implicit group from the global CR-to-EC mapping.
   // KvCacheClient::resolveReadEcGroup synthesizes that group on read and uses explicit groups as stored.
-  // EC 下空向量表示依赖全局映射，非空时读路径选取其中一个自描述组。
+  // EC 下空向量表示依赖全局映射，多组时 resolveReadEcGroup 随机选一组，本次解析失败不改试其他组。
   SERDE_STRUCT_FIELD(ec_groups, std::vector<KvCacheEcGroup>{});
 
  public:
@@ -408,7 +408,7 @@ struct KvCacheBlobMeta {
   /// True iff this blob carries a per-blob EC group (storageType==EC AND ec_groups non-empty).
   /// Empty ec_groups under EC means the implicit (mapping-based) group. Single source of truth
   /// for the per-blob vs implicit discriminator used across read/check/write rollback paths.
-  // 仅 EC 对象且组表非空时按显式组读取，CR 对象始终返回假。
+  // 开启 per_blob_ec_rollback 时，正文读和快慢两条检查路径都把命中的显式 EC 对象当作未命中。
   bool isPerBlobEc() const { return storageType == StorageType::EC && !ec_groups.empty(); }
 
   /// Compute the length of each EC fragment for a given data-fragment count k.
@@ -519,13 +519,13 @@ struct KvCacheGcInfo {
   //     pending/removingGroups. ---
   // implicitEtag is the etag of implicit fragments to track. Non-empty → implicit group exists;
   // empty → no implicit group (blob uses per-blob ec_groups only).
-  // 隐式槽保存映射链上分片的版本，空串表示没有这批分片。
+  // 空标签只表示本记录未跟踪隐式组，不能据此断言映射链上没有分片。
   SERDE_STRUCT_FIELD(implicitEtag, ETag());
   // implicitStarted=false: writer may still be active (implicit fragments being written, NOT safe to clean).
   // implicitStarted=true: no active writer for the implicit group — fragments are safe to delete / takeover.
-  // 隐式槽非空时，假表示可能还在写，真表示已经允许清理。
+  // 隐式槽非空时，假表示可能还在写，真表示该槽可清理，整条记录还要检查 pendingGroups。
   SERDE_STRUCT_FIELD(implicitStarted, false);
-  // 以记录时间计算写入年龄，扫描方据此判断是否超过保护期。
+  // processGcChunk 用当前 UTC 时间减去记录时间，按微秒与 gc_mark_started_after 比较。
   SERDE_STRUCT_FIELD(timestamp, UtcTime{});
   // --- Explicit-group fields (appended for per-blob EC group support) ---
   // 显式在写组携带目标链布局和版本，接管前不能直接清理。
@@ -546,7 +546,7 @@ struct KvCacheGcInfo {
   // 仅凭隐式标签是否为空判断有无分片记录，清理标志不能代替存在性。
   bool implicitExists() const { return !implicitEtag.empty(); }
   // Implicit group exists and has no active writer — fragments are safe to delete.
-  // 隐式槽非空且已允许回收时，清理方才会删除映射链上的分片。
+  // 仅判断隐式槽，若还有显式在写组，cleanupGcChunk 会拒绝清理整条记录。
   bool implicitCleanable() const { return !implicitEtag.empty() && implicitStarted; }
   // Implicit group exists and its writer may still be active (fragments NOT safe to clean / take over).
   // 有隐式标签但还未转为可清理状态时，需要保护潜在写者。
@@ -571,7 +571,7 @@ struct KvCacheGcInfo {
   ///   - false: expect an implicit write — must match the implicit slot.
   /// etags are globally unique, so a match in the WRONG slot / group is an impossible state / logic bug:
   /// it is DFATAL'd AND reported as "not ours" (returns false) so the caller skips rather than resuming.
-  // 用跨重试稳定的写入标签认领未完成的操作，可进一步核对布局和目标组。
+  // 同一次写入或迁移的事务重试沿用 writerEtag，重新发起调用会生成新标签。
   bool writeInProgressBy(const ETag &writerEtag,
                          std::optional<bool> expectUsePerBlob = std::nullopt,
                          const KvCacheEcGroup *expectedGroup = nullptr) const {
@@ -593,7 +593,7 @@ struct KvCacheGcInfo {
     }
     // 两种在写位置都没有该版本时，不能复用原写入状态。
     if (!implicitMatch && !pendingMatch) return false;
-    // 未要求特定布局时，只需确认任一位置属于本次写入。
+    // writeImpl 先按标签区分自己和其他写者，writeEC 跳过准备批之前还要核对布局和组。
     if (!expectUsePerBlob.has_value()) return true;  // lenient: etag matched in some slot
     // 明确选择显式布局的请求必须在显式在写列表中命中。
     if (*expectUsePerBlob) {
@@ -603,7 +603,7 @@ struct KvCacheGcInfo {
         XLOGF(DFATAL,
               "writeInProgressBy: expected per-blob in-progress write tagged {} not tracked as such",
               writerEtag);
-        // 诊断后拒绝按本次显式写入恢复。
+        // 若诊断后继续执行，迁移会跳过该键，普通写入则不能按续写路径跳过准备批。
         return false;
       }
       // 显式版本命中，且满足调用方给出的目标组约束。
@@ -680,7 +680,7 @@ struct KvCacheGcInfo {
   /// Return a copy promoted to a cleanable form (no active-writer suspect):
   /// implicitStarted: false→true, pendingGroups moved into removingGroups, fresh timestamp + gcEtag.
   /// Used when a writer has timed out and GC/remove takes over.
-  // 为超时接管生成可清理的副本，调用方还须用旧版本比较并写入。
+  // 这里只生成接管候选，扫描方用旧 gcEtag 条件写回，版本冲突时返回 false 并跳过清理。
   KvCacheGcInfo promotedForCleanup() const {
     // 原记录留给调用者做条件比较，副本继承已有的待删工作。
     KvCacheGcInfo p = *this;
@@ -806,7 +806,7 @@ struct KvCacheGcInfo {
   /// implicit fragments then delete the GcChunk — permanently leaking them.
   ///
   /// Always satisfies cleanupGcChunk's precondition.
-  // 按即将失效的 EC 元数据生成待删清单，并接管并存的回收记录。
+  // 调用方须先确认旧布局为 EC，这里仅凭组表是否为空决定要不要登记隐式分片。
   static KvCacheGcInfo forCleanup(const KvCacheBlobMeta &meta, const std::optional<KvCacheGcInfo> &existingGc) {
     // 隐式对象登记其元数据版本，显式对象则为各组补齐分片版本。
     auto gcInfo = meta.ec_groups.empty() ? create(meta.etag, true) : createForRemovingGroups(meta.toGcEcGroups());
@@ -828,7 +828,7 @@ struct KvCacheGcInfo {
         gcInfo.implicitStarted = true;
       }
     }
-    // 交回合并记录，调用方仍用原回收块版本约束替换。
+    // 替换已有回收块时须匹配旧 gcEtag，新建时则要防止覆盖并发写者的记录。
     return gcInfo;
   }
 
@@ -979,7 +979,7 @@ struct KvCacheGcInfo {
   ///   - implicit: implicitEtag was newEtag = just-committed live data → drop it; keep only removingGroups.
   /// A fresh gcEtag is assigned (the residual is a distinct GcChunk version). Pairs with
   /// forEcWriteInProgress().
-  // 为提交新元数据构造残留记录，仅保留仍需回收的旧分片。
+  // writeEC 在提交前构造残留记录，发布元数据与按原 gcEtag 删除或替换回收块在同一原子批完成。
   KvCacheGcInfo toEcWriteResidual(bool usePerBlob) const {
     // 输入应为在写状态，重复转换已清理的记录会触发调试诊断。
     XLOGF_IF(DFATAL, !hasActiveWriterSuspect(), "toEcWriteResidual: source GcChunk is not an in-progress write");
@@ -1013,7 +1013,7 @@ struct KvCacheGcInfo {
              residual.hasActiveWriterSuspect(),
              "toEcWriteResidual produced an active-writer-suspect GcChunk (usePerBlob={})",
              usePerBlob);
-    // 写路径根据剩余项选择删除回收块，或写回残留并尝试清理。
+    // 若提交后仍有残留，写路径会等待一次清理，清理报错不改变已提交的写入结果。
     return residual;
   }
 };
