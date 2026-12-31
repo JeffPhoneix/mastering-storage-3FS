@@ -49,7 +49,7 @@ struct Status {
 ///
 /// Retryable does not mean safe to repeat: a timed-out write may already have taken effect, and an
 /// overwrite=false retry can then report ChunkAlreadyExists. Retry only the failed items of a batch.
-// 按错误码判断重新请求是否可能成功，超时写可能已经生效，批量重试应只选失败项。
+// 批量重试只选失败项，超时写可能已生效，禁止覆盖时重发可能得到 kChunkAlreadyExists。
 [[nodiscard]] HF3FS_BLOB_KV_API bool isRetryable(int32_t code) noexcept;
 
 // 一项写入提供表内键、借用的值字节和随键保存的标签。
@@ -66,9 +66,9 @@ struct PutRequest {
   std::map<std::string, std::string> tags{};
 };
 
-// 批写按输入下标返回每项的发布结果。
+// 批写按输入下标返回状态，同键的多项可共享一次发布裁决。
 struct PutResult {
-  // 时间戳竞争输给已有活值也可能成功，不能据此认定本次字节已替换旧值。
+  // 允许覆盖时，已有活值的时间戳相同或更新就保留旧值并返回成功。
   Status status;
 };
 
@@ -86,7 +86,7 @@ struct GetResult {
   bool found = false;
   /// Value bytes; empty for empty values, meta-only reads, and values written directly into a
   /// caller-attached `PreparedBatchGet` output buffer.
-  // 接收库拥有的值或重读得到的替代值，直写调用方缓冲区时留空。
+  // 缺块后重读得到的非空新值存放在这里，即使调用方已为原值绑定等长缓冲区。
   std::vector<uint8_t> data;
   // 键记录中的整值 CRC32C，不能用来直接校验某个局部切片。
   uint32_t crc32 = 0;
@@ -126,7 +126,7 @@ struct TableInfo {
 // 建表选项在写目录前应用，涉及存储格式的能力也写入表记录。
 struct CreateTableOptions {
   /// Enable SSD inline small values (4 KiB MetaChunk threshold) and set `incompat:inline_values` on the new table.
-  // 启用后按含元数据开销的 4 KiB 上限判断能否内联。
+  // 启用后，非空值加上含标签的键记录编码大小上界须在 4 KiB 内才能内联，空值始终无需 HDD。
   bool enableInlineValues = false;
   /// Optional per-table max user key length in bytes (std::nullopt uses default 128; supported range [128, 1024]).
   /// Values > 128 set `incompat:long_keys` on the new table.
@@ -139,7 +139,7 @@ struct CreateTableOptions {
 struct BlobWriteOptions {
   // 最终随整值发布的标签，参与打开阶段的容量规划。
   std::map<std::string, std::string> tags{};
-  // 关闭覆盖时先探测活键，发布时仍按禁止覆盖的策略裁决。
+  // 设为假时打开会预查活键，若其他写者在预查后抢先创建，提交仍可返回 kChunkAlreadyExists。
   bool overwrite = true;
 };
 

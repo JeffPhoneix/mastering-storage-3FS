@@ -34,7 +34,7 @@ auto fromLib(const T *reqs, size_t count) {
   innerReqs.reserve(count);
   // 按原始下标逐项转换，空批次不会解引用请求指针。
   for (size_t i = 0; i < count; ++i) {
-    // 保留重复键的位置，交给内层决定如何合并并回填结果。
+    // 此处不去重，批写检查总字节数时仍会计入同键的早先项。
     innerReqs.push_back(fromLib(reqs[i]));
   }
   // 调用方持有数组直至使用其视图的协程完成。
@@ -281,11 +281,11 @@ TableResult BlobKvLibClient::createTable(std::string_view name,
   }
   // 零或缺省超时取默认微秒数，再按配置上限裁剪并生成目录操作的截止时间。
   const auto deadline = Deadline::fromTimeout(runtime.config().resolveTimeout(timeoutUs));
-  // 用进程用户身份调度建表协程并阻塞等待，目录先尝试建统计日志再排他写表名。
+  // 目录先按新 UUID 初始化统计日志，即使初始化失败也会尝试排他写入表名。
   auto result = runtime.run(catalog.create(record, Client::makeUserInfo(), deadline));
   // 同名冲突或写入失败都不直接构造本地句柄。
   if (!result) {
-    // 超时可能发生在目录已生效之后，调用方可按名重新打开核实。
+    // 目录写入可能已生效，失败结果不含本次 UUID，按名重开只能取得当时可见的表。
     return {.status = toLib(result.error())};
   }
   // 创建成功后复用本地记录和已验证配置，无需再次往返读取目录。
@@ -300,7 +300,7 @@ TableResult BlobKvLibClient::openTable(std::string_view name, std::optional<uint
   TableCatalog catalog(runtime.client().keyStore());
   // 将可选微秒预算解析为本次目录查询的截止时间。
   const auto deadline = Deadline::fromTimeout(runtime.config().resolveTimeout(timeoutUs));
-  // 按当前进程身份等待目录读和记录解码完成。
+  // 沿用 makeUserInfo 首次取得的进程 UID 和 GID，等待目录读取和解码完成。
   auto result = runtime.run(catalog.open(name, Client::makeUserInfo(), deadline));
   // 名称缺失、存储读取失败或记录无法解析时保留原错误。
   if (!result) return {.status = toLib(result.error())};
@@ -363,7 +363,7 @@ std::vector<GetResult> Table::batchGet(const GetRequest *reqs,
   auto &runtime = impl_->owner->runtime;
   // 按调用方顺序复制键，供内层建立元数据请求和结果映射。
   auto innerReqs = fromLib(reqs, count);
-  // 传递表身份与配置，metaOnly 为真时不取值字节，等两阶段完成再转换结果。
+  // 只查元数据时仍返回命中项的逻辑长度，但不展开内联值或调度 HDD 读取。
   return toLib(runtime.run(runtime.client().batchGet(impl_->id, innerReqs, metaOnly, timeoutUs, impl_->config)));
 }
 
@@ -377,7 +377,7 @@ struct HF3FS_BLOB_KV_NO_EXPORT PreparedBatchGet::Impl {
   std::optional<std::pair<size_t, Status>> invalidBatch_;
 };
 
-// 先同步查键并返回可绑定缓冲区的计划，把实际取值推迟到完成阶段。
+// 查键时已带回内联字节，完成阶段才把它们复制到目标缓冲区或按计划读取 HDD。
 PreparedBatchGet Table::prepareBatchGet(const GetRequest *reqs, size_t count, std::optional<uint64_t> timeoutUs) {
   // 非空批次缺少数组时无法逐键规划，但仍要遵守两阶段接口。
   if (count != 0 && reqs == nullptr) {
@@ -424,7 +424,7 @@ std::vector<GetResult> Table::finishBatchGet(PreparedBatchGet prepared) {
   }
   // 比较实现地址，同一表的句柄副本可用，按相同名称重新打开的句柄不可用。
   if (prepared.impl_->table_.get() != impl_.get()) {
-    // 用默认未命中的结果承载归属错误。
+    // 此时尚未消费查键结果，调用方只能依据错误状态判断本次失败。
     GetResult invalid;
     // 归属错误优先于准备阶段保存的参数错误。
     invalid.status = toLib(hf3fs::Status(StatusCode::kInvalidArg, "PreparedBatchGet does not belong to this Table"));
@@ -451,9 +451,9 @@ std::vector<GetResult> Table::finishBatchGet(PreparedBatchGet prepared) {
   auto innerResults = local.has_value()
                           // 本地已完成时直接接收结果，包括空批次和逐项错误。
                           ? std::move(*local)
-                          // 等待物理读，缺块时内层可在原截止时间内重查一次键记录并替换结果。
+                          // 外置值读到 kChunkNotFound 时沿用原截止时间重查一次键记录，查键失败保留原缺块错误。
                           : runtime.run(runtime.client().finishBatchGet(std::move(prepared.impl_->inner_)));
-  // 转移最终载荷和逻辑长度，重读的替代值可能改由结果数组承载。
+  // 重查仍指向同一外置版本时报数据损坏，键消失则返回未命中，新值另存于结果中。
   return toLib(std::move(innerResults));
 }
 
@@ -477,7 +477,7 @@ size_t PreparedBatchGet::size() const noexcept {
   }
   // 参数错误使准备阶段没有建立内部结果数组。
   if (impl_->invalidBatch_) {
-    // 仍按调用者提交的数量分配最终错误结果。
+    // 返回准备时保存的项数，直到完成阶段才按此数量构造错误结果。
     return impl_->invalidBatch_->first;
   }
   // 正常计划按结果槽位计数，未命中和失败项也包含在内。
@@ -531,7 +531,7 @@ std::vector<DeleteResult> Table::batchDelete(const DeleteRequest *reqs,
   auto &runtime = impl_->owner->runtime;
   // 复制各键并保留原下标，内层可跳过非法键后按下标回填。
   auto innerReqs = fromLib(reqs, count);
-  // 等待墓碑裁决和移除引用提示处理结束，再把各项状态及是否覆盖活值交给调用方。
+  // 同批墓碑共用删除时间，只有裁决为 kOverwrittenValue 的项才返回 found 为真。
   return toLib(runtime.run(runtime.client().batchDelete(impl_->id, innerReqs, timeoutUs, impl_->config)));
 }
 
@@ -597,7 +597,7 @@ BlobReadResult BlobReader::readNext(uint8_t *dst, size_t size, std::optional<uin
     return {.status = toLib(hf3fs::Status(StatusCode::kInvalidArg, "readNext dst is null with non-zero size")),
             .bytesRead = 0};
   }
-  // 借用目标直到协程完成，内层用原子在途标记拒绝并发读取并在退出时释放标记。
+  // 顺序读与区间读共用原子在途标记，已有读取时直接报参数错误，持有标记的协程退出时释放它。
   auto readRes = impl_->owner->runtime.run(impl_->inner.readNext(std::span<uint8_t>(dst, size), timeoutUs));
   // 读取或末尾校验出错时内层不会提交本次游标变化。
   if (readRes.hasError()) {
@@ -615,7 +615,7 @@ Status BlobReader::readRanges(const BlobReadRange *ranges, size_t count, std::op
     // 数组缺失直接失败，不进入读协程或发起存储请求。
     return toLib(hf3fs::Status(StatusCode::kInvalidArg, "readRanges ranges is null with non-zero count"));
   }
-  // 等待内层校验边界和重叠并填满各段，任一失败只返回整体错误。
+  // 内层先校验全部区间再读非空段，即使有些段已写入，失败时也只返回整体错误。
   return toLib(
       impl_->owner->runtime.run(impl_->inner.readRanges(std::span<const BlobReadRange>(ranges, count), timeoutUs)));
 }
@@ -647,7 +647,7 @@ OpenWriteResult Table::openWrite(std::string_view key,
       // 禁止覆盖时打开会预查活键，提交仍需处理期间的竞争。
       .overwrite = options.overwrite,
   };
-  // 等待内层按表配置、键和总字节数规划写入，分片路径在此分配块标识。
+  // 多片值在此预分配块标识，直到首次刷写才创建 Pending 记录。
   auto opened =
       runtime.run(runtime.client().openWrite(impl_->id, key, totalSize, innerOptions, timeoutUs, impl_->config));
   // 规划不合法或预查失败时未取得可追加的写者。
@@ -690,19 +690,19 @@ Status BlobWriter::write(const uint8_t *data, size_t size, std::optional<uint64_
     // 此错误在进入内层前返回，尚未修改累计字节和上传状态。
     return toLib(hf3fs::Status(StatusCode::kInvalidArg, "write data is null with non-zero size"));
   }
-  // 等待内层接收数据并按需刷写分片，成功后可复用源内存，键尚未由本次追加发布。
+  // 多片值暂存满四块后，有更多输入才在追加前刷写，恰好填满的尾批可留到提交。
   return toLib(impl_->owner->runtime.run(impl_->inner.write(std::span<const uint8_t>(data, size), timeoutUs)));
 }
 
 // 请求结束上传，只有累计长度匹配才会进入发布流程。
 Status BlobWriter::commit(std::optional<uint64_t> timeoutUs) {
-  // 非分片值复用批写，分片值刷完尾段再按时间戳发布，关闭分配记录失败只记警告。
+  // 非分片值复用单项批写，多片值刷完尾段后按时间戳裁决，关闭分配记录失败不改变裁决结果。
   return toLib(impl_->owner->runtime.run(impl_->inner.commit(timeoutUs)));
 }
 
 // 丢弃尚未提交的暂存内容，已提交或已中止的写者可重复调用。
 Status BlobWriter::abort(std::optional<uint64_t> timeoutUs) {
-  // 等待按未发布状态关闭仍持有的分配记录，发布结果不确定且已放弃标记时留给后台核查。
+  // 发布结果不确定时内层已清除分配记录的 ETag，中止会跳过条件写，留给维护端核查引用。
   return toLib(impl_->owner->runtime.run(impl_->inner.abort(timeoutUs)));
 }
 

@@ -58,7 +58,7 @@ class HF3FS_BLOB_KV_API BlobKvLibClient {
   // 用默认选项创建新表，超时参数以微秒计，省略或传零使用配置默认值并受上限约束。
   TableResult createTable(std::string_view name, std::optional<uint64_t> timeoutUs);
   /// [Experimental] Overload accepting `CreateTableOptions` (subject to incompatible changes).
-  // 指定内联与键长选项，同名冲突会失败，结果不确定时可按名打开核实身份。
+  // 内联与键长选项在写目录前校验，同名冲突返回失败，不会自动打开已有表。
   TableResult createTable(std::string_view name, const CreateTableOptions &options, std::optional<uint64_t> timeoutUs);
   /// A missing or deleted table fails with kChunkNotFound. An archived table opens read-only: its puts and deletes fail
   /// with kReadOnlyMode. Operators archive and delete tables; an open Table keeps the state it was opened with.
@@ -69,7 +69,7 @@ class HF3FS_BLOB_KV_API BlobKvLibClient {
   /// started it; a host-provided IB runtime remains the host's responsibility.
   /// Invalidates all Table handles. Call before process exit, with no requests
   /// in flight through either Client or Table. Idempotent.
-  // 调用方须先结束所有在途操作，显式关闭会让共享运行时的句柄失效，可重复关闭。
+  // 先排空所有在途操作再关闭，关闭后即使句柄仍持有运行时，访问其客户端也会抛出异常。
   void close();
 
  private:
@@ -96,7 +96,7 @@ class HF3FS_BLOB_KV_API Table {
   // because GCC 10 (Ubuntu 20.04) and GCC 11+ (Ubuntu 22.04/24.04) use reversed std::span layouts.
   /// overwrite=false rejects live values but may replace older tombstones.
   /// overwrite=true uses timestamp LWW; losing to a live value succeeds without writing.
-  // 同步提交 count 项，覆盖策略对整批有效，返回顺序与请求一致。
+  // 整批通过数量和字节上限检查后，同键只规划最后一项，早先各项复制它的成功或失败状态。
   std::vector<PutResult> batchPut(const PutRequest *reqs,
                                   size_t count,
                                   bool overwrite,
@@ -109,7 +109,7 @@ class HF3FS_BLOB_KV_API Table {
   /// Two-phase `batchGet` for reading full values directly into caller-allocated output buffers.
   /// Phase 1 looks up key metadata on SSD and plans value sizes; attach destination buffers via
   /// `PreparedBatchGet::setOutputBuffer`, then pass the object to `finishBatchGet` on the same `Table`.
-  // 先查键并确定各项长度，传入的超时预算也用于后续取值。
+  // 准备时确定后续 HDD 读取的截止时间，两次调用之间分配缓冲区的耗时也占用这份预算。
   PreparedBatchGet prepareBatchGet(const GetRequest *reqs, size_t count, std::optional<uint64_t> timeoutUs);
   /// Phase 2 of two-phase `batchGet`: reads values into attached buffers (or `GetResult::data` for
   /// unattached slots and missing-Blob re-read replacements).
@@ -119,13 +119,13 @@ class HF3FS_BLOB_KV_API Table {
   /// - `res.size > 0 && !res.data.empty()`: payload (`res.data.size() == res.size`) is returned in `res.data`
   ///   (either no buffer was attached, or a missing-Blob re-read replaced the value; a re-read `res.size` may
   ///   differ from Phase-1 `valueSize(index)`, or yield `!res.found` if the key was deleted).
-  // 消费同一表实现生成的计划，重读可能改变长度或命中状态，应以最终结果选择数据来源。
+  // 最终成功命中且 size 非零时，data 为空才从绑定的缓冲区取值，否则使用 data 中的字节。
   std::vector<GetResult> finishBatchGet(PreparedBatchGet prepared);
   // 按键写入墓碑，逐项报告是否替换活值，归档表拒绝删除。
   std::vector<DeleteResult> batchDelete(const DeleteRequest *reqs, size_t count, std::optional<uint64_t> timeoutUs);
 
   /// [Experimental] Open a key for sequential or positional range reading (subject to incompatible changes).
-  // 按键打开读快照，成功但没有读句柄表示未命中。
+  // 成功但没有读句柄表示未命中，命中时内联值已随快照取回，外置值按需读取。
   OpenBlobResult openBlob(std::string_view key, std::optional<uint64_t> timeoutUs);
 
   /// [Experimental] Open a key of known `totalSize` for sequential chunked writing (subject to incompatible changes).
@@ -186,7 +186,8 @@ class HF3FS_BLOB_KV_API PreparedBatchGet {
   /// and remain valid until `Table::finishBatchGet` returns; a size mismatch fails the item with `kInvalidArg`.
   /// No-op when `valueSize(index) == 0`. Both HDD and SSD-inline values write directly into `dst`; a rare
   /// missing-Blob re-read falls back to returning the replacement payload in `GetResult::data`.
-  // 借用恰好匹配计划长度的缓冲区直到完成返回，长度不符仅使该项失败。
+  // 不绑定时由库分配内存，绑定时须保持缓冲区有效直到 finishBatchGet 返回。
+  // 计划长度非零时，长度不符会使该项失败，之后再绑定正确的缓冲区也无效。
   void setOutputBuffer(size_t index, uint8_t *dst, size_t size);
 
  private:
@@ -212,7 +213,7 @@ struct BlobReadResult {
 /// [Experimental] Non-thread-safe, move-only sequential and stateless positional multi-range reader for one BlobKV key
 /// (subject to incompatible changes). At most one read (`readNext` or `readRanges`) may be in flight at a time.
 /// Invalidated by `BlobKvLibClient::close()`; moved-from instances are unusable.
-// 读句柄独占一个键的快照，同一时刻只允许一次顺序读或区间读。
+// 同一读句柄的顺序读与区间读须串行，外置块缺失且复查发现键已消失或 ETag 改变时返回 kStaleVersion。
 class HF3FS_BLOB_KV_API BlobReader {
  public:
   // 释放快照及其对客户端运行时的引用。
@@ -240,7 +241,7 @@ class HF3FS_BLOB_KV_API BlobReader {
   [[nodiscard]] const std::map<std::string, std::string> &tags() const noexcept;
   /// Read up to `size` bytes sequentially into `dst`; verifies `crc32c()` at EOF when enabled.
   /// Prefer large reads (e.g., 64 MiB) to amortize HDD RPC overhead.
-  // 最多填充 size 字节，失败不推进游标，目标内存须保持有效直到返回。
+  // 外置值在顺序读到末尾时按配置核对整值 CRC32C，校验失败即使已写入目标也不推进游标。
   BlobReadResult readNext(uint8_t *dst, size_t size, std::optional<uint64_t> timeoutUs);
   /// Read each `(offset, dst, size)` range (`pread`-style) into its caller buffer without mutating sequential cursor or
   /// CRC state. Non-empty source `[offset, offset + size)` ranges may appear in any order and may touch end-to-end, but
@@ -249,7 +250,7 @@ class HF3FS_BLOB_KV_API BlobReader {
   /// (`offset > BlobReader::size() || size > BlobReader::size() - offset`), or if non-empty source ranges or output
   /// buffers overlap. On `OK`, every buffer is completely filled; on error, contents are unspecified. HDD reads verify
   /// per-ReadIO physical CRC32C; whole-value `crc32c()` is checked only by sequential `readNext` at EOF.
-  // 按给定偏移完整读取各段，源区间和目标区间各自不得重叠，失败时不能依赖部分输出。
+  // 非空源区间和目标区间各自不得重叠，区间读不推进顺序游标，也不参与整值校验。
   Status readRanges(const BlobReadRange *ranges, size_t count, std::optional<uint64_t> timeoutUs);
 
  private:
@@ -293,27 +294,28 @@ class HF3FS_BLOB_KV_API BlobWriter {
   // 返回打开时声明的总字节数，提交要求累计输入与之相等。
   [[nodiscard]] uint64_t size() const noexcept;
   /// Total logical bytes accepted by `write()` so far.
-  // 累计已接收的字节包括尚在内存中暂存的部分。
+  // 复制进暂存区就计数，因此刷写失败时计数也可能已包含本次输入的一部分。
   [[nodiscard]] uint64_t writtenBytes() const noexcept;
   /// Whether `commit()` succeeded or `abort()` has completed cleanup.
-  // 仅提交或中止成功才算结束，失败状态也返回假。
+  // 提交或中止成功后才返回真，仍可追加和已失败待中止两种状态都返回假。
   [[nodiscard]] bool isFinished() const noexcept;
 
   /// Append bytes sequentially; prefer large writes (e.g., 64 MiB) to amortize HDD RPC overhead.
   /// Any failure other than byte-count overflow leaves the writer unusable (not retryable); call `abort()` to
   /// promptly close any open Allocation.
-  // 按顺序追加 size 字节，超过剩余额度会被拒绝，追加成功不代表键已可见。
+  // 超出剩余字节数时可缩短后再写，刷写失败则不能续写，应调用 abort 收尾。
   Status write(const uint8_t *data, size_t size, std::optional<uint64_t> timeoutUs);
   /// Flush remaining buffered bytes and publish key metadata atomically.
   /// The whole upload must finish within 10 minutes of the first HDD flush; once it elapses, the next flushing
   /// `write()` or `commit()` fails with `kTimeout`.
   /// Any failure other than byte-count mismatch leaves the writer unusable (not retryable); call `abort()` to
   /// promptly close any open Allocation.
-  // 字节不足时可补齐再提交，分片上传的期限从首次刷写开始计算。
+  // 字节不足可补齐再提交，多片上传从首次尝试刷写起限时十分钟，后续调用不会重置期限。
+  // 允许覆盖时，已有活值的时间戳不早于本次写入也会提交成功，但保留已有值。
   Status commit(std::optional<uint64_t> timeoutUs);
   /// Close any open Allocation as wholly unpublished so maintenance reclaims written HDD chunks after
   /// `pending_timeout_s`; idempotent once cleanup succeeds.
-  // 丢弃暂存字节并尝试关闭仍持有的分配记录，不能撤销已提交的写入。
+  // 已提交或已中止时直接成功，否则清空暂存区并尝试关闭分配记录，关闭失败可再次中止。
   Status abort(std::optional<uint64_t> timeoutUs);
 
  private:
