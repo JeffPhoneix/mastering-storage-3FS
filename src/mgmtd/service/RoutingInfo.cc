@@ -10,7 +10,7 @@ namespace hf3fs::mgmtd {
 RoutingInfo::RoutingInfo()
     : nodeMap_(std::make_shared<NodeMap>()) {}
 
-// 后台链更新器完成各批存储事务后，在同一个待发布副本内同步链和目标。
+// 后台改链的各批事务全部成功后才调用，任一批失败都不会在此发布已提交的前几批。
 void RoutingInfo::applyChainTargetChanges(core::ServiceOperation &ctx,
                                           const std::vector<flat::ChainInfo> &changedChains) {
   // 逐条应用 changedChains 中已计算好版本和成员顺序的链。
@@ -22,7 +22,7 @@ void RoutingInfo::applyChainTargetChanges(core::ServiceOperation &ctx,
                  chain.chainId,
                  serde::toJsonString(oldChain),
                  serde::toJsonString(chain));
-    // 以链号替换整条链，成员位置和公开角色随新版本一起生效。
+    // 先替换副本中的链定义，待所有成员同步完毕后由外层一次发布。
     chains_ = std::move(chains_).set(chain.chainId, chain);
     // 遍历新链的所有成员，避免按目标号查询时仍读到旧角色。
     for (const auto &cti : chain.targets) {
@@ -59,7 +59,7 @@ void RoutingInfo::localUpdateTargets(flat::NodeId nodeId,
 
   // 取出来源节点上一批孤立目标的编号集合，首次上报时建立空集合。
   auto &orphans = orphanTargetsByNodeId[nodeId];
-  // 先按上次的反向索引清理详情，未再上报的孤立目标也会消失。
+  // 仅进入慢路径才清理旧详情，若本次只更新热数据，消失的孤立目标仍可能留在索引中。
   for (auto tid : orphans) {
     // 删除旧详情，当前心跳中仍存在的目标稍后会重新登记。
     orphanTargetsByTargetId.erase(tid);
@@ -67,7 +67,7 @@ void RoutingInfo::localUpdateTargets(flat::NodeId nodeId,
   // 保留节点对应的集合对象，供本轮重新填充。
   orphans.clear();
 
-  // 逐个区分已编入链的目标与仅在本地发现的目标。
+  // 以正式目标表为准，强制脱链但仍有记录的目标也走更新分支。
   for (const auto &lti : targets) {
     // 以目标号匹配正式记录，不能仅凭上报的链号认定成员身份。
     auto *existing = targets_.find(lti.targetId);
@@ -82,7 +82,7 @@ void RoutingInfo::localUpdateTargets(flat::NodeId nodeId,
         if (lti.chainVersion == 0 || !config.heartbeat_ignore_stale_targets()) return false;
         // 优先按上报的链号检查版本，未携带链号时退回目标表中的归属。
         auto chainId = lti.chainId != flat::ChainId{} ? lti.chainId : base.chainId;
-        // 查找所选链的当前版本，避免把不同链的版本拿来比较。
+        // 若上报了新的归属，按新链的版本过滤，此处不核对其成员列表。
         auto *chainPtr = chains_.find(chainId);
         // 找不到链时无法确认心跳对应的成员视图。
         if (!chainPtr) {
@@ -94,7 +94,7 @@ void RoutingInfo::localUpdateTargets(flat::NodeId nodeId,
         return chainPtr->chainVersion > lti.chainVersion;
       }();
 
-      // 被过滤的目标保留原冷记录，外层已写入的热字段不在此回滚。
+      // 即使跳过本条，HeartbeatOperation 已刷新该目标的用量和超时检查所用的活动时间。
       if (!shouldIgnore) {
         // 在副本上合并，保持旧路由快照的目标值不变。
         auto copy = *existing;
@@ -105,7 +105,7 @@ void RoutingInfo::localUpdateTargets(flat::NodeId nodeId,
         bool importantInfoChanged = copyBase.localState != lti.localState || copyBase.nodeId != nodeId;
         // 即使链公开角色不变，后台也需能识别这两类变化。
         if (importantInfoChanged) {
-          // 留下本轮变化时间，链更新器可据此请求提升路由版本。
+          // 即使重算后成员顺序和角色都没变，链更新器也能据此标记路由待升版。
           copy.importantInfoChangedTime = steadyNow;
         }
 
@@ -132,12 +132,12 @@ void RoutingInfo::localUpdateTargets(flat::NodeId nodeId,
         // 一次写回合并后的所有冷字段，后续迭代从新映射查找。
         targets_ = std::move(targets_).set(lti.targetId, std::move(copy));
       }
-    // 未编入正式路由的目标只供管理侧查询，不能据此自动加入链。
+    // 正式表查不到的目标只登记到孤立索引，心跳不能自动把它加入链。
     } else {
       // only insert to orphans, not targets
       // 记录来源节点到目标的反向引用，供下次心跳清理。
       orphans.insert(lti.targetId);
-      // 以目标号取得详情槽，重复上报时可能已经有值。
+      // 详情只按目标号索引，其他节点先前上报的同号记录也会被覆盖。
       auto &ti = orphanTargetsByTargetId[lti.targetId];
       // 重置整条记录，避免沿用旧归属或旧禁用时间。
       ti = flat::TargetInfo();  // ensure clean state
@@ -196,7 +196,7 @@ void RoutingInfo::insertNewChain(const flat::ChainInfo &chain) {
     // 清理建链前可能已经出现的孤立上报。
     eraseOrphanTarget(tid);
   }
-  // 开始启动保护期，检查器到期移除标记并刷新成员热时间以触发重算。
+  // 检查器确认保护期届满且任期未变后移除此标记，刷新成员活动时间供链更新器筛选。
   newBornChains[cid] = SteadyClock::now();
 }
 
@@ -212,7 +212,7 @@ void RoutingInfo::insertNewTarget(flat::ChainId cid, const flat::ChainTargetInfo
   eraseOrphanTarget(tid);
 }
 
-// 普通 REMOVE 已在事务中清除目标记录并更新链，此处检查内存删除前提。
+// 普通 REMOVE 已提交链变更并清除存储中的目标记录，FORCE_REMOVE 保留目标且不调用这里。
 void RoutingInfo::removeTarget(flat::ChainId cid, flat::TargetId tid) {
   // 先查正式目标表，以其公开状态判断能否安全移除。
   auto *p = targets_.find(tid);
@@ -246,7 +246,7 @@ Result<bool> RoutingInfo::disableTarget(flat::TargetId tid, UtcTime timestamp) {
   auto *p = targets_.find(tid);
   // 找到目标后再判断是否需要替换其状态。
   if (p) {
-    // 尚未禁用时直接接受，已禁用时仅接受更晚的时间戳。
+    // 当前未禁用时即使请求时间更早也会接受，只有已禁用时才要求时间戳严格递增。
     if (!p->base().disabled || p->base().disabledTimestamp < timestamp) {
       // 复制原目标，保留所在链、位置和上次持久化基准。
       auto copy = *p;
@@ -256,10 +256,10 @@ Result<bool> RoutingInfo::disableTarget(flat::TargetId tid, UtcTime timestamp) {
       copy.base().disabledTimestamp = timestamp;
       // 将新值放回待发布的路由，调用方退出 RCU 回调后才对新读者可见。
       targets_ = std::move(targets_).set(tid, std::move(copy));
-      // 返回真表示内存发生修改，不能据此判断存储事务已完成。
+      // 客户端还要等路由显示目标已禁用且本地离线，禁用时间不早于请求并与持久化时间相等。
       return true;
     }
-    // 重复或更早的已禁用请求无需写入，仍按成功返回。
+    // DisableTargetOperation 只检查错误，重复请求和实际修改都返回空的成功响应。
     return false;
   }
   // 未命中时向 DisableTarget 操作传播目标不存在错误。
@@ -336,7 +336,7 @@ void RoutingInfo::reset(flat::RoutingInfoVersion routingInfoVersion,
   targets_ = std::move(allTargets);
   // 使编码映射与本批链表一起进入新快照。
   crEcMappings = std::move(allCrEcMappings);
-  // 使用加载时的路由版本，此处不额外提升版本。
+  // 接任流程已提交此版本，直接赋值不会像 updateMemoryRoutingInfo 那样清除 routingInfoChanged。
   this->routingInfoVersion = routingInfoVersion;
 
   // 对所有重载链重新开启保护期，即使它们早已存在于存储中。

@@ -19,7 +19,7 @@
 
 namespace hf3fs::mgmtd {
 namespace {
-// 为存储租约读取单独分配一百毫秒预算，超时后请求取消底层事务。
+// 监护协程休眠一百毫秒后尝试取消事务，返回前仍要等读取结束。
 constexpr Duration kLeaseReadTimeout = 100_ms;
 
 // A read of the stored lease takes a few hundred microseconds, but
@@ -29,7 +29,7 @@ constexpr Duration kLeaseReadTimeout = 100_ms;
 kv::FDBRetryStrategy::Config leaseReadRetryConfig() {
   // 从常规 FDB 策略起步，仅收紧本次只读查询的参数。
   kv::FDBRetryStrategy::Config config;
-  // 单次退避最多五十毫秒，给读取本身留出时间。
+  // 将 FDB 原生重试延迟上限设为五十毫秒，本地退避从十毫秒基数起步。
   config.maxBackoff = 50_ms;
   // 初次读取失败后最多再试一次。
   config.maxRetryCount = 1;
@@ -91,7 +91,7 @@ CoTask<RoutingInfoRelay::Snapshot> RoutingInfoRelay::confirm(MgmtdState &state) 
   auto leave = folly::makeGuard([this] { --waiters_; });
   // 串行检查和启动轮次，执行者跨上游等待持锁，退出作用域后下一个请求才能复查。
   auto lock = co_await mu_.co_scoped_lock();
-  // 只复用到达后开始且已结束的轮次，失败也共享空结果，括号内是测试放宽条件。
+  // 完成号与入队时的轮次号相等，说明还没有在本次请求到达后启动并完成的确认。
   if (done_ > ticket || (acceptEarlierRound_ && last_)) co_return last_;
   // 当前没有符合要求的结果，先公布新轮次号，让后来者识别这一轮已开始。
   auto seq = ++started_;
@@ -129,7 +129,7 @@ CoTask<RoutingInfoRelay::Snapshot> RoutingInfoRelay::runRound(MgmtdState &state)
 
   // 每轮重新读上游超时配置，以便在请求排队期间关闭转发。
   auto timeout = state.config_.routing_info_relay_upstream_timeout();
-  // 零时长表示禁用，直接让本轮失败并由客户端走主节点路径。
+  // 排队期间若超时配置改为零，本轮返回空指针，查询操作将原 kNotPrimary 交还客户端。
   if (timeout == 0_s) co_return finish("disabled", nullptr, "none");
   // The lease only tells whom to ask. A wrong or outdated one cannot produce a wrong answer: the
   // request below is only answered by a mgmtd that passes ensureSelfIsPrimary itself.
@@ -166,7 +166,7 @@ CoTask<RoutingInfoRelay::Snapshot> RoutingInfoRelay::runRound(MgmtdState &state)
     // Test-only: legacy behavior, where a follower whose slot was not trusted never reads the store
     // and every such round fails here. The chaos test enables this for all nodes.
     if (disableFdbReadForTest_) co_return finish("no_lease", nullptr, "none");
-    // 只有本地租约进入可疑时间窗口后才尝试从缓存或存储寻找续租者。
+    // 本地租约临近到期或已过期时，存储中的租约可能已续期，也可能已换主。
     auto stored = co_await readStoredLeaseCached(state);
     // 读取失败和失败冷却期都不允许沿用旧地址继续确认。
     if (stored.failed) co_return finish("fdb_read_error", nullptr, "fdb");
@@ -174,7 +174,7 @@ CoTask<RoutingInfoRelay::Snapshot> RoutingInfoRelay::runRound(MgmtdState &state)
     if (!stored.lease) co_return finish("fdb_no_lease", nullptr, "fdb");
     // The same trustworthiness check as currentLease, with this node's clock: the stored lease may
     // be the one in the slot, when nobody has extended or taken it.
-    // 以本轮取到的时间和安全余量检查存储租约，等于边界也视为不可信。
+    // 沿用读取前的 now 检查租约余量，等于边界也拒绝，最终仍由对端自验主节点身份。
     if (now + state.config_.suspicious_lease_interval().asUs() >= stored.lease->leaseEnd) {
       // 存储中仍是临近到期的租约时放弃本轮。
       co_return finish("fdb_expired", nullptr, "fdb");
@@ -200,7 +200,7 @@ CoTask<RoutingInfoRelay::Snapshot> RoutingInfoRelay::runRound(MgmtdState &state)
   // Pass all addresses of the primary; the net layer picks a healthy one and fails over.
   // 把完整地址列表交给网络层选路，桩对象由本轮持有至调用结束。
   auto stub = state.env_->mgmtdStubFactory()->create(net::AddressList::from(addrs));
-  // 报告从节点实际持有的版本，首次以零请求完整快照。
+  // 发给主节点的是从节点缓存的版本，首次为零，同轮各客户端的版本留到应答时比较。
   auto held = relay_ ? relay_->routingInfoVersion : flat::RoutingInfoVersion(0);
   // getRoutingInfoForRelay: only a primary answers it, so another follower never does; and the primary
   // admits it apart from its clients' getRoutingInfo, so a herd of those does not refuse this round
@@ -226,13 +226,13 @@ CoTask<RoutingInfoRelay::Snapshot> RoutingInfoRelay::runRound(MgmtdState &state)
     // 其他调用错误归类后结束本轮，查询操作向客户端返回原非主节点错误。
     co_return finish("rpc_error", nullptr, source, relayStatusCodeName(rsp.error().code()));
   }
-  // 成功响应没有携带路由表示主节点确认所报版本未变。
+  // 主节点的空响应确认的是从节点版本，落后于该版本的客户端仍会收到完整快照。
   if (!rsp->info) {
     // "No change" confirms relay_; without one there is nothing to serve.
     // 有本地快照才可复用，首次请求若收到空响应则没有可交付的数据。
     co_return relay_ ? finish("null", relay_, source) : finish("not_newer", nullptr, source);
   }
-  // 返回完整快照时要求版本严格递增，等版本必须走空响应路径。
+  // 已有缓存时只接受严格更新的完整快照，首次取得快照时不做这项比较。
   if (relay_ && rsp->info->routingInfoVersion <= relay_->routingInfoVersion) {
     XLOGF(ERR,
           "RoutingInfoRelay: primary {} answered v{} to a request holding v{}",
@@ -322,7 +322,7 @@ CoTask<RoutingInfoRelay::StoredLease> RoutingInfoRelay::readStoredLease(MgmtdSta
   if (readResult.hasException()) co_return finish(timedOut ? "timeout" : "error", StoredLease{.failed = true});
   // 读取正常返回时取出状态，继续区分业务失败与空租约。
   auto lease = std::move(*readResult);
-  // 只对失败结果按监护状态区分超时或普通错误。
+  // 取消与读取完成可能重叠，监护已触发也只把失败的读取归为超时，成功结果照常使用。
   if (lease.failed) co_return finish(timedOut ? "timeout" : "error", std::move(lease));
   // 成功读取但键不存在时保留空值，不启用失败退避。
   if (!lease.lease) co_return finish("none", std::move(lease));

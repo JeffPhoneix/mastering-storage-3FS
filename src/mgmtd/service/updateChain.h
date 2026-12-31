@@ -17,7 +17,7 @@ struct ChainTargetInfoEx : public flat::ChainTargetInfo {
   explicit ChainTargetInfoEx(const flat::TargetInfo &ti) {
     // 后续按目标号寻找指定链首或首选位置。
     targetId = ti.targetId;
-    // 原公开角色决定能否作为服务副本参与轮转。
+    // 首选调序检查期望成员是否正在服务，默认轮换则检查链首是否为 LASTSRV。
     publicState = ti.publicState;
     // 保留本地观测，便于比较轮转前后的扩展成员。
     localState = ti.localState;
@@ -56,7 +56,7 @@ struct ChainTargetInfoEx : public flat::ChainTargetInfo {
 // 根据旧链顺序和本地状态计算候选成员，版本推进与提交由上层负责。
 std::vector<ChainTargetInfoEx> generateNewChain(const std::vector<ChainTargetInfoEx> &oldTargets);
 
-// 对首选顺序的首个错位最多执行一次移尾，调用方可在副本恢复后再次尝试。
+// 首个错位处若期望成员正处于 SERVING，就把当前占位者移到链尾并置为 OFFLINE。
 std::vector<ChainTargetInfoEx> rotateAsPreferredOrder(const std::vector<ChainTargetInfoEx> &oldTargets,
                                                       const std::vector<flat::TargetId> &preferredOrder);
 
@@ -66,7 +66,7 @@ std::vector<ChainTargetInfoEx> rotateAsPreferredOrder(const std::vector<ChainTar
 // 链首为 LASTSRV 且有后继才轮换，强制更换恢复来源存在数据丢失风险。
 std::vector<ChainTargetInfoEx> rotateLastSrv(const std::vector<ChainTargetInfoEx> &oldTargets);
 
-// 调用者必须先确认指定目标在链内，选中后它成为唯一的 LASTSRV。
+// 调用者须先确认目标在链内，即使它尚未在线也会成为唯一的 LASTSRV。
 std::vector<ChainTargetInfoEx> rotateAsFirst(const std::vector<ChainTargetInfoEx> &oldTargets, flat::TargetId first);
 
 // 关闭时保留成员顺序和可供恢复的服务副本身份，返回待持久化的公开状态。

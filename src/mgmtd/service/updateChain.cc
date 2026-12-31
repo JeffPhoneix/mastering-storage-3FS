@@ -50,7 +50,7 @@ std::vector<ChainTargetInfoEx> generateNewChain(const std::vector<ChainTargetInf
       // If all SERVING offlined, only the first becomes LASTSRV.
       // NOTE: in such cases the whole chain has to wait the HEAD for recovering even
       //       when other replicas are complete.
-      // 全部服务副本失效时保留这个候选，等待它恢复。
+      // 即使已有成员继续服务，也先保留这个候选，最后统一决定是否转为 OFFLINE。
       dispatch(newTargetsByPs, ti, PS::LASTSRV, "first SERVING");
     } else {
       // 后续失效成员不能再占用首个恢复候选的位置。
@@ -80,7 +80,7 @@ std::vector<ChainTargetInfoEx> generateNewChain(const std::vector<ChainTargetInf
   for (const auto &ti : oldTargetsByPs[PS::SYNCING]) {
     // 只有同步成员报告 UPTODATE 才走这条完成路径。
     if (ti.localState == LS::UPTODATE) {
-      // 已追平的副本可进入服务组，即使前面未留下其他服务成员。
+      // 即使原服务副本全部失效，已追平的同步副本也能接替，稍后会撤销暂留的 LASTSRV。
       dispatch(newTargetsByPs, ti, PS::SERVING, "");
     // 仅报告 ONLINE 说明仍需同步来源。
     } else if (ti.localState == LS::ONLINE) {
@@ -104,7 +104,7 @@ std::vector<ChainTargetInfoEx> generateNewChain(const std::vector<ChainTargetInf
     if (!newTargetsByPs[PS::SERVING].empty() && newTargetsByPs[PS::SYNCING].empty() && ti.localState == LS::ONLINE) {
       // 首个满足条件的等待者进入同步组，后续成员会看到位置已占用。
       dispatch(newTargetsByPs, ti, PS::SYNCING, "Has SERVING && No SYNCING");
-    // 在线但未获位置或只报告已追平的等待者都不能直接晋升服务。
+    // WAITING 报告 UPTODATE 仍留在等待组，既不直接服务，也不占用本轮同步位置。
     } else if (ti.localState == LS::ONLINE || ti.localState == LS::UPTODATE) {
       // 留在队列中等待后续重算。
       dispatch(newTargetsByPs, ti, PS::WAITING, "");
@@ -114,7 +114,7 @@ std::vector<ChainTargetInfoEx> generateNewChain(const std::vector<ChainTargetInf
     }
   }
 
-  // 最后处理旧离线成员，只有前面的等待者未占用同步位置时才有机会。
+  // 最后才从旧离线成员中补选同步目标，已保留或新选出的 SYNCING 都占用这个位置。
   for (const auto &ti : oldTargetsByPs[PS::OFFLINE]) {
     // 已恢复在线且可从服务成员同步时才允许直接开始恢复。
     if (!newTargetsByPs[PS::SERVING].empty() && newTargetsByPs[PS::SYNCING].empty() && ti.localState == LS::ONLINE) {
@@ -156,7 +156,7 @@ std::vector<ChainTargetInfoEx> generateNewChain(const std::vector<ChainTargetInf
   return newTargets;
 }
 
-// 按首选前缀尝试一次移尾，后台自动调整和管理员主动调整共用此算法。
+// 后台只在重算后全链都能服务时尝试调序，管理员主动调序没有全链要求。
 std::vector<ChainTargetInfoEx> rotateAsPreferredOrder(const std::vector<ChainTargetInfoEx> &oldTargets,
                                                       const std::vector<flat::TargetId> &preferredOrder) {
   // 首选列表可短于实际链，长度超出成员数则触发调试诊断。
@@ -197,7 +197,7 @@ std::vector<ChainTargetInfoEx> rotateAsPreferredOrder(const std::vector<ChainTar
       // 保留这些成员原有角色和顺序。
       newTargets.push_back(oldTargets[j]);
     }
-    // 跳过当前位置，从下一位起依次前移，期望成员可能仍未到位。
+    // 后缀只前移一位，例如 A、B、C 首选 C，本轮得到 B、C、A。
     for (size_t j = i + 1; j < oldTargets.size(); ++j) {
       // 后缀只改变下标，不改变各自的角色。
       newTargets.push_back(oldTargets[j]);
@@ -235,7 +235,7 @@ std::vector<ChainTargetInfoEx> rotateLastSrv(const std::vector<ChainTargetInfoEx
   // possible conversions:
   // * WAITING -> LASTSRV: it's safer to convert a WAITING to LASTSRV than to SERVING
   // * OFFLINE -> LASTSRV
-  // 新链首先取得恢复资格，尚未被标为可服务。
+  // 不检查后继的本地状态，只把它标为恢复来源，能否服务留给后台重算。
   newTargets[0].publicState = PS::LASTSRV;
 
   // possible conversions:
@@ -280,11 +280,11 @@ std::vector<ChainTargetInfoEx> rotateAsFirst(const std::vector<ChainTargetInfoEx
   newTargets[0].publicState = PS::LASTSRV;
   // 其他成员全部公开离线，不能同时作为服务或同步目标。
   for (size_t i = 1; i < newTargets.size(); ++i) newTargets[i].publicState = PS::OFFLINE;
-  // 返回重排结果供上层执行版本比较和持久化。
+  // RotateLastSrvOperation 比较新旧成员序列，只有发生变化才递增链版本并提交。
   return newTargets;
 }
 
-// 关闭全部链时按原序转换公开角色，存储层只重写成员状态有变化的链。
+// shutdownAllChains 在同一事务中推进全局路由版本，仅对角色有变化的链另升链版本并重写。
 std::vector<flat::ChainTargetInfo> shutdownChain(const std::vector<flat::ChainTargetInfo> &oldTargets) {
   // 保留旧列表供调用者判断是否需要提升该链版本。
   std::vector<flat::ChainTargetInfo> newTargets;

@@ -35,13 +35,13 @@ namespace hf3fs::mgmtd {
 // Single-flight: if several requests share the same shared_ptr while serialization (or compression)
 // is in flight, only the first performs the work; the rest co_await the same SharedPromise. Waiting
 // is fully coroutine based (folly::coro::SharedPromise) and never blocks the CPU thread pool.
-// 两种路由查询共用快照级载荷缓存，请求各自的包头仍由 CallContext 构造。
+// 客户端查询和转发确认共用成功响应的二进制载荷，HTTP 和错误响应由服务层另行编码。
 class RoutingInfoSerdeCache {
  public:
   // 调用方共享只读字节串，缓存淘汰后在途应答仍可持有其内容。
   using Bytes = std::shared_ptr<const std::string>;
 
-  // 容量按快照对象计，同一对象的原始和压缩载荷共用一个条目。
+  // 最多缓存五个快照对象，每项可同时保存原始和压缩载荷，淘汰不取消在途任务。
   static constexpr size_t kCapacity = 5;
 
   // Returns the serialized payload bytes for `rsp`, building (and caching) them on first use. When the
@@ -70,12 +70,12 @@ class RoutingInfoSerdeCache {
       co_return std::make_shared<const std::string>(serializeRsp(rsp));
     }
 
-    // 在锁外仍持有共享承诺，条目被淘汰时已加入的请求仍能取得结果。
+    // 已加入的请求持有同一个 SharedPromise，条目被淘汰后新请求可能另起一次编码。
     std::shared_ptr<folly::coro::SharedPromise<Bytes>> promise;
     // 只有本次在表内安装新承诺的请求负责执行编码。
     bool isLeader = false;
     {
-      // 在同一临界区查表并登记任务，避免并发未命中者同时为该条目编码。
+      // 查找和登记在同一把锁内完成，同一条目的原始载荷只由一个请求生成。
       auto map = map_.lock();
       // 按对象地址定位缓存，条目可能仅登记了压缩请求。
       auto it = map->find(key);
@@ -124,7 +124,7 @@ class RoutingInfoSerdeCache {
     }
 
     // Coroutine-friendly wait for the leader's serialization to complete.
-    // 命中者在锁外挂起，恢复时得到共享字节或同一个编码异常。
+    // 已完成时直接取得结果，仍在编码时才需在锁外等待字节或异常。
     co_return co_await promise->getFuture();
   }
 
@@ -147,7 +147,7 @@ class RoutingInfoSerdeCache {
     }
     // 在查表和异步等待期间维持快照身份有效。
     auto keepAlive = rsp.info;
-    // 以快照地址作为唯一键，压缩等级和阈值不参与匹配。
+    // 只按快照地址查表，命中压缩槽时即使非零等级或阈值已变，也沿用该槽的结果。
     const flat::RoutingInfo *key = keepAlive.get();
 
     // 在表外持有压缩任务的完成通知，与原始编码的通知相互独立。
@@ -202,7 +202,7 @@ class RoutingInfoSerdeCache {
         // 将异常继续交给当前请求的调用方。
         throw;
       }
-      // 空指针也是已完成的压缩结果，同一条目后续命中时同样回退。
+      // 未达阈值和 ZSTD 返回错误都会缓存空结果，命中时直接回退到原始载荷，只有异常才清槽重试。
       promise->setValue(bytes);
       // 非空结果由服务层通过 writeCompressedPayloadResponse 写入本次响应。
       co_return bytes;
@@ -280,7 +280,7 @@ class RoutingInfoSerdeCache {
   void resetPromiseOnError(const flat::RoutingInfo *key, Promise Entry::*member, const Promise &promise) {
     // 重获表锁，编码期间该键可能已被淘汰后重新插入。
     auto map = map_.lock();
-    // 重新按键查找，不保留重操作开始前的迭代器。
+    // 编码或压缩期间未持锁，原迭代器可能失效，须按快照地址重新定位。
     auto it = map->find(key);
     // 条目仍在且指定槽仍属于本次失败任务时才允许修改。
     if (it != map->end() && it->second.*member == promise) {

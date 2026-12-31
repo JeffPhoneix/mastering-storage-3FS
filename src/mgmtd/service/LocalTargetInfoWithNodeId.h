@@ -3,7 +3,7 @@
 #include "fbs/mgmtd/LocalTargetInfo.h"
 
 namespace hf3fs::mgmtd {
-// 将上报节点和目标本地状态放在一起，单条 LocalTargetInfo 本身不含节点号。
+// 只保留目标、上报节点和本地状态，缺少按链版本过滤心跳所需的字段。
 struct LocalTargetInfoWithNodeId {
   // 目标号用于关联链成员，默认构造时尚未指定。
   flat::TargetId targetId{0};
@@ -12,9 +12,9 @@ struct LocalTargetInfoWithNodeId {
   // 未提供观测值时保留 INVALID，不能据此判定目标已离线。
   flat::LocalTargetState localState{flat::LocalTargetState::INVALID};
 
-  // 默认构造保留两个空编号和未确定的本地状态。
+  // 默认值不代表一次有效上报。
   LocalTargetInfoWithNodeId() = default;
-  // 从心跳目标项提取编号和状态，节点号由整份心跳的来源补齐。
+  // 节点号须另传，单条 LocalTargetInfo 只为这里提供目标号和状态。
   LocalTargetInfoWithNodeId(flat::NodeId nodeId, flat::LocalTargetInfo info)
       : targetId(info.targetId),
         nodeId(nodeId),

@@ -45,7 +45,7 @@ class RoutingInfoRelay {
   // Returns the snapshot confirmed by a round started after this call, or null if that round
   // failed. Concurrent callers share rounds: a caller waits for at most the round in flight when
   // it arrived plus one more.
-  // 等待一个在本次调用到达后才启动的轮次，失败时由查询操作返回非主节点错误。
+  // 只接受到达后启动的确认，失败返回空指针，成功后仍由查询操作比较客户端版本。
   CoTask<Snapshot> confirm(MgmtdState &state);
 
   // Requests inside confirm().
@@ -94,7 +94,7 @@ class RoutingInfoRelay {
   // 在轮次锁内检查有效期和失败冷却时间，必要时才发起存储读取。
   CoTask<StoredLease> readStoredLeaseCached(MgmtdState &state);
 
-  // 请求在排队前读取已启动轮次，作为判断后续结果是否足够新的界限。
+  // 排队前记下已启动的轮次号，拿锁时完成号必须严格大于它才能共享结果。
   std::atomic<uint64_t> started_{0};  // rounds started
   // 进入确认时递增，作用域守卫在所有退出路径递减。
   std::atomic<int64_t> waiters_{0};
@@ -102,7 +102,7 @@ class RoutingInfoRelay {
 
   // 同一从节点同一时刻只运行一轮，跨存储和 RPC 等待保护结果及租约缓存。
   folly::coro::Mutex mu_;  // held by the round in flight; guards the fields below
-  // 最近已结束的轮次号，失败也推进，避免同批等待者逐一重试。
+  // 失败也推进完成号，启动前已排队的请求可共享失败，启动后才到的请求仍需新一轮。
   uint64_t done_ = 0;      // the latest finished round
   // 对应 done_ 的结果，失败时必须为空，不能用历史成功结果替代。
   Snapshot last_;          // its result: relay_ as of its end, or null if it failed
@@ -113,7 +113,7 @@ class RoutingInfoRelay {
   // state.utcNow(), the same one the trustworthiness check uses.
   // 从本次读取开始计算的缓存截止时刻，空租约和失败结果也受此限制。
   UtcTime leaseValidUntil_{};      // the cached value (a lease or a failure) is valid before this
-  // 上次失败后允许再次访问存储的最早时刻，成功则清零。
+  // 失败时从读前时刻另算重试期限，两个期限都到达才可重读，成功则清零。
   UtcTime leaseReadRetryAfter_{};  // after a failed read: no read before this
   // 区分缓存的是读取错误还是成功读到的空租约。
   bool leaseReadFailed_ = false;

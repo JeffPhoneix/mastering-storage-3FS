@@ -43,7 +43,7 @@ using CrEcMappingMap = robin_hood::unordered_map<flat::CrEcMappingId, flat::CrEc
 using NewBornChains = robin_hood::unordered_map<flat::ChainId, SteadyTime>;
 // 按目标号保存尚未纳入正式目标表的心跳记录，供孤立目标查询。
 using OrphanTargetsByTargetId = robin_hood::unordered_map<flat::TargetId, flat::TargetInfo>;
-// 反向记录每个节点上次上报的孤立目标集合，便于整批替换。
+// 保存各节点上次合并冷数据后留下的孤立目标号，心跳快路径不刷新此表。
 using OrphanTargetsByNodeId = robin_hood::unordered_map<flat::NodeId, robin_hood::unordered_set<flat::TargetId>>;
 
 // 管理节点的内存路由随 MgmtdData 发布，写方持 writerMu_ 改副本，读方持有旧快照即可继续读。
@@ -53,7 +53,7 @@ struct RoutingInfo {
 
   // 尚未提升版本的变更由后台合并处理，内存版本推进时清除此标记。
   bool routingInfoChanged = false;                  // periodicly promote routingInfoVersion
-  // 客户端据此判断是否需要全量快照，零留给强制刷新请求。
+  // 请求版本相同就返回空响应，零版本请求全量路由，仍可复用足够新的同版缓存。
   flat::RoutingInfoVersion routingInfoVersion{1};   // ensure version 0 is less than any valid version
   // 对外路由保留各链表的版本历史，复制管理数据时按值复制。
   ChainTableMap chainTables;                        // persistent (small, not COW)
@@ -61,7 +61,7 @@ struct RoutingInfo {
   CrEcMappingMap crEcMappings;                      // persistent (small, not COW)
   // 在保护期内跳过自动改链，给存储节点留出重新上报状态的时间。
   NewBornChains newBornChains;                      // temporal
-  // 仅供管理侧列举，构造客户端路由时不会并入正式目标。
+  // ListOrphanTargets 从这里取详情，构造客户端路由时只遍历正式目标表。
   OrphanTargetsByTargetId orphanTargetsByTargetId;  // temporal
   // 心跳按节点清理旧记录，避免扫描全部孤立目标。
   OrphanTargetsByNodeId orphanTargetsByNodeId;      // temporal
@@ -80,7 +80,7 @@ struct RoutingInfo {
   // ---- chains/targets: immer::map (structural sharing, O(log N) update) ----
   // 借出有序成员所在的链映射，查找失败可由上层按请求语义处理。
   const ChainMap &chains() const { return chains_; }
-  // 只读访问正式目标及其内部进度，不包含孤立目标。
+  // FORCE_REMOVE 只移除链成员，保留在此表的目标仍可由 FORCE_ADD 接回。
   const TargetMap &getTargets() const { return targets_; }
 
   // 批量应用已提交的链定义，并把每个成员的公开状态同步到目标表。
@@ -132,13 +132,13 @@ struct RoutingInfo {
   // 只删除目标索引项，不执行 removeTarget 的离线和成员校验。
   void eraseTarget(flat::TargetId tid) { targets_ = std::move(targets_).erase(tid); }
 
-  // 只删除链定义，调用方负责事先处理成员引用。
+  // RemoveChain 已检查成员列表为空，此处只删除链定义。
   void eraseChain(flat::ChainId cid) { chains_ = std::move(chains_).erase(cid); }
 
   // 注册新的映射编号，重复编号会触发致命检查。
   void insertNewCrEcMapping(const flat::CrEcMappingInfo &mapping);
 
-  // 接收整批加载结果并重建临时索引，路由版本取自传入的存储快照。
+  // 接任主节点时重建路由，采用接任流程已提交的新版本，孤立目标等待心跳重新上报。
   void reset(flat::RoutingInfoVersion routingInfoVersion,
              NodeMap allNodes,
              ChainTableMap allChainTables,

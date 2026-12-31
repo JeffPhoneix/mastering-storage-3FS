@@ -20,14 +20,14 @@ class TargetInfo {
   // 构建对外路由时只读取协议部分，内部进度不随响应发送。
   const flat::TargetInfo &base() const { return base_; }
 
-  // 加载器查到记录或确认没有记录后置位，避免用未初始化的位置覆盖存储。
+  // 加载器核对存储后置位，新建目标直接置位，未置位时位置和禁用信息都不会回写。
   bool locationInitLoaded = false;
-  // 最近加载或成功回写的节点号，加载完成后空值表示没有已知持久化节点。
+  // 记录加载或提交后复核通过的节点号，期间心跳更新的当前位置仍保留在 base_ 中。
   std::optional<flat::NodeId> persistedNodeId;
-  // 与节点号配对比较的盘索引，空值与编号为零的磁盘有别。
+  // 当前节点号非空时，节点号或盘索引任一偏离持久化值就需要回写位置。
   std::optional<uint32_t> persistedDiskIndex;
 
-  // 链更新器与上轮扫描时间比较，捕获本地状态、节点或持久化进度的变化。
+  // 晚于上次成功扫描时提示路由升版，筛选待重算的链另看 HotData 中的活动时间和调序开关。
   SteadyTime importantInfoChangedTime = SteadyClock::now();
 
  private:

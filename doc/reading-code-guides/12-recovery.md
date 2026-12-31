@@ -141,7 +141,7 @@ return Void{};
 for (const auto &ti : oldTargetsByPs[PS::SYNCING]) {
   // 只有同步成员报告 UPTODATE 才走这条完成路径。
   if (ti.localState == LS::UPTODATE) {
-    // 已追平的副本可进入服务组，即使前面未留下其他服务成员。
+    // 即使原服务副本全部失效，已追平的同步副本也能接替，稍后会撤销暂留的 LASTSRV。
     dispatch(newTargetsByPs, ti, PS::SERVING, "");
   // 仅报告 ONLINE 说明仍需同步来源。
   } else if (ti.localState == LS::ONLINE) {
