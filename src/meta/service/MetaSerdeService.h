@@ -16,7 +16,7 @@ class MetaSerdeService : public serde::ServiceWrapper<MetaSerdeService, MetaSerd
         // 策略构造时订阅配置变化，文件和集群地址留到启动时加载。
         rootAccess_(meta.config().root_access(), std::move(metaIps)) {}
 
-  // 注册服务前首次加载白名单，配置文件读取失败会阻止启动，后续重载失败则沿用上次文件内容。
+  // 白名单文件首次加载失败会阻止注册，后续失败只保留上次的文件条目，Meta 地址仍可更新。
   Result<Void> startRootAccess() { return rootAccess_.start(); }
 
   // 非管理员连接调用动态权限方法时，调用上下文依据这里返回的级别决定是否放行。
@@ -26,7 +26,7 @@ class MetaSerdeService : public serde::ServiceWrapper<MetaSerdeService, MetaSerd
       // 按子操作查权限，解析失败时按读请求分类，执行入口会再次解析并拒绝无效请求。
       return JsonOperations::access(*static_cast<const JsonReq *>(req));
     }
-    // 按打开标志、关闭时的属性更新或删除方式分级，配置只决定 root 递归删除是否要求管理员连接。
+    // root 递归 remove 是否要求管理员连接由配置决定，root 改名移入回收站始终要求管理员连接。
     return MetaSerde<>::dynamicAccessWithPolicy(methodId, req, meta_.config().recursive_remove_root_requires_admin());
   }
 
@@ -40,13 +40,13 @@ class MetaSerdeService : public serde::ServiceWrapper<MetaSerdeService, MetaSerd
       return meta_.NAME(std::move(req));                                            \
   }
 
-  // 查询文件系统总容量、已用量和剩余空间。
+  // 从后台快照返回总量、已用量和可用量（字节），刷新任务运行中但快照缺失或过期时返回忙。
   META_SERVICE_METHOD(statFs, StatFsReq, StatFsRsp);
   // 按请求定位 inode 并查询属性，客户端可携带已有副本的版本。
   META_SERVICE_METHOD(stat, StatReq, StatRsp);
   // 创建文件前由操作器检查只读令牌，避免批处理路径绕过写限制。
   META_SERVICE_METHOD(create, CreateReq, CreateRsp);
-  // 把目录路径和创建选项交给目录创建操作解析。
+  // 只有递归创建才补建缺失的中间目录，否则缺少父目录时返回 kNotFound。
   META_SERVICE_METHOD(mkdirs, MkdirsReq, MkdirsRsp);
   // 创建保存目标路径的符号链接，目标路径由后续查找解析。
   META_SERVICE_METHOD(symlink, SymlinkReq, SymlinkRsp);
@@ -62,7 +62,7 @@ class MetaSerdeService : public serde::ServiceWrapper<MetaSerdeService, MetaSerd
   META_SERVICE_METHOD(close, CloseReq, CloseRsp);
   // 先区分普通改名和移入回收站，后者按递归删除检查 root 来源。
   META_SERVICE_METHOD(rename, RenameReq, RenameRsp);
-  // 按上一页末尾的名字继续列目录，页大小只是提示，结果可能不足一页。
+  // 从上一页末项名称之后继续列目录，客户端按 more 决定是否续读，不能用返回条数判断结束。
   META_SERVICE_METHOD(list, ListReq, ListRsp);
   // 保留旧协议方法号，操作器返回未实现，实际截断请求由其他入口承载。
   META_SERVICE_METHOD(truncate, TruncateReq, TruncateRsp);
@@ -70,7 +70,7 @@ class MetaSerdeService : public serde::ServiceWrapper<MetaSerdeService, MetaSerd
   META_SERVICE_METHOD(getRealPath, GetRealPathReq, GetRealPathRsp);
   // 带路径的属性修改走独立操作，直接指定 inode 时可按归属节点批处理。
   META_SERVICE_METHOD(setAttr, SetAttrReq, SetAttrRsp);
-  // 按客户端标识和会话 UUID 列表清理指定会话。
+  // 成功应答只确认已按会话 UUID 登记清理标记，实际会话由 SessionManager 后台扫描清理。
   META_SERVICE_METHOD(pruneSession, PruneSessionReq, PruneSessionRsp);
   // 清理本节点的用户缓存，全部清理标志优先于单个用户编号。
   META_SERVICE_METHOD(dropUserCache, DropUserCacheReq, DropUserCacheRsp);
@@ -89,13 +89,13 @@ class MetaSerdeService : public serde::ServiceWrapper<MetaSerdeService, MetaSerd
   META_SERVICE_METHOD(completeMigration, CompleteMigrationReq, CompleteMigrationRsp);
   // 从 inode 清除过期的副布局记录，此接口只更新布局元数据。
   META_SERVICE_METHOD(removeSecondLayout, RemoveSecondLayoutReq, RemoveSecondLayoutRsp);
-  // 汇集访问时间更新，启用转发时按归属节点分组，转发失败的部分交回本地跟踪。
+  // 关闭访问时间更新时直接应答，开启时转发失败的分组交回本地缓冲，应答不保证已持久化。
   META_SERVICE_METHOD(batchUpdateAtime, BatchUpdateAtimeReq, BatchUpdateAtimeRsp);
   // 交给 JSON 操作表解析并执行子操作，写操作还要检查只读限制。
   META_SERVICE_METHOD(jsonRequest, JsonReq, JsonRsp);
-  // 读会话管理器先拒绝过期或时间过于超前的报告，再将有效的 inode 列表报给目录端。
+  // 报告时间比服务端快五秒以上（不含五秒），或距今已超过 max_report_age 时，返回 kInvalidArg。
   META_SERVICE_METHOD(reportReadSessions, ReportReadSessionsReq, ReportReadSessionsRsp);
-  // 查询读会话时将占用状态换算成完整有效期或零，任一分片报错则返回首个错误。
+  // 占用时返回向上取整到秒的完整有效期，空闲时返回零，任一分片报错则整批返回首个错误。
   META_SERVICE_METHOD(queryReadSessions, QueryReadSessionsReq, QueryReadSessionsRsp);
   // 按请求的节点种类和权限创建特殊文件，例如命名管道。
   META_SERVICE_METHOD(mknod, MknodReq, MknodRsp);
@@ -103,7 +103,7 @@ class MetaSerdeService : public serde::ServiceWrapper<MetaSerdeService, MetaSerd
 
  private:
   // remove and move-to-trash execute at ingress; neither is forwarded.
-  // 将删除和改名共用的入口检查包在业务调用外层，保留各自的响应类型。
+  // 管理员连接也要经过这里，按请求声明的 root 身份检查来源，放行后才交给操作器认证。
   template <typename Rsp, typename Req>
   CoTryTask<Rsp> invokeRemoval(Req req, CoTryTask<Rsp> (MetaOperator::*method)(Req)) {
     // 非 root 请求跳过专用来源策略，仍由操作器按配置认证并执行目录权限检查。
@@ -142,10 +142,10 @@ class MetaSerdeService : public serde::ServiceWrapper<MetaSerdeService, MetaSerd
                                req.uuid,
                                target);
     // Never trust wire clientIp/forward fields to authorize a deletion.
-    // 仅对受限操作匹配连接对端，地址缺失、无效或未命中允许网段都会拒绝。
+    // 受限操作只接受落在允许网段内的非零 IPv4 对端，请求自报的地址和转发标志均不能替代它。
     if (restricted && !policy->allows(req.peerIp)) {
       XLOGF(CRITICAL, "Root access denied: {}, reason=IP not allowed", context);
-      // 在调用操作器之前返回权限错误，本次请求不会进入删除事务。
+      // 拒绝时不进入删除事务，Meta 客户端把 kNoPermission 作为确定的业务错误返回，不换节点重试。
       co_return makeError(MetaCode::kNoPermission, "Root deletion rejected by IP policy");
     }
     // 区分地址命中和操作未受限，放行本身不代表业务操作成功。

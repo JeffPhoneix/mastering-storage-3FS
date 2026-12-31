@@ -48,7 +48,7 @@ class MetaServer : public net::Server {
   using AppConfig = core::ServerAppConfig;
   // 启动器在服务配置可用前就需要客户端参数来联系管理节点。
   struct LauncherConfig : public core::ServerLauncherConfig {
-    // 沿用服务端管理客户端的默认值，开启自动心跳和路由刷新，关闭普通客户端会话续期。
+    // 引导客户端沿用服务端默认配置，获取器启动时跳过周期任务，显式刷新路由以查找节点标签。
     LauncherConfig() { mgmtd_client() = hf3fs::client::MgmtdClientForServer::Config{}; }
   };
   // 通过管理服务获取配置模板，并从路由表补齐本节点标签。
@@ -110,15 +110,15 @@ class MetaServer : public net::Server {
       // 另配两个处理线程承接目录客户端的消息处理任务。
       cfg.thread_pool().set_num_proc_threads(2);
     });
-    // 运行期管理客户端按此配置维持节点心跳并刷新路由。
+    // 独立 Meta 进程另建运行期管理客户端，默认自动发心跳、刷新路由，不续期普通客户端会话。
     CONFIG_OBJ(mgmtd_client, ::hf3fs::client::MgmtdClientForServer::Config);
     // 主存储客户端与可选的垃圾回收客户端共用以下重试默认值。
     CONFIG_OBJ(storage_client, storage::client::StorageClient::Config, [](storage::client::StorageClient::Config &cfg) {
-      // 指数退避从两秒起算，快速重试分支仍可缩短等待。
+      // 存储批量请求的首轮超时为两秒，重试前的等待会扣除本轮请求耗时。
       cfg.retry().set_init_wait_time(2_s);
-      // 将单轮退避等待上限设为五秒。
+      // 单轮预算按倍数增长，默认上限为五秒，还受剩余总预算限制。
       cfg.retry().set_max_wait_time(5_s);
-      // 把累计重试时间预算也设为五秒，区别于单次请求的超时。
+      // 从首轮起共用五秒预算，连接超时且放大倍数大于一时可放宽一次。
       cfg.retry().set_max_retry_time(5_s);
       // 目标连续失败一次即达到进入冷却的阈值，后续选路可避开它。
       cfg.retry().set_max_failures_before_failover(1);
@@ -143,7 +143,7 @@ class MetaServer : public net::Server {
   // 在派生成员销毁前执行停机钩子，允许调用者已显式停机。
   ~MetaServer() override;
 
-  // 使用已准备的服务组启动节点，启动返回错误时先回收已启动的组件。
+  // 两阶段应用完成 setup 后走此入口，所有服务组启动成功才返回成功，普通错误返回前先停机。
   Result<Void> start(const flat::AppInfo &info = {});
   // Injection supports HybridKvEngine or MemKVEngine so control reads cannot
   // silently inherit an unknown database's risky read-version policy.

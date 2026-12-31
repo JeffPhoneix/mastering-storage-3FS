@@ -57,7 +57,7 @@ std::vector<std::string> collectRootAccessMetaIps(const std::vector<flat::Servic
     if (auto routing = mgmtd->getRoutingInfo()) {
       // 从路由中同时按节点状态和服务名称筛选，避免信任其他服务的监听地址。
       auto services = routing->getServiceBy(
-          // 限定为活跃的元数据节点，排除已失联节点。
+          // 依据快照中的节点类型和心跳状态筛选，不在重载时探测对端。
           flat::selectNodeByType(flat::NodeType::META) && flat::selectActiveNode(),
           // 一个节点还可能提供 Core 服务，这里只取元数据 RPC 的端点。
           [](const client::ServiceInfo &service) { return service.name == MetaSerde<>::kServiceName; });
@@ -87,7 +87,7 @@ MetaServer::~MetaServer() {
   XLOGF(INFO, "Destructor MetaServer");
   // The base destructor runs after these members are gone and can no longer
   // dispatch to our shutdown hooks.
-  // 基类用原子标志挡住重复停机，显式停止过的实例可安全走到这里。
+  // 基类只让首个调用者执行清理，重复调用直接返回，不等待其他线程完成停机。
   stopAndJoin();
 }
 
@@ -99,7 +99,7 @@ Result<Void> MetaServer::start(const flat::AppInfo &info) {
   // Stop them while their engine, clients and executors are still available.
   // 即便只有部分服务组启动成功，也要趁执行器仍在运行时停止缓存等后台任务。
   if (!result) stopAndJoin();
-  // 保留原启动结果，便于外层应用识别失败阶段。
+  // 原样返回启动结果，两阶段应用收到错误后会触发致命日志。
   return result;
 }
 
@@ -107,7 +107,7 @@ Result<Void> MetaServer::start(const flat::AppInfo &info) {
 Result<Void> MetaServer::beforeStart() {
   // 注入的网络客户端由调用方预先启动，只有未注入时才在此创建。
   if (!backgroundClient_) {
-    // 为管理 RPC 和节点间转发建立共用的出站网络。
+    // 独立进程的引导客户端留在启动器中，这里另建运行期管理 RPC 和跨节点转发共用的网络。
     backgroundClient_ = std::make_unique<net::Client>(config_.background_client());
     // 网络启动失败就返回，后续桩对象还不能创建可用的调用上下文。
     RETURN_ON_ERROR(backgroundClient_->start());
@@ -155,7 +155,7 @@ Result<Void> MetaServer::beforeStart() {
         return ConfigStatus::NORMAL;
       }
     });
-    // 把新 Core 服务共享给网络组，注册失败就中断启动。
+    // Core 按名称注册到首个匹配组，未列出该名称时回退到第一组。
     RETURN_ON_ERROR(addSerdeService(coreService_));
   } else {
     // 没有应用实例时由全局应用接口接收管理端配置推送。
@@ -165,7 +165,7 @@ Result<Void> MetaServer::beforeStart() {
   }
   // 在启动心跳任务前选定元数据节点专用的负载类型。
   mgmtdClient_->updateHeartbeatPayload(flat::MetaHeartbeatInfo{});
-  // 在服务器后台线程池中启动管理客户端，等待启动协程结束后再请求路由。
+  // 启动运行期管理客户端的后台任务，此处不以收到首个心跳应答为前提。
   folly::coro::blockingWait(mgmtdClient_->start(&tpg().bgThreadPool().randomPick()));
   // 同步等待一次非强制路由刷新，让依赖路由的存储客户端随后再启动。
   auto mgmtdClientRefreshRes =
@@ -235,7 +235,7 @@ Result<Void> MetaServer::beforeStart() {
       metaCache_,
       // 读会话管理器借用目录客户端提供的接口，供挂载端上报及垃圾回收前查询。
       &cacheClient_->readSessions());
-  // 操作器就绪后创建 RPC 包装层，服务注册前仍由局部指针持有。
+  // 包装层先借用已构造的操作器，注册后仍要完成操作器初始化才能启动服务组。
   auto metaService =
       // 回调复制本机监听组并共享管理客户端，使重载线程无需借用栈上的节点信息。
       std::make_unique<MetaSerdeService>(*metaOperator_, [serviceGroups = appInfo.serviceGroups, mgmtd = mgmtdClient_] {
@@ -244,7 +244,7 @@ Result<Void> MetaServer::beforeStart() {
       });
   // 先加载 root 来源策略，首次加载失败则不向服务组交付 RPC 对象。
   RETURN_ON_ERROR(metaService->startRootAccess());
-  // 严格按服务名注册，找不到 MetaSerde 监听组时返回错误，不回退到首组。
+  // 只注册到首个列出 MetaSerde 的组，找不到匹配组时返回 kInvalidServiceName。
   RETURN_ON_ERROR(addSerdeService(std::move(metaService), true));
 
   // init MetaOperator.
@@ -257,7 +257,7 @@ Result<Void> MetaServer::beforeStart() {
   }
   // 等待可选的文件系统初始化、事件跟踪日志打开及回收管理器初始化完成。
   auto result = folly::coro::blockingWait(metaOperator_->init(rootLayout));
-  // 任一初始化步骤失败都不能启动操作器的后台任务。
+  // 初始化失败时跳过 start，若根目录事务已经提交，停机清理不会撤销它。
   if (UNLIKELY(!result)) {
     XLOGF(ERR, "Init MetaOperator failed with {}", result.error().describe());
     // 把失败交还外层启动入口，由它统一停止已启动的依赖。
@@ -328,7 +328,8 @@ CoTryTask<void> MetaServer::setupCache() {
       "UNSAFE BENCHMARK: serving local metadata cache hits without Directory validation; stale reads are possible");
   // Every business transaction now registers its write set before committing
   // and drops the local copies of what it wrote once committed.
-  // 有缓存依赖的事务先登记写集，提交成功才使本地副本失效，提交结果无论成败都交给目录写入器收尾。
+  // 有缓存依赖时先由写入器准备，许可过期则放弃登记并返回可重试错误，尚未发起底层提交。
+  // 底层提交成功才淘汰本地旧副本，成功和失败结果都交给写入器收尾。
   kvEngine_ = std::make_shared<CacheAwareKVEngine>(baseKvEngine_, cacheClient_->writer(), *metaCache_);
   // 后续操作器拿到的是参与缓存协议的引擎，原引擎仍供控制路径使用。
   co_return Void{};
@@ -359,13 +360,13 @@ Result<Void> MetaServer::startCacheRefresh(CPUExecutorGroup &executor) {
           current->setS3Fifo(config->eviction().s3fifo());
         }
       });
-  // 立即按当前配置执行一次回调，避免等到首次热更新才应用初值。
+  // 缓存初始允许读且版本下限为零，首次配置为关闭时，这次调用会在服务接流量前禁读。
   cacheConfigGuard_->callCallback();
   // Config callbacks never wait for FDB or walk the caches. Re-enabling reads
   // leaves them bypassed until this worker publishes a fresh version floor.
   // 用目录后台执行器承载周期任务，停机时需在该执行器退出前等待任务结束。
   cacheRefreshRunner_ = std::make_unique<BackgroundRunner>(executor);
-  // 启动只确认任务已被调度，首次安全读版本可能仍未取得。
+  // 启动只等待任务登记，若从关闭切回开启，刷新成功前请求仍绕过缓存。
   if (!cacheRefreshRunner_->start(
           "MetaCacheReadRefresh",
           // 任务强持有缓存直到后台循环结束，等待数据库期间无需持有配置回调的互斥锁。
@@ -380,7 +381,7 @@ Result<Void> MetaServer::startCacheRefresh(CPUExecutorGroup &executor) {
                              result.error());
             }
           },
-          // 以一秒为刷新周期，已有有效下限时本轮无需查询数据库。
+          // 从每轮开始计时一秒，刷新耗时超过一秒时直接进入下一轮。
           [] { return 1_s; })) {
     // 运行器拒绝接收任务时返回配置错误，避免留下无法恢复读取的缓存。
     return makeError(StatusCode::kInvalidConfig, "meta cache read refresh worker refused to start");
@@ -475,7 +476,7 @@ Result<Void> MetaServer::start(const flat::AppInfo &info,
   backgroundClient_ = std::move(client);
   // 包装已有管理客户端，使服务器可通过统一接口设置心跳和配置回调。
   mgmtdClient_ = std::make_shared<::hf3fs::client::MgmtdClientForServer>(std::move(mgmtdClient));
-  // 继续执行常规启动，后续失败也会停止已接管的客户端。
+  // 复用常规启动路径，返回错误前的停机会一并停止共享的管理客户端。
   return start(info);
 }
 }  // namespace hf3fs::meta::server
