@@ -1,0 +1,169 @@
+# 01　启动时，哪些条件决定一个服务可以接收请求？
+
+上一篇 [总图](README.md)　·　[目录](README.md)　·　下一篇 [02 路由与心跳](02-routing.md)
+
+如果进程已经存在，为什么一笔写请求还可能找不到链头？先看 3FS 如何把配置变成可接受请求的服务，再检查每个进程拿到的第一份路由。这里选用存储服务、独立 Meta 服务和普通 FUSE 客户端。
+
+![一个服务从启动到可用](images/01-boot.svg)
+
+图中深色带标出本章所在层。纵向从上到下读，绿色表示数据，蓝色表示控制，橙色虚线表示结果。01 至 04 在启动服务组之前发生。Meta 和 FUSE 是另两个进程，下面分别对照它们的就绪条件。
+
+## 01　哪一步之前不能接流量？
+
+**[服务启动边界 · Server.cc L55–63](../../src/common/net/Server.cc#L55)**
+
+<a href="../../src/common/net/Server.cc#L55">
+
+```cpp
+RETURN_ON_ERROR_LOG_WRAPPED(INFO, "Server::beforeStart", beforeStart());
+// 按组启动网络处理，较早启动的组可能已在接收请求。
+for (auto &group : groups_) {
+  auto desc = fmt::format("Start group ({})", fmt::join(group->serviceNameList(), ","));
+  // 某组启动失败时立即返回，已启动的组仍需停机路径清理。
+  RETURN_ON_ERROR_LOG_WRAPPED(INFO, desc, group->start());
+}
+// 后置钩子失败也向调用方报错，此时各组已启动。
+RETURN_ON_ERROR_LOG_WRAPPED(INFO, "Server::afterStart", afterStart());
+```
+
+</a>
+
+从存储服务的 [start](../../src/storage/service/StorageServer.cc#L137) 进入公共 Server。服务组循环位于两个钩子之间，任一步返回错误都会中断这条成功路径。排查时先确认失败发生在装配阶段还是某个 group 启动阶段，后者可能已经有更早的 group 成功。这里看不到跨组原子回滚保证。
+
+**[服务组选择执行池 · StorageServer.cc L61–71](../../src/storage/service/StorageServer.cc#L61)**
+
+<a href="../../src/storage/service/StorageServer.cc#L61">
+
+```cpp
+const bool primary = group == groups().front();
+// 把首组判断按值保留给逐包调用的处理器，组件仍由服务持有。
+group->setCoroutinesPoolGetter([this, primary](const serde::MessagePacket<> &packet) {
+  // 先核对服务号，避免其他协议的同号方法被当作存储操作。
+  if (packet.serviceId == StorageSerde<>::kServiceID) {
+    // 处理器用返回的池尝试入队，池满时可直接拒绝请求。
+    return &components_.getCoroutinesPool(packet.methodId);
+  }
+  // 首组的其他协议使用默认池，非首组返回空指针以沿用处理器自身调度。
+  return primary ? &components_.defaultPool : nullptr;
+});
+```
+
+</a>
+
+存储服务按 service ID 辨认业务，再把 method ID 交给组件选择协程池。读、写、同步任务各有等待资源。若把慢速修复和前台读都塞进单一队列，修复积压会直接拖长前台排队时间。拆池能隔离排队，但设备和网络仍共享。沿 [创建执行池](../../src/storage/service/Components.cc#L89) 查看每一步的错误处理。
+
+## 02–04　已经启动网络，为什么还要等？
+
+**[在副本上试装路由 · Components.cc L242–251](../../src/storage/service/Components.cc#L242)**
+
+<a href="../../src/storage/service/Components.cc#L242">
+
+```cpp
+auto refreshResult =
+    folly::coro::blockingWait(mgmtdClient.load()->refreshRoutingInfo(false, "storage_server_startup"));
+// 刷新失败时无法判断旧状态是否已退出，保留原快照继续等待。
+if (UNLIKELY(!refreshResult)) {
+  XLOGF(ERR, "refresh routing info error {}", refreshResult.error());
+  // 下一轮重新发心跳并拉取路由。
+  continue;
+}
+// 将客户端缓存应用到临时副本，关闭这次试算的路由日志。
+auto result = copy->updateRouting(mgmtdClient.load()->getRoutingInfo(), false);
+```
+
+</a>
+
+存储端先向管理服务报告本地情况，再把路由装进候选副本。取路由失败会继续循环，取回后还要能解析。仅凭心跳有回复，无法知道目标排列是否可用。把候选图和正在使用的图分开，读者才有稳定的查找起点。
+
+**[安装双向通知 · Components.cc L287–296](../../src/storage/service/Components.cc#L287)**
+
+<a href="../../src/storage/service/Components.cc#L287">
+
+```cpp
+targetMap.setUpdateCallback([this](const TargetMap &map) { updateHeartbeatPayload(map); });
+// 首次应用路由失败直接中止启动，区别于前一阶段的轮询重试。
+RETURN_AND_LOG_ON_ERROR(refreshRoutingInfo());
+// 尝试立即发送按真实本地状态构造的心跳，不以发送结果决定监听注册。
+folly::coro::blockingWait(mgmtdClient.load()->heartbeat());
+XLOGF(INFO, "Initial target map: {}", serde::toJsonString(targetMap.snapshot()->getTargets()));
+// 按固定名称登记路由变更通知，管理客户端拒绝覆盖已有同名项。
+bool succ = mgmtdClient.load()->addRoutingInfoListener(std::string{kRoutingInfoListenerName},
+                                                       // 回调忽略通知参数，重新获取最新缓存，后续更新错误不从此回调返回。
+                                                       [this](auto) { refreshRoutingInfo(); });
+```
+
+</a>
+
+目标变化要进入下一次心跳，路由变化要回到本地 TargetMap。沿 [refreshRoutingInfo](../../src/storage/service/Components.cc#L309) 看两条方向如何闭合。单次拉取能解决冷启动，却接不到后续换链。只设监听又会把首次可用性寄托在下一次通知上。
+
+## 05–06　客户端和服务端各自缺什么？
+
+**[对照 Meta 的首次刷新 · MetaServer.cc L169–174](../../src/meta/service/MetaServer.cc#L169)**
+
+<a href="../../src/meta/service/MetaServer.cc#L169">
+
+```cpp
+folly::coro::blockingWait(mgmtdClient_->start(&tpg().bgThreadPool().randomPick()));
+// 同步等待一次非强制路由刷新，让依赖路由的存储客户端随后再启动。
+auto mgmtdClientRefreshRes =
+    folly::coro::blockingWait(mgmtdClient_->refreshRoutingInfo(/*force=*/false, "meta_server_startup"));
+// 初始路由刷新失败会触发致命日志，无法走普通错误返回路径。
+XLOGF_IF(FATAL, !mgmtdClientRefreshRes, "Failed to refresh initial routing info!");
+```
+
+</a>
+
+Meta 在同类失败处使用致命日志。随后看 [KV 引擎选择](../../src/meta/service/MetaServer.cc#L178)，区分显式注入与按配置选择的后端。第 4 章专讲 FoundationDB 路径，不能把它的提交语义套给所有运行配置。
+
+**[挂载侧先建立客户端会话 · FuseClients.cc L226–236](../../src/fuse/FuseClients.cc#L226)**
+
+<a href="../../src/fuse/FuseClients.cc#L226">
+
+```cpp
+folly::coro::blockingWait(mgmtdClient->start(&client->tpg().bgThreadPool().randomPick()));
+// 发起非强制路由刷新并等待返回，这里没有单独检查刷新结果。
+folly::coro::blockingWait(mgmtdClient->refreshRoutingInfo(/*force=*/false, "fuse_startup"));
+// 会话建立重试耗尽则返回错误，不再继续创建存储客户端。
+RETURN_ON_ERROR(establishClientSession(*mgmtdClient));
+
+// 工厂按配置创建并启动存储实现，共用管理路由和后台执行器。
+storageClient = storage::client::StorageClient::create(clientId,
+                                                       fuseConfig.storage(),
+                                                       *mgmtdClient,
+                                                       &client->tpg().bgThreadPool().randomPick());
+```
+
+</a>
+
+FUSE 此处调用刷新，紧跟着显式检查 establishClientSession。它把统一的管理客户端交给存储客户端。[挂载失败分支](../../src/fuse/FuseMainLoop.cc#L181) 与服务端自检相互独立。即使成功挂载，某条链没有可写目标仍可能使具体请求失败。
+
+**[停机时反查依赖 · Components.cc L331–342](../../src/storage/service/Components.cc#L331)**
+
+<a href="../../src/storage/service/Components.cc#L331">
+
+```cpp
+LOG_COMMAND(INFO, "Stop verifyWorker", verifyWorker.stopAndJoin());
+// 等待重新同步任务结束，此时本地异步读仍可用。
+LOG_COMMAND(INFO, "Stop resyncWorker", resyncWorker.stopAndJoin());
+// 清除读均值回调，停止更新线程并关闭事件跟踪日志。
+LOG_COMMAND(INFO, "Stop storageOperator", storageOperator.stopAndJoin());
+// 转发重试由先前的停止标志控制，此收尾钩子本身不等待任务。
+LOG_COMMAND(INFO, "Stop reliableForwarding", reliableForwarding.stopAndJoin());
+// In-flight resync/forwarding tasks can still enqueue local reads while draining.
+// 确认可能提交本地读的上游任务已收尾后再停异步读执行器。
+LOG_COMMAND(INFO, "Stop aioReadWorker", aioReadWorker.stopAndJoin());
+// 关闭普通转发和校验使用的通信器。
+LOG_COMMAND(INFO, "Stop messenger", messenger.stopAndJoin());
+```
+
+</a>
+
+先看哪些后台任务仍会发起传输，再看谁停止处理请求，最后才到 AIO、消息通道和 [执行池回收](../../src/storage/service/Components.cc#L361)。过早关掉下游可能让上游永远等不到完成。配置热更新走另外的控制入口，检查 [配置管理器](../../src/common/app/ConfigManager.cc#L31) 时不要把运行中更新与重新启动混为一谈。
+
+## 顺着源码复盘
+
+复盘顺序为 Server::start → StorageServer::beforeStart → Components::startMgmtdClient → TargetMap → 服务组。再切到 FuseClients，记录会话建立和路由获取各自的返回值。
+
+**自测**　若路由 RPC 成功但无法装入目标图，应该先看哪里？从候选副本的 updateRouting 和紧接的错误分支往回找，挂载是否成功无法回答这个问题。
+
+上一篇 [总图](README.md)　·　[目录](README.md)　·　下一篇 [02 路由与心跳](02-routing.md)

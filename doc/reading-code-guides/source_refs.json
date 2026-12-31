@@ -1,0 +1,921 @@
+{
+  "hf3fs_fuse/io.py": {
+    "172": "2:36e497a49b8035c960a0"
+  },
+  "src/client/blob_kv/BlobKVClient.cc": {
+    "914": "2:fc93bebb0496027de6cd",
+    "964": "2:d22dd170530c2352849e",
+    "1007": "2:7aa07e773f5042ded846",
+    "1018": "2:0a8935d5242aaf4ab83a",
+    "1045": "2:2af4442c567ee042deb5",
+    "1060": "2:0e0b16173ac39a123100",
+    "1067": "2:63d364154e6158f86d2f",
+    "1113": "2:ab34ce908a6843e87b75"
+  },
+  "src/client/blob_kv/BlobKVTypes.h": {
+    "739": "2:b0359380a7d4cdfe30fb"
+  },
+  "src/client/blob_kv/CandidateMaintenance.cc": {
+    "1336": "2:b8316191dff26a9dc1a6"
+  },
+  "src/client/blob_kv/ChunkFooter.cc": {
+    "172": "2:383b3d6b3dcdbda32afe"
+  },
+  "src/client/blob_kv/ChunkStore.cc": {
+    "373": "2:c82d66e6e4915503d248"
+  },
+  "src/client/blob_kv/Cleanup.cc": {
+    "374": "2:c2c690bd5d890928e64e"
+  },
+  "src/client/blob_kv/LWW.cc": {
+    "364": "2:c5b1951f6d408a56e4fa",
+    "532": "2:9c369865fe6ef204dfaf",
+    "575": "2:c379e37218cb3c883519"
+  },
+  "src/client/blob_kv/PackEngine.cc": {
+    "280": "2:f278d6f71a132da39fc4"
+  },
+  "src/client/blob_kv/PendingMaintenance.cc": {
+    "549": "2:463d84fc1c742ce433ae"
+  },
+  "src/client/blob_kv/ReadPlanner.cc": {
+    "318": "2:dca0749f70b913890479"
+  },
+  "src/client/blob_kv/TableCatalog.cc": {
+    "1169": "2:bc92e0d2f4bd48f88324"
+  },
+  "src/client/blob_kv/internal/Runtime.cc": {
+    "218": "2:572d232a059658f1e0f6"
+  },
+  "src/client/blob_kv/lib/BlobKvLib.cc": {
+    "132": "2:a4d5f5f0ec5bc5c1d2b1"
+  },
+  "src/client/blob_kv/maintenance/MaintenanceLoop.h": {
+    "226": "2:a4b72c023446338d6db0"
+  },
+  "src/client/blob_kv/maintenance/TablePurger.h": {
+    "42": "2:d6a395fe6fd0e5909727"
+  },
+  "src/client/blobdir/Read.cc": {
+    "261": "2:c0ce6572f89120ebdd24",
+    "273": "2:937747c79cb76fe1d592"
+  },
+  "src/client/blobdir/Write.cc": {
+    "384": "2:6edfca6cd267ed6bd668",
+    "513": "2:452aedffe03022ad77f7",
+    "889": "2:92daf14a183d9c5c6f02",
+    "931": "2:92056a26eef8cf1d3bdd",
+    "993": "2:808823ef84f9f983c928"
+  },
+  "src/client/core/CoreClient.h": {
+    "8": "2:bb51c1eeca72582b03fc"
+  },
+  "src/client/fs/Client.cc": {
+    "566": "2:7d613b46f0a6480ba763"
+  },
+  "src/client/hf3fs-client/src/client.rs": {
+    "127": "2:706187cdbe9c8c6a6b22"
+  },
+  "src/client/hf3fs-client/src/storage.rs": {
+    "266": "2:3ab653a13ae1a83f52c0"
+  },
+  "src/client/kvcache/KvCacheClient.cc": {
+    "617": "2:1bbdcd1b5a53ae863c69"
+  },
+  "src/client/kvcache/KvCacheClient.h": {
+    "1815": "2:87005d1511e43181e7e6"
+  },
+  "src/client/kvcache/KvCacheList.cc": {
+    "27": "2:30026dbd5dd6ce68f91a"
+  },
+  "src/client/kvcache/KvCacheRead.cc": {
+    "532": "2:57fcdeb753eb073f1704",
+    "759": "2:7e588d2b3040d646c02b",
+    "1431": "2:f7ca8da9efb9942e58ba",
+    "1472": "2:ff6118bc23a81a073cde"
+  },
+  "src/client/kvcache/KvCacheRemove.cc": {
+    "397": "2:38541f4fd48a99ee36ca"
+  },
+  "src/client/kvcache/KvCacheWrite.cc": {
+    "379": "2:691b19db7b784a0f1a7c",
+    "729": "2:cb5cabf9aa25f52c240d",
+    "995": "2:75aa0edd3c165db96a1c",
+    "1021": "2:da0d99f3153f594be52b"
+  },
+  "src/client/kvcache/lib/KvCacheLib.cc": {
+    "997": "2:feb798dc1ecdfc875b82"
+  },
+  "src/client/kvcache/lib/KvCacheLibConfig.cc": {
+    "112": "2:c985567b44eed09b7a43"
+  },
+  "src/client/meta/MetaClientImpl.cc": {
+    "670": "2:85372d2fc675ac905cc7",
+    "684": "2:4312bd532e7fdf965020",
+    "1663": "2:b4d7fe6bad76b71da274",
+    "1687": "2:dd4dfd78e523b275510d",
+    "1704": "2:b49b954b166bb72871f2",
+    "1710": "2:0cfcc7e2b19bd6fa3602"
+  },
+  "src/client/meta/RecursiveDirectoryIterator.cc": {
+    "59": "2:a4a9503517d2848daca8"
+  },
+  "src/client/meta/StatCoalescer.cc": {
+    "80": "2:0d0724a77426678927b4",
+    "92": "2:e9bd4f412c80593bbdce",
+    "125": "2:1d085708107a08b6c3d0"
+  },
+  "src/client/mgmtd/MgmtdClient.cc": {
+    "376": "2:a3cae01aa90db4218a42",
+    "1058": "2:cc4e2dcaab3d00097a05",
+    "1664": "2:2d78dab94c7a592e3caa",
+    "1677": "2:de5c384c8f971f5a834a",
+    "1679": "2:cefe129938189c1522d0"
+  },
+  "src/client/mgmtd/MgmtdClientForAdmin.h": {
+    "8": "2:6807da8ea8298240fd2b"
+  },
+  "src/client/mgmtd/RoutingInfo.h": {
+    "55": "2:63caf2a7e0612d390d43"
+  },
+  "src/client/storage/RpcRdmaSafety.h": {
+    "31": "2:5597d22164f4742c1883"
+  },
+  "src/client/storage/StorageClient.h": {
+    "1139": "2:44aa6c6ddab4f97b70fe"
+  },
+  "src/client/storage/StorageClientImpl.cc": {
+    "235": "2:b1263c45828d02edd23e",
+    "2411": "2:f1ad27f3ee7e3cba71af",
+    "2504": "2:a727dfc4a4e58bf287c9",
+    "2546": "8:442720245306a513a8db",
+    "2561": "2:2f81e1c98082d56a6f3b",
+    "2732": "2:9d8323b4b45eb203e0bf"
+  },
+  "src/client/storage/StorageClientImpl.h": {
+    "1346": "2:e3a9e67784b8af69f0e9"
+  },
+  "src/client/storage/StorageClientTxn.cc": {
+    "678": "2:c62049b3cc519d0004c3"
+  },
+  "src/client/storage/StorageMessenger.cc": {
+    "26": "2:9e239df9a9209d0e5ce7",
+    "50": "2:55315ec24b3b755d43b5",
+    "57": "2:ed1292c41bbc8b85de7a",
+    "112": "2:c5fe20de6bc490004af8",
+    "116": "2:b1a464abe0df6efaddee",
+    "188": "2:d776448aae36fd137a1b"
+  },
+  "src/client/storage/blob/AdminCli.cc": {
+    "226": "2:48bdbe4493b48a71d7b3"
+  },
+  "src/client/storage/blob/DmaPoolAllocator.cc": {
+    "390": "2:7fe006aefe1ae715ab6e"
+  },
+  "src/client/storage/blob/ECRead.cc": {
+    "307": "2:d10027c6baffe9130d4a",
+    "476": "2:1b10bde6ecd46dee8dc4"
+  },
+  "src/client/storage/blob/Encode.cc": {
+    "140": "2:ae0f6ae81738ffc09189",
+    "372": "2:eb152fb55e1b1f30e945",
+    "581": "2:de4178e84a7328ed3b5c",
+    "618": "2:4b058e139f0093db8055",
+    "625": "2:60c3b4245b9ecd87bf7e",
+    "653": "2:33504ecb295dddd54322",
+    "674": "2:1711578d9878a4141a1c",
+    "679": "2:5233f6c4492badf8720b",
+    "692": "2:7cfcb2cf47057033756e"
+  },
+  "src/client/storage/blob/ListChunks.cc": {
+    "246": "2:99102a1b11c84fdf838a"
+  },
+  "src/client/storage/blob/Remove.cc": {
+    "28": "2:6249dc01dd385abfc70b"
+  },
+  "src/client/storage/blob/StorageClientBlobImpl.h": {
+    "1007": "2:3dff60f7804faff049ff"
+  },
+  "src/common/app/ConfigManager.cc": {
+    "31": "2:4ef1438a807ced69c501"
+  },
+  "src/common/app/OnePhaseApplication.h": {
+    "104": "2:b1ad904675550f71c355"
+  },
+  "src/common/kv/WithTransaction.h": {
+    "119": "2:c9805557fe825a32f648"
+  },
+  "src/common/kv/mem/MemTransaction.h": {
+    "455": "2:ae196b86e609eea0813a"
+  },
+  "src/common/net/AccessControlList.cc": {
+    "269": "2:9aa82b13b840bbbef19f"
+  },
+  "src/common/net/EventLoop.cc": {
+    "210": "2:6d521b818606cbeda2c5"
+  },
+  "src/common/net/Processor.cc": {
+    "233": "2:4e0f3d09e028af0cc4be",
+    "301": "2:2ef0a9c59b674d1cff7e"
+  },
+  "src/common/net/Processor.h": {
+    "355": "2:a2fa2773f187a701d005"
+  },
+  "src/common/net/RDMAPull.cc": {
+    "357": "2:7c93729832566e4336b7"
+  },
+  "src/common/net/Server.cc": {
+    "55": "2:a389a89726c5e3404f8b"
+  },
+  "src/common/net/Transport.cc": {
+    "477": "2:04e8086c9bc5aef285f6"
+  },
+  "src/common/net/TransportPool.cc": {
+    "1636": "2:0178e5af91cf683b2b0a"
+  },
+  "src/common/net/Waiter.cc": {
+    "74": "2:edffe84e6473591bafec"
+  },
+  "src/common/net/http/HttpParser.cc": {
+    "191": "2:990daebe28a7cff4e63f"
+  },
+  "src/common/net/ib/GidQuery.cc": {
+    "114": "2:a0e8d4025002b835b1a1"
+  },
+  "src/common/net/ib/IBConnect.cc": {
+    "1085": "2:6c262676caa3d8bc67e7"
+  },
+  "src/common/net/ib/IBDevice.cc": {
+    "565": "2:94c982f3bb70c0a8b06d"
+  },
+  "src/common/net/ib/IBSocket.cc": {
+    "955": "2:02a247e648d435bad65c",
+    "1014": "2:29bd1e54e83c7ed19329",
+    "1758": "2:d8ed65e02c3bd359ee89",
+    "1769": "2:b6659065bfc08fcf803e",
+    "1928": "2:2d58f1a0818a27a0907a"
+  },
+  "src/common/net/ib/RDMABuf.cc": {
+    "260": "2:2d67f96449333e8a6ca7"
+  },
+  "src/common/net/sync/ConnectionPool.cc": {
+    "9": "2:2c93db7c5b41221d8576"
+  },
+  "src/common/net/tcp/TcpSocket.cc": {
+    "306": "2:55a72751b3787d6754c0"
+  },
+  "src/common/serde/ClientContext.h": {
+    "56": "2:5b46a9945e8fd181e559",
+    "126": "2:e8d15533c1dfc9dd842e",
+    "171": "2:7cd3ed65eadca2a42003",
+    "197": "2:dbfc2687f97482563525",
+    "216": "2:e66e5e1f863a61aa9e3d",
+    "289": "2:be497c63f9ce3c2e5223"
+  },
+  "src/common/serde/Serde.h": {
+    "746": "2:44f42f2087caa51c387f"
+  },
+  "src/common/utils/CPUExecutorGroup.cc": {
+    "98": "2:241befedb0c1120ab43c"
+  },
+  "src/common/utils/CoLockManager.h": {
+    "194": "2:3ca23576fcd2e69565d7"
+  },
+  "src/common/utils/ConfigBase.cc": {
+    "110": "2:a59212ba669588f2d8dd"
+  },
+  "src/common/utils/DownwardBytes.h": {
+    "120": "2:87b2b136f62d1f824136"
+  },
+  "src/common/utils/Duration.cc": {
+    "54": "2:67851e1e4fed69c6490f"
+  },
+  "src/common/utils/DynamicCoroutinesPool.cc": {
+    "281": "2:2ae46e7397a7ea2357ac",
+    "1357": "2:a08207a18f8b214c11c0",
+    "1369": "2:56881fb89c864acc3ee2",
+    "1406": "2:a06e608eb6981e978313",
+    "1520": "2:36949cf3cd060267ec39"
+  },
+  "src/common/utils/SemaphoreGuard.h": {
+    "19": "2:40fd5869890a7334f299"
+  },
+  "src/common/utils/Shards.h": {
+    "27": "2:3c4fd17a1ea226a7b401"
+  },
+  "src/common/utils/StatusCode.cc": {
+    "52": "2:bbbfbfbeac48d832239e"
+  },
+  "src/common/utils/StringUtils.cc": {
+    "80": "2:5889901f86a205b11386"
+  },
+  "src/common/utils/SysResource.cc": {
+    "236": "2:41e4bea61a6f916a0332"
+  },
+  "src/common/utils/TokenBucketRateLimiter.h": {
+    "128": "2:6ed1d98f1a6a2ca9705f",
+    "151": "2:b95c2e8a4be9e5378d48"
+  },
+  "src/common/utils/TypeTraits.h": {
+    "229": "2:d3b2302d8df83360f09b"
+  },
+  "src/core/app/MgmtdClientFetcher.cc": {
+    "61": "2:cefa8d7eb37f5c9052ab"
+  },
+  "src/core/new_service/NewCoreService.cc": {
+    "102": "2:c3f9b61f68ed94f63bff"
+  },
+  "src/core/service/ConfigAdminAuth.cc": {
+    "10": "2:ba97aa78468f8f902f5c"
+  },
+  "src/core/service/ops/RenderConfigOperation.h": {
+    "22": "2:aefb9525d1916ea8c199"
+  },
+  "src/core/user/UserStore.cc": {
+    "155": "2:96e3b8fe3d2b12263b9d"
+  },
+  "src/core/user_token/UserToken.cc": {
+    "81": "2:7bbbdf4e891223f7af3e"
+  },
+  "src/core/utils/ServiceOperation.h": {
+    "155": "2:9e869e049cc9bde57a75"
+  },
+  "src/ec_worker/background/EcTask.cc": {
+    "31": "2:f032f7af39f487f704e7",
+    "79": "2:662c8c0437dff302ccf0"
+  },
+  "src/ec_worker/background/ResyncCoordinator.cc": {
+    "829": "2:2f3199c14a06d2640989",
+    "1182": "2:31cdcb75cc2c3d554566"
+  },
+  "src/ec_worker/protocol/Constants.h": {
+    "23": "2:7d8874db7d8d9c7b3f90"
+  },
+  "src/ec_worker/service/EcWorkerOperatorImpl.cc": {
+    "778": "2:0ff8ee01e05c63e8a821",
+    "931": "2:f83344dfb50f5e5ca3e6",
+    "953": "2:6330474e58ca5b787a73",
+    "982": "2:fdfea919141913462db2"
+  },
+  "src/ec_worker/service/EcWorkerServer.cc": {
+    "26": "2:f8fae20b11cda21c34e2"
+  },
+  "src/ec_worker/utils/ResyncUtils.cc": {
+    "127": "2:311fff86fd6015abe708"
+  },
+  "src/erasure_coding/IsalErasureCodeHelper.cc": {
+    "273": "2:ae2b9584279db0725757",
+    "283": "2:d96e5a0c317c2eca9aeb"
+  },
+  "src/fbs/core/user/User.cc": {
+    "153": "2:b0212f1e207e9bb904cc"
+  },
+  "src/fbs/gc_worker/SerdeService.h": {
+    "134": "2:55f2ec232c2f5fd67907"
+  },
+  "src/fbs/macros/Stub.h": {
+    "41": "2:281e2ff99af6c046bc94"
+  },
+  "src/fbs/meta/Schema.cc": {
+    "86": "2:abe8b2df9b9abfa52ec3",
+    "96": "2:51a06055658d5d20127c",
+    "317": "2:2b7837e4ac24a2805ca1",
+    "385": "2:f67d1e4acc691bcbca49"
+  },
+  "src/fbs/meta/Service.h": {
+    "1826": "2:bfbc4fb597dca8d51240"
+  },
+  "src/fbs/meta/Utils.h": {
+    "107": "2:88823e2d634c1a4a5c4d"
+  },
+  "src/fbs/meta/eviction/S3FifoQueue.h": {
+    "126": "2:770d04d4c3e0a5b6a475"
+  },
+  "src/fbs/mgmtd/ClientSession.h": {
+    "16": "2:8e911118100025962baa"
+  },
+  "src/fbs/mgmtd/RoutingInfo.cc": {
+    "34": "2:320619293b08fdacf5e2",
+    "39": "2:f93573babd0158960b6c",
+    "45": "2:bac2f2cda429b8203c0e",
+    "58": "2:cc217aab00101438ce04"
+  },
+  "src/fbs/mgmtd/Rpc.h": {
+    "415": "2:306d28c5a972d0dba3e0"
+  },
+  "src/fbs/migration/SerdeService.h": {
+    "178": "2:e6b2d6ab84e459ff12d6"
+  },
+  "src/fbs/storage/Common.cc": {
+    "380": "2:3a9547019095320e77f3"
+  },
+  "src/fbs/storage/Common.h": {
+    "1963": "2:57f1628d334229eb93ac"
+  },
+  "src/fbs/storage/Service.h": {
+    "35": "2:024ce8c6c5933c3906f0",
+    "38": "2:16e82f779ea500ea332a"
+  },
+  "src/fdb/FDBContext.cc": {
+    "105": "2:2e2ac26f79fba05b7cde"
+  },
+  "src/fdb/FDBRetryStrategy.h": {
+    "24": "2:1a906645a4fbe8f0cca8",
+    "123": "2:0a8c7017dd4fe61c56d8"
+  },
+  "src/fdb/FDBTransaction.cc": {
+    "737": "2:69fcbf2a0cdb48f64f1e",
+    "744": "2:3a6343cd1c8dd141566e"
+  },
+  "src/fuse/AsyncFuse.cc": {
+    "591": "2:cd80798acec8ce2831b1",
+    "627": "2:cd7d36b286931d506387",
+    "634": "2:87def136e20469e4e86b",
+    "3176": "2:770aaac43f75087d8822",
+    "3183": "2:ca7168c4e60b4916c0b5",
+    "3196": "2:745e43d8847e812ca69b",
+    "3210": "2:e8826e4c0d823a7ea155",
+    "3373": "2:32ad771df94c859b449e",
+    "3384": "2:70acab5e18bf52cdea7e",
+    "3430": "2:537468f0e2cd647946c1",
+    "3462": "2:798cee4ec2fe052e1baf",
+    "3488": "2:39d813d7bec60b4ede47",
+    "3501": "2:26467dcc79be7325c770",
+    "3530": "2:00afb7711f59f7d6e39b",
+    "3634": "2:bd51f925ec939d82ea94",
+    "3653": "2:4b7daae66471b3c9e82a",
+    "3666": "2:c1b8d7aa32fff3563db0"
+  },
+  "src/fuse/BlobUsrbioRecord.h": {
+    "40": "2:ab153236fbd865e18424"
+  },
+  "src/fuse/FuseClients.cc": {
+    "83": "2:c26d03f9f0c5a2b8eb32",
+    "226": "2:e60cf7a0b3b5a96c077d"
+  },
+  "src/fuse/FuseMainLoop.cc": {
+    "14": "2:f47c42e99d4160657dc6",
+    "181": "2:42f655b01385ff635b64"
+  },
+  "src/fuse/FuseOps.cc": {
+    "626": "2:21fd5bbb80dbf539c076"
+  },
+  "src/fuse/IoResult.h": {
+    "94": "2:1674de6e7886c0929919",
+    "120": "2:3b6e0608424fe1d005c0"
+  },
+  "src/fuse/IoRing.cc": {
+    "19": "2:8a129dedceaddcca2889",
+    "354": "2:1bfa20fda1564bf70009",
+    "392": "2:d7bb76c1325bebcb7e37",
+    "601": "2:c0b892ed7c2f1e06b971",
+    "615": "2:0df3334ea9387335e048",
+    "626": "2:6db78f2ba1017d8391ef"
+  },
+  "src/fuse/IoRingQueue.cc": {
+    "71": "2:1dff00b911d7e9fbbc04",
+    "299": "2:bce81101f6cab75675c6"
+  },
+  "src/fuse/IovTable.cc": {
+    "212": "2:7ee888b4b69da1ab1d8e"
+  },
+  "src/fuse/PioV.cc": {
+    "209": "2:ab52a16efceeb4a84e85",
+    "230": "2:816285e32e6f44e2f746",
+    "248": "2:8856605b08a6e095c0ef",
+    "283": "2:5d23eb2b40c8552830f8",
+    "307": "2:c4ba2ddd6836aac966fe",
+    "317": "2:e4bff40ddcdb3fe861ff",
+    "381": "2:07c3cc9c175f652a2be5",
+    "389": "2:74d93e7c99d6449df24f",
+    "396": "2:faa209bd7c1367c394f6"
+  },
+  "src/fuse/ReadSessionRegistry.h": {
+    "21": "2:e6762f9707c063b5c410"
+  },
+  "src/fuse/UserConfig.cc": {
+    "83": "2:c938d670c6e418188072"
+  },
+  "src/fuse/virt/BlobFileNode.cc": {
+    "223": "2:fda4b9f7bd785376d63a"
+  },
+  "src/fuse/virt/IovsNode.cc": {
+    "181": "2:207df6d411272cdcd411"
+  },
+  "src/gc_worker/service/GcAccessStats.cc": {
+    "93": "2:c39ef4a6abebde16f8a5"
+  },
+  "src/gc_worker/service/GcChainLocator.cc": {
+    "223": "2:4c07e9b852e6db4a0d82"
+  },
+  "src/gc_worker/service/GcChainProcessor.cc": {
+    "1056": "2:94d453209b9994b1d51c",
+    "1626": "2:dcd3e9f95e35b52d0464",
+    "1650": "2:c70ce4ec82f0b847d24e",
+    "1781": "2:67dbe7ffcd035241d5a9"
+  },
+  "src/gc_worker/service/GcScanner.cc": {
+    "59": "2:ca15af4a4263af7786fd"
+  },
+  "src/kv/RocksDBStore.cc": {
+    "239": "2:adea8031b4d444e86e5b"
+  },
+  "src/lib/api/FuseIo.cc": {
+    "509": "2:71d8747adbb41852cdf2",
+    "1819": "2:e7f72f0de3fca1366170",
+    "1833": "2:d931d58911e98ab3c65e",
+    "1890": "2:471296dde00c5ed26f90",
+    "1989": "2:839de15ee342cd53a81b",
+    "2009": "2:af88e17c8a2d275a2608"
+  },
+  "src/lib/api/HighLevelFuseIo.cc": {
+    "229": "2:343be779364ab65a1075"
+  },
+  "src/lib/common/Shm.cc": {
+    "167": "2:ede3c9cb925ce316ce02",
+    "192": "2:3292555f401ed1e122c2"
+  },
+  "src/lib/py/fuse_io_binding.cc": {
+    "68": "2:b211b0b5bea1bb1a1996"
+  },
+  "src/memory/common/GlobalMemoryAllocator.cc": {
+    "34": "2:047b727281f3ddab201f"
+  },
+  "src/meta/base/RootAccess.h": {
+    "27": "2:9bdaec3a65619246e8df"
+  },
+  "src/meta/components/AtimeTracker.cc": {
+    "351": "2:4f557f04c97f346dad4b"
+  },
+  "src/meta/components/BalancedChainAllocator.cc": {
+    "693": "2:d5382437ee14be7fdb5d"
+  },
+  "src/meta/components/Distributor.cc": {
+    "320": "2:8400d2523be450fc2a54"
+  },
+  "src/meta/components/FileHelper.cc": {
+    "384": "2:79840ffe35c41b7d2b59"
+  },
+  "src/meta/components/GcDirectoryTask.cc": {
+    "780": "2:090a7d55296b706bb27a",
+    "1278": "2:5fc714b2a6188301f237",
+    "1286": "2:3658d5116c14b29f260b"
+  },
+  "src/meta/components/GcManager.cc": {
+    "240": "2:b46a23fa4d782d3f5a4c"
+  },
+  "src/meta/components/GcQueues.cc": {
+    "795": "2:d1416f18912bf312d0fd",
+    "965": "2:9f1c22bdfe6466a2b25b",
+    "1672": "2:7f101e0f829cd1d40001",
+    "1698": "2:3dca8c5b3cc3c54516ee"
+  },
+  "src/meta/components/MetaCache.cc": {
+    "705": "2:feddfcf298260fe405b5",
+    "1171": "2:a38aa0798e91a9b0a225"
+  },
+  "src/meta/event/Event.cc": {
+    "52": "2:2b3b811f1fa89514fa95"
+  },
+  "src/meta/service/MetaOperator.cc": {
+    "363": "2:10f96b7ecb01e3243ca3",
+    "654": "2:af150583ac8979aaf95f"
+  },
+  "src/meta/service/MetaServer.cc": {
+    "107": "2:f903f818019c020c1611",
+    "169": "2:e707c67fdf119e3795e4",
+    "178": "2:631a0b7368afc92461c6"
+  },
+  "src/meta/store/DirEntry.cc": {
+    "397": "2:97c38ac957c8170b073f"
+  },
+  "src/meta/store/Idempotent.h": {
+    "75": "2:3f8532bf407a08a0a41f",
+    "143": "2:de85cd1be06a8417b429"
+  },
+  "src/meta/store/Inode.cc": {
+    "222": "2:a7d20bc2d6978dd77b4a"
+  },
+  "src/meta/store/Operation.h": {
+    "229": "2:c2f3329ad2e690377dca",
+    "246": "2:9bbbe5d05289074524cc",
+    "291": "2:6b444a006841c876fe2e",
+    "319": "2:6fdd84e524f375443134",
+    "333": "2:9babe14aad1296a3377f",
+    "345": "2:da2ed24cf8ad3a1c29a7",
+    "356": "2:45e1bc85846ed7db505a",
+    "368": "2:19915c7d7e2dbbeb7965"
+  },
+  "src/meta/store/PathResolve.cc": {
+    "465": "2:136df08f6b5cb2fb0a42",
+    "500": "2:2a655cb3fe6e877f9bb3",
+    "519": "2:27c6b4b9674f1bfe9dfc"
+  },
+  "src/meta/store/ops/BatchOperation.cc": {
+    "530": "2:5402d0c202f0bfc8a085"
+  },
+  "src/meta/store/ops/CompleteMigration.cc": {
+    "70": "2:a2f47074e822dd0e3fe7"
+  },
+  "src/meta/store/ops/List.cc": {
+    "56": "2:58bc465ea5a077d0d93f"
+  },
+  "src/meta/store/ops/Mkdirs.cc": {
+    "32": "2:df8aae1b45ed32d31efb"
+  },
+  "src/meta/store/ops/Open.cc": {
+    "53": "2:d25c94710bc4f1730ede",
+    "62": "2:c6308f0fb49fcca58730",
+    "80": "2:d4e51abe830a14e2444d",
+    "230": "2:f8e38cf5c2ac6135941f",
+    "284": "2:9c800c5ba54d079637ab",
+    "299": "2:db4875b5a97802338a69"
+  },
+  "src/meta/store/ops/Remove.cc": {
+    "57": "2:e06ecc6440d6f69f4ee7",
+    "87": "2:19eb80053d3bfb182041",
+    "233": "2:76fb771540540d384799",
+    "291": "2:50499498fc9de3f04237"
+  },
+  "src/meta/store/ops/RemoveSecondLayout.cc": {
+    "53": "2:3f009df6cc00b082c372"
+  },
+  "src/meta/store/ops/Rename.cc": {
+    "342": "2:b447c921f484db57a956"
+  },
+  "src/meta/store/ops/StartMigration.cc": {
+    "25": "2:0981215922d7f82329ce",
+    "59": "2:62587a02dfc51d6da949",
+    "78": "2:9d849eb77190f4378f1d"
+  },
+  "src/meta_cache_directory/client/Directory.cc": {
+    "435": "2:2630875c8b6d6dc8f87e"
+  },
+  "src/meta_cache_directory/client/TrackedTransaction.h": {
+    "219": "2:d95d700fc02354ca7920",
+    "256": "2:c1bf5262342ec27dc731"
+  },
+  "src/meta_cache_directory/client/Validator.cc": {
+    "67": "2:7264643b13b5a92091a5",
+    "89": "2:df8c581dc9d29d2e8602",
+    "97": "2:cf9312d692ea71d43699"
+  },
+  "src/meta_cache_directory/client/Writer.cc": {
+    "200": "2:21e273ccc588c977ea8b",
+    "395": "2:a43d724381d7432567b7"
+  },
+  "src/meta_cache_directory/common/ControlStore.cc": {
+    "433": "2:32e14abd512c03ae3f30"
+  },
+  "src/meta_cache_directory/server/DirectoryShard.cc": {
+    "338": "2:1cbac4bf397535df91a6",
+    "404": "2:926dc9c3cef5c92d0c7f"
+  },
+  "src/meta_cache_directory/server/MetaCacheDirectoryServer.cc": {
+    "25": "2:3f18da8242970c3d552f"
+  },
+  "src/meta_cache_directory/server/ReadSessionStore.cc": {
+    "111": "2:e5adb052af7fe860ce2e"
+  },
+  "src/mgmtd/MgmtdServer.cc": {
+    "60": "2:76429aa150d3d107993c"
+  },
+  "src/mgmtd/background/MgmtdChainsUpdater.cc": {
+    "135": "2:d07aa34e8abf74547ef0"
+  },
+  "src/mgmtd/background/MgmtdHeartbeatChecker.cc": {
+    "80": "2:9a3bf6f37c0efc482738"
+  },
+  "src/mgmtd/background/MgmtdLeaseExtender.cc": {
+    "205": "2:e580a8f5565297ef476b",
+    "437": "2:ffd4c3bf45927403bf33",
+    "464": "2:a5859a11ebc5bdeceddd"
+  },
+  "src/mgmtd/background/MgmtdTargetInfoPersister.cc": {
+    "23": "2:1c96d27bc518f3eefcb7"
+  },
+  "src/mgmtd/ops/HeartbeatOperation.cc": {
+    "235": "2:177abb9ee1aacad699eb",
+    "393": "2:9d3457efbc57627c472c",
+    "468": "2:5212f458b198e5e55cb1"
+  },
+  "src/mgmtd/ops/SetConfigOperation.cc": {
+    "7": "2:b376886f2e4243f56051"
+  },
+  "src/mgmtd/ops/UpdateChainOperation.cc": {
+    "10": "2:fe681e038ccfbccea4f5"
+  },
+  "src/mgmtd/ops/UpdateCrEcMappingOperation.cc": {
+    "9": "2:387f01493c47e7481f06"
+  },
+  "src/mgmtd/service/MgmtdData.cc": {
+    "127": "2:db3d6746f407d91e11ff",
+    "131": "2:b314bef0984dd77c5f31"
+  },
+  "src/mgmtd/service/MgmtdService.h": {
+    "36": "2:48907134ff95a7eea7d7"
+  },
+  "src/mgmtd/service/RoutingInfoRelay.cc": {
+    "107": "2:61a7b696c5b01308de89"
+  },
+  "src/mgmtd/service/updateChain.cc": {
+    "62": "2:e489b7be05f58b8c416f",
+    "80": "2:f7566a356d6d8318d71a"
+  },
+  "src/mgmtd/store/MgmtdStore.cc": {
+    "369": "2:dbbbd2d57987753e9cf2"
+  },
+  "src/migration/service/Server.cc": {
+    "28": "2:497ed4942b6dcc3d9d06"
+  },
+  "src/migration/store/FileStore.h": {
+    "35": "2:441b379817258a4cd347"
+  },
+  "src/migration/worker/CleanupTask.cc": {
+    "22": "2:9592e52c697a0e4e759c",
+    "61": "2:237e4bdbbcce0e3d6b52"
+  },
+  "src/migration/worker/CopyTask.cc": {
+    "8": "2:4db436fc03285fb14736",
+    "143": "2:4451030f133c97a98999",
+    "199": "2:bf3ada8405f9b00b839a",
+    "217": "2:4c2e486f666c954867fc",
+    "228": "2:b4e7a16e4dfa4ab6aeca"
+  },
+  "src/sql/Table.h": {
+    "61": "2:356765e4ed9adadf284d"
+  },
+  "src/storage/aio/AioReadWorker.cc": {
+    "88": "2:aef15f1ae83f2bae51e2",
+    "109": "2:b8ef67832cf8879f6dbf"
+  },
+  "src/storage/aio/BatchReadJob.cc": {
+    "345": "2:25862533aa8eaf304e9d",
+    "666": "2:9fc83886b2ea33c8b034"
+  },
+  "src/storage/chunk_engine/src/alloc/allocators.rs": {
+    "24": "2:8534a31ca15acfd8aaa7"
+  },
+  "src/storage/chunk_engine/src/alloc/chunk.rs": {
+    "618": "2:7dfdea19ace763f75bca"
+  },
+  "src/storage/chunk_engine/src/alloc/group_allocator.rs": {
+    "47": "2:3884cd1561d65f9f574d"
+  },
+  "src/storage/chunk_engine/src/core/backfill.rs": {
+    "127": "2:5989cd690cff44852658"
+  },
+  "src/storage/chunk_engine/src/core/engine.rs": {
+    "202": "2:fc76cfcb63936d99e28a",
+    "219": "2:d85710c2c4404a18dff2",
+    "862": "2:76e92994458a9a1bfad8",
+    "984": "2:3ac9aeb1915fce252183",
+    "1149": "2:9358a771eca10b91c70c",
+    "1164": "2:af0d83f9abb820c5e25d",
+    "1173": "2:976d9f12db21badc5332",
+    "1364": "2:c160eea824ef812f4dc7",
+    "1370": "2:ba2d65ccf82ec4cd9787",
+    "1762": "2:73db91979c21d5682959",
+    "1765": "2:c98705d39c7eae45ad58",
+    "1816": "2:943a37b24ab2b45ca9fe",
+    "1847": "2:1b7d9f2603caa3fcdc6c"
+  },
+  "src/storage/chunk_engine/src/cxx.rs": {
+    "1815": "2:b1b3e481b71b8b6efc93"
+  },
+  "src/storage/chunk_engine/src/file/cluster.rs": {
+    "219": "2:5b775f6760101bfff11b"
+  },
+  "src/storage/chunk_engine/src/meta/meta_key.rs": {
+    "8": "2:1c44ddf27f654e9105ef"
+  },
+  "src/storage/chunk_engine/src/meta/meta_store.rs": {
+    "438": "2:b4b1578f12c0eb8a140b"
+  },
+  "src/storage/chunk_engine/src/meta/rocksdb.rs": {
+    "227": "2:1c6d8019d55bb9161d45",
+    "293": "2:18af85487c4c6e313afc",
+    "600": "2:33ecfbf8f2abdec19a26"
+  },
+  "src/storage/chunk_engine/src/types/chunk_meta.rs": {
+    "158": "2:d399b6040d059206fca0"
+  },
+  "src/storage/chunk_engine/src/types/merge_state.rs": {
+    "80": "2:7b332173892c9fd8dc0d"
+  },
+  "src/storage/chunk_engine/src/utils/crc32c.rs": {
+    "30": "2:ed3a1a6d676cfcb034e9"
+  },
+  "src/storage/chunk_engine/src/utils/worker.rs": {
+    "75": "2:618a2eb9f050d0f46d1e"
+  },
+  "src/storage/service/BufferPool.cc": {
+    "241": "2:ff231cc93d3274bbafac"
+  },
+  "src/storage/service/Components.cc": {
+    "89": "2:7e3d73cad1a9503f7afa",
+    "147": "2:e07be5c2e0cfa2a6b3c7",
+    "242": "2:ff3959f5285a988ddd99",
+    "287": "2:ee3daece8776c4c15e0e",
+    "309": "2:742fec7fd7b589a9fc30",
+    "331": "2:8497f54fc8056a7a4946",
+    "361": "2:bc6ffdeab7d7b1eda8ad"
+  },
+  "src/storage/service/ReliableForwarding.cc": {
+    "314": "2:5436beb9cc3ed39fb296",
+    "323": "2:40df638931d2f47f4863",
+    "352": "2:48c2605288d891c4683e"
+  },
+  "src/storage/service/ReliableUpdate.cc": {
+    "61": "2:080e5fbb68814a8e821d",
+    "115": "2:104aa7ca86357c1b9646",
+    "163": "2:4a7abcf12a99c33d7e12",
+    "189": "2:1afe2fd6175463756bb1"
+  },
+  "src/storage/service/StorageOperator.cc": {
+    "1248": "2:3af001a89cd82b59697a",
+    "1264": "2:a1408a4af796d562d9ff",
+    "1275": "2:e9ca42fc97257f253740",
+    "1277": "2:c1cc5338f049a9a42fbc",
+    "1437": "2:ed52c587fffc5450fa7c",
+    "1523": "2:11296eb29f8585735ef5",
+    "1532": "2:9156f673226400ff7dd5",
+    "1661": "2:b267767253971ebd148b",
+    "1677": "2:c5118f8315da6db2adee",
+    "1837": "2:552367747de58b63e6dc",
+    "2158": "2:348b7a7c45f9c6244a24",
+    "2614": "2:b5d46ef6a9a7f58b03d6",
+    "2626": "2:1199c096a6239b7ef0c2",
+    "2630": "2:a3b95a463423e4eb1f45",
+    "2663": "2:a9d2195efbd749dc3916",
+    "2685": "2:6370ce28cbef8134f6c4",
+    "2721": "2:eeeaf4b435e9dc83a1b0",
+    "2737": "2:dde411299ad43f7117f9",
+    "2763": "2:995644e4e506aa1e209b",
+    "2780": "2:2b57e9b1ef45c53ee5e6",
+    "2961": "2:3b10c82e783020534db9",
+    "3911": "2:de85d0c52caf3b745759"
+  },
+  "src/storage/service/StorageServer.cc": {
+    "61": "2:bf825c92d37f1163e825",
+    "137": "2:54ae79fd1d96ca36c381"
+  },
+  "src/storage/service/TargetMap.cc": {
+    "387": "2:1736f8a5781ace9161f3",
+    "414": "2:d9ef96cc0eaa2533d017",
+    "1284": "2:3af02f385097768bbedf"
+  },
+  "src/storage/service/UserQosFairQueue.cc": {
+    "460": "2:ac5e434d78e1f6e4712a",
+    "469": "2:f7615faa00bc7889e8c6",
+    "524": "2:ac57a753ed2b047154e6",
+    "587": "2:0b8738ff563d7d1b304f",
+    "612": "2:b95fb862d7288f8877fb"
+  },
+  "src/storage/store/ChunkEngine.cc": {
+    "598": "2:5e021cc4b13f8ac3fb8b",
+    "714": "2:c2801e9bdb8cdfb9f893",
+    "922": "2:a08ea6d162909dd197b1",
+    "978": "2:96a645d68a89da938ac5"
+  },
+  "src/storage/store/StorageTarget.cc": {
+    "562": "2:fae0c590b8a06499fd2f"
+  },
+  "src/storage/store/StorageTargets.cc": {
+    "27": "2:1b51faad89bf95bc72a7"
+  },
+  "src/storage/sync/ResyncWorker.cc": {
+    "380": "2:926298cf520f3397fc5d",
+    "490": "2:31074658641800ff93dd",
+    "560": "2:63c3321957d77863bbc4",
+    "573": "2:e8750ed7b8b032cb8ceb",
+    "621": "2:f86c609b5685f25e8644",
+    "631": "2:acace0011add011f7e6b",
+    "641": "2:621026baea8c4c7b14ca",
+    "654": "2:031a951580221f586c91",
+    "671": "2:56582ba5970105804aa4",
+    "708": "2:9ee16d1a7faa6190e43b",
+    "723": "2:6c10d769366f6a5e8bb4",
+    "755": "2:f378aee2f5a5ae349fd3"
+  },
+  "src/storage/sync/VerifyWorker.cc": {
+    "285": "2:5386a2217bc79581d32a"
+  },
+  "src/storage/update/UpdateWorker.cc": {
+    "67": "2:7730cf7504582a803b36",
+    "73": "2:bb48ce9aca0f38d2625d",
+    "131": "2:019291248adf5f6b6572"
+  },
+  "src/storage/worker/CheckWorker.cc": {
+    "170": "2:c16a7f873ecfb64daa92"
+  },
+  "src/stubs/MetaService/MetaServiceStub.h": {
+    "11": "2:8eade45be94106926444"
+  },
+  "src/stubs/common/StubFactory.h": {
+    "48": "2:9dba3042179cec582aa3"
+  },
+  "src/stubs/mgmtd/MgmtdServiceStub.cc": {
+    "62": "2:a91533a9966d6b603b51"
+  }
+}

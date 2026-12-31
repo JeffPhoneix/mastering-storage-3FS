@@ -1,0 +1,186 @@
+# 12　掉线副本如何重新进入服务链？
+
+上一篇 [11 共享内存](11-usrbio.md)　·　[目录](README.md)　·　下一篇 [13 删除与迁移](13-reclaim.md)
+
+回到链 11。假设新加入的目标缺少文件块 0，又留着已在源端删除的旧块。重新上线只能证明它可通信，读者还需要知道它是否完整、是否属于此轮链配置。
+
+![一块掉队的副本如何追平](images/12-recovery.svg)
+
+01 的配置来自第 2 章。02–04 在有序范围内比较，05–07 决定何时可被重新选择。先看开启分页的路径，最后看旧协议的回退门槛。
+
+## 01–03　两端每页大小不同，怎么比较？
+
+**[选择同步协议 · ResyncWorker.cc L380–390](../../src/storage/sync/ResyncWorker.cc#L380)**
+
+<a href="../../src/storage/sync/ResyncWorker.cc#L380">
+
+```cpp
+if (config_.enable_paged_sync()) {
+  // 分页路径借用退出标志，可把资源忙反馈给统一清理动作。
+  auto result = co_await handlePagedSync(vChainId, retryWithoutDelay);
+  // 仅允许明确的接口不支持信号进入整表路径，成功或其他错误原样结束。
+  if (result || result.error().code() != RPCCode::kInvalidMethodID) {
+    co_return result;
+  }
+  XLOGF(INFO, "chain {} source or successor does not support paged sync, use syncStart", vChainId);
+}
+// 未启用分页或首次探测不支持时，仍在当前链占用下读取整表。
+co_return co_await handleLegacySync(vChainId, retryWithoutDelay);
+```
+
+</a>
+
+开关允许时先走分页。普通错误直接传回，只有特定的不支持方法错误能到旧协议入口。[校验远端页](../../src/storage/sync/ResyncWorker.cc#L573) 对照 begin 与上界，不能按“本地第七页等于远端第七页”比较。
+
+**[只在本地出现的块 · ResyncWorker.cc L631–639](../../src/storage/sync/ResyncWorker.cc#L631)**
+
+<a href="../../src/storage/sync/ResyncWorker.cc#L631">
+
+```cpp
+if (remoteIndex == remoteEnd || (localIndex < local.entries.size() &&
+                                 compareSyncChunkIds(local.entries[localIndex].chunkId.data(),
+                                                     remote.entries[remoteIndex].chunkId.data()) < 0)) {
+  // 只消费本地记录并安排整块补写，保留较大的远端键继续比较。
+  pending.emplace_back(std::move(local.entries[localIndex++].chunkId), UpdateType::WRITE);
+  // 将单边缺失与同名块版本差异分开统计。
+  ++stats.remoteMissCount;
+  // 累计本轮已规划的补写数量。
+  ++writeCount;
+```
+
+</a>
+
+同一覆盖范围内，远端用尽或本地标识更小，说明当前本地项没有对应的远端项。把块 0 加入 WRITE，推进本地游标。若两端切页不同，必须看 [当前页的覆盖边界](../../src/storage/sync/ResyncWorker.cc#L621)，否则会把下一页的块误判成缺失。
+
+**[只在远端出现的块 · ResyncWorker.cc L641–648](../../src/storage/sync/ResyncWorker.cc#L641)**
+
+<a href="../../src/storage/sync/ResyncWorker.cc#L641">
+
+```cpp
+} else if (localIndex == local.entries.size() ||
+           compareSyncChunkIds(remote.entries[remoteIndex].chunkId.data(),
+                               local.entries[localIndex].chunkId.data()) < 0) {
+  // Only declare a remote ID absent after the local page has covered it.
+  // 只消费远端记录并计划删除，实际执行前还会在源块锁下核实。
+  pending.emplace_back(std::move(remote.entries[remoteIndex++].chunkId), UpdateType::REMOVE);
+  // 删除候选单独计数，不计入后继缺块。
+  ++removeCount;
+```
+
+</a>
+
+反过来，追赶目标保有源侧没有的旧项，应安排 REMOVE。若只复制缺失数据而从不删除旧项，被删除的内容可能在副本重新提供读取后再次出现。删除判断只对本次确认的范围和目标成立。
+
+## 04　同名块一定相同吗？
+
+**[比较元数据后选择动作 · ResyncWorker.cc L654–666](../../src/storage/sync/ResyncWorker.cc#L654)**
+
+<a href="../../src/storage/sync/ResyncWorker.cc#L654">
+
+```cpp
+const auto decision = compareSyncChunks(target, vChainId, localMeta, remoteMeta, heavyFullSync, stats);
+// 严重冲突不能继续发送本子页已积累的动作。
+if (decision == SyncDecision::Fatal) {
+  // 下线前再次核对路由，避免针对已更换的后继发出请求。
+  CO_RETURN_ON_ERROR(checkTarget());
+  // 构造针对本轮接收目标的管理请求。
+  OfflineTargetReq offlineReq;
+  // 下线对象固定为扫描时的后继编号。
+  offlineReq.targetId = destinationId;
+  // 强制标志允许接收方跳过最后一个在线目标的下线保护。
+  offlineReq.force = true;
+  // 等待下线请求结果，失败时优先传回该错误。
+  CO_RETURN_ON_ERROR(co_await components_.syncMessenger.offlineTarget(addresses, offlineReq, &options));
+```
+
+</a>
+
+相同标识时进入 compareSyncChunks。严重分歧先复核目标并请求下线，还有 [重新校验与补写](../../src/storage/sync/ResyncWorker.cc#L671) 等路径。[按批转发](../../src/storage/sync/ResyncWorker.cc#L490) 前复查目标，等每一批结果再清空 pending。更小的批次减少占用，却增加往返和检查次数。
+
+## 05–07　谁能宣告恢复完成？
+
+**[完成通知需要两层成功 · ResyncWorker.cc L708–717](../../src/storage/sync/ResyncWorker.cc#L708)**
+
+<a href="../../src/storage/sync/ResyncWorker.cc#L708">
+
+```cpp
+CO_RETURN_ON_ERROR(checkTarget());
+// 完成通知按版本化链号定位接收方。
+SyncDoneReq done;
+done.vChainId = vChainId;
+// 等待后继将本地状态发布为 UPTODATE，公开服务状态仍由路由决定。
+auto response = co_await components_.syncMessenger.syncDone(addresses, done);
+// 先检查通信和远端方法执行是否成功。
+CO_RETURN_ON_ERROR(response);
+// 再检查响应内的操作结果，成功值零也表示完成。
+CO_RETURN_ON_ERROR(response->result.lengthInfo);
+```
+
+</a>
+
+本地覆盖范围走完后再核目标。RPC 有响应还不够，响应内的 lengthInfo 也必须成功。若回包丢失，目标可能已推进而发起方仍得到错误，下一次查看双方状态时必须带上具体链版本。
+
+**[目标本地写入 UPTODATE · TargetMap.cc L387–388](../../src/storage/service/TargetMap.cc#L387)**
+
+<a href="../../src/storage/service/TargetMap.cc#L387">
+
+```cpp
+target->localState = flat::LocalTargetState::UPTODATE;
+return Void{};
+```
+
+</a>
+
+从 [接收 RPC](../../src/storage/service/StorageOperator.cc#L3911) 进入 [目标图发布检查](../../src/storage/service/TargetMap.cc#L1284)，过期请求会被拒绝。这里修改 localState。此时没有证据说明其他客户端已接收新路由。
+
+**[管理端将同步目标推进为服务目标 · updateChain.cc L80–93](../../src/mgmtd/service/updateChain.cc#L80)**
+
+<a href="../../src/mgmtd/service/updateChain.cc#L80">
+
+```cpp
+for (const auto &ti : oldTargetsByPs[PS::SYNCING]) {
+  // 只有同步成员报告 UPTODATE 才走这条完成路径。
+  if (ti.localState == LS::UPTODATE) {
+    // 已追平的副本可进入服务组，即使前面未留下其他服务成员。
+    dispatch(newTargetsByPs, ti, PS::SERVING, "");
+  // 仅报告 ONLINE 说明仍需同步来源。
+  } else if (ti.localState == LS::ONLINE) {
+    // 检查前面各组是否已经选出服务成员。
+    if (!newTargetsByPs[PS::SERVING].empty()) {
+      // 有来源时维持同步角色，后面的等待者不能再占此位置。
+      dispatch(newTargetsByPs, ti, PS::SYNCING, "Has SERVING");
+    } else {
+      // 失去来源时退回等待，避免安排没有服务前驱的同步。
+      dispatch(newTargetsByPs, ti, PS::WAITING, "No SERVING");
+```
+
+</a>
+
+管理端取得本地上报后，原先的 SYNCING 目标在 UPTODATE 条件下进入 SERVING。若只有 ONLINE，还要看链上有无其他服务者。更新后的视图仍需经 [客户端发布](../../src/client/mgmtd/MgmtdClient.cc#L1679)，读请求才可能使用新目标。
+
+## 兼容分支　能否在运行中切回旧协议？
+
+**[保留已经取得的进展边界 · ResyncWorker.cc L723–728](../../src/storage/sync/ResyncWorker.cc#L723)**
+
+<a href="../../src/storage/sync/ResyncWorker.cc#L723">
+
+```cpp
+auto result = co_await run();
+// 非首次扫描产生的方法不存在错误不能泄漏为整表回退信号。
+if (!result && result.error().code() == RPCCode::kInvalidMethodID && !allowLegacyFallback) {
+  // 将未获授权的接口错误归为本轮同步失败。
+  result = makeError(StorageCode::kSyncSendStartFailed, "unsupported RPC after starting paged sync");
+}
+```
+
+</a>
+
+[第一张远端页](../../src/storage/sync/ResyncWorker.cc#L560) 就不支持方法，和中途方法消失有不同处理。内部会按是否仍允许回退转换错误，外层才决定要不要调用 handleLegacySync。避免在未知进度上无条件展开第二套同步协议。
+
+## 顺着源码复盘
+
+复盘时把链版本、begin、coveredEnd、pending、localState 和 publicState 各写一列。让目标同时缺一块、多一块，手动推进两个游标，确认各自何时前进。
+
+**自测**　看到 syncDone 成功是否可以立即定向读这个目标？仍需查看管理端公开状态和读客户端实际持有的快照。
+
+上一篇 [11 共享内存](11-usrbio.md)　·　[目录](README.md)　·　下一篇 [13 删除与迁移](13-reclaim.md)
