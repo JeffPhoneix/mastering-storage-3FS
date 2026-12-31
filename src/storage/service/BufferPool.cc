@@ -36,7 +36,7 @@ Result<Void> BufferPool::init(CPUExecutorGroup &executor) {
   tasks.reserve(bufferCount);
   // 每个全局整块对应一个分配任务。
   for (auto i = 0u; i < bufferCount; ++i) {
-    // 轮选处理线程，分散底层内存申请工作。
+    // 轮流选择执行器，具体由各线程池调度分配任务。
     tasks.push_back(pool->allocate().scheduleOn(&executor.pickNext()));
   }
   XLOGF(INFO, "allocate {} * {} RDMA buffers started", bufferCount, Size{bufferSize});
@@ -56,7 +56,7 @@ Result<Void> BufferPool::init(CPUExecutorGroup &executor) {
       // 将失败传回组件启动流程，已放入成员数组的引用仍由池持有。
       return makeError(StorageCode::kStorageInitFailed, std::move(msg));
     }
-    // 基址不满足直接输入输出的对齐要求时，即使切片偏移对齐也无法使用。
+    // 基址未按 4096 字节对齐会触发 FATAL，无法像空缓冲那样返回初始化错误。
     XLOGF_IF(FATAL, uintptr_t(buf.ptr()) % kAIOAlignSize != 0, "rdma buffer is not aligned: {}", fmt::ptr(buf.ptr()));
     // 保留底层缓冲的共享引用，使临时任务结果销毁后内存仍可访问。
     buffers_.push_back(buf);
@@ -64,7 +64,7 @@ Result<Void> BufferPool::init(CPUExecutorGroup &executor) {
 
   // 默认全部共享，单块池也不会把唯一一块划给更新。
   uint32_t updateBufferCount = 0;
-  // 至少有两块且显式启用预留时才划出独立分区。
+  // 至少有两块且预留比例为正时才分区，默认比例为八分之一。
   if (bufferCount > 1 && config_.update_reserve_ratio() > 0) {
     // 正比例向上取整，最多预留总数减一以留下共享空间。
     updateBufferCount = std::min<uint32_t>(std::ceil(static_cast<double>(bufferCount) * config_.update_reserve_ratio()),
@@ -171,7 +171,7 @@ Result<net::RDMABuf> BufferPool::Allocation::allocate(uint32_t size) {
                              size,
                              offset16MiB_.second);
       XLOG(DFATAL, msg);
-      // 返回切片超限，批读调用方会把该失败转换为无可用缓冲错误。
+      // 批读和批量更新把切片错误转成 kRDMANoBuf，可靠转发补读则保留原错误码。
       return makeError(StorageCode::kBufferSizeExceeded, std::move(msg));
     }
     // 通过批内游标取出池分配的全局分片编号。
@@ -241,7 +241,7 @@ void BufferPool::clear(CPUExecutorGroup &executor) {
 CoTryTask<BufferPool::Allocation> BufferPool::allocate(uint32_t bufCount16MiB,
                                                        uint32_t bufCount64MiB,
                                                        AllocationType type) {
-  // 两种需求都为零时不占资源，也无需等待已有队列。
+  // 两种需求都为零时直接返回，例如批量更新的写数据已全部内联。
   if (bufCount16MiB == 0 && bufCount64MiB == 0) {
     co_return Allocation(*this, 0, 0);
   }
@@ -263,7 +263,7 @@ CoTryTask<BufferPool::Allocation> BufferPool::allocate(uint32_t bufCount16MiB,
                              bufCount64MiB,
                              magic_enum::enum_name(type));
       XLOG(DFATAL, msg);
-      // 向上游报告容量超限，此时尚未挂链或取得编号。
+      // 整批申请超限时批读直接上报池错误，尚未进入会改写错误码的逐项切片阶段。
       co_return makeError(StorageCode::kBufferSizeExceeded, std::move(msg));
     }
 
@@ -273,7 +273,7 @@ CoTryTask<BufferPool::Allocation> BufferPool::allocate(uint32_t bufCount16MiB,
     if (mustQueue || !state->allocatable(waiter.allocation, type)) {
       // 先给节点分配顺序号，再由调度规则比较两队请求。
       state->enqueue(waiter);
-      // 立即重试调度，新来的更新可能仅靠预留区就能完成。
+      // 立即调度让能放入预留区的更新有机会在普通队首之前获配。
       state->drain();
       // 离开持锁区后再注册取消回调，即使已收到通知也走同一等待路径。
       break;

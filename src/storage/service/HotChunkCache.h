@@ -49,13 +49,13 @@ class HotChunkCache {
  public:
   // 除分片数在构造时固定外，运行中的请求可读取更新后的策略。
   struct Config : ConfigBase<Config> {
-    // 关闭开关会触发清空，重新开启后需由后续读请求重新填充。
+    // 关闭开关会逐片清表，但不取消在途填充，重新开启后这些读任务仍可能写入。
     CONFIG_HOT_UPDATED_ITEM(enable, false);
     // total cache capacity in bytes, shared by all disks/targets on this server.
-    // 全服务的字节预算会均分到各分片，设为零时停止命中和插入。
+    // 各片均分字节预算，单独把容量调为零会停用缓存，已缓存的条目仍留在表中。
     CONFIG_HOT_UPDATED_ITEM(capacity, 4_GB);
     // chunks larger than this size are never cached.
-    // 批读选择填充对象时还会取此上限与 64 MiB 中的较小值。
+    // 仅新填充受此值与 64 MiB 中较小者限制，调低上限不影响已有条目的查询。
     CONFIG_HOT_UPDATED_ITEM(max_chunk_size, 4_MB);
     // estimated read count (within one top_chunks interval) required to admit a chunk.
     // 覆盖率门槛为零时，批读用计入本次访问后的热点估算次数判定准入。
@@ -107,7 +107,7 @@ class HotChunkCache {
 
   // The caller holds its read reference throughout lookup. Erase a cached copy
   // whose identity differs from the chunk selected for this request.
-  // 批读只用自持强引用的读块比对身份，返回非空后还要确认副本长度。
+  // 批读须持有当前块的强引用，只有返回副本的字节数也等于 chunkLen 时才复用数据。
   EntryPtr lookup(std::string_view key, const chunk_engine::Chunk &chunk);
 
   // Check whether the entry fits before expanding a read or copying its bytes.
@@ -118,13 +118,13 @@ class HotChunkCache {
   // if the caller should expand its read job to the whole chunk and insert the content later.
   // every successful call must be paired with `finishPopulate` (whether or not the population
   // succeeded).
-  // 只有成功取得该键资格的任务才扩读整块，失败者可继续原范围读取。
+  // 同键已有填充者或并发名额用尽时返回 false，批读按原范围读取，不等填充结果。
   bool tryBeginPopulate(std::string_view key, uint32_t chunkSize);
   // 批读退出时按键归还资格，即使校验失败或提前返回也要执行。
   void finishPopulate(std::string_view key);
 
   // erase an entry (called on chunk update to release the stale copy promptly).
-  // 本地更新路径按逻辑键摘除副本，已经持有条目的读任务仍能使用它。
+  // doUpdate 走到作业收尾时无论成败都会按键清除缓存，已持有副本的读任务仍能使用它。
   void invalidate(std::string_view key);
 
   // insert an entry, evicting LRU entries when over capacity.
@@ -138,7 +138,7 @@ class HotChunkCache {
   // 逐片移除缓存内容，进行中的填充资格仍由对应批读负责释放。
   void clear();
 
-  // 永久关闭缓存入口并注销回调，周期清理由外部检查线程驱动。
+  // 永久停用并注销回调，函数本身不等待在途批读归还填充名额。
   Result<Void> stopAndJoin();
 
   // 返回所有分片当前记账的估算字节，不含已摘链但仍被读者持有的副本。
@@ -207,7 +207,7 @@ class HotChunkCache {
   std::atomic<uint64_t> hits_{};
   // 记录查无此键的累计次数，停用时的直接返回不计入。
   std::atomic<uint64_t> misses_{};
-  // 记录查询发现的旧身份，周期扫描删除另有监控计数。
+  // 累计查询时的身份不匹配次数，周期扫描删除另有监控计数。
   std::atomic<uint64_t> stales_{};
   // 首次停止时原子置位，此后配置回调不能重新启用该实例。
   std::atomic<bool> stopped_{false};

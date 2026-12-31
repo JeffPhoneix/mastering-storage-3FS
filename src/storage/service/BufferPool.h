@@ -39,7 +39,7 @@ class BufferPool {
   // 在执行器组上并行取齐整块，任一结果无效就向组件启动路径报错。
   Result<Void> init(CPUExecutorGroup &executor);
 
-  // 按批内切片顺序预演空间消耗，两种规格各自保留最后一块的尾部。
+  // 批读和批量更新按切片顺序预估用量，可靠转发则按每项补读的块容量直接计数。
   struct PreAllocation {
     // 记录需要借出的 16 MiB 分片数，同一分片可以容纳多个小请求。
     uint32_t bufCount16MiB = 0;
@@ -50,7 +50,7 @@ class BufferPool {
     // 大请求的字节游标同样从块尾起步，首次使用才计数。
     uint32_t offset64MiB = 64_MB;
 
-    // 追加一次切片需求，实际取片时应保持相同顺序和长度。
+    // 每次传入至多 64 MiB 的字节数，同规格内改变切片顺序可能使原先预留的空间不够用。
     void add(uint32_t size);
   };
 
@@ -74,17 +74,14 @@ class BufferPool {
       reset();
       // 清空来源的池指针，使其析构时不再执行归还。
       pool_ = std::exchange(other.pool_, nullptr);
-      // 保留小分片需求，供分配前的容量判断使用。
+      // 两个计数保留原申请量，实际可切片的范围由编号列表和游标决定。
       bufCount16MiB_ = other.bufCount16MiB_;
-      // 同步转移整块需求，避免与来源的编号列表脱节。
       bufCount64MiB_ = other.bufCount64MiB_;
-      // 接管分片编号后由本对象负责归还。
+      // 两组编号随池指针一起转移，由接收方统一归还。
       indices16MiB_ = std::move(other.indices16MiB_);
-      // 整块编号也只能由接收方继续分配和归还。
       indices64MiB_ = std::move(other.indices64MiB_);
-      // 延续小分片中已用的字节范围，避免覆盖之前的切片。
+      // 延续两种规格各自的切片进度，避免覆盖移动前已交付的数据。
       offset16MiB_ = std::move(other.offset16MiB_);
-      // 大请求有独立的整块位置和块内进度。
       offset64MiB_ = std::move(other.offset64MiB_);
       return *this;
     }
@@ -95,7 +92,7 @@ class BufferPool {
     // 在已借空间内串行切出指定字节的视图，零长度返回空缓冲。
     Result<net::RDMABuf> allocate(uint32_t size);
 
-    // 归还整批编号后池可立即复用空间，此操作不重置切片游标。
+    // 归还编号后等待者即可复用原空间，即使调用方仍持有指向这段内存的 RDMABuf。
     void reset();
 
    private:
@@ -121,7 +118,7 @@ class BufferPool {
   // 批读和客户端更新使用普通配额，内部更新及可靠转发可使用预留配额。
   enum class AllocationType { Normal, Update };
 
-  // 整批无法装入允许的总容量时报错，暂时不足则排队等待分配或取消。
+  // 整批超过可用分区总容量时返回 kBufferSizeExceeded，暂时不足则排队，池内没有等待超时。
   CoTryTask<Allocation> allocate(uint32_t bufCount16MiB, uint32_t bufCount64MiB, AllocationType type);
 
   // 停机时并行放下池持有的内存引用，调用方需先结束业务访问。
@@ -150,7 +147,7 @@ class BufferPool {
     // 排队期间也不能用另一个节点覆盖当前等待状态。
     Waiter &operator=(const Waiter &) = delete;
 
-    // 调度成功或取消摘链后通知申请协程，两条路径由同一把锁裁决。
+    // 获配和取消都用此信号唤醒协程，恢复后须先检查 cancelled 才能取走编号。
     folly::coro::Baton baton;
     // 排队时携带需求，成功唤醒前填好实际编号。
     Allocation allocation;

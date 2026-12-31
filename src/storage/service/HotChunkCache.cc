@@ -17,7 +17,7 @@ constexpr size_t kCleanupEntriesPerBatch = 64 * kCleanupEntriesPerShard;
 monitor::CountRecorder hotChunkCacheHits{"storage.hot_chunk_cache.hits"};
 // 统计启用期间查不到键的次数，不含身份过期。
 monitor::CountRecorder hotChunkCacheMisses{"storage.hot_chunk_cache.misses"};
-// 统计读请求遇到同键旧副本并将其摘除的次数。
+// 统计同键副本与本次读持有的块身份不符而被摘除的次数。
 monitor::CountRecorder hotChunkCacheStales{"storage.hot_chunk_cache.stales"};
 // 只累计为新条目腾出容量而淘汰的旧条目数。
 monitor::CountRecorder hotChunkCacheEvicts{"storage.hot_chunk_cache.evicts"};
@@ -89,12 +89,12 @@ HotChunkCache::EntryPtr HotChunkCache::lookup(std::string_view key, const chunk_
     auto it = shard.map.find(key);  // promotes to most-recently-used on hit.
     // 只有存在同键副本时才需要访问块引擎的弱引用。
     if (it != shard.map.end()) {
-      // Rust 端只比较弱引用保留的地址和当前强引用指向的块地址。
+      // Rust 的 Weak 保留原分配地址，matches 只比较地址，无需解引用可能已销毁的块。
       if (it->second->identity->matches(chunk)) {
         // 在锁内复制共享指针，使解锁后并发失效无法夺走读者的副本。
         entry = it->second;
       } else {
-        // 同一逻辑键已对应不同的物理块，禁止把旧内容交给当前读任务。
+        // 地址不同只能说明两者不能共用数据，无法据此判定哪个版本更新。
         stale = true;
         // 同步扣减容量并移出旧引用，退出临界区后才可能销毁数据。
         entry = removeLocked(shard, it);
@@ -109,17 +109,15 @@ HotChunkCache::EntryPtr HotChunkCache::lookup(std::string_view key, const chunk_
     misses_.fetch_add(1, std::memory_order_relaxed);
     return nullptr;
   }
-  // 旧条目虽已移出映射且仍被局部指针持有，对调用者必须表现为无数据。
+  // 摘下的条目仍由 entry 持有，单独判断 stale 才不会把它当作命中返回。
   if (stale) {
-    // 单独记录因块身份变化而拒绝复用的次数。
+    // 身份不符只计入 stales，批读收到空指针后仍可尝试填充。
     hotChunkCacheStales.addSample(1);
-    // 更新实例累计值后返回空指针，局部旧引用随之释放。
     stales_.fetch_add(1, std::memory_order_relaxed);
     return nullptr;
   }
-  // 身份已匹配即可计为缓存命中，长度一致性由批读再检查。
+  // 这里按身份计命中，即使批读随后发现长度不符而改走读盘路径，也不会撤销计数。
   hotChunkCacheHits.addSample(1);
-  // 实例命中数与监控样本使用同一判断条件。
   hits_.fetch_add(1, std::memory_order_relaxed);
   // 将不可变副本交给读任务，后续可按请求偏移取出有效区间。
   return entry;
@@ -131,14 +129,14 @@ bool HotChunkCache::canStore(std::string_view key, uint32_t chunkSize) const {
   return enabled() && itemBytes(key, chunkSize) <= perShardCapacity();
 }
 
-// 在扩大磁盘读取范围前，为同一逻辑键选出唯一的填充者。
+// 批读仅让 UID 至少为 10、有效长度非零且通过块长和准入检查的请求竞争填充名额。
 bool HotChunkCache::tryBeginPopulate(std::string_view key, uint32_t chunkSize) {
   // 缓存停用或单项超过分片预算时不占用填充名额。
   if (!canStore(key, chunkSize)) {
     return false;
   }
   {
-    // 全服务共用集合锁，使检查总数和登记键之间不能插入另一份申请。
+    // 全部分片共用一把集合锁，防止不同键同时占用最后一个名额。
     auto guard = populating_.lock();
     // 名额上限为零或已用尽时不再尝试插入键。
     if (guard->size() < config_.max_concurrent_populates()) {
@@ -151,10 +149,10 @@ bool HotChunkCache::tryBeginPopulate(std::string_view key, uint32_t chunkSize) {
   return false;
 }
 
-// 批读的作用域清理在集合锁内移除键，让后续请求能重新争取填充资格。
+// 填充名额一直保留到批读退出，即使整块校验失败清除了 cachePopulate，也由退出守卫在此归还。
 void HotChunkCache::finishPopulate(std::string_view key) { populating_.lock()->erase(key); }
 
-// 接收整块读校验后的副本，按实际字节数替换同键值并回收空间。
+// 批读在回传后复查 lengthInfo，普通 RDMA 回写失败时即使整块校验通过也不会调用此处。
 void HotChunkCache::insert(std::string_view key, EntryPtr entry) {
   // 填充期间可能已经停用，空副本也不能进入后续长度计算。
   if (!enabled() || entry == nullptr) {
@@ -171,7 +169,7 @@ void HotChunkCache::insert(std::string_view key, EntryPtr entry) {
     auto &shard = getShard(key);
     // 在一把片锁内完成复查、腾空间和发布，避免并发插入同时花掉同一份预算。
     std::lock_guard lock(shard.mutex);
-    // 获取锁前可能已停机或关闭缓存，复查可阻止在清表后重新写入。
+    // 等锁期间若已停机或缓存仍处于关闭状态，就放弃本次插入。
     if (!enabled()) {
       return;
     }
@@ -213,9 +211,9 @@ void HotChunkCache::insert(std::string_view key, EntryPtr entry) {
   hotChunkCacheInserts.addSample(1);
 }
 
-// 本地更新后按键尽早丢弃旧副本，不干预同键在途填充。
+// 按键删除当前映射，失效操作与在途填充之间没有版本顺序保证。
 void HotChunkCache::invalidate(std::string_view key) {
-  // 空表快判允许跳过加锁，并发晚到的副本仍由查询时的身份比较把关。
+  // 即使此刻为空，先前的读也可能稍后插入旧副本，因此 lookup 仍须逐次比对块身份。
   if (totalEntries_.load(std::memory_order_relaxed) == 0) {
     return;
   }
@@ -292,7 +290,7 @@ uint64_t HotChunkCache::evictUnreferenced() {
   if (evicted != 0) {
     hotChunkCacheUnreferencedEvictions.addSample(evicted);
   }
-  // 返回已移除的条目数，仍被读者持有的数据可能尚未释放。
+  // 返回摘除数，CheckWorker 另采样在表条目数和字节数，读者仍持有的副本可能尚未释放。
   return evicted;
 }
 
