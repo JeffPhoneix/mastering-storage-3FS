@@ -55,7 +55,7 @@ fn create(
         create: option.create,
         // 块键开头的命名空间字节数用于切分写入表和索引键。
         prefix_len: option.prefix_len as usize,
-        // 直写预写日志时，引擎还会为待持久化的磁盘数据记录脏标记。
+        // 启用 WAL 直接写时，暂存非删除的磁盘块会在同一写批中加入脏标记。
         use_direct_io_for_wal: option.use_direct_io_for_wal,
         // 这里控制元数据库读取，块数据读写另选文件描述符。
         use_direct_reads: option.use_direct_reads,
@@ -75,7 +75,7 @@ fn create(
         // 使用已通过编号校验的统计等级。
         stats_level,
     };
-    // 打开元数据存储并恢复待提交位置的占用，再把引擎交给上层。
+    // 重开时把待写记录恢复为中止项并保留其位置，脏块检查由 StorageTargets 接管引擎后另行发起。
     match Engine::open(&config) {
         // C++ 的 StorageTargets 用 rust::Box 接管这块堆内存。
         Ok(engine) => Box::into_raw(Box::new(engine)),
@@ -196,7 +196,7 @@ impl Chunk {
         &self.meta().etag
     }
 
-    // 允许读待写版本时，C++ 将其更新版本减一作为响应中的已提交版本。
+    // 只有允许读待写版本且实际读到候选块时，批读响应才把提交版本填为所读版本减一。
     fn uncommitted(&self) -> bool {
         self.meta().uncommitted
     }
@@ -247,7 +247,7 @@ impl WritingChunk {
         self.chunk.uncommitted()
     }
 
-    // 转发读可直接借用尚在写句柄中的内联内容。
+    // 直接借用候选块的内联字节，转交写句柄前须结束借用。
     fn raw_inline_data(&self) -> &[u8] {
         self.chunk.raw_inline_data()
     }
@@ -399,7 +399,7 @@ impl Engine {
         }
     }
 
-    // 为同一命名空间的批读准备句柄，布尔返回值记录访问时间写入是否走慢路径。
+    // 批读须使用同一命名空间，允许读待写版本时引擎只查排序后首键所属的写入表。
     fn get_raw_chunks(
         &self,
         reqs: &mut [GetReq],
@@ -411,7 +411,7 @@ impl Engine {
             .iter()
             // 每个输入先产生读取选项和待回填的位置。
             .map(|r| {
-                // 两个时间分量独立更新，只有主时间请求还会饱和递增访问次数。
+                // 两个开关只更新命中的已提交块，刷新主时间还会饱和递增访问次数。
                 let opt = GetOption {
                     // 主时间对应读访问。
                     update_primary_ts: r.update_primary_ts,
@@ -422,9 +422,9 @@ impl Engine {
                 (r.chunk_id, (opt, None))
             })
             .collect::<BTreeMap<_, (GetOption, Option<ChunkArc>)>>();
-        // 先查已提交块并处理访问时间，再按开关用写入表中的候选块覆盖结果。
+        // 允许读待写版本时，同键候选会覆盖已提交查询结果，包括仍留在表中的中止项。
         let waited = match self.batch_get(&mut chunk_map, allow_uncommitted) {
-            // 返回值反映后台提交未能立即入队，不能据此判断数据已经落盘。
+            // 队满或通道断开都会触发阻塞发送并使 waited 为真，发送或后台写库失败只记日志。
             Ok(waited) => waited,
             // 整批查找失败时尚未向任何请求移交新指针。
             Err(e) => {
@@ -444,7 +444,7 @@ impl Engine {
                 _ => req.chunk_ptr = std::ptr::null_mut(),
             }
         }
-        // 成功时清空诊断，随后只返回本批的入队状态。
+        // aioPrepareBatchRead 用返回值统计等待，按错误串和各项指针判断查找结果。
         error.clear();
         waited
     }
@@ -505,7 +505,7 @@ impl Engine {
     unsafe fn release_writing_chunk(&self, chunk: *mut WritingChunk) {
         // 空指针表示没有待销毁的写对象。
         if !chunk.is_null() {
-            // 析构未成功提交的写对象会把已有写入表项标为中止，仍保留其位置。
+            // 析构只把已有的同键表项标为中止，未登记的候选不会因此进入写入表。
             let _ = Box::from_raw(chunk);
         }
     }
@@ -607,9 +607,9 @@ impl Engine {
     unsafe fn discard_raw_chunks(&self, chunks: &[*mut WritingChunk], error: Pin<&mut CxxString>) {
         // 逐个接管互不重复的写对象，校验开始前整批所有权已转移。
         let chunks = chunks.iter().map(|c| *Box::from_raw(*c)).collect();
-        // 校验活动记录后同步删除待写日志，失败时析构会保留中止记录。
+        // 逐项核对引擎、活动状态、删除意图和元数据，全部匹配才同步删除待写日志。
         if let Err(e) = self.discard_chunks(chunks) {
-            // 错误只通过字符串传出，原句柄不会退还。
+            // 校验或写库失败也会析构整批句柄，仍在表中的同键项会被标为中止。
             error.push_str(&e.to_string());
         }
     }
@@ -647,7 +647,7 @@ impl Engine {
             // 各指针必须来自不同的独占写句柄，不能与借用组共用对象。
             .map(|c| *Box::from_raw(*c))
             .collect::<Vec<_>>();
-        // 两组共写一次数据库，先发布提交结果再登记待写项，返回后由存储目标逐个唤醒作业。
+        // 仅提交组在写库前按键查重，暂存组在写批成功且提交组发布后才逐项登记。
         match self.persist_and_commit_chunks(
             // 仅对持久化组临时构造共享引用，调用期间不能释放或修改这些对象。
             unsafe {
@@ -661,12 +661,12 @@ impl Engine {
             metrics.get_mut(),
         ) {
             Ok(_) => (),
-            // C++ 将错误分发给本批作业，不能据此断言写批已回滚。
+            // 若同键已有活动写入导致登记失败，C++ 给整批作业返回元数据写错误，先前的发布和登记不会回滚。
             Err(e) => error.push_str(&e.to_string()),
         }
     }
 
-    // 按完整块键查询一个左闭右开区间，最多返回指定条数。
+    // 按完整块键查询左闭右开区间内的已提交记录，不用写入表中的候选覆盖结果。
     fn query_raw_chunks(
         &self,
         begin: &[u8],
@@ -690,7 +690,7 @@ impl Engine {
     fn query_all_raw_chunks(&self, prefix: &[u8], error: Pin<&mut CxxString>) -> Box<RawChunks> {
         // 在写入表保护下复制候选项并创建迭代器，同键以候选项覆盖已提交记录。
         match self.query_all_chunks(prefix) {
-            // 结果持有扫描所得数据，调用方可按下标遍历。
+            // 仅有候选的键按哈希表遍历顺序追加，不能把全量结果的末项当成有序分页游标。
             Ok(vec) => Box::new(RawChunks { vec }),
             // 失败时返回空集合占位，错误串保留具体原因。
             Err(e) => {
@@ -745,12 +745,12 @@ impl Engine {
             let begin = SyncChunkBoundary::try_from(begin)?;
             // 同样检查上界的类型及哨兵载荷。
             let upper_bound = SyncChunkBoundary::try_from(upper_bound)?;
-            // 持有前缀所在分片的锁直到已提交迭代器定位，避免提交移除待写项时漏掉版本。
+            // 非空区间先在写入表分片锁内复制候选并定位已提交迭代器，解锁后才扫描和合并。
             self.query_sync_chunk_page(prefix, &begin, &upper_bound, max_committed)
         })();
         // 同时检查转换结果和底层查询结果。
         match result {
-            // 成功页持有条目和实际覆盖终点，后者用于继续同步。
+            // 已提交扫描决定排他终点，合并终点前仅有候选的键后，页长可能超过已提交限额。
             Ok(page) => Box::new(RawSyncChunkPage(page)),
             // 出错时保留诊断并构造不可当作已完成的占位页。
             Err(e) => {
@@ -787,7 +787,7 @@ impl Engine {
             last_chunk_id.is_empty().not().then_some(last_chunk_id),
             max_count,
         ) {
-            // 保留时间索引的遍历顺序，便于取末项继续扫描。
+            // 访问时间和次数取自时间索引中的副本，不合并批读另写的访问统计。
             Ok(vec) => Box::new(RawChunks { vec }),
             // 迭代或反序列化失败时不交出残缺的一页。
             Err(e) => {
@@ -805,7 +805,7 @@ impl Engine {
     ) -> Box<RawBatchChunks> {
         // 按原顺序借用边界和各自限额，避免跨范围共用一个计数。
         let rust_ranges = ranges.iter().map(|r| (r.begin, r.end, r.max_count));
-        // 下层识别精确点查和普通区间，并按输入位置组织结果。
+        // 各范围共用同一迭代器视图，结束键恰为起始键追加一个零字节才表示精确点查。
         match self.batch_query_chunks(rust_ranges) {
             // 直接移交嵌套向量，空范围也保留下标。
             Ok(results) => Box::new(RawBatchChunks { chunks: results }),
@@ -819,7 +819,7 @@ impl Engine {
 
     // 分批删除匹配前缀的记录，返回已完成操作的计数。
     fn raw_batch_remove(&self, prefix: &[u8], max_count: u64, error: Pin<&mut CxxString>) -> u64 {
-        // 下层拒绝活动写入，并按批清理已提交块及中止的待写记录。
+        // 非零限额下先拒绝匹配的活动写入，再按每批至多 4096 个键清理已提交块，余量用于仅有中止记录的键。
         match self.batch_remove(prefix, max_count) {
             // 达到数量上限或匹配项耗尽时返回实际删除数。
             Ok(cnt) => cnt,
@@ -831,7 +831,7 @@ impl Engine {
         }
     }
 
-    // 查询该命名空间已占用的物理槽位字节数，区别于所有分配器的总容量。
+    // 按已提交布局统计该命名空间的槽位字节数，包含末段余量，内联数据不占槽位。
     fn query_raw_used_size(&self, prefix: &[u8], error: Pin<&mut CxxString>) -> u64 {
         // 元数据层检查前缀长度并按小端格式读取用量键。
         match self.meta_store.query_used_size(prefix) {
@@ -851,7 +851,7 @@ impl Engine {
         prefix: &[u8],
         error: Pin<&mut CxxString>,
     ) -> Box<RawChunks> {
-        // 下层持有该前缀的表项保护并复制各块元数据。
+        // 在前缀所在分片的锁内复制全部候选，包括已中止的写入和待删除项。
         match self.query_uncommitted_chunks(prefix) {
             // 返回独立副本，调用方遍历期间不再持有写入表锁。
             Ok(chunks) => Box::new(RawChunks { vec: chunks }),
@@ -870,9 +870,9 @@ impl Engine {
         chain_ver: u32,
         error: Pin<&mut CxxString>,
     ) -> Box<RawChunks> {
-        // 下层在写入表内调整链版本并复制候选项，释放表锁后再批量提交。
+        // 持分片锁改链版本并复制候选，解锁后以 sync=false 批量提交，调用方须隔离同目标的并发更新。
         match self.handle_uncommitted_chunks(prefix, chain_ver) {
-            // 返回提交前复制的候选元数据，不能按返回副本的标志判断提交是否成功。
+            // resetUncommittedChunks 用这些已改链版本的提交前副本记录恢复详情，以错误串判断成败。
             Ok(chunks) => Box::new(RawChunks { vec: chunks }),
             // 提交失败时不返回候选列表，先前对表中链版本的修改已发生。
             Err(e) => {
@@ -886,7 +886,7 @@ impl Engine {
     fn discard_uncommitted_raw_chunks(&self, prefix: &[u8], mut error: Pin<&mut CxxString>) -> u64 {
         // 先清空旧错误，便于识别本轮确实没有待丢弃记录的情况。
         error.as_mut().clear();
-        // 下层拒绝活动句柄，先同步删除待写日志再释放对应持有者。
+        // 持分片锁排除活动写入并同步删除待写日志，保留已提交记录和脏标记，启动时仍须检查脏块。
         match self.discard_uncommitted_chunks(prefix) {
             // 返回移除的待写项数，共享位置仍可能由已提交块或读者保留。
             Ok(count) => count,
@@ -925,7 +925,7 @@ impl Engine {
         self.stop_backfill_worker();
     }
 
-    // 复制线程状态、进度和错误，返回后读取快照不再访问工作线程。
+    // 先在句柄锁内判断线程是否运行，再分别采集进度和错误，各字段可能来自不同时间点。
     fn raw_query_backfill_status(&self) -> Box<RawBackfillStatus> {
         Box::new(RawBackfillStatus(self.query_backfill_status()))
     }
@@ -942,7 +942,7 @@ impl Engine {
         match self.sync_and_clear_dirty_chunks() {
             // 返回访问过的不同块键数，这些块仍可能有更新的脏标记。
             Ok(count) => count,
-            // 同步或清理出错时不能根据零值断言没有脏块。
+            // syncfs 失败时尚未开始删除，清理中途失败则已写入的整批删除不会回滚。
             Err(e) => {
                 // 同时保留机器可读类别和底层诊断供同步工作线程处理。
                 *out_error_kind = e.kind() as u8;
@@ -961,13 +961,13 @@ impl Engine {
     ) -> bool {
         // 清除上一次加载故障的分类。
         *out_error_kind = ErrorKind::Other as u8;
-        // 强制模式始终校验非空磁盘数据，共享位置的两个版本也会强制核验。
+        // StorageTargets 传入 false 时，非空磁盘块若与另一版本共享位置或探测到未写入区段，仍会回读校验。
         match self.check_dirty_chunks_on_load(force_verify) {
             // 校验及后续清理均成功才报告通过。
             Ok(()) => true,
             // 任一版本读取或校验失败都会中止本轮加载检查。
             Err(e) => {
-                // 将故障类别和文本交回目标加载流程。
+                // StorageTargets 按非空错误串中止加载，再按类别区分数据库、I/O 和校验故障。
                 *out_error_kind = e.kind() as u8;
                 error.push_str(&e.to_string());
                 false
@@ -1114,7 +1114,7 @@ impl RawChunks {
         unsafe { std::mem::transmute(&self.vec[pos].1) }
     }
 
-    // 累加首段和附加段的容量，最后一段可能含逻辑末尾之外的空间。
+    // 按字节累加所有物理段，末段余量也计入容量，内联块即使有内容也返回零。
     fn chunk_capacity(&self, pos: usize) -> u32 {
         self.vec[pos].1.capacity()
     }
@@ -1247,7 +1247,7 @@ impl RawBackfillStatus {
         self.0.processed
     }
 
-    // 单列已具备校验值、已删除或处理中被跳过的块。
+    // 内联、已有校验值、已删除或回读后缓存对象改变的块，清掉待办键后都计入跳过数。
     fn skipped(&self) -> u64 {
         self.0.skipped
     }
@@ -1283,7 +1283,7 @@ pub mod ffi {
         use_direct_reads: bool,
         // 数据库打开时将后台任务上限至少设为八。
         max_background_jobs: u32,
-        // 自定义块缓存的字节预算，零值表示不另设缓存。
+        // StorageTargets 将非零总预算按盘均分，每盘至少一字节，零值沿用默认缓存设置。
         /// Size of the RocksDB block cache in bytes. 0 means no custom block cache.
         block_cache_size: u64,
         // 元数据缓存以条目为单位，打开时零值采用默认上限 2^30 条。
@@ -1335,11 +1335,11 @@ pub mod ffi {
         without_checksum: bool,
         // 数据文件写入及相关回读选用普通描述符，假值走直接输入输出路径。
         use_normal_fd: bool,
-        // 按4 KiB对齐选择精确规格，优先于固定分段选项。
+        // 按 4 KiB 对齐选择精确规格，优先于固定分段选项。
         /// Use exact size-class allocation (4KiB-aligned) instead of power-of-two rounding.
         /// This minimizes wasted space when the data size is a fixed, known value.
         exact_chunk_size: bool,
-        // 常规布局超容量时禁止追加新段，容量内追加仍可复用已有空间。
+        // 启用后常规布局超容量追加改走写时复制，容量内追加仍须避开同键候选可能占用的尾部。
         /// Disable allocation of additional extents when an append outgrows capacity.
         /// Growth uses contiguous CoW; existing extents and in-capacity appends remain valid.
         /// Defaults to false so Rust callers retain multi-extent append behavior.
@@ -1354,7 +1354,7 @@ pub mod ffi {
         /// check and the write proceeds as a creation. If the chunk exists, the normal
         /// `expected_tag` comparison is still enforced.
         tag_match_or_create: bool,
-        // 普通写为零时分配下一版本，非零时检查是否恰好接续已提交版本。
+        // 非同步更新传零时自动递增，显式版本须接续旧版，缺块删除则以指定版本减一为基准。
         update_ver: u32,
         // 低于现有链版本的请求会被拒绝，提交阶段还可更新链版本。
         chain_ver: u32,
@@ -1413,7 +1413,7 @@ pub mod ffi {
         // Machine-readable origin for Error::IoError during update. Source
         // values are defined by UpdateIoErrorSource in utils/result.rs.
         out_io_error_source: u8,
-        // 查旧块时先记录版本基准，更新成功后改为候选版本号。
+        // 查旧块时记录版本基准，成功后改填候选版本，ChunkEngine::update 据此填写 updateVer 和小一版的 commitVer。
         out_commit_ver: u32,
         // 保存旧链版本供冲突检查，成功时回填本次请求的链版本。
         out_chain_ver: u32,
@@ -1427,7 +1427,7 @@ pub mod ffi {
         copy_on_write_times: u64,
         // 写时复制阶段计时，单位为微秒。
         copy_on_write_latency: u64,
-        // 为构造新版本而回读旧内容的字节数。
+        // 回读旧数据的字节数包含对齐填充，可能超过保留到新版本的有效字节数。
         copy_on_write_read_bytes: u64,
         // 写时复制过程中读取旧数据的次数。
         copy_on_write_read_times: u64,
@@ -1467,7 +1467,7 @@ pub mod ffi {
         allocate_times: u64,
         // 分配物理存储的累计微秒数。
         allocate_latency: u64,
-        // 更新期间按物理读取计数，跨段读取可能贡献多次。
+        // 按读取范围跨过的物理段计次，段内短读重试不另计。
         pread_times: u64,
         // 读取数据文件的累计耗时，单位为微秒。
         pread_latency: u64,
@@ -1543,7 +1543,7 @@ pub mod ffi {
         last_client_high: u64,
     }
 
-    // 同步按编码后的已提交键排序，有序区在前，旧编码区按逐字节取反后的顺序排列。
+    // 同步按已提交键排序，空相对键最先，其后是首字节至少为 0x80 的升序区，最后是逐字节取反排序的旧区。
     /// Logical positions ordered by the committed key's inverted-byte ordering.
     #[repr(u8)]
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1585,7 +1585,7 @@ pub mod ffi {
     struct RawUsedSize {
         // 已分配槽位的总字节数，包含尚未使用的预留槽位。
         allocated_size: u64,
-        // 预留空闲槽位的字节数，分配一个槽位后相应减少。
+        // 所有未占用槽位的字节数，包含迁移期间冻结组内暂时无法分配的空槽。
         reserved_size: u64,
         // 当前有活跃块对象引用的不同物理位置数。
         position_count: u64,
@@ -1594,7 +1594,7 @@ pub mod ffi {
         // 所有槽位均已占用的组数。
         /// Number of fully occupied groups for this chunk size.
         full_groups: u64,
-        // 至少占用一个槽位且仍有空位的组数。
+        // 部分占用的组数，迁移时冻结的组仍计入此项。
         /// Number of partially used groups for this chunk size.
         active_groups: u64,
         // 已预分配但尚无槽位被占用的组数。
@@ -1689,7 +1689,7 @@ pub mod ffi {
             error: Pin<&mut CxxString>,
         ) -> Box<RawChunks>;
 
-        // 获取引擎所有规格合计的容量与位置引用快照。
+        // 各规格的容量和引用计数分别采样后相加，并发分配时各字段可能来自不同时刻。
         fn raw_used_size(&self) -> RawUsedSize;
         // 查询当前元数据缓存条目数，可与运行时上限对照。
         /// Number of entries in the in-memory metadata LRU cache.
@@ -1766,23 +1766,23 @@ pub mod ffi {
             rocksdb_stats_level: u8,
             error: Pin<&mut CxxString>,
         ) -> bool;
-        // 对普通规格按空闲组上下限执行维护，批量限制逐规格生效，返回完成任务数。
+        // 槽宽不超过 4 MiB 的各档分别按批次上限扩组或缩组，某档出错只停止该档，返回成功操作总数。
         fn allocate_groups(&self, min_remain: usize, max_remain: usize, batch_size: usize)
             -> usize;
-        // 只维护超过大块规格阈值的分配器，返回各规格完成的任务总数。
+        // 仅维护槽宽超过 4 MiB 的各档，返回零可能是空组数已达标，也可能是维护失败。
         fn allocate_ultra_groups(
             &self,
             min_remain: usize,
             max_remain: usize,
             batch_size: usize,
         ) -> usize;
-        // 按规格筛选空闲字节超过阈值的组，每种合格规格至多选一组迁移。
+        // 仅当该档空闲槽位总字节数超过阈值且有可选活动组时，才迁移其中编号最大的一组。
         /// Select up to one group per eligible size class whose free slot bytes
         /// exceed max_reserved_bytes.
         fn compact_groups(&self, max_reserved_bytes: u64, ultra_group: bool)
             -> CompactGroupsResult;
 
-        // 控制是否允许分配，关闭后组维护将最低保留量降为零。
+        // 关闭扩组后仍可领取已有空槽，组维护把空组下限降为零，已开始的扩组不会被取消。
         fn set_allow_to_allocate(&self, val: bool);
         // 仅限进程退出时使用，此操作刻意保留缓存和写入表的强引用以省去析构。
         fn speed_up_quit(&self);
@@ -1946,7 +1946,7 @@ pub mod ffi {
             error: Pin<&mut CxxString>,
         ) -> Box<RawChunks>;
 
-        // 将该前缀的待写项按传入链版本批量提交，并返回处理前的候选副本。
+        // 按传入链版本批量提交，成功返回的是改链版本后、清除待提交标志前的候选副本。
         fn handle_uncommitted_raw_chunks(
             &self,
             prefix: &[u8],
