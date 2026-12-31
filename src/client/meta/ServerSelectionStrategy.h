@@ -39,7 +39,7 @@ enum ServerSelectionMode {
 struct ServerSelectionStrategy : folly::NonCopyableNonMovable {
   // 选服结果按值交给 RPC 工厂，创建存根时不必继续持有路由锁。
   struct NodeInfo {
-    // 标识整台服务节点，失败计数和避让均以该编号为准。
+    // retryImpl 在当前 ServerNode 上累计服务端错误，达到切换阈值后才按此编号登记全局避让。
     flat::NodeId nodeId;
     // All equivalent addresses of this server; the net layer picks a healthy one
     // and fails over between them.
@@ -61,14 +61,14 @@ struct ServerSelectionStrategy : folly::NonCopyableNonMovable {
   virtual ServerSelectionMode mode() = 0;
   // 网络类型变化也要重建策略，以便重新过滤所有节点地址。
   virtual net::Address::Type addrType() = 0;
-  // 有 inode 时先预测归属，跳过集合覆盖全部候选时仍允许回选。
+  // getServerNode 合并全局故障和本次读会话上报中尚未就绪的节点，全部命中时仍允许回选。
   virtual Result<NodeInfo> select(const std::set<flat::NodeId> &skipNodes,
                                   std::optional<InodeId> inode = std::nullopt) = 0;
-  // 后台探测按编号查地址，节点已不可选时返回空值供调用方清理错误记录。
+  // checkServers 对查不到的编号直接清除故障记录，对仍有地址的节点则等探测成功再清除。
   virtual std::optional<NodeInfo> get(flat::NodeId node) = 0;
 };
 
-// 一份快照同时维护归属预测所需的节点和能创建存根的节点。
+// 客户端和服务端 Distributor 共用权重算法，但管理路由中的活跃节点与服务端心跳名单可能不同。
 struct ServerList {
   // 保留已接纳的路由对象，既用于指针判重也用于回查主机名。
   std::shared_ptr<RoutingInfo> routing;
@@ -80,7 +80,7 @@ struct ServerList {
   // 按节点编号保存地址组，重建时与可选列表同步替换。
   std::map<flat::NodeId, net::AddressList> nodeAddress;
 
-  // 返回值仅表示可选列表或地址组变化，快照本身可能已更新。
+  // 只有候选序列或地址组变化才返回真，新增缺少匹配地址的节点也可能改变归属预测。
   bool update(std::shared_ptr<RoutingInfo> newRouting, net::Address::Type addrType);
   // 只有地址组和快照中的节点记录都存在时才返回完整结果。
   std::optional<ServerSelectionStrategy::NodeInfo> get(flat::NodeId nodeId) const;
@@ -178,12 +178,12 @@ struct UniformRandomServerSelection : public BaseSelectionStrategy {
 
 // 以实例令牌给节点排序，使同一客户端回退时尽量选中同一台服务器。
 struct RandomFollowServerSelection : public BaseSelectionStrategy {
-  // 令牌必须先于首次路由加载生成，排序钩子会立即使用它。
+  // 注册时可能立即取得路由，需提前生成首次排序所用的令牌。
   RandomFollowServerSelection(std::shared_ptr<ICommonMgmtdClient> mgmtd, net::Address::Type addrType)
       : BaseSelectionStrategy(mgmtd, addrType),
         // 重建策略才重新生成令牌，普通路由刷新继续沿用。
         token_(Uuid::random()) {
-    // 初次更新在此构造可选节点的偏好顺序。
+    // 若尚无可选节点，偏好表要等后续路由通知才会填充。
     registerListener();
   }
   // 偏好列表归实例所有，基类析构时解除订阅。

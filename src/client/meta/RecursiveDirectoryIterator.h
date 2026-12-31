@@ -10,11 +10,11 @@ namespace hf3fs::meta::client {
 
 // 一次产出同时携带相对路径、目录项和属性，迁移任务据此筛选文件并记录进度。
 struct DirEntryInode {
-  // 从遍历根以下开始拼接，调用方可接回任务根路径或保存为续扫位置。
+  // CopyTask 将它拼回作业根路径，只用通过筛选的文件更新 lastFilePath。
   SERDE_STRUCT_FIELD(path, Path{});  // relative to base path
   // 保留父目录中的名称、类型和目标编号，供调用方区分普通文件与目录。
   SERDE_STRUCT_FIELD(entry, DirEntry{});
-  // 取自同一页对应下标，迁移筛选直接读取修改时间和文件长度。
+  // 迁移只选修改时间严格早于截止时间、逻辑字节数不小于下限的普通文件。
   SERDE_STRUCT_FIELD(inode, Inode{});
 };
 
@@ -40,13 +40,13 @@ class RecursiveDirectoryIterator : public folly::MoveOnly {
   // 校验根路径确为目录并初始化生成器，首个目录页留给 next 请求。
   CoTryTask<Void> open();
 
-  // 每次返回一项，生成器耗尽时以 kIterEnd 区分正常结束和列举失败。
+  // open 成功后逐项拉取，收到 kIterEnd 表示正常耗尽，其他错误交给迁移任务处理。
   CoTryTask<DirEntryInode> next();
 
-  // 用相对路径替换当前遍历进度，迁移任务每批从已记录的文件位置重建遍历。
+  // 每批用上次入选文件的相对路径重建生成器，成功只表示尚无已记录的错误。
   CoTryTask<Void> seek(Path relativeToBasePath);
 
-  // 从 nodeId 列举，pattern 提供起始位置，prefix 记录到当前目录的相对路径。
+  // pattern 用作本层首个名称游标，prefix 只参与拼接返回路径和日志路径。
   folly::coro::AsyncGenerator<DirEntryInode> dfs(InodeId nodeId, Path pattern, Path prefix = Path());
 
  private:
@@ -58,7 +58,7 @@ class RecursiveDirectoryIterator : public folly::MoveOnly {
   const Path basePath_;
   // 以目录项数为单位传给 list，零值由服务端采用默认页长。
   const uint32_t bufferSize_;
-  // 任一层 list 失败都写入这里，外层生成器结束后由 next 读取。
+  // 各层共用最近一次 list 错误，next 无项可交付或再次 seek 时才向调用方返回。
   Status statusCode_;
   // 仅在 open 验证目录成功后赋值，后续 seek 复用该编号。
   InodeId baseInodeId_;

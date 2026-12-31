@@ -36,7 +36,7 @@ monitor::ValueRecorder preferMetaServer("meta_client.prefer_server", std::nullop
 monitor::CountRecorder noMetaAfterSkip("meta_client.no_meta_after_skip");
 }  // namespace
 
-// 调用方持有写锁，按新快照重建归属集合与可连接列表。
+// 调用方持有写锁，按新快照重建归属集合和有匹配地址的候选列表。
 bool ServerList::update(std::shared_ptr<RoutingInfo> newRouting, net::Address::Type addrType) {
   // 从读锁切换到写锁期间其他更新可能已装入同一对象，这里再次按指针判重。
   if (newRouting == routing) {
@@ -54,7 +54,7 @@ bool ServerList::update(std::shared_ptr<RoutingInfo> newRouting, net::Address::T
     // 在替换路由和地址之前退出，保留原有选服结果的查询依据。
     return false;
   }
-  // 接纳新快照后即使所有节点都缺少匹配地址，也会重建列表。
+  // 只要有活跃 Meta 就接纳新快照，即使地址过滤会清空原有候选。
   routing = newRouting;
 
   // 取出旧候选并清空当前列表，稍后比较节点及顺序是否变化。
@@ -67,7 +67,7 @@ bool ServerList::update(std::shared_ptr<RoutingInfo> newRouting, net::Address::T
   for (const auto &node : nodes) {
     // 地址过滤前先计入归属集合，避免网络配置改变 inode 权重比较范围。
     routingNodes.push_back(node.app.nodeId);
-    // 只取 MetaSerde 服务中符合策略网络类型的端点。
+    // 先从 MetaSerde 服务组中选出指定网络类型的端点，再应用远端子网过滤。
     auto addrs = node.extractAddresses("MetaSerde", addrType);
     // 缺少此类端点时无法为该节点创建可用存根。
     if (addrs.empty()) {
@@ -150,7 +150,7 @@ static std::vector<flat::NodeId> skip(const std::vector<flat::NodeId> allNodes,
                                       const std::set<flat::NodeId> &skipNodes) {
   // 过滤结果独立于共享快照，单次避让不会改写全局路由。
   std::vector<flat::NodeId> nodes;
-  // 按无人被跳过的上限预留空间。
+  // 避让集合可能与候选没有交集，按全部候选数预留空间。
   nodes.reserve(allNodes.size());
   // 逐一按节点编号过滤，避让作用于整组地址。
   for (auto node : allNodes) {
@@ -176,9 +176,9 @@ BaseSelectionStrategy::BaseSelectionStrategy(std::shared_ptr<ICommonMgmtdClient>
 // 管理客户端注销时取监听表写锁，与持表读锁执行的回调互斥。
 BaseSelectionStrategy::~BaseSelectionStrategy() { mgmtd_->removeRoutingInfoListener(name_); }
 
-// 派生类完成自身初始化后，先接收未来通知再读取已有路由。
+// 注册监听不会回放已有路由，因此先注册再主动读取，期间也可能收到通知。
 void BaseSelectionStrategy::registerListener() {
-  // 回调借用当前实例，管理客户端发布新快照时同步调用更新入口。
+  // 回调借用当前实例，注册重名时管理客户端保留原回调，这里未检查注册结果。
   mgmtd_->addRoutingInfoListener(name_, [this](auto routing) { update(routing); });
   // 主动取一次当前快照，使已有路由无需等下一次变化才可用。
   auto routing = mgmtd_->getRoutingInfo();
@@ -202,7 +202,7 @@ void BaseSelectionStrategy::update(std::shared_ptr<RoutingInfo> routing) {
     {
       // 独占更新列表和派生策略状态，读者不会看到中间结果。
       auto wlock = servers_.wlock();
-      // 在写锁内复查快照并按网络类型重建候选。
+      // 写锁内只复查指针是否相同，若初次读取的旧快照后到，仍可能覆盖通知装入的新快照。
       auto updated = wlock->update(routing, addrType_);
       // 只有可选列表或地址发生变化才需要刷新偏好。
       if (updated) {
@@ -215,7 +215,7 @@ void BaseSelectionStrategy::update(std::shared_ptr<RoutingInfo> routing) {
   }
 }
 
-// 在同一快照内先预测 inode 归属，再按避让提示选择可连接的替代节点。
+// 在同一快照内先预测 inode 归属，未命中时再按避让提示和配置选择目标。
 Result<ServerSelectionStrategy::NodeInfo> BaseSelectionStrategy::select(const std::set<flat::NodeId> &skipNodes,
                                                                         std::optional<InodeId> inode) {
   // 读锁覆盖预测、派生策略选择及地址复制，发起 RPC 前已释放。
@@ -223,17 +223,17 @@ Result<ServerSelectionStrategy::NodeInfo> BaseSelectionStrategy::select(const st
   // 即使存在活跃节点，缺少匹配网络地址时也无从建立连接。
   if (rlock->nodeList.empty()) {
     XLOGF(ERR, "meta::ServerSelection doesn't find available node.");
-    // 交给客户端重试循环决定是否退避后重新获取节点。
+    // 前台 retryImpl 有退避余量才重选，后台 tryClose 在设置重试标记前就返回选点错误。
     return makeError(MgmtdClientCode::kMetaServiceNotAvailable);
   }
 
   // Predict with the full active set, then fall back to the configured strategy
   // if the owner is unavailable. Do not rehash a reduced set of healthy nodes.
-  // 调用方未提供路由键时直接使用配置的回退策略。
+  // 即使启用 inode_routing，retryImpl 也不从 OpenReq 提取路由键，按编号打开仍走回退策略。
   if (inode) {
     // 取节点与 inode 组合权重最高者，避让集合不参与权重计算。
     auto owner = Weight::select(rlock->routingNodes, *inode);
-    // 客户端已标记为故障的节点即使权重最高也不走优先路径。
+    // 归属节点被避让时直接回退，不在剩余节点中重新计算归属。
     if (!skipNodes.contains(owner)) {
       // 预测命中后还需查到匹配地址和节点信息，否则继续回退。
       if (auto node = rlock->get(owner)) {
@@ -265,7 +265,7 @@ Result<ServerSelectionStrategy::NodeInfo> BaseSelectionStrategy::select(const st
       // 返回避让后的节点，调用方据此创建 RPC 存根。
       return NodeInfo{nodeId, addr, node->app.hostname};
     }
-    // 所有可连接节点均被标记时记录一次回选，继续尝试完整列表。
+    // 所有候选均被避让时恢复完整列表，本次仍可能选中刚失败的节点。
     noMetaAfterSkip.addSample(1);
     XLOGF(WARN,
           "meta::SeverSelection have no available nodes after skip nodes {}.",
@@ -279,7 +279,7 @@ Result<ServerSelectionStrategy::NodeInfo> BaseSelectionStrategy::select(const st
   // 全量回选同样要求路由内存在该编号。
   if (!node) {
     XLOGF(ERR, "meta::ServerSelection selected node {} not found in routing info", nodeId);
-    // 回查失败时让客户端退避重选，避免使用未知主机。
+    // 回查失败与候选为空返回相同错误，是否重选由调用路径决定。
     return makeError(MgmtdClientCode::kMetaServiceNotAvailable);
   }
   // 保留目标的全部匹配地址，具体端点由网络层确定。
@@ -349,7 +349,7 @@ void RandomFollowServerSelection::onUpdate(ServerList &servers) {
 
   // 重排只改变顺序，不能遗漏可连接节点。
   assert(prefer_.size() == servers.nodeList.size());
-  // 地址过滤可能清空列表，此时没有首选节点可记录。
+  // 列表变空时不更新指标，先前记录的编号可能已不在候选中。
   if (!prefer_.empty()) {
     // 排序首项代表未考虑单次避让时的默认偏好。
     auto prefer = *prefer_.begin();

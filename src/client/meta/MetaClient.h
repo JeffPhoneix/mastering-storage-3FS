@@ -27,7 +27,7 @@ enum class SyncFlags : uint32_t {
   kNone = 0,
   // 请求确认文件长度，版本化提示供服务端判断能否采用本地写入结果。
   kUpdateLength = 1u << 0,
-  // 必须同时要求更新长度，时间是否一并提交要看响应中的 timesCommitted。
+  // 必须同时指定 kUpdateLength，若响应中 timesCommitted 为假，FUSE 仍将该文件留在脏集合中。
   kDataOnly = 1u << 1,
   // 随长度更新保留修改时间，不能再携带 mtime 样本或截断标记。
   kTimeNeutral = 1u << 2,
@@ -41,7 +41,7 @@ BOOST_BITMASK(SyncFlags)
 
 // 租约通过客户端指针标识签发方，关闭时会核对归属。
 class MetaClient;
-// 具体状态由实现管理，包含目标 inode、会话和仍占用会话的引用计数。
+// 共享会话的引用数还包括已预留引用、正在等待复用打开结果的请求。
 struct SharedWriteLeaseState;
 
 // One successful write open. Must be consumed by closeV2 before destroying the client.
@@ -73,7 +73,7 @@ class WriteLease {
 struct OpenResult {
   // 保存本次返回的属性，按 inode 打开时延迟文件长度可能仍是锚点。
   Inode inode;
-  // 写打开的凭据随文件句柄保存，只读创建不产生凭据。
+  // 写打开即使免建会话也有租约，截断失败或内核拒收句柄时由 FUSE 主动交回。
   std::unique_ptr<WriteLease> lease{};
   // 为真时调用方须先完成已有文件的清零，再向内核报告打开成功。
   bool needTruncate = false;
@@ -89,7 +89,7 @@ class MetaClient {
 
   // Server-registered operations (capabilities, chown); the client does not interpret them.
   // No automatic replay: an extension may have non-idempotent side effects.
-  // 以用户身份透传 JSON、只读声明和响应字节上限，可选 inode 将扩展操作绑定到真实文件。
+  // 透传 JSON 和只读限制，可选 inode 将操作绑定到真实文件，响应超过字节上限时写操作可能已生效。
   virtual CoTryTask<JsonRsp> jsonRequest(const UserInfo &,
                                          std::string,
                                          bool,
@@ -113,16 +113,16 @@ class MetaClient {
                                 const std::optional<Path> &path,
                                 bool followLastSymlink) = 0;
 
-  // 按输入编号顺序返回可选属性，缺失项留空，补查尾块失败会使整批失败。
+  // 按输入编号顺序返回属性，缺失或不可见的项留空，任一尾块补查失败则整批报错。
   virtual CoTryTask<std::vector<std::optional<Inode>>> batchStat(const UserInfo &userInfo,
                                                                  std::vector<InodeId> inodeIds) = 0;
 
-  // 按各自的起点和路径查询，共用末段跟随规则，每个位置可单独携带错误。
+  // 各路径共用末段跟随规则，批量 RPC 成功后，尾块补查错误只写回对应位置。
   virtual CoTryTask<std::vector<Result<Inode>>> batchStatByPath(const UserInfo &userInfo,
                                                                 std::vector<PathAt> paths,
                                                                 bool followLastSymlink) = 0;
 
-  // 取得服务端报告的容量、已用量和剩余量。
+  // 返回以字节计的总容量、已用空间和可用空间，挂载端再按块大小换算。
   virtual CoTryTask<StatFsRsp> statFs(const UserInfo &userInfo) = 0;
 
   // 有路径时可返回简化的解析轨迹，要求绝对路径时向根回溯，仅给编号时须为目录。
@@ -149,14 +149,14 @@ class MetaClient {
   // sessionless: open for writing without a Meta write session (Meta must allow it, see
   // allow_sessionless_write_open). The lease then belongs to this open alone and its close
   // publishes pending changes through CloseReq; GC, session pruning and the writer credential do not see it.
-  // 仅按 inode 接受可写标志，末参为真时不建立远端写会话，仍须交回租约。
+  // 只接受 O_WRONLY 或 O_RDWR，末参为真时跳过共享会话表，关闭时仍用独立租约提交变更。
   virtual CoTryTask<OpenResult> openV2(const UserInfo &, InodeId, int, bool = false) {
     // 默认实现无法签发写租约，调用方不能据此建立文件句柄。
     co_return makeError(StatusCode::kNotImplemented);
   }
   // clientTime: the caller's clock for the times of a new file, ignored if the name exists.
   // sessionless: as for openV2, for a writable create.
-  // 在父目录下按权限和打开标志创建或打开，是否返回租约由访问模式决定。
+  // 只读创建不签发租约，带会话的写创建仅在共享表尚无该 inode 时登记会话供后续打开复用。
   virtual CoTryTask<OpenResult> createV2(const UserInfo &,
                                          InodeId,
                                          const Path &,
@@ -192,7 +192,8 @@ class MetaClient {
   // A close that fails with an ErrorHandling::retryable error is handed to the background closer
   // without the length update, write time, hint and timeNeutral: it only ends the session, and the
   // caller must commit the length and write time itself. Best-effort atime is retained.
-  // 消费本次租约，最后一个共享引用负责结束会话，中途关闭有待提交写入时走同步。
+  // 交回租约后即使关闭失败也不能复用，只有带会话的关闭请求遇到可重试错误才交给后台。
+  // 共享引用未归零时保留会话，需更新长度或提交 mtime 时走 sync，否则用无会话关闭请求传递 atime。
   virtual CoTryTask<Inode> closeV2(const UserInfo &,
                                    // 传入空凭据或其他客户端签发的凭据会被具体实现拒绝。
                                    std::unique_ptr<WriteLease>,
@@ -200,7 +201,7 @@ class MetaClient {
                                    bool,
                                    // 可选访问时间可随会话清理请求保留到后台重试。
                                    std::optional<UtcTime>,
-                                   // 修改时间由前台提交，需要补偿时由挂载端重新同步。
+                                   // 后台清理会话不补交修改时间，FUSE 在长度更新失败且符合补交条件时另行登记。
                                    std::optional<UtcTime>,
                                    // 长度提示携带截断版本，供服务端识别过时的写入观察。
                                    std::optional<VersionedLength> = std::nullopt,
@@ -320,7 +321,7 @@ class MetaClient {
   // limit is a page-size hint, capped at 4096 before cache-block alignment;
   // the actual count may be larger or smaller than the hint. Resume with the
   // last returned name while more is true.
-  // 按编号或路径列出 prev 之后的一页，要求属性时每个目录项与同下标 inode 对应。
+  // 按路径列举时跟随末段符号链接，目标须为可读目录，请求属性时目录项与 inode 按下标对应。
   virtual CoTryTask<ListRsp> list(const UserInfo &userInfo,
                                   InodeId inodeId,
                                   const std::optional<Path> &path,
@@ -328,7 +329,7 @@ class MetaClient {
                                   std::string_view prev,
                                   // 非正值采用服务端默认页长，缓存块对齐可能使实际条数超过提示。
                                   int32_t limit,
-                                  // 为真时客户端还会补查延迟文件长度，任一尾块查询失败就不交付该页。
+                                  // 请求属性时客户端还会补查延迟 EOF 文件的尾块，补查失败则整页报错，不重发列举请求。
                                   bool needStatus) = 0;
 
   // 设置目录供后续创建继承的布局，服务端拒绝更改已固定寻址方式的 blob 目录。
@@ -394,7 +395,7 @@ class MetaClient {
 
   // The file length found on storage by this client, a lower bound of the written data. `inode` must be fresh: chains
   // past a stale dynStripe are not queried.
-  // 依据传入文件布局和当前路由查询存储块，缺少存储客户端时返回不支持。
+  // 返回各链查得的最大逻辑字节长度，仅客户端启用动态条带时才按传入的 dynStripe 缩小查询范围。
   virtual CoTryTask<uint64_t> queryLength(const UserInfo &userInfo, const Inode &inode) = 0;
 
   // 将目标布局登记为迁移中的副布局，仍有写会话时服务端拒绝启动。
@@ -428,7 +429,7 @@ class MetaClient {
   // candidates and returns their collection time; retries do not resample.
   // 采样器可原地剔除已关闭的编号，并返回剩余项的实际观察时间。
   using ReadSessionSampler = std::function<UtcTime(std::vector<InodeId> &)>;
-  // 每批首次发送前重新采样，跳过空批，已发批次的重试不再调用采样器。
+  // 每批发送前采样一次，跳过空批，单批 RPC 失败后继续发送，正常遍历完各批才返回首个错误。
   virtual CoTryTask<void> reportReadSessions(std::vector<InodeId>, ReadSessionSampler) {
     // 默认实现不会调用采样器，也不会发送读会话报告。
     co_return makeError(StatusCode::kNotImplemented);

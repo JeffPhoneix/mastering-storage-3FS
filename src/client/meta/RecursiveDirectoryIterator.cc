@@ -25,7 +25,7 @@ CoTryTask<Void> RecursiveDirectoryIterator::open() {
   // 复用曾经失败的遍历器时，保留的错误也会在此返回。
   CO_RETURN_ON_ERROR(seekRes);
 
-  // 此时只完成定位，目录读取权限还要等 list 检查。
+  // CopyTask 随后还会按作业进度重新 seek，首次 list 才检查目录读权限。
   co_return Void{};
 }
 
@@ -40,7 +40,7 @@ CoTryTask<DirEntryInode> RecursiveDirectoryIterator::next() {
   } else {
     // 列举失败同样会结束生成器，优先向调用方传回保存的错误。
     if (!statusCode_) co_return makeError(statusCode_);
-    // 迁移任务将此错误码视为正常耗尽，其他错误会中断任务。
+    // CopyTask 收到 kIterEnd 仍会处理本批已选文件，其他错误则在本批入库前返回。
     co_return makeError(MetaCode::kIterEnd);
   }
 }
@@ -57,13 +57,13 @@ CoTryTask<Void> RecursiveDirectoryIterator::seek(Path relativeToBasePath) {
 
 // 每层协程保留本目录的页和游标，先产出目录项再进入它的子树。
 folly::coro::AsyncGenerator<DirEntryInode> RecursiveDirectoryIterator::dfs(InodeId nodeId, Path pattern, Path prefix) {
-  // 首次请求直接用整个剩余路径作排他游标，多段路径也没有先拆出首段。
+  // 整段路径用作本层排他游标，例如传入 a/b 时，根目录中排在它之前的 a 已被跳过。
   std::string lastEntryName = pattern.string();
   XLOGF(DBG3, "DFS: inode {} pattern '{}' prefix '{}'", nodeId, pattern, prefix);
 
   // 每轮请求当前目录的一页，页内子树遍历结束后再检查是否续页。
   for (int loop = 1;; loop++) {
-    // 按目录编号直接列举，要求同时取回属性，页长只作为提示。
+    // 按目录编号请求一页及对应属性，只有同时启用 inode_routing 和 inode_routing_reads 才用该编号预测归属。
     auto listRes = co_await metaClient_.list(userInfo_, nodeId, std::nullopt, lastEntryName, bufferSize_, true);
     // 包括客户端补查延迟文件长度失败在内，整页出错就停止本层。
     if (!listRes) {
@@ -88,7 +88,7 @@ folly::coro::AsyncGenerator<DirEntryInode> RecursiveDirectoryIterator::dfs(Inode
       const auto &entry = listRes->entries[entryIdx];
       // 请求了属性，服务端过滤条目时会同步压缩两个数组。
       const auto &inode = listRes->inodes[entryIdx];
-      // 前缀从空路径开始累积，迁移任务用此相对路径更新断点。
+      // 拼出相对作业根的路径，进入子目录时再把它作为下一层前缀。
       auto fullPath = prefix / entry.name;
       // 空模式接纳全部条目，否则以整个剩余路径字符串为比较下界。
       bool match = pattern.empty() || entry.name >= pattern.string();
@@ -106,13 +106,13 @@ folly::coro::AsyncGenerator<DirEntryInode> RecursiveDirectoryIterator::dfs(Inode
       if (match) {
         // 复制本页的名称、属性和相对路径，调用者无需持有整页响应。
         co_yield DirEntryInode{.path = fullPath, .entry = entry, .inode = inode};
-      // 未达到下界时只允许与首段同名的条目继续尝试下钻。
+      // 只有本页实际返回了与首段同名的项，才有机会沿未匹配的目录继续下钻。
       } else if (entry.name != pattern.begin()->string()) {
         // 其他未匹配条目连同可能的子树一起跳过。
         continue;
       }
 
-      // 普通文件和符号链接到此结束，本轮不会更新分页游标。
+      // 所有非目录项都在更新游标前跳过，指向目录的符号链接也不会被跟随。
       if (!entry.isDirectory()) continue;
 
       // 为当前子目录单独构造剩余定位路径。
@@ -123,7 +123,7 @@ folly::coro::AsyncGenerator<DirEntryInode> RecursiveDirectoryIterator::dfs(Inode
         tailPath /= *iter;
       }
 
-      // 以子目录编号下钻，每个进入的目录都沿用去掉首段的模式。
+      // 后续兄弟目录也沿用同一尾路径，例如以 a/b 定位后进入 c 仍从 b 之后列举。
       auto dirEntries = dfs(entry.id, tailPath, fullPath);
       // 首次拉取子项之前只检查已有错误，尚未执行新生成器的主体。
       if (!statusCode_) co_return;
@@ -134,11 +134,11 @@ folly::coro::AsyncGenerator<DirEntryInode> RecursiveDirectoryIterator::dfs(Inode
         co_yield item.value();
       }
 
-      // 只有走完目录分支才推进游标，整页无目录且仍有后页时可能重复请求同一页。
+      // 游标只推进到最后走完的目录，若 more 为真，排在它后面的文件可能再次返回。
       lastEntryName = entry.name;
     }
 
-    // 以服务端的 more 判断本层是否结束，不能根据本页条数推断。
+    // 仅 more 为假才结束本层，整页没有目录且还有后页时会用原游标再读。
     if (!listRes->more) break;
   }
 }
