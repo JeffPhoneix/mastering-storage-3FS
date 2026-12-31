@@ -1,28 +1,43 @@
+// 选用与块引擎相同的 iSCSI 参数，分段续算时用 Digest 保存中间状态。
 use crc_fast::{CrcAlgorithm::Crc32Iscsi, Digest};
 
+// 借用本次调用的字节切片，返回整段数据的标准 CRC32C。
 fn checksum(data: &[u8]) -> u32 {
+    // 一次性计算直接交给 crc_fast，结果可作为下一段的 initial。
     crc_fast::crc32_iscsi(data)
 }
 
+// 把 data 接在已校验的前缀之后，initial 是前缀对外返回的校验值。
 fn extend(initial: u32, data: &[u8]) -> u32 {
+    // 没有新增字节时无需重建摘要。
     if data.is_empty() {
+        // 保留前缀结果，包括非零的初值。
         return initial;
     }
+    // 初值为零时，起算状态与从空前缀开始相同。
     if initial == 0 {
+        // 复用整段计算路径，省去显式创建增量摘要。
         return checksum(data);
     }
 
     // The API accepts a finalized CRC; the digest starts from its internal state.
     // Keep this convention aligned with storage/chunk_engine/src/utils/crc32c.rs.
+    // 先在 32 位宽度内取反撤销末次异或，再扩展到摘要接口要求的 64 位。
     let mut digest = Digest::new_with_init_state(Crc32Iscsi, (!initial) as u64);
+    // 只读后缀字节，前缀的贡献已包含在初始状态中。
     digest.update(data);
+    // 完成末次异或后按桥接签名交回 32 位结果。
     digest.finalize() as u32
 }
 
+// 把生成的 C++ 入口放在 detail 下，外层接口负责把指针和长度转成切片。
 #[cxx::bridge(namespace = "hf3fs::crc32c::detail")]
 mod ffi {
+    // 两个函数都由 Rust 实现，调用期间数据仍归 C++ 调用方所有。
     extern "Rust" {
+        // 接收只读字节范围，返回可直接与 BlobKV 记录比较的值。
         fn checksum(data: &[u8]) -> u32;
+        // 续算入口额外接收已完成末次异或的前缀值。
         fn extend(initial: u32, data: &[u8]) -> u32;
     }
 }
