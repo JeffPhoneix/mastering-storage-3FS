@@ -163,7 +163,7 @@
 | 083 | fbs/storage · 数据块与操作类型 | 2 | [Common.cc](../../src/fbs/storage/Common.cc#L380) |
 | 097 | client/fs | 4 | [Client.cc](../../src/client/fs/Client.cc#L566) |
 | 156 | client/hf3fs-client/src · 客户端和数据类型 | 3 | [client.rs](../../src/client/hf3fs-client/src/client.rs#L125) |
-| 183 | client/hf3fs-client/src · 布局和存储 | 3 | [storage.rs](../../src/client/hf3fs-client/src/storage.rs#L266) |
+| 183 | client/hf3fs-client/src · 布局和存储 | 3 | [storage.rs](../../src/client/hf3fs-client/src/storage.rs#L264) |
 
 ### [07 链式复制](07-replication.md)
 

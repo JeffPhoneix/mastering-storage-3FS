@@ -130,7 +130,7 @@ pub fn gcc10_shuffle(vec: &mut [usize], seed: u64) {
         // 无元素可交换，原切片保持为空。
         return;
     }
-    // 按本次布局种子重新起算，重复展开同一范围得到同一顺序。
+    // 从种子重建生成器，只有起始顺序和长度也相同时才能据此重放排列。
     let mut rng = Mt19937_64::new(seed);
     // 总长度决定是否先做一次单独交换。
     let n = vec.len();
@@ -153,7 +153,7 @@ pub fn gcc10_shuffle(vec: &mut [usize], seed: u64) {
         let swap_range = (i + 1) as u64; // i - first + 1, first = 0
         // 第二步多一个候选位置，用这个候选数作为拆分随机数的基数。
         let b1 = swap_range + 1;
-        // 对两步选择的笛卡尔积抽样一次，分两次独立抽样会改变种子对应的排列。
+        // 一次抽出两步的组合，拆成两次抽样会改变后续交换使用的随机数序列。
         let x = gcc10_uniform_int(0, swap_range * b1 - 1, &mut rng);
         // 商选择第一步的交换对象，最大为当前下标。
         let pos0 = (x / b1) as usize;
@@ -178,12 +178,12 @@ pub fn gcc10_shuffle(vec: &mut [usize], seed: u64) {
 ///
 /// Returns a vector of length `stripe_size` where `result[layout.chain_slot(chunk_num)?]`
 /// gives the **1-based** chain index into the routing-info chain table.
-// 将 ChainRange 的起始索引、条带宽度和种子展开为按槽排列的链表索引。
+// 按 GCC 10 规则展开需洗牌的 ChainRange，NO_SHUFFLE 布局应直接保留连续索引。
 pub fn expand_chain_range(base_index: usize, stripe_size: usize, seed: u64) -> Vec<usize> {
-    // 从一基起点连续取满一个条带，暂不转换成路由表的零基下标。
+    // 从一基起点取满布局总宽度，若只取当前渐进阶段的宽度，洗牌后已有槽也可能改指别的链。
     let mut arr: Vec<usize> = (base_index..base_index + stripe_size).collect();
-    // 用元数据种子打乱索引顺序，显式 ChainList 由调用方直接读取。
+    // 这里只接收种子，不检查布局的洗牌标记，也不按 C++ 的构建选项切换算法。
     gcc10_shuffle(&mut arr, seed);
-    // 调用方用 chain_slot 的零基结果选中一项，再通过对应版本的链表解析链 ID。
+    // 用 chain_slot 的零基槽位取出一基索引，按 C++ 路由规则还要减一并对指定版本的链表长度取模。
     arr
 }

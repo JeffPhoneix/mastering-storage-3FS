@@ -1,4 +1,4 @@
-// 响应在函数返回后仍由调用方持有，解码结果不能借用临时响应文本。
+// call 返回时会释放响应正文，解码出的业务对象不能借用这段文本。
 use serde::de::DeserializeOwned;
 // 请求结构和手写的 JSON 值都通过序列化接口交给 HTTP 客户端。
 use serde::Serialize;
@@ -9,7 +9,7 @@ use crate::client::ClientError;
 use crate::types::*;
 
 /// Async client for calling RPCs on a specific node endpoint (e.g. storage node, GC worker).
-// 调用方先从路由选好一个节点，实例只向这个端点发请求，不负责跨副本重试。
+// 调用方指定节点地址，单次 RPC 失败后本层不刷新路由、不切换副本，也不重新发起 RPC。
 pub struct NodeClient {
     // 持有连接池句柄，同一池可供多个节点客户端并发借用。
     http: reqwest::Client,
@@ -68,13 +68,11 @@ impl NodeClient {
     /// an `Authorization: Bearer <token>` header.
     // 消费当前实例并返回配置后的实例，允许调用方在构造后串接鉴权设置。
     pub fn with_auth(mut self, token: String) -> Self {
-        // 调用方以空串明确要求省略认证头。
+        // 空串只关闭本层添加的 Bearer 头，不修改共享 HTTP 客户端的默认请求头。
         if token.is_empty() {
-            // 清除默认令牌，使发送路径跳过整个 Authorization 字段。
             self.auth_token = None;
-        // 非空参数替换当前凭据，后续所有方法共用该值。
         } else {
-            // 接管令牌字符串，发请求时只需借用它。
+            // 非空令牌替换当前凭据，后续所有方法共用该值。
             self.auth_token = Some(token);
         }
         // 把配置完成的客户端交还调用方，可继续发起多个节点查询。
@@ -106,11 +104,11 @@ impl NodeClient {
             // 把令牌放入本次请求的 Bearer 头，避免改变共享池的默认配置。
             builder = builder.header("Authorization", format!("Bearer {token}"));
         }
-        // 等待取得 HTTP 响应，发送失败或超时由问号转换为 ClientError::Http。
+        // 构造请求、发送或读取正文失败都返回 ClientError::Http，超时不能说明节点是否已执行请求。
         let response = builder.send().await?;
         // 读完响应正文后才能解码，这里没有先按 HTTP 状态码拒绝响应。
         let body = response.text().await?;
-        // 按方法期望的响应类型解析 value 或 error，格式不匹配时返回 ClientError::Json。
+        // 按 RpcResult 解码正文，非 JSON 错误页或缺少 code 的错误对象都会返回 ClientError::Json。
         let result: RpcResult<Rsp> = serde_json::from_str(&body)?;
         // 以 RPC 外层分支决定本次调用的结果，收到 HTTP 响应本身不代表成功。
         match result {
@@ -131,9 +129,9 @@ impl NodeClient {
     // Storage service methods
 
     /// Query disk space information from a storage node.
-    // 查询当前节点各盘空间，调用方按节点汇总返回的 space_infos。
+    // 查询当前节点各盘空间，space_infos 的下标对应节点存储路径的顺序。
     pub async fn space_info(&self) -> Result<SpaceInfoRsp, ClientError> {
-        // 默认 force 为假，服务端在目标锁内检查缓存时效，未过期就复用空间快照。
+        // 默认不强制刷新，服务端按固定键串行检查缓存，排队的请求可复用前一次刚刷新的快照。
         self.call("StorageSerde", "spaceInfo", &SpaceInfoReq::default())
             // 等待本节点查询结束，读盘统计失败时直接传回错误。
             .await
@@ -179,7 +177,7 @@ impl NodeClient {
         // 块标识沿用可读的十六进制形式，调用方负责准备其文本格式。
         chunk_id: &str,
     ) -> Result<QueryChunkRsp, ClientError> {
-        // 找不到目标会使整个 RPC 失败，找到目标后仍要单独检查 meta 内的结果。
+        // 找不到目标时整个 RPC 失败，目标未挂载存储实例或块键为空时则保留 meta 内的参数错误。
         self.call(
             "StorageSerde",
             "queryChunk",
@@ -191,7 +189,7 @@ impl NodeClient {
                 chunk_id: chunk_id.to_string(),
             },
         )
-        // 把目标和可选元数据一起返回，调用方从目标取链版本，从 meta.value 取大小。
+        // meta 为 Some 也可能装着缺块等错误，只有 meta.value 才是可用的块元数据。
         .await
     }
 
@@ -208,7 +206,7 @@ impl NodeClient {
     ) -> Result<BatchStatRsp, ClientError> {
         // 按可读协议逐个转成十进制文本，保持原顺序和重复编号。
         let inode_id_strs: Vec<String> = inode_ids.iter().map(|id| id.to_string()).collect();
-        // 用零 UUID 和转发节点零构造直接请求，显式声明渐进条带能力，避免返回此类文件时被拒绝。
+        // 这里只声明渐进条带能力，服务端会把客户端不支持的特殊节点置为空项并保留原下标。
         let req = serde_json::json!({
             "user": { "uid": 0, "gid": 0, "groups": [], "token": meta_token },
             "client": { "uuid": "00000000-0000-0000-0000-000000000000" },
@@ -217,7 +215,7 @@ impl NodeClient {
             "clientFeatures": crate::layout::PROGRESSIVE_STRIPE_LAYOUT,
             "inodeIds": inode_id_strs
         });
-        // 等待按编号查询完成，外层成功时仍需检查所需位置是否有 inode。
+        // 加载出错可使整批失败，成功时按输入下标取 inode，空项不能单独证明编号不存在。
         self.call("MetaSerde", "batchStat", &req).await
     }
 
@@ -241,7 +239,7 @@ impl NodeClient {
             "path": { "path": path },
             "flags": "0"
         });
-        // 通用调用已去掉 RpcResult 外层，成功分支可直接读取响应字段。
+        // 单项 stat 不能像批查那样隐藏特殊节点，缺少相应能力时服务端返回不支持。
         self.call("MetaSerde", "stat", &req).await
     }
 
@@ -274,9 +272,9 @@ impl NodeClient {
         // 请求从块首读取的字节数，实际读取长度以返回项为准。
         length: u32,
     ) -> Result<(u32, String, u32), ClientError> {
-        // 只跳过 RDMA 数据传输，不设置跳过磁盘读取的标志。
+        // 跳过 RDMA 回传但仍走正常读路径，命中热块缓存时可直接校验缓存内容。
         const BYPASS_RDMAXMIT: u32 = 2;
-        // 让服务端重算校验和，能否对照存储值验证还取决于分片校验信息和读取范围。
+        // 要求服务端复核数据，未走分片校验或缓存填充路径时，只有实际读完整块才与整块存储值比对。
         const FORCE_VERIFY_CHECKSUM: u32 = 32;
         // 只提交一个从偏移零开始的读项，同时指定两个特性位和 CRC32C 返回类型。
         let req = serde_json::json!({
@@ -293,7 +291,7 @@ impl NodeClient {
         });
         // 等待批读 RPC 返回，目标不可用等整批错误在解析单项前直接返回给调用方。
         let rsp: serde_json::Value = self.call("StorageSerde", "batchRead", &req).await?;
-        // 服务端最后一个读任务写完结果后由 BatchReadJob::finish 唤醒批次，单项成功与否仍需检查。
+        // 服务端写回 lengthInfo 后才由 BatchReadJob::finish 通知批次完成，读失败也会发出该通知。
         let result = rsp
             // 先定位批读结果字段，缺失时沿空值路径报告协议异常。
             .get("results")
@@ -336,7 +334,7 @@ impl NodeClient {
                     .into(),
             });
         }
-        // 成功路径使用节点实际读取的字节数，不要求与请求长度相等。
+        // 只要首项没有 lengthInfo.error 就继续取值，既不要求读满，也不要求成功字段齐全。
         let len = result
             .get("lengthInfo")
             // 取 lengthInfo 的成功载荷，与上面的 error 分支对应。
@@ -355,7 +353,7 @@ impl NodeClient {
             .unwrap_or("NONE")
             // 复制算法名，使返回元组的生命周期独立于本地响应对象。
             .to_string();
-        // 读取协议中的原始校验值，展示端再按约定逐位取反。
+        // 原样取出返回范围的校验值，本层不与其他副本或预期值比较。
         let checksum_value = result
             .get("checksum")
             // 取校验对象中的数值载荷，不与 lengthInfo 的 value 混用。
@@ -363,7 +361,7 @@ impl NodeClient {
             .and_then(|v| v.as_u64())
             // 数值缺失或无法按无符号整数读取时用零，转换为调用方约定的 32 位值。
             .unwrap_or(0) as u32;
-        // 将长度、算法和校验值一起交还上层，副本间的结果由上层分别记录。
+        // 返回的长度和校验值只保留低 32 位，调用方需另行判断是否覆盖了预期范围。
         Ok((len, checksum_type, checksum_value))
     }
 

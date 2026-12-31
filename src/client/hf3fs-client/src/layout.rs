@@ -1,9 +1,9 @@
 //! Persistent file-layout mapping shared by Rust clients and the WebUI.
-// 从元数据响应解码条带参数，链表内容由调用方从路由信息另取。
+// InodeLayout 只提供映射参数，槽位对应的链序列需从原始布局另取。
 use crate::types::InodeLayout;
 
 /// ReqBase::clientFeatures bit 0; keep in sync with C++ ClientFeature.
-// stat 和 batchStat 用最低位声明能按渐进条带定位，供元数据服务返回文件布局前检查。
+// NodeClient 的 stat 和 batchStat 用最低位声明渐进条带能力，服务端会检查文件的主布局和已有的第二布局。
 pub const PROGRESSIVE_STRIPE_LAYOUT: u8 = 1 << 0;
 
 // 只根据 inode 保存的参数计算位置，文件增长时无需维护已用链数。
@@ -11,7 +11,7 @@ impl InodeLayout {
     /// Slot in the file's fixed chain order for a global chunk index.
     /// Widths grow 1,G,G²,...W. Stage [Q*A,Q*B) rotates over slots [A,B).
     /// After Q*W chunks every chain rotates. Existing chunks never move.
-    // 输入从零开始的文件内块号，输出固定链序列的下标，调用方还需用该位置取链索引。
+    // 将文件字节偏移整除块长所得的块号映射为零基槽位，这里不检查文件长度或动态授权范围。
     pub fn chain_slot(&self, chunk: u64) -> Result<usize, String> {
         // 将最大槽数提升到块号的位宽，后续配额乘积可能超出 u32。
         let width = u64::from(self.stripe_size);
@@ -40,14 +40,14 @@ impl InodeLayout {
         }
         // 每槽都拿满初始配额后，下一块的编号就是全宽轮转的起点。
         let full = quota * width;
-        // 边界块已属于全宽阶段，继续扩宽会让新旧宽度相等。
+        // 块号恰为 full 时就回到槽零，若继续进入扩宽循环，宽度封顶后循环将无法退出。
         if chunk >= full {
             // 扣除所有初始块，按固定链序列从头循环。
             return Ok(((chunk - full) % width) as usize);
         }
-        // 第一阶段只使用槽零，两个边界分别表示已填满的槽数和当前累计槽数。
+        // 每阶段只轮转半开区间 [previous, current) 内的槽，第一阶段只有槽零。
         let (mut previous, mut current) = (0, 1);
-        // 块号达到当前阶段的右开边界时，跳过这一整段已分配的块。
+        // 块号达到下一阶段的起点时，跳过当前阶段的全部配额。
         while chunk >= quota * current {
             // 下一阶段从旧宽度处起分配，先前已拿满配额的槽暂不参与。
             previous = current;
