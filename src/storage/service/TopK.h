@@ -70,7 +70,7 @@ class TopK {
     candidateRawThreshold_ = candidateThreshold(cfg);
   }
 
-  // 批读在缓存未命中等路径记录访问，计数发生在磁盘完成之前。
+  // batchRead 跳过内联数据和缓存命中，在磁盘准入前采样，其余作业即使准备失败也可能计入。
   void add(ChainId chainId, const ChunkId &chunkId) {
     // 排名关闭或未分配表时直接跳过，连随机采样也不做。
     if (!k_.load(std::memory_order_relaxed) || table_ == nullptr) {
@@ -114,7 +114,7 @@ class TopK {
   // atomic loads only) and never contends with `add()`. Being a count-min sketch the
   // estimate never undercounts a sampled key; it may overcount on hash collisions,
   // bounded by the sketch width. Returns 0 if topk is disabled.
-  // 按当前周期的样本估算读次数，供按次数判断是否填充热块缓存。
+  // 读取比例门槛非正时，batchRead 在 add 之后比较估计次数与填充门槛，本次若被抽中即可贡献热度。
   size_t count(ChainId chainId, const ChunkId &chunkId) const {
     // 禁用统计或没有表时无法提供热度证据。
     if (!k_.load(std::memory_order_relaxed) || table_ == nullptr) {
@@ -157,7 +157,7 @@ class TopK {
       }
       // 按估算次数从高到低排列，同次数没有额外排序规则。
       std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
-      // 先按本周期的排名上限截断，再应用日志门槛。
+      // 按本周期保存的 k 截榜，随后用汇总时配置的 threshold 筛选，二者可能来自不同版本。
       if (auto k = k_.load(std::memory_order_relaxed); top.size() > k) {
         // 后续过滤即使淘汰前面的块也不再补入榜外候选。
         top.resize(k);
@@ -194,7 +194,7 @@ class TopK {
     sample_ = cfg.sample();
     // 根据新概率和日志阈值重新计算入选所需的样本数。
     candidateRawThreshold_ = candidateThreshold(cfg);
-    // 丢弃旧候选，新周期需要重新达到门槛才能入榜。
+    // 清表与清候选之间登记的块也可能被移除，后续采样达标时可再次登记。
     candidates_.clear();
   }
 
@@ -278,7 +278,7 @@ class TopK {
     candidates_.insert(key64, std::move(candidate));
   }
 
-  // 前十个输出名额使用严格大于此值的次数判断。
+  // 输出不足十项时，超过此值即可入选，配置门槛更低时仍可按配置入选。
   static constexpr size_t kMinLogCount = 5000;
   // 限制候选存储与周期排序开销，满时仍更新计数表。
   static constexpr size_t kMaxCandidates = 1024;

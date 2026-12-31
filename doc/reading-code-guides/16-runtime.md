@@ -83,7 +83,7 @@ for (const auto &c : req.charges) {
   uncontended &= disk.heads.empty() && disk.inFlight <= maxInFlight - c.ios;
   // 只查询当前用户，不为尚未获准的检查创建空流。
   auto it = disk.flows.find(uid);
-  // 已有积压且达到单用户上限就整批拒绝，空流仍可尝试立即授权。
+  // 任一盘上该用户已有积压且达到上限就拒绝整批，每批只算一个等待名额，获准后不再计入。
   if (it != disk.flows.end() && !it->second.waiting.empty() && it->second.waiting.size() >= maxPendingPerUid) {
     co_return std::nullopt;
   }

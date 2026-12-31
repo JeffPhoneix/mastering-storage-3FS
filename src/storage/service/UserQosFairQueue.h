@@ -13,7 +13,7 @@ namespace hf3fs::storage {
 
 // Equal-share fair queue for low-priority disk IO. All operations on the same
 // physical disk share its service clock and in-flight IO budget.
-// 低优先级读写按用户竞争每块盘的服务份额，多盘批次同时取得全部槽位。
+// 低优先级客户端读写按用户竞争同一物理盘的槽位，即使读写分桶限速也共用调度深度。
 class UserQosFairQueue {
   // 调度状态由队列、申请协程和已发放的许可共同持有。
   struct State;
@@ -29,7 +29,7 @@ class UserQosFairQueue {
     uint64_t ios{1};  // number of physical IOs submitted together
   };
 
-  // 许可独占归还责任，作用域退出或被替换时归还所有参与盘的槽位。
+  // 许可持有各盘槽位，批读在本地作业完成后、链头写在转发前主动归还，早退由析构归还。
   class Permit {
    public:
     // 空许可无须归还槽位，可表示调度关闭时的成功。
@@ -68,7 +68,7 @@ class UserQosFairQueue {
   // returns their slots on destruction. An indivisible batch larger than a disk's
   // depth occupies it alone. Zero depth disables scheduling; zero wait is try-only.
   // Invoke onQueued only when the request must wait, outside the scheduler lock.
-  // 返回有值表示可继续，拒绝或取消返回空值，确需等待时才在锁外调用排队回调。
+  // 返回有值后 dispatchUserQos 仍须预留等级额度，空值在请求未过期时转为限流错误。
   CoTask<std::optional<Permit>> acquire(uint32_t uid,
                                         std::vector<Charge> charges,
                                         uint32_t maxInFlight,

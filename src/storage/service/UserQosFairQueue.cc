@@ -61,14 +61,14 @@ struct UserQosFairQueue::State {
   struct Disk {
     // 只统计已授权且尚未归还的槽位，超大批次按深度封顶。
     uint64_t inFlight{};
-    // 新活跃用户以此为起点，磁盘完全空闲时重置。
+    // 新用户从此处起算，归还槽位时若已无在途和排队请求则归零。
     Tag clock{};
     // 按用户编号保存活跃队列及仍领先于时钟的空闲流。
     std::unordered_map<uint32_t, Flow> flows;
     // One ordered entry per active uid, plus unspent service debt for idle uids.
     // 每个活跃用户只索引队首，先比较已获服务量再比较入队序号。
     std::set<std::tuple<Tag, uint64_t, Request *>> heads;
-    // 按完成标记排序空闲用户，便于随时钟推进从头回收。
+    // 按已获服务量排列无积压的用户，时钟追上后即可删除其记录。
     std::set<std::pair<Tag, uint32_t>> dormant;
     // 统计涉及本盘的多盘等待请求，包括尚未到达队首的请求。
     size_t multiPending{};
@@ -357,7 +357,7 @@ struct UserQosFairQueue::State {
           }
           // 从请求自身的稳定清单取得要优先腾位的盘。
           const auto &pivot = req->charges[*req->drainPivot];
-          // 原盘一旦能容纳该请求，就持续为整批联合腾位。
+          // 首个瓶颈盘已有足够空位而其他盘仍不足时，从本轮起改为给所有参与盘腾位。
           req->drainAll |= !deficient(pivot);
           // 已进入联合阶段时阻止后续候选消耗任一参与盘的空位。
           if (req->drainAll) {
@@ -497,7 +497,7 @@ CoTask<std::optional<UserQosFairQueue::Permit>> UserQosFairQueue::acquire(uint32
     if ((i && charges[i - 1].diskIndex == charge.diskIndex) || charge.ios == 0) {
       co_return std::nullopt;
     }
-    // 超大批次必须等盘上在途量归零，随后独占全部槽位。
+    // 超深度批次要等本盘调度槽位全部归还，未走公平队列的读写不计入在途量。
     charge.ios = std::min<uint64_t>(maxInFlight, charge.ios);
     // 最小成本为一，避免零成本请求反复占用相同服务标记。
     charge.cost = std::max<uint64_t>(1, charge.cost);
@@ -528,7 +528,7 @@ CoTask<std::optional<UserQosFairQueue::Permit>> UserQosFairQueue::acquire(uint32
       uncontended &= disk.heads.empty() && disk.inFlight <= maxInFlight - c.ios;
       // 只查询当前用户，不为尚未获准的检查创建空流。
       auto it = disk.flows.find(uid);
-      // 已有积压且达到单用户上限就整批拒绝，空流仍可尝试立即授权。
+      // 任一盘上该用户已有积压且达到上限就拒绝整批，每批只算一个等待名额，获准后不再计入。
       if (it != disk.flows.end() && !it->second.waiting.empty() && it->second.waiting.size() >= maxPendingPerUid) {
         co_return std::nullopt;
       }
@@ -575,7 +575,7 @@ CoTask<std::optional<UserQosFairQueue::Permit>> UserQosFairQueue::acquire(uint32
     if (!req.linked) {
       co_return std::nullopt;  // elapsed deadline during dispatch
     }
-    // 不允许积压、只试一次或预算刚耗尽时不能留下等待者。
+    // 积压上限或等待时长为零仍可参与上面的即时调度，未获准就必须撤队。
     if (maxPendingPerUid == 0 || maxWait <= Duration::zero() || req.expired()) {
       // 从所有盘撤销借用指针，不计服务成本。
       state->remove(req, false, wakeups);
@@ -603,7 +603,7 @@ CoTask<std::optional<UserQosFairQueue::Permit>> UserQosFairQueue::acquire(uint32
   auto remaining = maxWait - (RelativeTime::now() - req.arrival);
   // 把通知或异常收进结果，先处理并发授权再决定是否返回失败。
   auto notified = co_await folly::coro::co_awaitTry(
-      // 剩余时间最低为零，定时器竞争时仍接收已经胜出的通知。
+      // 负余量按零处理，转为定时器所用的微秒时舍去不足一微秒的部分。
       folly::coro::timeoutNoDiscard(std::move(future), std::max(remaining, Duration::zero()).asUs()));
   // 临时许可在锁外析构，取消与授权同时发生时也能安全归还。
   Permit permit;
@@ -625,7 +625,7 @@ CoTask<std::optional<UserQosFairQueue::Permit>> UserQosFairQueue::acquire(uint32
       permit = Permit{state, std::move(req.charges)};
     }
   }
-  // 等待异常、外部取消或未授权均返回空值，临时许可自动归还已占槽位。
+  // 即使已获准，等待异常或此时发现取消也返回空值，临时许可归还槽位但不回滚授权时的计费。
   if (notified.hasException() || cancel.isCancellationRequested() || !req.granted) {
     co_return std::nullopt;
   }

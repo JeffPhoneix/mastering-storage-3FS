@@ -106,7 +106,7 @@ class UserQosLimiter {
     CONFIG_ITEM(media_type, std::optional<DiskMediaType>{});
     // 每块盘每秒可读字节数，缺省时不检查读带宽。
     CONFIG_ITEM(read_bytes_per_disk, std::optional<Size>{}, validRate);
-    // 每块盘每秒可读操作数，批读以准备出的物理读段计数。
+    // 每盘读 IOPS 按准备出的读段数计费，同盘多个目标合并，缓存命中和内联数据不计。
     CONFIG_ITEM(read_iops_per_disk, std::optional<uint64_t>{}, validRate);
     // 每块盘每秒可写字节数，写请求按写负载长度累加。
     CONFIG_ITEM(write_bytes_per_disk, std::optional<Size>{}, validRate);
@@ -147,7 +147,7 @@ class UserQosLimiter {
     CONFIG_HOT_UPDATED_ITEM(medium_priority_uids, std::set<uint32_t>{});
     // Per-disk dispatch depth for low-priority UIDs, estimated as one slot per physical read
     // segment or write payload. 0 disables fair queueing. An oversized batch runs alone.
-    // 低优先级每盘可同时占用的槽位数，零使调用方直接预留速率。
+    // 低优先级客户端请求只为启用对应速率的盘申请槽位，深度为零时只做速率准入。
     CONFIG_ITEM(low_fair_queue_depth, uint32_t{0});
     // Maximum requests a single UID may leave waiting on a disk. 0 allows immediate grants only.
     // 逐盘限制同一用户等待的请求数，零仍允许即时授权。
@@ -176,7 +176,7 @@ class UserQosLimiter {
     CONFIG_HOT_UPDATED_ITEM(burst_seconds, 0.5);
     // Debt cap for charging by higher classes: after a higher-class burst ends, a
     // queueing class recovers within this many seconds.
-    // 强制记账最多把虚拟到达时间推到当前时刻之后指定秒数。
+    // 强制记账只追加到当前时刻之后指定秒数，普通预留已超出此界时保留原债务。
     CONFIG_HOT_UPDATED_ITEM(max_debt_seconds, 3.0);
     // Per-class queueing bounds: a request whose expected wait exceeds its class's bound
     // is rejected with kBandwidthThrottled instead of piling up on the server. For a
@@ -184,7 +184,7 @@ class UserQosLimiter {
     // its remaining time.
     // 中优先级预留所能接受的等待时间，仍受请求剩余时间约束。
     CONFIG_HOT_UPDATED_ITEM(medium_max_wait_time, 500_ms);
-    // 低优先级分阶段准入时从该上限扣除已用的等待时间。
+    // 分阶段时依次扣除用户预留和公平调度耗时，准备缓冲后还会按请求剩余时间收紧上限。
     CONFIG_HOT_UPDATED_ITEM(low_max_wait_time, 500_ms);
     // Guaranteed per-disk floors (0 = off): each enabled dimension falls back to its
     // own private floor bucket when the cascaded (leftover) bucket cannot admit it.
@@ -285,7 +285,7 @@ class UserQosLimiter {
 
   // Relative service cost in nanoseconds. A disabled rate uses a nominal HDD rate
   // for ordering only. Neither estimate enables a rate limit.
-  // 为公平队列估算服务纳秒数，不在此消耗令牌。
+  // 按整批用量估算本盘服务时间，单位为纳秒，授权时即使按深度截断槽位数也按完整成本记账。
   static uint64_t fairCost(uint64_t bytes, uint64_t ios, const Budget &budget) {
     // 将字节数或操作次数统一折算为可跨读写比较的时间。
     auto serviceNanos = [](uint64_t units, uint64_t perSecond) -> uint64_t {
@@ -395,7 +395,7 @@ class UserQosLimiter {
   // the two waits is returned; if one dimension admits and the other rejects, the admitted
   // one is NOT rolled back: the slight over-charge is accepted for lock-free simplicity
   // and self-corrects as the bucket refills before the client retries.
-  // 非分阶段路径先检查用户上限再检查等级额度，空值表示调用方应拒绝。
+  // 未走公平队列时在同一阶段检查用户和等级额度，复制补读与重同步副本写也走此路径。
   std::optional<Duration> admit(Op op,
                                 Priority priority,
                                 uint32_t diskIndex,
@@ -416,13 +416,13 @@ class UserQosLimiter {
     if (!classWait) {
       return std::nullopt;
     }
-    // 两组预留已分别生效，调用方等待较长的一段即可。
+    // QosWait 按各盘最长延迟至多休眠一次，后续盘拒绝或请求过期都不撤销本盘预留。
     return std::max(*userWait, *classWait);
   }
 
   // Fair admission waits for the UID's own hard cap before acquiring disk slots.
   // Only work selected for dispatch may reserve the shared class budget.
-  // 只预留单用户额度，公平调度路径在占用磁盘槽位之前调用。
+  // 分阶段准入先检查用户上限，链头写在取写信号量和查通道去重记录之前就可能消耗用户额度。
   std::optional<Duration> admitUser(Op op,
                                     uint32_t uid,
                                     uint32_t diskIndex,
@@ -444,7 +444,7 @@ class UserQosLimiter {
     accountForwardedWrite(config, diskIndex, bytes, ios, diskRatesSnapshot());
   }
 
-  // 普通转发写不等待也不使用用户桶，重同步写由调用方另走准入。
+  // handleUpdate 在本地更新前为未旁路磁盘的普通副本写记账，重同步副本写已在块锁前另做准入。
   void accountForwardedWrite(const Config &config,
                              uint32_t diskIndex,
                              uint64_t bytes,
@@ -460,7 +460,7 @@ class UserQosLimiter {
     admitClass(Op::kWrite, Priority::kHigh, diskIndex, bytes, ios, budget);
   }
 
-  // 只处理等级额度，公平队列路径取得整批槽位后才进入此处。
+  // 公平调度获准后占着槽位等待等级额度，预留失败时 dispatchUserQos 归还槽位，已扣用户额度不退。
   std::optional<Duration> admitClass(Op op,
                                      Priority priority,
                                      uint32_t diskIndex,
@@ -498,7 +498,7 @@ class UserQosLimiter {
         if (classWait) {
           // charge the lower class only when actually admitted: a rejected request never
           // runs, so it must not squeeze low-priority traffic.
-          // 使用保底获准的流量同样挤占低优先级共享额度。
+          // 本盘两维通过就向低优先级记账，即使用了保底或同批后续盘拒绝也不例外。
           chargeOn(bucketsOf(disk, effectiveOp, kLowBucket), bytes, ios, budget);
         }
         break;
@@ -732,7 +732,7 @@ class UserQosLimiter {
       if (rate == 0 || units == 0) {
         return Duration::zero();
       }
-      // 在等待上限内才以原子操作推进共享桶时间，拒绝不扣此桶。
+      // 预计等待恰好等于上限仍可扣费，超过上限或虚拟时间溢出才拒绝本桶预留。
       auto wait = sharedBucket.reserveWithin(units, rate, budget.burstSeconds, budget.maxWait);
       // 共享预留成功即采用其等待值，未设保底时直接传回拒绝。
       if (wait || floorRate == 0) {
@@ -826,7 +826,7 @@ class UserQosLimiter {
       const auto now = RelativeTime::now();
       // 在锁内删除满足条件的用户记录，仍有债务的继续保留。
       std::erase_if(shard.entries, [now](const auto &entry) {
-        // 读写两组的字节与次数债务都消退后才能安全重建为空桶。
+        // 低于每秒一次的配额可能让一次操作欠费数秒，读写四个桶都补满后才能删掉该用户记录。
         return entry.second.read.idleAt(now) && entry.second.write.idleAt(now);
       });
     }
