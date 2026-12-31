@@ -30,7 +30,6 @@ ChunkId tableStatsKey(Uuid table) { return tableKey(CatalogKeyKind::TableStats, 
 Result<TableStatsRecord> decodeStats(const KeyStore::ReadResult &read) {
   // 保留未找到或其他读取错误，调用方据此区分可创建和必须中止的情况。
   if (!read.found) return makeError(read.status);
-  // 用默认构造的统计记录接收反序列化字段。
   TableStatsRecord record;
   // 在读取缓冲区有效期间按实际字节数解码，保留内容中的零字节。
   auto decoded =
@@ -233,7 +232,7 @@ Result<std::string> encodeTableRecord(const TableRecord &record) {
   auto bytes = serde::serialize(record);
   // 目录主记录有独立的内联上限，不随用户值的内联策略放宽。
   if (bytes.size() > kInlineValueMaxSize) {
-    // 写入前超限属于输入错误，尚未发出存储请求。
+    // 建表或修改后的记录超限都按参数错误返回，不发出本次主键写入。
     return makeError(StatusCode::kInvalidArg, "Table record exceeds inline limit");
   }
   // 调用方持有返回字符串，写操作的数据视图借用其中的字节。
@@ -286,7 +285,7 @@ Result<TableRecord> prepareTableMaxValueSizeIncrease(TableRecord record,
   const uint64_t capacity = record.chunkSize - record.footerReserved;
   // 对正的值上限向上取整，先减一可避免加上块容量时溢出。
   const uint64_t parts = 1 + (maxValueSize - 1) / capacity;
-  // 先检查分片数能否用十六位表示，再按空标签估算含全部位置的键记录大小。
+  // 分片数须能用十六位表示，此处只按空标签估算位置列表，实际写入还要计入用户标签。
   if (parts > UINT16_MAX || keyRecordMaxSerdeSize({}, parts) > keyRecordBudget) {
     // 任一限制被突破都不能让客户端按新上限生成键记录。
     return makeError(StatusCode::kInvalidArg,
@@ -385,7 +384,7 @@ Result<TableRecord> prepareTableMaxKeyLenIncrease(TableRecord record, Uuid expec
     return makeError(StatusCode::kInvalidArg,
                      fmt::format("max_key_len cannot be decreased ({} -> {})", currentLen, maxKeyLen));
   }
-  // 恰好请求默认长度时保留零编码，无需新增格式特性。
+  // 默认表请求 128 字节时保留零编码，只有超过默认长度才写入显式上限。
   if (maxKeyLen > kMaxKeyLen) {
     // 超过默认值后按实际字节数持久化上限。
     record.maxKeyLen = maxKeyLen;
@@ -418,7 +417,7 @@ CoTryTask<TableRecord> TableCatalog::updateRecord(std::string_view name,
   auto record = decodeRead(reads->front(), name);
   // 未找到或记录损坏时不执行变更回调。
   CO_RETURN_ON_ERROR(record);
-  // 拒绝未知的不兼容特性，这里调用的是可读性检查。
+  // 目录更新只拒绝未知的不兼容位，SDK 构造句柄时还会检查只读兼容位以决定写权限。
   CO_RETURN_ON_ERROR(record->features.checkReadable(record->name));
   // 名字可被复用，需另核对管理请求持有的表 UUID。
   if (record->id != expectedId) {
@@ -431,7 +430,7 @@ CoTryTask<TableRecord> TableCatalog::updateRecord(std::string_view name,
   CO_RETURN_ON_ERROR(update);
   // 等值更新或重复标记清理无需竞争新版本。
   if (!update->changed) {
-    // 直接交还当前记录，不发写请求也不重复记事件。
+    // 返回这次读到的快照，不再核对 ETag，也不补记此前可能漏写的事件。
     co_return std::move(*record);
   }
   // 使用与本次修改依据相同的读取版本，防止覆盖期间发生的并发变更。
@@ -452,12 +451,12 @@ CoTryTask<TableRecord> TableCatalog::updateRecord(std::string_view name,
                        .expectedTag = etag};
   // 等待批次完成，读写共享截止时间，目录层不自动重放变更回调。
   CO_RETURN_ON_ERROR(co_await store_.batchWrite(kCatalogTableRouting, {&op, 1}, user, deadline));
-  // 批次成功还需检查这一项的条件是否满足。
+  // KeyStore 已把重发时撞上本次目标 ETag 的冲突认作成功，剩余单项错误直接上报。
   if (!op.result) {
-    // 冲突或其他单项错误直接返回，不追加成功事件。
+    // 即使写入结果不明，也不在这里补发变更或追加事件。
     co_return makeError(op.result);
   }
-  // 主记录成功后等待审计尝试结束，事件超时或写失败不会撤销主记录。
+  // 主记录写成后等待审计，写事件最多分配三秒预算，调用期限已过则跳过。
   co_await events_.append(eventKind, record->id, record->name, user, std::move(update->eventDetail), deadline);
   // 返回刚提交的本地版本，无需重新读取可能已被再次修改的表。
   co_return std::move(*record);
@@ -491,7 +490,7 @@ CoTryTask<void> TableCatalog::create(const TableRecord &record, const flat::User
                             .data = {reinterpret_cast<const uint8_t *>(stats.data()), stats.size()},
                             // 只允许首次创建，避免覆盖相同 UUID 下已有的计数。
                             .failIfExists = true};
-  // 等待统计写尝试结束后才发布表名，减少首批写入早于日志的机会。
+  // 若统计写成功，按名打开新表的客户端在首次写数据前就已有日志基线。
   auto started = co_await store_.batchWrite(kCatalogTableRouting, {&journal, 1}, user, deadline);
   // 同时考虑批次失败和单项失败，只有确认成功才允许随后清理这份统计。
   const auto &status = started ? journal.result : started.error();
@@ -504,7 +503,7 @@ CoTryTask<void> TableCatalog::create(const TableRecord &record, const flat::User
                        .failIfExists = true};
   // 批次出错时直接返回，结果可能不确定，保留先前写入的统计。
   CO_RETURN_ON_ERROR(co_await store_.batchWrite(kCatalogTableRouting, {&op, 1}, user, deadline));
-  // 仅在明确重名且本次统计创建成功时回收未使用的统计键。
+  // 仅在单项明确报重名且统计创建成功时尝试回收，其他写入错误可能留下新 UUID 的统计记录。
   if (op.result.code() == StorageClientCode::kChunkAlreadyExists && status) {
     // 清理对象是新 UUID 的统计记录，不能按冲突的名字删除已有表。
     KeyStore::RemoveOp unused{.chunkId = std::move(journal.chunkId),
@@ -539,7 +538,7 @@ CoTryTask<void> TableCatalog::create(const TableRecord &record, const flat::User
     // 此处使用已通过长键校验的显式字节数。
     createDetail += fmt::format(" max_key_len={}", record.maxKeyLen);
   }
-  // 目录已可按名读取，审计追加受剩余时间限制且允许失败。
+  // 表名键已写成，其他客户端无需等建表事件写完就能按名查询。
   co_await events_.append(TableEventKind::kCreate, record.id, record.name, user, std::move(createDetail), deadline);
   // SDK 据此用已验证的建表记录构造句柄。
   co_return Void{};
@@ -555,7 +554,7 @@ CoTryTask<TableRecord> TableCatalog::open(std::string_view name, const flat::Use
   auto reads = co_await store_.batchRead(kCatalogTableRouting, {&*key, 1}, user, deadline);
   // 批次错误直接传递给打开方。
   CO_RETURN_ON_ERROR(reads);
-  // 交回核对过名称的记录，维护端也可借此查看已删除表。
+  // 维护端可读到删除态和清理态，SDK 的 openTable 则把这两种状态都映射为未找到。
   co_return decodeRead(reads->front(), name);
 }
 
@@ -582,7 +581,7 @@ CoTryTask<void> TableCatalog::increaseMaxValueSize(std::string_view name,
         RETURN_ON_ERROR(next);
         // 恢复候选记录，等值路径也需返回完整对象。
         record = std::move(*next);
-        // 目标上限已生效时不生成新版本。
+        // 等值请求也须通过当前部署的元数据预算检查，之后才能省去写入。
         if (previousSize == maxValueSize) {
           // 通知公共路径省略写入和事件。
           return RecordUpdate{.changed = false, .eventDetail = {}};
@@ -629,7 +628,7 @@ CoTryTask<void> TableCatalog::setMaxInlineMetaChunkSize(std::string_view name,
         RETURN_ON_ERROR(next);
         // 用预检产出的完整记录替换已移出的副本。
         record = std::move(*next);
-        // 阈值和内联特性同时未变才视作重复请求。
+        // 等值判断晚于预检，重复设置超过 4096 字节的阈值仍须显式允许外置。
         if (previousSize == maxInlineMetaChunkSize &&
             hadInlineFeature == record.features.has(TableFeatures::kInlineValues)) {
           // 没有持久化差异时省去版本竞争和审计。
@@ -692,7 +691,7 @@ CoTryTask<TableStatsRecord> TableCatalog::readStats(Uuid table, const flat::User
   const auto key = tableStatsKey(table);
   // 在目录固定路由上按调用方身份读取一项统计。
   auto reads = co_await store_.batchRead(kCatalogTableRouting, {&key, 1}, user, deadline);
-  // 批次失败与统计缺失分别传递，不能据批次错误切换计数模式。
+  // 批次失败时直接返回错误，不访问单项结果。
   CO_RETURN_ON_ERROR(reads);
   // 单项未找到保留原码，已找到但无法解码则报告损坏。
   co_return decodeStats(reads->front());
@@ -723,11 +722,11 @@ CoTryTask<void> TableCatalog::updateStats(Uuid table,
     auto stored = record;
     // 仅可读的旧快照才能参与新旧比较。
     if (previous) {
-      // 以扫描开始时间排序，等时保留先写入者，迟完成的旧扫描也不覆盖新结果。
+      // 旧扫描或同时开始的扫描直接成功返回，StatsScanner 仍会丢弃本进程尚未取走的该表增量。
       if (record.startedAtUs <= previous->startedAtUs) co_return Void{};
       // A scan replaces the counts; an existing journal goes on from them. Only a table without one takes the
       // record's journal.
-      // 计数由扫描替换，已有日志的起点和最近合并时间继续沿用。
+      // 扫描覆盖计数，只继承已有日志的起点和最近合并时间，不再叠加旧快照里的增量。
       if (previous->journal) stored.journal = previous->journal;
     // 读到了内容但解码失败时允许用本次扫描按旧版本修复。
     } else if (read.found) {
@@ -770,7 +769,7 @@ CoTryTask<void> TableCatalog::mergeStats(Uuid table,
   CO_RETURN_ON_ERROR(validateTableId(table));
   // Tables with incompat:inline_values track only HDD counts via the journal (inline puts emit no Allocation while
   // HDD->Inline overwrites emit RemoveRef); full-table liveKeys/logicalBytes are calibrated periodically by Stats.
-  // 在局部副本上筛选可合并维度，保留调用方的原始增量供失败后重试。
+  // 只过滤本地副本，服务的 StatsJournalBuffer 会回填失败批次，单次命令行维护没有回填队列。
   TableStatsDelta effective = delta;
   // 只要存在内联格式特性，即使已关闭新内联写也可能有历史内联值。
   if (features.has(TableFeatures::kInlineValues)) {
@@ -807,7 +806,7 @@ CoTryTask<void> TableCatalog::mergeStats(Uuid table,
   for (size_t attempt = 0;; ++attempt) {
     // 使用同一截止时间读取可能已被扫描或其他维护进程改写的统计。
     auto reads = co_await store_.batchRead(kCatalogTableRouting, {&op.chunkId, 1}, user, deadline);
-    // 批次读取失败时交由上层保留增量。
+    // 批次读错直接返回，本层只在单项写冲突后重读。
     CO_RETURN_ON_ERROR(reads);
     // 同时使用该项的读状态、内容和版本，避免跨轮混用。
     auto &read = reads->front();
@@ -823,11 +822,11 @@ CoTryTask<void> TableCatalog::mergeStats(Uuid table,
     apply(record->stats.liveKeys, effective.liveKeys);
     // 按相同口径更新用户值的逻辑字节总量。
     apply(record->stats.logicalBytes, effective.logicalBytes);
-    // HDD 对象数量不受是否支持内联的影响。
+    // 即使表支持内联，日志仍要累计实际分配和回收的 HDD 对象数。
     apply(record->stats.hddBlobs, effective.hddBlobs);
     // 单独累计 HDD 容量字节，避免与逻辑值大小混淆。
     apply(record->stats.hddCapacityBytes, effective.hddCapacityBytes);
-    // 只推进日志合并时刻，保留最近扫描的开始与完成时间。
+    // 用本轮条件写前的 UTC 微秒时间更新日志，保留最近扫描的开始与完成时间。
     record->journal->lastMergedAtUs = UtcTime::now().toMicroseconds();
     // 将新计数和合并时间编码在同一版本内。
     const auto bytes = serde::serialize(*record);
@@ -893,7 +892,7 @@ CoTryTask<void> TableCatalog::removeImpl(std::string_view name,
   CO_RETURN_ON_ERROR(reads);
   // 检查单键命中及键值归属，保留同次读取的版本。
   auto record = decodeRead(reads->front(), name);
-  // 缺失或损坏时直接返回，由清理器判断是否已完成。
+  // 缺键和损坏都在这里返回，TablePurger 将缺键视作完成，此路径不会再清理辅助键。
   CO_RETURN_ON_ERROR(record);
   // 拒绝移除包含本端无法理解的不兼容特性的表。
   CO_RETURN_ON_ERROR(record->features.checkReadable(record->name));
@@ -911,12 +910,12 @@ CoTryTask<void> TableCatalog::removeImpl(std::string_view name,
   KeyStore::RemoveOp op{.chunkId = std::move(*key), .expectedTag = reads->front().etag, .result = Status::OK};
   // 等待主键删除批次完成，此前不做辅助清理。
   CO_RETURN_ON_ERROR(co_await store_.batchRemove(kCatalogTableRouting, {&op, 1}, user, deadline));
-  // 还需检查单项状态，不能仅凭批次返回认定表名已释放。
+  // 以单项状态判断删除是否成功，目录层不另查 numRemoved。
   if (!op.result) {
     // 版本冲突等失败保留辅助记录，不写移除事件。
     co_return makeError(op.result);
   }
-  // 主键删除成功后尽力记录旧 UUID 和回收详情，审计失败不回滚。
+  // 表名键删除成功后先尝试记录旧 UUID 和回收量，事件不反映随后两个辅助键的清理结果。
   co_await events_.append(TableEventKind::kRemove, expectedId, name, user, std::move(detail), deadline);
   // 后续两个辅助键按旧 UUID 定位，与同名新表的记录隔离。
   std::array<KeyStore::RemoveOp, 2> records{
@@ -1001,7 +1000,7 @@ CoTryTask<TableRecord> TableCatalog::deleteTable(std::string_view name,
     // 时长不合规时在访问目录前返回，表状态不变。
     co_return makeError(StatusCode::kInvalidArg, fmt::format("Retention must be at least {}", minDeleteRetention_));
   }
-  // 删除时间和最早清理时间共用同一 UTC 时间基准。
+  // 在读目录前取一次 UTC 时间，后续读改写的耗时也计入保留期。
   const auto now = nowUs();
   // 在核对 UUID 和当前版本后写入删除状态。
   co_return co_await updateRecord(
@@ -1034,7 +1033,7 @@ CoTryTask<TableRecord> TableCatalog::undelete(std::string_view name,
                                               Uuid expectedId,
                                               const flat::UserInfo &user,
                                               Deadline deadline) {
-  // 与清理器共用版本条件写，双方基于同一旧版本时只能有一方成功替换。
+  // 与 markPurged 竞争同一删除版本时，先写成的一方改变 ETag，另一方不能再凭旧版本覆盖。
   co_return co_await updateRecord(
       name,
       expectedId,
@@ -1075,7 +1074,7 @@ CoTryTask<TableRecord> TableCatalog::markPurged(std::string_view name,
         auto &lifecycle = record.lifecycle;
         // 已经标记的表可继续清理，不必重写标记时间。
         if (lifecycle.state == TableState::kPurged) {
-          // 返回成功且不重复追加事件，供上层恢复中断的清理。
+          // TablePurger 据此继续清理数据，无须重写标记或补发审计事件。
           return RecordUpdate{.changed = false, .eventDetail = {}};
         }
         // 尚未删除或已被恢复的表都不能直接开始物理回收。
@@ -1159,7 +1158,7 @@ CoTryTask<storage::ETag> TableCatalog::writeLeakSweep(Uuid table,
                        .failIfExists = etag.empty()};
   // 等待单键批写结束，批次错误直接交给巡检器。
   CO_RETURN_ON_ERROR(co_await store_.batchWrite(kCatalogTableRouting, {&op, 1}, user, deadline));
-  // 单项冲突也要返回，巡检器会清空缓存并在下一步重新读取。
+  // 批次或单项写失败都会让 LeakSweeper 丢弃缓存，下次先重读断点，再决定是否续扫。
   if (!op.result) co_return makeError(std::move(op.result));
   // 成功后复用新标签继续推进，无需每一步先读一次目录。
   co_return std::move(op.resultEtag);
@@ -1213,7 +1212,6 @@ CoTryTask<TableCatalogPage> TableCatalog::list(std::string_view cursor,
                            : 1;
     // 每条选中的链独立接收列举范围和结果。
     std::vector<KeyStore::ListOp> ops;
-    // 预留本轮操作槽位，构造完毕后一次交给键存储。
     ops.reserve(count);
     // 从当前下标开始连续选链，保持处理顺序与游标推进一致。
     for (size_t i = 0; i < count; ++i) {
@@ -1252,7 +1250,7 @@ CoTryTask<TableCatalogPage> TableCatalog::list(std::string_view cursor,
       // 清除旧链的断点，下一条链须从完整上界开始。
       position.end.clear();
     }
-    // 按收集顺序批量读取主记录，范围列举本身只提供键和元信息。
+    // 按键重新路由批读，不比对列举时的版本，同名表若已重建，读到的可能是新 UUID。
     auto reads = co_await store_.batchRead(kCatalogTableRouting, keys, user, deadline);
     // 整批读取失败时不返回已在本地推进的游标。
     CO_RETURN_ON_ERROR(reads);
@@ -1262,7 +1260,7 @@ CoTryTask<TableCatalogPage> TableCatalog::list(std::string_view cursor,
       auto &read = (*reads)[i];
       // 列举后可能恰逢表名被移除，明确未找到时跳过该键并继续补页。
       if (!read.found && read.status.code() == StorageClientCode::kChunkNotFound) continue;
-      // 从原始键提取表名，稍后与主记录中的名称相互验证。
+      // 除明确缺键外先解析键，再检查单项读错，坏键与读错并存时优先处理坏键。
       auto name = parseTableCatalogKey(keys[i]);
       // 即使键位于扫描区间内，名称或终止字节也可能非法。
       if (!name) {
@@ -1270,7 +1268,7 @@ CoTryTask<TableCatalogPage> TableCatalog::list(std::string_view cursor,
         if (onCorrupt) {
           // 在键和错误对象仍有效时同步通知调用者。
           onCorrupt(keys[i], name.error());
-          // 此键已计入扫描位置，跳过后不会在下一页重复报告。
+          // 本页成功返回后游标会越过坏键，若整页失败后从原游标重试，回调可能再次收到它。
           continue;
         }
         // 严格模式将解析错误直接返回，不交付残缺页面。

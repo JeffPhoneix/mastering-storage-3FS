@@ -311,7 +311,7 @@
 | 148 | client/blob_kv · 对象读取 | 7 | [ReadPlanner.cc](../../src/client/blob_kv/ReadPlanner.cc#L318) |
 | 149 | client/blob_kv · 块分配与落点 | 7 | [ChunkFooter.cc](../../src/client/blob_kv/ChunkFooter.cc#L172) |
 | 150 | client/blob_kv · 请求类型和特性 | 6 | [BlobKVTypes.h](../../src/client/blob_kv/BlobKVTypes.h#L739) |
-| 151 | client/blob_kv · 表目录持久化 | 2 | [TableCatalog.cc](../../src/client/blob_kv/TableCatalog.cc#L1169) |
+| 151 | client/blob_kv · 表目录持久化 | 2 | [TableCatalog.cc](../../src/client/blob_kv/TableCatalog.cc#L1168) |
 | 155 | client/blobdir · 写入与并发控制 | 3 | [Write.cc](../../src/client/blobdir/Write.cc#L889) |
 | 157 | client/blob_kv · 键索引与覆盖 | 4 | [LWW.cc](../../src/client/blob_kv/LWW.cc#L364) |
 | 162 | client/blob_kv/maintenance · 表回收与泄漏排查 | 5 | [TablePurger.h](../../src/client/blob_kv/maintenance/TablePurger.h#L42) |

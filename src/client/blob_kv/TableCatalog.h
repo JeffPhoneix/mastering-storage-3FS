@@ -14,7 +14,7 @@ inline constexpr size_t kMaxTableNameBytes = 255;
 inline constexpr uint32_t kMaxCatalogPageSize = 256;
 // Fixed UUID used only to seed chain routing: Catalog prefix byte followed by zeros.
 // Not a user table ID and not encoded in Catalog keys.
-// 各类目录键都用此固定种子选 SSD 链，按名查表时还不知道用户表的 UUID。
+// 目录点查和写入用此固定种子配合完整键选 SSD 链，按名查表时还不知道用户表的 UUID。
 inline constexpr Uuid kCatalogTableRouting = {{static_cast<uint8_t>(storage::ChunkIdPrefix::BlobKvCatalog)}};
 
 // 目录命名空间后的第二字节决定键尾的解释方式和可扫描范围。
@@ -45,12 +45,9 @@ enum class TableState : uint8_t {
 
 // 将持久化枚举转换为管理命令展示的状态名。
 constexpr std::string_view tableStateName(TableState state) noexcept {
-  // 管理端打印变更前后的记录时按同一套名称展示，直接返回静态字符串视图。
   switch (state) {
-    // 创建或恢复后的表都显示为活跃。
     case TableState::kActive:
       return "active";
-    // 区分仍可打开读取的归档表与已隐藏的删除表。
     case TableState::kArchived:
       return "archived";
     // 即使保留期已过，在清理标记写入前仍显示为已删除。
@@ -66,7 +63,7 @@ constexpr std::string_view tableStateName(TableState state) noexcept {
 
 // The shortest time a deleted table waits before it can be purged: requests admitted before the delete, and maintenance
 // steps on a table discovered before it, finish well within it.
-// 删除后至少保留一小时，给已放行的请求和旧维护快照留出收尾时间。
+// 删除请求的保留期至少为一小时，从发起目录读取前算起，给在途请求和维护任务留出收尾时间。
 inline constexpr Duration kMinDeleteRetention = 1_h;
 
 // 状态和两个时间戳必须满足同一组约束，转换时整体替换。
@@ -104,20 +101,20 @@ struct TableRecord {
   SERDE_STRUCT_FIELD(keyChainMapper, std::string{});
   // 记录选择 HDD 数据链的映射算法名。
   SERDE_STRUCT_FIELD(chunkChainMapper, std::string{});
-  // 单个数据块的总字节数，包括尾部预留区。
+  // 数据块的配置字节上限，包含尾部预留区，启用自适应块长后实际写入可更短。
   SERDE_STRUCT_FIELD(chunkSize, uint64_t{});
   // 从块容量扣除的尾部字节数，必须能容纳尾标且给载荷留空间。
   SERDE_STRUCT_FIELD(footerReserved, uint64_t{});
   // 单个用户值的字节上限，扩容时据此估算最多分片数。
   SERDE_STRUCT_FIELD(maxValueSize, uint64_t{});
-  // 创建时的 UTC 微秒时间，也是首次统计和日志的起点。
+  // SDK 生成建表记录时的 UTC 微秒时间，也用于初始化统计快照和增量日志。
   SERDE_STRUCT_FIELD(createdAtUs, uint64_t{});
   // SDK 打开和维护发现分别按此状态决定可见性与后续操作。
   SERDE_STRUCT_FIELD(lifecycle, TableLifecycle{});
   // 记录读取或改写表数据需要理解的格式特性，关闭新内联写仍须兼容旧值。
   SERDE_STRUCT_FIELD(features, TableFeatures{});
   // Max total MetaChunk size (KeyRecord + inline payload) stored inline in SSD KeyStore; 0 disables inlining.
-  // 限制 SSD 上键记录与内联载荷的总字节数，零只关闭后续内联写入。
+  // 限制键记录与内联载荷的总字节数，改回零只影响采用新配置的写入。
   SERDE_STRUCT_FIELD(maxInlineMetaChunkSize, uint32_t{0});
   // Max user key length in bytes; 0 means default kMaxKeyLen (128). Values > kMaxKeyLen require incompat:long_keys.
   // 零编码默认键长，显式长键上限须与长键特性同时存在。
@@ -152,7 +149,7 @@ Result<std::string> encodeTableRecord(const TableRecord &record);
 Result<TableRecord> decodeTableRecord(std::string_view bytes);
 // Validate a proposed increase without IO. Identity and physical layout stay unchanged.
 // keyRecordBudget is the deployment's key_max_meta_chunk_size, which must hold the largest KeyRecord.
-// 在副本上核对目标 UUID、可写状态和最大分片索引所需的元数据预算。
+// 在副本上核对 UUID 和活跃状态，按空标签估算最大值的全部分片位置能否装入键记录。
 Result<TableRecord> prepareTableMaxValueSizeIncrease(TableRecord record,
                                                      Uuid expectedId,
                                                      uint64_t maxValueSize,
@@ -190,7 +187,7 @@ struct LeakSweepProgress {
   // Kept small whatever the chain count: chains are swept in chain ID order through a window of the first unfinished
   // ones (twice leak_sweep.concurrency), so every chain below doneBelow is finished and only the window's chains keep
   // a position.
-  // 小于此链号的链本轮已越过，低于水位的新链留到下一轮。
+  // 保存首条未完成链的链号，更小的链本轮不再访问，全部结束时归零。
   SERDE_STRUCT_FIELD(doneBelow, Varint32{});
   // 仅保存当前窗口中已推进或已结束的链，控制进度记录大小。
   SERDE_STRUCT_FIELD(cursors, std::vector<LeakSweepChainCursor>{});
@@ -250,20 +247,20 @@ class TableCatalog {
         // 事件日志也通过同一存储独立追加。
         events_(store) {}
 
-  // 允许管理端通过目录访问同一事件日志实例。
+  // 返回目录内嵌的事件日志引用，其生命周期随目录结束。
   TableEventLog &events() noexcept { return events_; }
   // 只读目录仍能查询事件历史。
   const TableEventLog &events() const noexcept { return events_; }
 
   // Conditional creation. Errors can have an unknown outcome; no implicit open/retry. Starts the table's stats
   // journal first, best-effort.
-  // 在调用者给定的身份和截止时间内按名抢占，失败时不会自动打开已有表。
+  // 先尝试初始化新 UUID 的统计，再排他创建表名键，超时后不能据此断定表名仍空闲。
   CoTryTask<void> create(const TableRecord &record, const flat::UserInfo &user, Deadline deadline);
   // 读出任意状态的目录记录，由 SDK 或维护端决定是否可用。
   CoTryTask<TableRecord> open(std::string_view name, const flat::UserInfo &user, Deadline deadline);
   // Equal limits are a no-op. CAS conflicts are returned without retrying.
   // Existing readers/writers and maintenance must reload before larger values are written.
-  // 仅对预期 UUID 的活跃表放宽值大小，已打开的句柄需重新加载配置。
+  // 仅对预期 UUID 的活跃表放宽值大小，已有 SDK 句柄保留旧上限，需重新打开表。
   CoTryTask<void> increaseMaxValueSize(std::string_view name,
                                        Uuid expectedId,
                                        uint64_t maxValueSize,
@@ -288,7 +285,7 @@ class TableCatalog {
                                     Deadline deadline);
   // Newer scan starts win; equal timestamps preserve the existing result. An existing journal is kept; the record's
   // journal starts one only for a table without it.
-  // 按扫描开始时间择新保存，已有增量日志的起点和合并时间随新计数保留。
+  // 本次扫描的开始时间不晚于已存快照时，跳过写入并返回成功，需回读统计才能确认日志已启用。
   CoTryTask<void> updateStats(Uuid table,
                               const TableStatsRecord &record,
                               const flat::UserInfo &user,
@@ -296,7 +293,7 @@ class TableCatalog {
   // Adds maintenance's journal changes to a journaled table's counts; tables without a journal are left to scans.
   // Tables with `TableFeatures::kInlineValues` apply only HDD deltas; `liveKeys`/`logicalBytes` are calibrated by
   // scans. CAS conflicts are retried a few times, then returned; the caller decides whether to keep the changes.
-  // 将维护增量合入已有日志，冲突重读耗尽后由调用方决定是否保留增量。
+  // 统计键缺失或未启用日志时直接返回成功，增量本身不能建立计数基线。
   CoTryTask<void> mergeStats(Uuid table,
                              const TableFeatures &features,
                              const TableStatsDelta &delta,
@@ -304,11 +301,11 @@ class TableCatalog {
                              Deadline deadline);
   // Removes the Catalog record and best-effort removes stats and leak sweep records after data has been cleaned up.
   // Drain scans too; this does not fence existing handles.
-  // 由调用方先清空数据并排空扫描，此入口只核对表身份和版本，不要求清理态。
+  // 调用方须先清空数据并排空扫描，此入口核对可读特性和 UUID，删除时传入读到的 ETag，不要求清理态。
   CoTryTask<void> remove(std::string_view name, Uuid expectedId, const flat::UserInfo &user, Deadline deadline);
   // Finalizes automatic table purge: requires the record to be in `kPurged` state, removes Catalog entries, and records
   // the reclaimed object counts in the audit log.
-  // 自动清理核实数据已空后以清理态为前提释放表名，并附上本次回收量。
+  // 由 TablePurger 验空后调用，目录复核清理态并释放表名，事件和辅助键清理失败不影响返回。
   CoTryTask<void> removePurged(std::string_view name,
                                Uuid expectedId,
                                PurgeSummary summary,
@@ -347,7 +344,7 @@ class TableCatalog {
   void TEST_setMinDeleteRetention(Duration retention) { minDeleteRetention_ = retention; }
   // Cursors belong to this deployment's fixed key route. When `onCorrupt` is non-empty, unreadable entries are reported
   // to it and skipped; when empty (`{}`), unreadable entries abort the scan.
-  // 从空游标或上页断点开始，按并发上限跨链列举，回调只容忍坏键和数据损坏。
+  // 并发度限制每批预取的链数，页大小只计有效表，跨链列举和随后的批读不共享快照。
   CoTryTask<TableCatalogPage> list(std::string_view cursor,
                                    uint32_t limit,
                                    uint32_t concurrency,
@@ -357,7 +354,7 @@ class TableCatalog {
 
   // The stored statistics; a missing record returns kChunkNotFound, an undecodable one kDataCorruption. A journal
   // marks a table counted by the journal.
-  // 读取指定 UUID 的统计快照，维护端据日志是否存在选择计数方式。
+  // 维护端对缺失或损坏的统计改用扫描，其他读错则沿用同一 UUID 的旧分类，无历史时标为未知。
   CoTryTask<TableStatsRecord> readStats(Uuid table, const flat::UserInfo &user, Deadline deadline);
 
   // 将可选进度与存储版本分开，区分从未写入和已有内容损坏。
