@@ -68,7 +68,7 @@ namespace hf3fs::storage::client::blob {
 // 编码策略需要查看完整请求，先声明请求类型以便定义回调签名。
 class EncodeIO;
 
-// 读到 CR 数据后由策略依据请求和读结果选编码参数，返回空值表示本次跳过。
+// 只有读回完整 CR 数据才调用策略，重试重读后可能再次调用，返回空值即跳过转换。
 using GetEncodingArgs = std::function<std::optional<EncodingArgs>(const EncodeIO &encode, const IOResult &readData)>;
 
 enum EncodeTest { NOOP = 0, TEST_INTERRUPT = 1, TEST_CONCURRENT_ENCODE = 2, TEST_CORRUPT_BUFFER = 3 };
@@ -88,7 +88,7 @@ class EncodeIO : public IOBase {
            flat::ChainTableVersion ecTableVersion,
            uint32_t ecChainStart,
            void *userCtx)
-      // 从对象起点读入给定容量的缓冲区，基类的块大小占位值不决定分片长度。
+      // length 是从 data 起可用的字节数，编码取实际读回的块长，基类的 4 MiB 仅作占位。
       : IOBase(requestId, chainId, chunkId, 0, length, 4 << 20 /** not used chunkSize */, data, buffer, userCtx),
         // 请求持有策略对象，异步读完数据后才调用它。
         encoding(std::move(encoding)),
@@ -141,7 +141,7 @@ class ReconstructIO : public IOBase {
   const flat::ChainId originChainId;
   // 重建出的分片写入这条临时链，原链只用于定位。
   const flat::ChainId targetChainId;
-  // 找到原链后回填零基分片号，定位前保持为空。
+  // 按元数据还原链序并找到原链后就填入零基片号，此时尚未检查工作区大小或写入目标链。
   mutable std::optional<uint32_t> fragmentIdx;
 
   friend class StorageClientBlobImpl;
@@ -158,7 +158,7 @@ class GCIO : public PointOpBase<Result<Void>> {
  public:
   // 保留最初的回收快照，执行时修改副本以跟踪新的条件写标签。
   const GcInfo gcInfo;
-  // 首轮开始处理后置位，重试改为重新读取回收记录，记录已消失即视为完成。
+  // 首次可能改动存储前置位，重入时改读链上的最新记录，确认记录已消失便按成功结束。
   mutable bool retry = false;
 
   // 回收应答没有可计入带宽的结果字节。
@@ -195,7 +195,7 @@ struct BlobList {
 
   // 普通枚举返回解析出的对象，核验时收集通过检查的对象。
   std::vector<BlobInfo> blobs;
-  // 只有取得足够证据的异常才归入损坏列表。
+  // 复读元数据后标签仍与初查一致才报告损坏，已删除或换代的疑点从本页略去。
   std::vector<CorruptBlobInfo> corruptBlobs;
   // Blobs this round could not verify: the blob's EC chain set could not be resolved
   // from the routing info, or (group mode) an EC chain failed to list / the caller's
@@ -205,9 +205,9 @@ struct BlobList {
   std::vector<BlobInfo> unverifiedBlobs;
   // EC chains whose fragment listing failed this round (the usual reason blobs land in
   // `unverifiedBlobs`). Empty when every requested chain listed successfully.
-  // 保留本轮列举失败的 EC 链，便于解释哪些对象缺少核验依据。
+  // 部分链列举失败时在此列出链号，所有请求链均失败则整项返回首个错误。
   std::vector<flat::ChainId> failedEcChains;
-  // 有剩余对象时给出下一页逻辑范围，空值表示本轮扫描到此结束。
+  // 按 CR 元数据页的最小对象键收紧下一页排他上界，核验结果为空也要检查此游标。
   std::optional<ChunkIdRange> nextRange;
 };
 
@@ -261,7 +261,7 @@ struct CRReadResult {
   std::optional<IOResult> dataResult;
   // 命中元数据块时用其定位 EC 分片，同时读到数据块会被判为状态异常。
   std::optional<BlobMeta> blobMeta;
-  // 选择读取回收块时可据此识别尚未收尾的编码或删除。
+  // 回收记录可与数据块共存，同时读到元数据块和回收记录则触发致命检查。
   std::optional<GcInfo> gcInfo;
 };
 
@@ -282,7 +282,7 @@ struct ECReadResult {
 
 // 汇报本页成功转入回收状态的记录及后续待扫描范围。
 struct InterruptEncodeResult {
-  // 保存成功改写的回收块标识，来自更新操作的物理块键。
+  // 仅返回成功轮次改写的回收块物理键，重扫会跳过先前已标为开始回收的记录。
   std::vector<ChunkId> interrupted;
   // 有下一页时用末项对应的逻辑对象标识作为排他上界。
   std::optional<ChunkIdRange> nextRange;
@@ -335,7 +335,7 @@ inline monitor::TagSet errorTagSet(const monitor::TagSet &tagset, status_code_t 
 // TagSet::newTagSet deep-copies the whole tag map, so deriving the variant per sub-IO
 // (checkReadResult / checkUpdateResult / checkAndRecordListResult) costs several small
 // allocations per chunk; prebuild the five variants once per user call instead.
-// 一次用户调用只构造一套按块类型分类的标签，供各子请求共享。
+// 同一批事务共享一套块类型标签，快速读回退到事务时会另建一套。
 struct ChunkTagSets {
   // 按块前缀数值排列四种已知类型，最后一项收容其他前缀。
   explicit ChunkTagSets(const monitor::TagSet &base)
@@ -368,7 +368,7 @@ inline void checkAndRecordListResult(const ListChunksOp &op, const ChunkTagSets 
   XLOGF_IF(FATAL,
            op.result.moreChunksInRange && op.result.chunkMetaVec.empty(),
            "BUG: moreChunksInRange set but chunkMetaVec empty");
-  // 时间范围查询不按块键排序，同时跳过下方按块类型的采样。
+  // 时间页只检查续页非空，跳过键序检查和按块类型的采样。
   if (op.timestampRange) return;
   // 从第二项起逐对比较相邻键，首项没有前驱。
   for (size_t idx = 1; idx < op.result.chunkMetaVec.size(); idx++) {
@@ -397,9 +397,8 @@ class CheckBlobsOp : public RangeOpBase<Result<CheckBlobsResult>>, folly::MoveOn
         ecChains(std::move(ecChains)) {}
 
  public:
-  // 核验工作量覆盖所有已分类的对象。
+  // 只统计实际返回的三类对象，复查时已换代或消失的疑点不计入。
   uint32_t numProcessedChunks() const override {
-    // 成功时三类互斥结果相加，整项失败时计零。
     return result ? result->blobs.size() + result->corruptBlobs.size() + result->unverifiedBlobs.size() : 0;
   }
 
@@ -440,9 +439,9 @@ struct ExecutionContextWrapper {
   // 各事务共用批次预建的类型标签，避免每个子请求复制标签表。
   const ChunkTagSets &chunkTags;
 
-  // 同一操作的分片读取可用相同随机种子重建选择顺序。
+  // 仅供调试构建模拟不可用链，实际分片顺序由 BlobMeta 中的洗牌种子决定。
   uint64_t randomSeed = folly::Random::rand64();
-  // 跨轮累计范围删除已完成的对象数，用于判断是否达到本次处理上限。
+  // 跨轮累计整窗删除成功的对象数，后续窗口出错时可据此判断能否先返回已完成的进度。
   size_t removedBlobs = 0;
   // Transaction retry round, starting at 0; set by runTransactions before each attempt.
   // Lets per-call hints (e.g. a cached BlobMeta from the read fast path) apply to the
@@ -450,10 +449,10 @@ struct ExecutionContextWrapper {
   // 首轮编号为零，重试时不再复用快速读留下的元数据提示。
   size_t iteration = 0;
   // encode etags start by this client
-  // 保存本操作发起编码的标签，以便重试识别已提交的元数据或遗留的回收记录。
+  // 直写重试用这些标签比对 MetaChunk 的 etag 和 GcInfo 的 ecEtag，区分已提交与待清理的编码。
   std::set<ETag> encodeEtags;
   // unexpected blob meta etags
-  // 记下分片读取发现异常的元数据版本，后续普通读可识别重复异常。
+  // 普通读遇到缺片或标签冲突后记下布局标签，重读仍是同一版时按 kFoundBug 处理。
   std::set<ETag> unexpectedEtags;
   // Stable etag for FailIfExists creates, generated lazily and kept across transaction
   // retries: a retry that hits kChunkAlreadyExists can recognize the DataChunk written
@@ -475,7 +474,7 @@ struct ExecutionContextWrapper {
         requestTagSet(requestTagSet),
         chunkTags(chunkTags) {}
 
-  // 把对象内的字节区间和目标缓冲区转换为底层物理读请求。
+  // offset 和 length 均以字节计，读分片时偏移从该片起点算起。
   ReadIO createReadIO(const ChainId &chainId,
                       const ChunkId &blobId,
                       ChunkType chunkType,
@@ -488,7 +487,7 @@ struct ExecutionContextWrapper {
       // the blob id already is the DataChunk id; skip the getChunkId copy
       // 省略前缀转换时仍须检查起始字节确属数据块。
       XLOGF_IF(FATAL, !isBlobId(blobId), "BUG");
-      // 将偏移、长度和调用方缓冲区交给底层请求，实际读取在提交时发生。
+      // 此处只构造请求，调用方要等关联读或批读返回后才能消费缓冲区。
       return client.createReadIO(chainId, blobId, offset, length, data, buffer);
     }
     // 其他类型保留对象后缀并换用对应前缀，元数据和回收记录可通过内联数据返回。
@@ -622,7 +621,7 @@ struct ExecutionContextWrapper {
                                      "");
   }
 
-  // 构造按块类型和版本删除的请求，可同时限制最大访问时间。
+  // 删除时 maxAccessTimestamp 为零表示不限访问时间，非零时高低各 32 位分别限定主、次访问时间的纪元秒数。
   UpdateOp createRemoveUpdate(const ChainId &chainId,
                               const ChunkId &blobId,
                               ChunkType chunkType,
@@ -798,7 +797,7 @@ struct ExecutionContextWrapper {
       // transaction coroutine suspends/resumes once instead of once per op.
       // 正常路径合并调度开销，底层仍按单个读请求派发。
       co_await ctx->batchRead(readIOs, failFastIfChainUnavailable);
-      // 统一核对整批返回的标签并统计各类读取结果。
+      // 这里只要求成功项带标签，分片是否属于预期版本由 readEC 等调用方判断。
       checkReadResult(readIOs);
     }
   }
@@ -976,7 +975,7 @@ struct ExecutionContextWrapper {
 // hint at worst costs a transaction retry, never correctness.
 // 传递前序探测所得的元数据线索，最终提交仍由条件更新防止覆盖并发变更。
 struct WriteCRHint {
-  // 已知存在元数据块时跳过必然冲突的试写，条件创建可直接判为已存在。
+  // 先前看到元数据时跳过 CR 试写，若重读时元数据已消失则请求事务重试。
   bool metaExists = false;
   // 非空时借用已读内容以省去重读，调用方须保证引用有效。
   const BlobMeta *blobMeta = nullptr;
@@ -999,7 +998,7 @@ enum class EncodeFallback {
   kWriteCR,
   // Switch to a CR write; encodeStart saw an existing blob meta, so writeCRImpl can skip
   // its otherwise-doomed speculative write.
-  // 已确认元数据存在，回到 CR 时可直接进入恢复路径。
+  // 将启动阶段的等待重试码当作元数据存在的提示，回到 CR 后跳过试写并重读元数据。
   kWriteCRMetaExists,
 };
 
@@ -1051,7 +1050,7 @@ class StorageClientBlobImpl final : public StorageClient {
                         const flat::UserInfo &userInfo,
                         const WriteOptions &options = WriteOptions()) override;
 
-  // 从逻辑对象倒序页取首项及长度供文件长度查询，空页返回空标识和零长度。
+  // 取倒序首项的对象键和长度，数量与总字节数只累计本页，有续页时不能当作全范围总量。
   CoTryTask<void> queryLastChunk(std::span<QueryLastChunkOp> ops,
                                  const flat::UserInfo &userInfo,
                                  const ReadOptions &options = ReadOptions(),
@@ -1072,7 +1071,7 @@ class StorageClientBlobImpl final : public StorageClient {
   // Logical blob view: lists the data-chunk and meta-chunk ranges and merges CR DataChunks with
   // EC MetaChunks into blob ids, so every blob is returned exactly once regardless of whether it
   // is currently stored as CR or EC. Use this to enumerate blobs.
-  // 按键列举时合并数据和元数据，按时间列举时只保留数据块，两种查询不能混批。
+  // 按键列举合并数据和元数据，按时间只保留数据块，混批时每项都报参数错误而批调用仍返回成功。
   CoTryTask<void> listChunks(std::span<ListChunksOp> ops,
                              const flat::UserInfo &userInfo,
                              const ReadOptions &options = ReadOptions(),
@@ -1140,7 +1139,7 @@ class StorageClientBlobImpl final : public StorageClient {
                           uint32_t ecChainStart,
                           void *userCtx = nullptr);
 
-  // 为每个有效请求执行编码事务，单项返回零长度也可能表示策略跳过。
+  // 批调用结束后逐项检查 EncodeIO，源数据已不存在或策略跳过均返回零字节成功。
   CoTryTask<void> batchEncode(std::span<EncodeIO> encodeIOs,
                               const flat::UserInfo &userInfo,
                               const txn::TransactionOptions &options = txn::TransactionOptions(),
@@ -1152,7 +1151,7 @@ class StorageClientBlobImpl final : public StorageClient {
      Caller needs to provide sufficient memory space for recovery.
      The size of the buffer should be greater than or equal to `fragmentLength * dataFragments`.
   */
-  // 创建分片重建请求，实际执行按分片长度乘以总分片数检查外部空间。
+  // 工作区至少需要 fragmentLength × (数据片数 + 校验片数) 字节，目标片已存在时按片号偏移回读。
   ReconstructIO createReconstructIO(ChainId chainId,
                                     ChunkId chunkId,
                                     BlobMeta blobMeta,
@@ -1163,7 +1162,7 @@ class StorageClientBlobImpl final : public StorageClient {
                                     IOBuffer *buffer,
                                     void *userCtx = nullptr);
 
-  // 批量恢复指定原链上的分片到临时链，按请求分别返回写入结果。
+  // 临时链已有同标签、同校验和且等长的片也算成功，读片缺失且复查元数据已消失则返回零字节成功。
   CoTryTask<void> batchReconstruct(std::span<ReconstructIO> reconstructIOs,
                                    const flat::UserInfo &userInfo,
                                    const txn::TransactionOptions &options = txn::TransactionOptions(),
@@ -1357,22 +1356,22 @@ class StorageClientBlobImpl final : public StorageClient {
                                std::vector<ReadIO *> &fallbackIOs,
                                std::unordered_map<const ReadIO *, BlobMeta> &metaHints);
 
-  // 验证写标志和标签，仅符合策略的非条件创建整块写可尝试直写 EC。
+  // 排他创建必须同时检查数据块和元数据块，只有非排他写从零写满块容量且满足配置门槛才尝试直写 EC。
   CoTask<IOResult> writeImpl(ExecutionContextWrapper &context, const WriteIO &write);
 
   // 依据链映射和分片条件尝试直接编码，无法直写时可退回复制链。
   CoTask<IOResult> directWriteECImpl(ExecutionContextWrapper &context, const WriteIO &write);
 
-  // 先尝试写数据并断言元数据不存在，遇到 EC 对象时按提示恢复后再写。
+  // 无提示时先试写并检查元数据不存在，转回 CR 时整块替换或从零覆盖全部旧内容可省去读片。
   CoTask<IOResult> writeCRImpl(ExecutionContextWrapper &context, const WriteIO &write, WriteCRHint hint = {});
 
   // 复制态直接调整长度，编码态恢复保留区间并按需补零后写回复制链。
   CoTask<IOResult> truncateImpl(ExecutionContextWrapper &context, const TruncateChunkOp &truncate);
 
-  // 按同一快照中的数据和元数据分批删除，跨重试保留累计处理量。
+  // 精确删除用同组读探测两种块，范围删除用同一快照列举两种块，再分窗提交并跨轮累计进度。
   CoTask<RemoveChunksResult> removeChunksImpl(ExecutionContextWrapper &context, const RemoveChunksOp &remove);
 
-  // 读出源数据并执行编码策略，未选中时返回零长度而不写分片。
+  // 同组读取数据和回收记录，读回字节数与块总长不符就报参数错误，避免只编码前缀。
   CoTask<IOResult> encodeImpl(ExecutionContextWrapper &context, const EncodeIO &encode);
 
   // Orchestrates a full encode: local prepare -> encodeStart (GcChunk on disk) ->
@@ -1390,7 +1389,7 @@ class StorageClientBlobImpl final : public StorageClient {
   // (the batch outcome is unknown, so the transaction-level retry must re-read and
   // resume instead of demoting the blob to CR) and on data-integrity failures (which
   // surface to the caller instead of being masked by a CR write).
-  // 写完分片后在复制链上成组删数据、写元数据和删回收记录，提交冲突按策略处理。
+  // 分片写完再同组删数据、建元数据和删回收记录，提交被抢占时后台转换报永久错误，直写请求等待重试。
   CoTask<IOResult> encodeWrite(ExecutionContextWrapper &context,
                                const flat::ChainId chainId,
                                const ChunkId &blobId,
@@ -1408,7 +1407,7 @@ class StorageClientBlobImpl final : public StorageClient {
   // The encode-start step: finishes any leftover GC task (oldGcInfo), then atomically
   // {assert MetaChunk absent, insert GcChunk}. The batch is all-or-nothing, so on
   // failure nothing of the new encode is persisted.
-  // 先处理旧回收任务，再将元数据缺失检查与新回收记录的创建绑定提交。
+  // 清理旧分片后与元数据缺失检查一起登记新记录，有旧记录时按回收标签替换，否则仅允许新建。
   CoTryTask<void> encodeStart(ExecutionContextWrapper &context,
                               flat::ChainId chainId,
                               const ChunkId &blobId,
@@ -1524,7 +1523,7 @@ class StorageClientBlobImpl final : public StorageClient {
                                     ChunkId blobId,
                                     const GcInfo &gcInfo);
 
-  // 重读元数据和回收记录，排除仍被引用的版本后才按实际标签再次删除。
+  // 复查发现元数据就请求重试，冲突片若匹配尚未开始回收的编码标签也不能删除。
   CoTryTask<void> removeECFragmentsIfUnneed(ExecutionContextWrapper &context,
                                             flat::ChainId chainId,
                                             ChunkId blobId,
@@ -1541,7 +1540,7 @@ class StorageClientBlobImpl final : public StorageClient {
 
   // `offset'/`extraFlags' support put semantics: the new DataChunk is written at `offset'
   // (the server zero-fills [0, offset) for a fresh insert) with rdmabuf as the payload.
-  // 将数据写回、旧元数据删除和回收记录创建成组提交，随后清理旧分片。
+  // 写数据、删元数据和建回收记录同组提交，之后清理分片或删除回收记录失败都不改变写回结果。
   CoTask<IOResult> writeCRAndRemoveEC(ExecutionContextWrapper &context,
                                       flat::ChainId chainId,
                                       ChunkId blobId,
@@ -1614,7 +1613,7 @@ class StorageClientBlobImpl final : public StorageClient {
     ops_per_user_call.addSample(ops.size(), requestTagSet);
     // 输入字节与应答字节分开累加，允许短读和部分失败。
     uint64_t bytes = 0;
-    // 遍历原批次，按各操作类型声明的载荷长度计量。
+    // 编码和重建的 dataLen 是工作区容量，可能大于实际编码或写出的字节数。
     for (auto &op : ops) {
       // 将当前操作的输入长度计入整批总量。
       bytes += op.dataLen();
@@ -1636,7 +1635,7 @@ class StorageClientBlobImpl final : public StorageClient {
     for (auto &op : ops) {
       // 累加结果长度而非请求长度，避免把未返回的字节计入吞吐。
       totalResultBytes += op.resultLen();
-      // 由各操作的统计口径换算成实际处理对象数。
+      // EncodeIO 按长度结果是否成功计数，零字节跳过也算一项，不能据此推算新编码对象数。
       totalBlobs += op.numProcessedChunks();
       // 只对最终失败的操作分解错误原因。
       if (!op.status()) {
@@ -1691,13 +1690,13 @@ class StorageClientBlobImpl final : public StorageClient {
       case StorageClientCode::kChunkETagMismatch:
       // 仅创建操作碰到已有物理块也可能是并发状态转换。
       case StorageClientCode::kChunkAlreadyExists:
-        // 让调度器等待后重跑事务，以便重新探测对象状态。
+        // 物理块冲突交给事务层按预算重试，排他创建返回的 kBlobAlreadyExists 不走此分支。
         return makeError(StorageClientCode::kTxnWaitAndRetry, msg);
       // 链不可用时还要看是否属于可留待下轮扫描的后台任务。
       case StorageClientCode::kChainUnavailable:
-        // 批量编码和回收遇到不可用链时停止本次事务重试。
+        // 仅后台编码和回收把链不可用转成永久错误，直写 EC 的入口仍是 batchWrite。
         if (methodType && (*methodType == MethodType::batchEncode || *methodType == MethodType::batchGC)) {
-          // 永久失败只约束当前事务，后续扫描仍可重新发起任务。
+          // 默认不再调度该事务，合并后的 retry_permanent_error 开启时仍可在预算内重试。
           return makeError(StorageClientCode::kTxnPermanentError, msg);
         }
       // 其他入口的链不可用错误也走默认分支。
@@ -1710,7 +1709,7 @@ class StorageClientBlobImpl final : public StorageClient {
   // Run one transaction per op and wait for the whole batch. `func` is either a
   // MemberFunc<Op, Result> or any callable (ExecutionContextWrapper &, const Op &)
   // -> CoTask<Result>; it may consult ExecutionContextWrapper::iteration.
-  // 为每个有效操作建立一个可重入的事务回调，整批结束后才释放共享数据。
+  // 每个有效操作独立重试，整批事务结束前保留回调借用的选项和标签。
   template <typename Op, typename Func>
   CoTask<void> runTransactions(StorageClient::MethodType methodType,
                                const std::vector<Op *> &ops,
@@ -1778,7 +1777,7 @@ class StorageClientBlobImpl final : public StorageClient {
             }
           }));
     }
-    // 等待全部事务及其重试收尾，单事务可直调，多事务由收集器合并派发。
+    // 每轮只剩一项且开启 direct_single_transaction 时才直调，其他轮次由收集器合并派发。
     co_await txnClient_->batchTransaction({transactions.begin(), transactions.end()}, userInfo, txnOptions);
   }
 
@@ -1832,9 +1831,9 @@ class StorageClientBlobImpl final : public StorageClient {
 
     // 汇总原始批次，避免过滤无效项后低估失败量。
     addMetrics(ops, requestTagSet, userTagSet, startTime);
-    // 从全部原操作中收集失败指针，包含从未进入事务的无效项。
+    // 按原输入顺序追加失败指针，包含未通过校验的项，调用方复用列表时须自行清空旧项。
     collectFailedOps(ioPtrs, *failedIOs, methodType, userInfo);
-    // 根据最终失败列表报告本次调用的失败规模。
+    // 检查失败列表中的操作是否仍占用通道，失败数量已由 addMetrics 统计。
     reportNumFailedOps(*failedIOs, methodType, userInfo);
   }
 
@@ -1911,13 +1910,13 @@ class StorageClientBlobImpl final : public StorageClient {
   Result<BlobLockGuard> lockBlob(ChunkId blobId) {
     // 必须用统一的逻辑对象键，不能让不同物理前缀绕过互斥。
     XLOGF_IF(FATAL, !isBlobId(blobId), "BUG");
-    // 仅按对象键选择分片，同一实例中相同键会进入同一个集合。
+    // 占用键不含链号，同一实例中不同链上的同名对象也会竞争同一标记。
     auto shard = blobLock_.position(blobId.data());
     // 在同一把分片锁下检查并插入，锁只覆盖集合操作，不跨后续网络等待。
     auto succ = blobLock_.withLockAt([&blobId](auto &set) -> bool { return set.insert(blobId).second; }, shard);
     // 键已存在说明另一条路径仍持有该对象的守卫。
     if (!succ) {
-      // 请求快速重试，当前协程不持锁排队等待其他写入。
+      // 通知调度器缩短下一轮等待，仍受重试预算限制，当前协程不排队等锁。
       return makeError(StorageClientCode::kTxnFastRetry);
     }
     // 成功结果持有守卫，直到调用方完成恢复或提前退出才允许再次占用。
@@ -2013,9 +2012,9 @@ class StorageClientBlobImpl final : public StorageClient {
         }
         // 按表内下标遍历复制链，分组依据是位置而非链标识的数值。
         for (auto [crChainIdx, crChain] : folly::enumerate(table->chains)) {
-          // 用配置的非零复制组大小做整除，同组内所有链共享组号。
+          // 以每组 CR 链数为除数求组号，这里依赖映射提供非零的 crGroupSize。
           auto groupIdx = crChainIdx / mapping.crGroupSize;
-          // 将组号乘以目标组宽度，换算成 EC 表内的零基起点。
+          // 组号乘以总片数得到 EC 表内的零基起点，每个数据片和校验片各占一个链位置。
           auto ecChainStart = mapping.getEcGroupSize() * groupIdx;
           // 从起点循环取满一组链，种子为零时保留表内顺序。
           auto ecChains = getECChains(*routing,

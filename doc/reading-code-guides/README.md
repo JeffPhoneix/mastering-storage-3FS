@@ -272,7 +272,7 @@
 
 | 编号 | 模块职责或目录 | 文件数 | 代表性源码 |
 |---|---|---:|---|
-| 029 | client/storage/blob · 对象客户端 | 2 | [StorageClientBlobImpl.h](../../src/client/storage/blob/StorageClientBlobImpl.h#L1007) |
+| 029 | client/storage/blob · 对象客户端 | 2 | [StorageClientBlobImpl.h](../../src/client/storage/blob/StorageClientBlobImpl.h#L1006) |
 | 030 | client/storage/blob · 对象清点与回收 | 6 | [AdminCli.cc](../../src/client/storage/blob/AdminCli.cc#L226) |
 | 031 | client/storage/blob · 副本和纠删读 | 6 | [ECRead.cc](../../src/client/storage/blob/ECRead.cc#L476) |
 | 035 | client/storage/blob · 写入截断和删除 | 4 | [Remove.cc](../../src/client/storage/blob/Remove.cc#L28) |

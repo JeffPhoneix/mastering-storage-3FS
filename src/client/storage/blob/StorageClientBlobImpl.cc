@@ -37,14 +37,14 @@ Result<Void> StorageClientBlobImpl::start(folly::Executor::KeepAlive<> executor)
 
   // 底层启动失败就返回原错误，此时尚未启动池或注册映射监听。
   RETURN_ON_ERROR(txnClient_->start(executor));
-  // 同步等池完成配置校验和后台任务初始化，此处没有检查返回的 Result。
+  // 同步等待池启动，但未检查返回值，块大小配置无效时仍会继续注册监听。
   folly::coro::blockingWait(allocator_.start(executor));
 
   // blob::atomic_concurrent_user_calls is statically zero-initialized; no per-method init needed.
 
   // 取得事务客户端当前持有的路由快照，供首次构建链映射使用。
   auto routingInfo = getCurrentRoutingInfo();
-  // 先处理已有路由，避免直写必须等到下一次路由变更才有映射。
+  // 用已有快照初始化映射，从取快照到注册监听之间发生的变更在这里没有补读。
   updateCrEcMapping(routingInfo);
   // 管理客户端在监听表写锁内按名称插入，同名注册会失败。
   bool addListenerOK = txnClient_->getMgmtdClient().addRoutingInfoListener(
@@ -56,7 +56,7 @@ Result<Void> StorageClientBlobImpl::start(folly::Executor::KeepAlive<> executor)
   // 注册失败时底层客户端已启动且池已尝试初始化，本分支没有就地回滚。
   if (!addListenerOK) {
     XLOGF(CRITICAL, "Failed to add routing info listener with name {}", fmt::to_string(clientId_));
-    // 对外报告路由错误，已初始化的资源仍需由 stop 收尾。
+    // 工厂收到启动错误会释放实例，由析构函数调用 stop 收尾。
     return makeError(StorageClientCode::kRoutingError);
   }
 
@@ -72,7 +72,7 @@ void StorageClientBlobImpl::stop() {
 
   // 显式停止后析构还会进入这里，已释放的事务客户端不能再解引用。
   if (txnClient_) {
-    // 按注册名取监听表写锁删除回调，等持读锁执行的通知退出后再拆客户端。
+    // 管理客户端取写锁等在途通知退出后按名称删除，即使本实例注册失败也会尝试注销同名监听。
     txnClient_->getMgmtdClient().removeRoutingInfoListener(fmt::to_string(clientId_) + "updateCrEcMapping");
     // 底层另有路由监听，注销后还要停止通信组件并等待它们退出。
     txnClient_->stop();
@@ -91,13 +91,12 @@ void StorageClientBlobImpl::updateCrEcMapping(std::shared_ptr<const hf3fs::clien
   if (!mapping || mapping->needUpdate(routing->raw())) {
     // 在局部展开整张链表，避免读者看到只填了一部分的映射。
     auto newMapping = CrEcMapping::create(routing->raw());
-    // 只有所有映射都通过校验才发布新快照。
     if (newMapping) {
       // 原子替换共享指针，已取得旧快照的写协程仍可用完它。
       crEcMapping_.store(std::move(*newMapping));
     } else {
       XLOGF(ERR, "failed to create ec cr mapping!");
-      // 构建失败就清空入口，后续直写改走 CR 并在下次通知时重新尝试建表。
+      // 清空入口后，新取映射的直写请求回退到 CR，下次通知即使定义未变也会重建。
       crEcMapping_.store({});
     }
   }
@@ -106,7 +105,7 @@ void StorageClientBlobImpl::updateCrEcMapping(std::shared_ptr<const hf3fs::clien
 // 为一次对象操作申请一组 DMA 缓冲区，只有慢路径需要通知事务调度器。
 CoTryTask<std::unique_ptr<Allocation>> StorageClientBlobImpl::allocateDma(ExecutionContextWrapper &context,
                                                                           std::span<const uint32_t> sizes) {
-  // 各项给出所需字节数，配置的超时仅限制排队等候配额的时间。
+  // 每段字节数须为正，整组总量不能超过 chunk_bytes，超时只约束排队等配额的阶段。
   auto handle = allocator_.startAlloc(sizes, config_.dma_pool_alloc_timeout());
   // 同步准入失败时没有可等待的句柄，直接把错误传给读写或编码流程。
   CO_RETURN_ON_ERROR(handle);
@@ -115,7 +114,7 @@ CoTryTask<std::unique_ptr<Allocation>> StorageClientBlobImpl::allocateDma(Execut
     // 一次性取走结果交给 Allocation，析构时由它向原池归还块。
     co_return std::make_unique<Allocation>(handle->take(), allocator_);
   }
-  // 等待配额或实际分配期间让收集器先派发其他事务已提交的请求。
+  // 排队或等新块注册时，队列模式通知收集器先处理其他事务，直调模式只等待分配结果。
   auto result = co_await context.wait(handle->wait());
   // 超时或分配失败沿协程返回，调用方不能继续使用未取得的缓冲区。
   CO_RETURN_ON_ERROR(result);
