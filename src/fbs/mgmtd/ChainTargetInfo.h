@@ -12,7 +12,7 @@ struct ChainTargetInfo : public serde::SerdeHelper<ChainTargetInfo> {
 
   // 用此编号关联同一快照里的 TargetInfo，成员换位后编号仍能定位目标。
   SERDE_STRUCT_FIELD(targetId, TargetId(0));
-  // 默认无效，SetChains 为新成员填入 SERVING，之后管理服务结合本地状态重新计算。
+  // SetChains 将新成员标为 SERVING，此时目标的本地状态仍为 OFFLINE，宿主节点也可能尚未上报。
   SERDE_STRUCT_FIELD(publicState, PublicTargetState(PublicTargetState::INVALID));
 };
 }  // namespace hf3fs::flat

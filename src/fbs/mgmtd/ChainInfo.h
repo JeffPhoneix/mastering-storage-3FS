@@ -11,7 +11,8 @@ struct ChainInfo : public serde::SerdeHelper<ChainInfo> {
   SERDE_STRUCT_FIELD(chainVersion, ChainVersion(0));
   // 按复制顺序保留全部成员，存储客户端选取服务目标时遇到首个非 SERVING 成员就停止遍历。
   SERDE_STRUCT_FIELD(targets, std::vector<ChainTargetInfo>{});
-  // 单独保存期望顺序，自动调整时还要检查是否允许调整以及链尾是否正在服务。
+  // 单独设置偏好不改实际顺序，也不推进链版本或路由版本。
+  // 后台允许调序且重算后的链尾为 SERVING 时，才按非空偏好尝试调整首个错位的成员。
   SERDE_STRUCT_FIELD(preferredTargetOrder, std::vector<TargetId>{});
 
   // 比较整条链的配置，仅链号和版本相同还不足以判等。

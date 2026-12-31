@@ -10,7 +10,7 @@
 #include "common/utils/RobinHoodUtils.h"
 
 namespace hf3fs::flat {
-// 管理服务通过 GetRoutingInfo 分发整份快照，查询不加锁，返回的指针借用快照内的记录。
+// 查询不加锁，返回的指针借用快照内的记录，跨路由刷新使用时须保留原快照且避免修改对应容器。
 struct RoutingInfo : public serde::SerdeHelper<RoutingInfo> {
   // return nullptr if not found
   // 按表号和版本取链表，省略版本或传零取该表的最高版本，指定版本缺失则返回空指针。
@@ -19,7 +19,7 @@ struct RoutingInfo : public serde::SerdeHelper<RoutingInfo> {
   ChainTable *getChainTable(ChainTableId tableId, ChainTableVersion tableVersion = ChainTableVersion(0));
 
   // return std::nullopt if not found
-  // 将布局引用解析成链号，空结果可由文件层转为路由未就绪错误，成功也未核实链是否存在。
+  // 表号和版本均为零时直接取链号，否则按从一开始的索引循环查表，两条路径都不检查链是否存在。
   std::optional<ChainId> getChainId(ChainRef ref) const;
 
   // return nullptr if not found
@@ -65,9 +65,11 @@ struct RoutingInfo : public serde::SerdeHelper<RoutingInfo> {
   // 映射编号关联一对复制链表与纠删码链表及其分组规则。
   using CrEcMappingMap = robin_hood::unordered_map<CrEcMappingId, CrEcMappingInfo>;
 
-  // 客户端刷新时携带已持有的快照版本，同版响应可省略快照，首次获取或强制刷新传零。
+  // 客户端携带已有版本刷新，同版空响应只更新客户端刷新时间，不通知路由监听者。
+  // 首次获取或强制刷新传零，GetRoutingInfo 即使允许从节点应答也只走主节点路径。
   SERDE_STRUCT_FIELD(routingInfoVersion, RoutingInfoVersion(0));
-  // 主节点租约开始后的引导期内，若仍有节点连接中，客户端可按配置保留已有快照。
+  // 建图时按管理数据重置后经过的时间判定引导期，与租约装载中的同名标志分开维护。
+  // 引导期仍有节点处于 HEARTBEAT_CONNECTING 时，客户端可按配置丢弃新图，首份快照除外。
   SERDE_STRUCT_FIELD(bootstrapping, bool(false));
   // 管理服务复制节点记录时可从热数据补入最近一次心跳时间。
   SERDE_STRUCT_FIELD(nodes, NodeMap{});
@@ -85,7 +87,7 @@ struct RoutingInfo : public serde::SerdeHelper<RoutingInfo> {
   // side. Intentionally NOT a SERDE_STRUCT_FIELD: it is process-local cache metadata and must not be
   // serialized/sent over the wire. Used to bound the staleness of a cached snapshot served to
   // force-refresh (routingInfoVersion == 0) requests.
-  // 主节点在缓存读锁内核对版本和年龄，强制刷新仅可复用未超过正数时限的同版快照。
+  // 缓存版本与主节点当前版本一致时，非零旧版本请求可直接复用，零版本还要求时限为正且缓存未超龄。
   RelativeTime cacheBuiltAt = RelativeTime::now();
 };
 }  // namespace hf3fs::flat

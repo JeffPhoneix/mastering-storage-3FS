@@ -13,7 +13,8 @@ struct ChainTable : public serde::SerdeHelper<ChainTable> {
   SERDE_STRUCT_FIELD(chainTableId, ChainTableId(0));
   // 首次设置从一开始，链号序列和有效描述均未变化时沿用当前版本。
   SERDE_STRUCT_FIELD(chainTableVersion, ChainTableVersion(0));
-  // 设置时拒绝空表和未知链号，解析时用从一开始的位置循环选取链号。
+  // SetChainTable 拒绝空表和未知链号，允许同一链号占多个位置。
+  // 除已登记为纠删码映射中 EC 端的表外，各链的目标数还须与首条链一致。
   SERDE_STRUCT_FIELD(chains, std::vector<ChainId>{});
   // 更新已有表时，空描述表示继承上一版，单独修改描述也会产生新版本。
   SERDE_STRUCT_FIELD(desc, String{});

@@ -12,9 +12,9 @@ struct TargetInfo : public serde::SerdeHelper<TargetInfo> {
 
   // 与链内成员共享同一编号，存储客户端会复核查到的记录与请求编号一致。
   SERDE_STRUCT_FIELD(targetId, TargetId(0));
-  // 管理服务更新链时同步成员的公开状态，存储客户端默认只接受 SERVING。
+  // 存储客户端构建精简路由时复核链头连续服务的每个目标，此字段不为 SERVING 就跳过整条链。
   SERDE_STRUCT_FIELD(publicState, PublicTargetState(PublicTargetState::INVALID));
-  // 记录管理服务采纳的节点本地状态，重算链时与原有公开状态一起使用。
+  // 管理服务根据心跳更新本地状态，心跳超时也可将其置为 OFFLINE，公开状态由链重算另行决定。
   SERDE_STRUCT_FIELD(localState, LocalTargetState(LocalTargetState::INVALID));
   // 标识目标归属的复制链，接收迁移后的非零链号时可更新此归属。
   SERDE_STRUCT_FIELD(chainId, ChainId(0));
@@ -26,9 +26,10 @@ struct TargetInfo : public serde::SerdeHelper<TargetInfo> {
   SERDE_STRUCT_FIELD(usedSize, uint64_t{});
   // 表示当前禁用决定，是否已经写入持久存储还需比较下面两个时间戳。
   SERDE_STRUCT_FIELD(disabled, false);
-  // 记录当前启停状态对应的时间，管理端禁用和更新的节点心跳都能推进它。
+  // 管理端禁用时写入决定时间，已登记目标的心跳只有带来更晚的时间戳才能覆盖该决定。
   SERDE_STRUCT_FIELD(disabledTimestamp, UtcTime{});
-  // 记录已持久化的启停时间，后台提交后复核租约和链版本再回填，启用流程等待两者相等。
+  // 后台提交后复核租约和链版本，只回填本次写入的时间戳，期间收到的新决定仍待持久化。
+  // 启用目标时即使关闭公开状态等待，也要等两时间戳相等且本地已 ONLINE 或 UPTODATE。
   SERDE_STRUCT_FIELD(disabledPersistTimestamp, UtcTime{});
 };
 }  // namespace hf3fs::flat

@@ -8,7 +8,7 @@
 
 namespace hf3fs::flat {
 
-// 文件布局按条带槽位生成链引用，实际链号由使用该布局的路由快照解析。
+// Layout::getChainOfChunk 先用条带槽位查布局中的索引序列，再把取出的值交给路由解析。
 class ChainRef {
  public:
   // 默认三项均为零，直接解析会得到零号链，能否找到链记录还需另查。
@@ -19,16 +19,15 @@ class ChainRef {
         chainTableVersion(tableVer),
         chainIndex(index) {}
 
-  // 按路由解析所需的顺序一次取出三项，保留零值的特殊含义。
+  // 依次返回表号、表版本和原始索引，解析方式由前两项共同决定。
   std::tuple<ChainTableId, ChainTableVersion, uint64_t> decode() const {
-    // 返回值副本，解析时将位置换算为数组下标不会改动原引用。
     return std::make_tuple(chainTableId, chainTableVersion, chainIndex);
   }
 
   // 取出布局指定的表号，单看表号为零还不能决定是否跳过查表。
   ChainTableId tableId() const { return chainTableId; }
 
-  // 返回请求的表版本，查表时零值由当前快照解释为最新版。
+  // 返回引用中保存的版本，查表时才把零解释为该表的最高版本。
   ChainTableVersion tableVersion() const { return chainTableVersion; }
 
   // 返回未经减一或取模的原值，在直接引用中它就是链号。

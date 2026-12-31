@@ -5,11 +5,11 @@
 namespace hf3fs::flat {
 // 在本次快照内选择链表版本，既不向管理服务补查，也不改动版本集合。
 const ChainTable *RoutingInfo::getChainTable(ChainTableId tableId, ChainTableVersion tableVersion) const {
-  // 先按表号限定查找范围，不同表的同名版本不能互换。
+  // 版本号只在各自的链表内有意义，先按表号找到版本集合。
   auto tit = chainTables.find(tableId);
-  // 表号未登记时直接报告缺失，避免查询顺带插入空版本集合。
+  // 表号未登记时，即使请求最新版也无表可选。
   if (tit == chainTables.end()) return nullptr;
-  // 即使表号存在，也必须至少有一个版本才能从末尾回退取值。
+  // 版本集合为空时不能对 end() 做递减操作。
   if (tit->second.empty()) return nullptr;
   // tv == 0 means latest version
   // 指定版本时精确查找，零版本则从有序映射末尾回退到最大版本号。
@@ -24,7 +24,7 @@ const ChainTable *RoutingInfo::getChainTable(ChainTableId tableId, ChainTableVer
 ChainTable *RoutingInfo::getChainTable(ChainTableId tableId, ChainTableVersion tableVersion) {
   // 通过只读视图选择常量重载，避免重入本函数。
   const auto *self = this;
-  // 保留调用方指定的表号和版本，包括请求最新版的零值。
+  // 零版本选中的也是快照中已有的表，修改它会影响同一快照内后续的索引解析。
   auto *res = self->getChainTable(tableId, tableVersion);
   // 原对象可写，命中时恢复表记录的可写性，未命中仍返回空指针。
   return const_cast<ChainTable *>(res);
@@ -32,7 +32,7 @@ ChainTable *RoutingInfo::getChainTable(ChainTableId tableId, ChainTableVersion t
 
 // 把文件布局为一个块选出的引用转换为存储请求使用的链号。
 std::optional<ChainId> RoutingInfo::getChainId(ChainRef ref) const {
-  // 先保留原始位置，是否需要换算下标取决于表号和版本的组合。
+  // 布局已用条带槽位取出了 index，这里还需区分链号与表内位置。
   auto [tid, tv, index] = ref.decode();
 
   // 只有表号与版本同时为零才使用直接链号，这条路径不检查表内位置。
@@ -41,7 +41,7 @@ std::optional<ChainId> RoutingInfo::getChainId(ChainRef ref) const {
     return ChainId(index);
   }
 
-  // 普通引用在指定表内选版本，版本为零时由当前快照决定使用哪一版。
+  // 表号为零但版本非零仍要查零号表，表号非零而版本为零则选该表的最新版。
   const auto *table = getChainTable(tid, tv);
   // 缺表或缺版本时无法解释位置，文件层据此返回路由未就绪。
   if (!table) return std::nullopt;
@@ -60,17 +60,15 @@ const ChainInfo *RoutingInfo::getChain(ChainId id) const {
   auto it = chains.find(id);
   // 命中即返回成员列表所在的记录，即使当前没有可服务成员。
   if (it != chains.end()) return &it->second;
-  // 链号未登记时向上层报告缺失，由存储客户端决定如何处理路由错误。
+  // 客户端包装层把空指针转为空值，存储客户端的 getChainInfo 据此返回 kRoutingError。
   return nullptr;
 }
 
 // 按实际链号借用可写记录，查询本身不推进链版本。
 ChainInfo *RoutingInfo::getChain(ChainId id) {
-  // 选用只读入口，避免在可写映射上用下标插入未知链号。
+  // 复用只读查询，未知链号仍返回空指针。
   const auto *self = this;
-  // 按编号查询，绕过文件布局的引用解析。
   auto *res = self->getChain(id);
-  // 向调用者交还原链记录的可写地址或空指针。
   return const_cast<ChainInfo *>(res);
 }
 
@@ -78,17 +76,15 @@ ChainInfo *RoutingInfo::getChain(ChainId id) {
 const ChainInfo *RoutingInfo::getChain(ChainRef ref) const {
   // 先确定链号，直接引用和查表引用在此汇合。
   auto cid = getChainId(ref);
-  // 只有解析成功才继续查链，任一步缺失都向调用方返回空指针。
+  // 解析失败或链不存在都返回空指针，元数据服务校验非空布局时将其视为 kInvalidFileLayout。
   return cid ? getChain(*cid) : nullptr;
 }
 
 // 通过布局引用访问可写链记录，所选链表的槽位保持不变。
 ChainInfo *RoutingInfo::getChain(ChainRef ref) {
-  // 切换到只读视图以复用两步查询的失败处理。
+  // 复用只读查询，多个引用解析到同一链号时取得同一条记录。
   const auto *self = this;
-  // 传入完整引用，保留指定表版本对位置解析的约束。
   auto *res = self->getChain(ref);
-  // 恢复命中链记录的可写性，不为失效引用创建链。
   return const_cast<ChainInfo *>(res);
 }
 
@@ -104,11 +100,9 @@ const NodeInfo *RoutingInfo::getNode(NodeId id) const {
 
 // 按节点编号开放本地快照中已有的节点信息。
 NodeInfo *RoutingInfo::getNode(NodeId id) {
-  // 限定到只读重载，避免同参数的可写入口递归调用自身。
+  // 借用只读查询命中的记录，节点表仍归原快照所有。
   const auto *self = this;
-  // 沿用节点表的缺失语义，未命中时不会登记节点。
   auto *res = self->getNode(id);
-  // 返回可写地址，节点记录的生命周期仍由快照管理。
   return const_cast<NodeInfo *>(res);
 }
 
@@ -124,11 +118,9 @@ const TargetInfo *RoutingInfo::getTarget(TargetId id) const {
 
 // 按编号借用可写目标详情，不修改链内的成员列表。
 TargetInfo *RoutingInfo::getTarget(TargetId id) {
-  // 通过只读快照视图选择无插入副作用的查询入口。
+  // 直接查目标表，无需先知道所属链或宿主节点。
   const auto *self = this;
-  // 查找目标本身，无需先知道所属链或宿主节点。
   auto *res = self->getTarget(id);
-  // 保留未命中的空指针，命中时允许调用方修改原目标记录。
   return const_cast<TargetInfo *>(res);
 }
 
@@ -144,11 +136,9 @@ const CrEcMappingInfo *RoutingInfo::getCrEcMapping(CrEcMappingId id) const {
 
 // 可写入口只定位已有映射，不执行管理端对两表分组的校验。
 CrEcMappingInfo *RoutingInfo::getCrEcMapping(CrEcMappingId id) {
-  // 以只读视图复用按映射编号查询的实现。
+  // 沿用只读查询的缺失处理，不为未知编号创建默认映射。
   const auto *self = this;
-  // 查询结果可能为空，此处不解引用缺失的映射。
   auto *res = self->getCrEcMapping(id);
-  // 把记录地址交还给可写快照的调用方，映射缺失时仍为空。
   return const_cast<CrEcMappingInfo *>(res);
 }
 
