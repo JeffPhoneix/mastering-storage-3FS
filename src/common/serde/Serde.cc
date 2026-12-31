@@ -200,7 +200,7 @@ void Out<TomlObject>::end() {
 // TOML 缺少对应的空值字面量，空项不生成值节点。
 template <>
 void Out<TomlObject>::value(Optional has) {
-  // 空字段在表中还留着键，数组空项则直接略过。
+  // 表中缺值时撤回待配对的键，数组中则不追加元素，因此空项不会像 JSON 的 null 那样占位。
   if (has == Optional::NullOpt && inTable()) {
     // 丢弃孤立的键，避免下一字段被当作它的值。
     root_.pop_back();
@@ -233,7 +233,7 @@ template <>
 In<JsonObject>::In(const folly::dynamic &obj, JsonMode mode)
     : In(static_cast<const JsonObject &>(obj), mode) {}
 
-// 在局部 JSON 树存活期间同步调用解码函数。
+// 局部 JSON 树只活到本次调用结束，HTTP 方法若需在返回后使用字符串，须让请求对象持有字符副本。
 Result<Void> In<JsonObject>::parse(std::string_view str, std::function<Result<Void>(const JsonObject &)> func) {
   try {
     // 由 Folly 把完整文本解析成动态节点。
@@ -247,10 +247,10 @@ Result<Void> In<JsonObject>::parse(std::string_view str, std::function<Result<Vo
     return func(static_cast<const JsonObject &>(dynamic));
   // 解析和回调都在此异常边界内。
   } catch (const std::exception &e) {
-    // 将标准异常的说明转换为统一的 JSON 错误。
+    // 标准异常统一转为 kSerdeInvalidJson，回调正常返回的错误则保留原状态码。
     return MAKE_ERROR_F(StatusCode::kSerdeInvalidJson, "Json is invalid: {}", e.what());
   }
-  // 保留不带细节的无效 JSON 返回路径。
+  // 正常路径和标准异常分支都已返回，其他异常会向外传播，执行不到此处。
   return MAKE_ERROR_F(StatusCode::kSerdeInvalidJson, "Json is invalid");
 }
 
@@ -258,7 +258,7 @@ Result<Void> In<JsonObject>::parse(std::string_view str, std::function<Result<Vo
 Result<In<JsonObject>> In<JsonObject>::parseKey(std::string_view key) const {
   // 先检查键存在，避免对缺失键执行 at。
   if (obj_.count(key)) {
-    // 传递 RPC 模式，使深层字节字段也按 Base64 解码。
+    // 继承父节点模式，只有 Rpc 模式下 InlineData 等特化才会尝试解码 Base64。
     return In(obj_.at(key), mode_);
   }
   // 缺键交给上层决定是容忍缺省字段还是拒绝变体。
@@ -426,7 +426,7 @@ void In<JsonObject>::next(std::unique_ptr<void, void (*)(void *)> &it) const {
   using It = decltype(obj_.items().begin());
   // 直接修改上层持有的遍历状态。
   auto &realIt = *reinterpret_cast<It *>(it.get());
-  // 每个成功插入的键值对只前进一步。
+  // 每处理一个源表项前进一步，即使转换后的键重复、目标映射没有增加元素。
   ++realIt;
 }
 
@@ -453,7 +453,7 @@ Result<Void> In<TomlObject>::parse(std::string_view str, std::function<Result<Vo
   return func(static_cast<const TomlObject &>(value));
 }
 
-// 从路径直接读取 TOML，StorageTarget 加载物理配置时使用此入口。
+// StorageTarget::load 先把文件解到临时配置中，字段解码成功后还要核对配置才能安装。
 Result<Void> In<TomlObject>::parseFile(const Path &path, std::function<Result<Void>(const TomlObject &)> func) {
   // 由本次调用持有文件解析得到的根节点。
   toml::value value;
@@ -485,7 +485,7 @@ Result<In<TomlObject>> In<TomlObject>::parseKey(std::string_view keyIn) const {
 
 // 验证 TOML 节点能否按字段名遍历。
 Result<In<TomlObject>> In<TomlObject>::parseTable() const {
-  // 数组和其他标量均不满足表的要求。
+  // 只有表支持后续按字段名查找，数组和标量在这里返回类型错误。
   if (obj_.is_table()) {
     // 输入本身已指向目标表，直接复制视图。
     return *this;

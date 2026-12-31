@@ -259,7 +259,7 @@ struct hf3fs::serde::SerdeMethod<hf3fs::Varint32> {
         // 屏蔽延续位后将七位数据并入对应位置。
         o.value |= ((byte & 127) << shift);
       } else {
-        // 末组最高位为零，直接并入即可。
+        // 合并终止组，若已读到第五字节，左移 28 位只保留低四位，多出的有效位不会报错。
         o.value |= (byte << shift);
         // 立即结束以保留下一字段的字节。
         return Void{};
@@ -316,7 +316,7 @@ struct hf3fs::serde::SerdeMethod<hf3fs::Varint64> {
         // 去掉标志后按本轮偏移合并数据。
         o.value |= ((byte & 127) << shift);
       } else {
-        // 最后一组直接并入此前累积的低位。
+        // 合并终止组，若已读到第十字节，左移 63 位只保留最低位，多出的有效位不会报错。
         o.value |= (byte << shift);
         // 成功后由使用者按长度或计数解释结果。
         return Void{};
@@ -433,7 +433,7 @@ inline void serialize(auto &&o, Out<O> &out) {
     auto start = out.tableBegin(false);
     // 常用二进制缓冲区向前生长，写入次序与读取次序相反。
     if constexpr (isBinaryOut) {
-      // 逆序遍历成员，只编码值，接收方依靠相同声明顺序解读。
+      // DownwardBytes 逆序写入后首字段在低地址，线上没有字段名，向段中间插入字段会让旧读端错位。
       refl::Helper::iterate<T, true>([&](auto type) { serialize(o.*type.getter, out); },
                                      // 成员所属类改变时封闭上一段并重新计长，使基类与派生类各有边界。
                                      [&] { out.tableEnd(start), start = out.tableBegin(false); });
@@ -477,7 +477,7 @@ inline void serialize(auto &&o, Out<O> &out) {
     }
   // 二进制变体只传活动候选及其类型名。
   } else if constexpr (is_variant_v<T> && isBinaryOut) {
-    // 候选数量须适合按八位下标查找的解码接口。
+    // 这里仅限制候选数能用八位表示，读端 callByIdx 实际只展开下标 0 到 63。
     static_assert(std::variant_size_v<T> <= std::numeric_limits<uint8_t>::max());
     // 通过访问当前分支取得具体类型及值。
     std::visit(
@@ -490,7 +490,7 @@ inline void serialize(auto &&o, Out<O> &out) {
         o);
   // 文本变体以带标签的对象表示。
   } else if constexpr (is_variant_v<T>) {
-    // 文本读端也通过同一八位索引分派候选。
+    // 文本标签也要转成八位下标，和二进制共用同一个分派范围。
     static_assert(std::variant_size_v<T> <= std::numeric_limits<uint8_t>::max());
     // 请求内联表承载 type 和 value。
     auto start = out.tableBegin(true);
@@ -605,7 +605,7 @@ struct TomlObject;
 // 两种树形文本格式共享栈式输出接口。
 template <class T>
 concept IsJsonOrToml = std::is_same_v<T, JsonObject> || std::is_same_v<T, TomlObject>;
-// 二进制输出可接字符串或 DownwardBytes，追加方向由底层实现决定。
+// 两种存储都通过类型检查，但 std::string::append 写在末尾，无法像 DownwardBytes 那样前置长度。
 template <class T>
 concept IsBinaryOut = std::is_same_v<T, std::string> || is_specialization_of_v<T, DownwardBytes>;
 
@@ -829,14 +829,14 @@ inline Result<Void> deserialize(auto &o, auto &&in)
               return deserialize(o.*type.getter, *table);
             }
             // Missing fields at the end are acceptable.
-            // 在字段边界耗尽时保留成员现值，例如新建 StatReq 的版本号仍为零。
+            // 表恰好在字段间结束时保留成员现值，例如新建 StatReq 读到 flags 即结束时 cachedVersion 仍为零。
             return Void{};
           },
           // 遇到成员所属类变化时从父输入切换到下一段。
           [&]() -> Result<Void> {
             // 上一段剩余的未知尾字段随子视图丢弃，父游标已越过整段。
             table = in.parseTable();
-            // 可以缺段内尾字段，但下一段本身必须有合法长度。
+            // 例如 ReqBase 段可省略尾部的 clientFeatures，后续 StatReq 段即使为空也须有长度前缀。
             RETURN_AND_LOG_ON_ERROR(table);
             // 新表准备好后继续处理该类的首字段。
             return Void{};
@@ -931,7 +931,7 @@ inline Result<Void> deserialize(auto &o, auto &&in)
     // 将运行时下标映射到候选列表中的默认构造值。
     return callByIdx<type_list_t<T>>(
         [&](auto type) -> Result<Void> {
-          // 无匹配下标时分派器传入 nullptr。
+          // 标签未命中或命中下标大于 63 的候选时，callByIdx 都传入 nullptr。
           if constexpr (std::is_same_v<decltype(type), std::nullptr_t>) {
             // 只有显式带占位候选的变体才允许继续。
             if constexpr (is_auto_fallback_variant_v<T>) {
@@ -941,7 +941,7 @@ inline Result<Void> deserialize(auto &o, auto &&in)
               uvt.type = variant->first;
               // 用占位项替换原活动分支。
               o = std::move(uvt);
-              // 此处只接收名字，二进制游标没有跳过未知正文。
+              // 二进制游标仍停在未知正文处，若同表还有后续字段，读端会从这里继续取值。
               return Void{};
             } else {
               // 普通变体报告下标越界，原活动分支保持不变。
@@ -1011,7 +1011,7 @@ inline Result<Void> deserialize(auto &o, auto &&in)
     return Void{};
   // 文本向量和集合预期数组，映射预期表，游标类型必须与目标匹配。
   } else if constexpr (is_vector_v<T> || is_set_v<T> || is_map_v<T>) {
-    // 取得节点项数以及按源节点种类创建的游标。
+    // parseContainer 按源节点创建游标，后面按目标类型还原游标，两者是否匹配没有额外检查。
     auto containerResult = in.parseContainer();
     // 标量节点无法遍历，失败时保留原容器。
     RETURN_AND_LOG_ON_ERROR(containerResult);
@@ -1152,7 +1152,7 @@ class In<std::string_view> {
   In(std::string_view str)
       : str_(str) {}
 
-  // 反射循环以是否还有字节判断表尾，空表允许保留字段默认值。
+  // 空表使反射循环跳过该段全部字段，复用目标对象时也不会清除旧值。
   operator bool() const { return !str_.empty(); }
 
   // 读取一段结构正文并让父游标直接越过整段。
@@ -1175,7 +1175,7 @@ class In<std::string_view> {
     return table;
   }
 
-  // 按长度切出字符串或 MessagePacket 的原始载荷。
+  // MessagePacket<> 把发送端写的载荷表长当作字符串字节数，先借用正文，暂不解码业务对象。
   Result<std::string_view> parseString() {
     // 字符串使用字节长度，可包含任意零字节。
     Varint64 length;
@@ -1414,7 +1414,7 @@ inline void serializeToUserBuffer(const auto &o, uint8_t *data, size_t capacity)
   Out<DownwardBytes<UserBufferAllocator>> out;
   // 初始写入位置在 data 加 capacity 处，数据向低地址展开。
   out.bytes().setBuffer(data, capacity);
-  // 精确计长后写入时需保持对象编码长度不变，接口不返回起始偏移。
+  // CallContext 按计长结果发送整段，若两次遍历间编码变短，缓冲区头部会留下未写入的字节。
   serialize(o, out);
 }
 
@@ -1422,7 +1422,7 @@ inline void serializeToUserBuffer(const auto &o, uint8_t *data, size_t capacity)
 inline auto serializeLength(const auto &o) {
   // 空分配器特化只累计追加长度，不保留正文。
   Out<DownwardBytes<void>> out;
-  // 完整遍历以计入嵌套表、变长前缀和可选标记。
+  // SerdeBuffer 大对象路径先计量整个包，CallContext 单独压缩载荷时只计量业务结果。
   serialize(o, out);
   // 调用方可据此预留空间或分配精确长度的输出。
   return out.bytes().size();
@@ -1432,7 +1432,7 @@ inline auto serializeLength(const auto &o) {
 inline Result<Void> deserialize(auto &o, std::string_view str) {
   // 只移动本地游标，调用者传入的视图范围不变。
   serde::In<std::string_view> in(str);
-  // 原样返回解析状态，目标中的视图仍可能指向 str。
+  // 返回时不接管底层字节，例如 Waiter::post 需将接收缓冲和含载荷视图的包一起交给等待项。
   return deserialize(o, in);
 }
 
@@ -1625,7 +1625,7 @@ struct ::hf3fs::serde::SerdeMethod<::hf3fs::Result<T>> {
     out.tableEnd(start);
   }
 
-  // ClientContext 用此入口解出业务结果，返回的 Void 只报告解码状态。
+  // ClientContext::call 先检查解码状态，失败时若持有传输就将其置为失效，成功才交付 result。
   static Result<Void> deserialize(::hf3fs::Result<T> &result, auto &&in) {
     // 为首个布尔判别值准备接收位置。
     bool hasValue = false;
@@ -1644,7 +1644,7 @@ struct ::hf3fs::serde::SerdeMethod<::hf3fs::Result<T>> {
       Status status = Status::OK;
       // 必须完整还原远端状态才能交付业务错误。
       RETURN_AND_LOG_ON_ERROR(serde::deserialize(status, in));
-      // 将收到的状态放入 result 的错误分支。
+      // 远端错误存入 result，外层仍返回成功，客户端不会因此走解码失败的连接处置路径。
       result = makeError(std::move(status));
     }
     // 两个分支都可成功解码，调用方仍须检查 result。

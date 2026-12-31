@@ -7,7 +7,7 @@ namespace hf3fs::serde {
 // 通过包装类型选择换序编码，业务侧仍按本机数值使用 T。
 template <class T>
 struct BigEndian {
-  // 默认构造没有为标量成员指定初值，读取前需先赋值或完成解码。
+  // 对标量 T，声明 BigEndian<T> x 时 value 未初始化，使用空花括号初始化则会置零。
   BigEndian() = default;
   // 从本机值构造时把换序留给二进制转换。
   BigEndian(T v)
@@ -28,8 +28,8 @@ struct hf3fs::serde::SerdeMethod<hf3fs::serde::BigEndian<T>> {
   static auto serdeTo(const BigEndian<T> &o) { return folly::Endian::swap(o.value); }
   // JSON 和 TOML 展示原值，避免把换序后的位模式当作数值。
   static auto serdeToReadable(const BigEndian<T> &o) { return o.value; }
-  // 输入中间类型固定为 size_t，按该宽度读入并换序，使用时需核对与 T 的宽度。
+  // 通用解码按此形参读取 sizeof(size_t) 字节，只有与写端 T 等宽时才对齐下一字段。
   static Result<BigEndian<T>> serdeFrom(size_t value) { return BigEndian<T>{folly::Endian::swap(value)}; }
-  // 文本解析出的整数已是本机数值，直接构造包装对象。
+  // 文本整数先转为 size_t，再直接构造包装对象，不做字节交换。
   static Result<BigEndian<T>> serdeFromReadable(size_t value) { return BigEndian<T>{value}; }
 };

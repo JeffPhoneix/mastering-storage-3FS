@@ -9,13 +9,13 @@ namespace hf3fs::serde {
 template <Serializable T, class S = std::string_view>
 class Lazy {
  public:
-  // 由使用者显式触发内部解码，成功后才能读取新值。
+  // 外层读取成功后再显式解码，解引用运算符本身只访问 inner。
   Result<Void> deserialize() {
     // 只展开尚未解析的输入，重复调用保留对 inner 的修改。
     if (!deserialized_) {
-      // 失败保留暂存串供重试，已写入 inner 的字段不会回滚。
+      // 默认视图按值传给解码器，失败后再调用会从头读同一段字节，inner 中已写字段仍保留。
       RETURN_AND_LOG_ON_ERROR(serde::deserialize(inner, s_));
-      // 成功后清空暂存串，若 T 含借用视图仍需保证底层字节有效。
+      // 若 inner 借用了串内字符，默认视图要求原缓冲继续存活，拥有字符的 S 在此清空则可能使借用失效。
       s_ = {};
       // 最后标记已展开，后续调用可以跳过解析。
       deserialized_ = true;
@@ -39,7 +39,7 @@ class Lazy {
  private:
   // 允许输入特化直接安装待解析字节并切换状态。
   friend struct SerdeMethod<Lazy<T, S>>;
-  // 仅 inner 注册到反射表，通用输出不会自动转发尚未展开的原始串。
+  // 二进制输出把 inner 编进单字段表，表长正好供输入端按串读取，未展开时输出的仍是 inner 的旧值。
   SERDE_STRUCT_FIELD(inner, T{});
   // 暂存去掉外层长度前缀后的内容，默认视图不延长接收缓冲区寿命。
   S s_{};
@@ -52,7 +52,7 @@ template <Serializable T, class S>
 struct SerdeMethod<Lazy<T, S>> {
   // 从父输入读取一个串，成功仅说明暂存步骤完成。
   static Result<Void> deserialize(auto &lazy, auto &&in) {
-    // 先撤销已展开标记，外层读取失败时调用者也必须检查错误。
+    // 读串前就清除标记，失败时 s_ 可能仍是旧串，不能仅凭 false 就尝试展开。
     lazy.deserialized_ = false;
     // 让 S 的解码器推进父游标，内部字段留到成员函数中解析。
     return serde::deserialize(lazy.s_, in);

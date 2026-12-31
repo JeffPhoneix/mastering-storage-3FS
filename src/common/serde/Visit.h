@@ -31,7 +31,7 @@ class VisitOut {
   void value(auto &&value);        // prepare the value in a key-value pair or an array.
 };
 
-// 从下标 I 起递归展开所有候选，供访问者查看未选中的结构。
+// 从下标 I 起逐个访问候选，所有候选都须能用空花括号构造，变体无活动值时全部使用临时对象。
 template <size_t I = 0>
 inline void visitVariant(auto &&t, auto &&func) {
   // 去掉引用和限定符以查询变体定义。
@@ -53,7 +53,7 @@ inline void visitVariant(auto &&t, auto &&func) {
   }
 }
 
-// 按对象形状同步派发事件，递归时共用同一个输出端。
+// 同步遍历登记字段，不调用 SerdeMethod 的格式转换，也不根据输出端的返回值提前停止。
 template <class O>
 inline void visit(auto &&t, VisitOut<O> &out) {
   // 用去除引用后的类型选择遍历规则。
@@ -81,7 +81,7 @@ inline void visit(auto &&t, VisitOut<O> &out) {
     out.variantBegin();
     // 对每种候选接收类型名及其实际值或默认值。
     visitVariant(t, [&](std::string_view name, auto &&t) {
-      // 使用 nameof 给出的名字作为候选键。
+      // 此键来自 nameof_type，未采用编解码标签 type_name_v 的自定义名称或短名规则。
       out.key(name);
       // 继续展开该候选内部可能存在的字段。
       visit(t, out);
@@ -94,7 +94,7 @@ inline void visit(auto &&t, VisitOut<O> &out) {
     out.arrayBegin();
     // 按容器迭代顺序逐项取值，普通元素在此按值复制。
     for (auto item : t) {
-      // 每个元素可以继续展开为表或其他序列。
+      // 递归访问本轮局部副本，输出端若要在迭代后保留其中的字符串须复制字符。
       visit(item, out);
     }
     // 结束事件界定数组范围，无需另传长度。
