@@ -1,7 +1,7 @@
 use super::super::*;
 use thin_vec::ThinVec;
 
-// 一条块记录把版本、布局和内容校验信息放在一起，持久化由派生编解码实现负责。
+// 已提交记录和暂存记录共用这份元数据，暂存时另存删除标志，写入批次由 MetaStore 提交。
 #[derive(derse::Serialize, derse::Deserialize, Clone, PartialEq, Eq, Debug)]
 #[repr(C)]
 pub struct ChunkMeta {
@@ -9,7 +9,7 @@ pub struct ChunkMeta {
     pub pos: Position,
     // 本次更新携带的复制链版本，独立于块自身的提交版本。
     pub chain_ver: u32,
-    // 由更新请求的输出提交版本填写，未提交状态另由标志位区分。
+    // 保存引擎选定的更新版本，未提交时同步页把前一版作为提交进度。
     pub chunk_ver: u32,
     // 逻辑正文的有效字节数，末段为对齐多分配的空间不计入长度。
     pub len: u32,
@@ -23,9 +23,9 @@ pub struct ChunkMeta {
     pub last_client_low: u64,
     // 存储层从同一客户端标识的后八个字节取出另一半。
     pub last_client_high: u64,
-    // 保留写入方指定的字节标签，供后续更新检查期望标签。
+    // 写入方未指定标签时取整块 CRC32C 的四个小端字节，后续条件更新按字节比较。
     pub etag: ETag,
-    // 准备更新时置位，提交路径清除，同步扫描会保留该状态。
+    // 提交准备只清除写句柄中的标志，已登记的在写副本要等成功标记后的句柄析构才移除。
     pub uncommitted: bool,
     // 随元数据保存的内联正文，分页摘要也会省略它，不能仅据此判断存储方式。
     pub inline_data: Option<InlineData>,
@@ -44,7 +44,7 @@ pub struct ChunkMeta {
     /// Incremented on each read access (update_primary_ts). Not incremented for
     /// secondary_ts-only updates. Capped at u32::MAX.
     /// Defaults to 0 for backward compatibility with old data.
-    // 批量获取命中并请求更新读取时间时饱和加一，同秒也计数，仅更新检查时间则不计。
+    // batch_get 命中已提交块且请求更新读取时间就饱和加一，同秒也计数，无需等正文读取成功。
     pub access_count: u32,
     /// Physical extents following `pos`, in logical byte order. Missing in legacy
     /// records, whose data occupies only `pos`. Each extent contributes its full
@@ -78,7 +78,7 @@ impl ChunkMeta {
     }
 
     /// Preserve the extent layout and capacity while omitting inline data and fragment checksums.
-    // 为元数据分页构造轻量副本，保留计算物理容量所需的完整布局。
+    // 将在写项合入元数据页时省去正文和分片表，仍保留计算物理容量所需的完整布局。
     pub(crate) fn for_metadata_page(&self) -> Self {
         Self {
             // 复制标签，使返回页可以脱离在写记录独立存在。
@@ -116,7 +116,7 @@ impl ChunkMeta {
     }
 
     /// Preserve physical layout order while skipping positions shared with another version.
-    // 按当前布局顺序找出另一版本没有的位置，提交后用双向差集分别标记新增和删除的段。
+    // 元数据批次用新旧布局的双向差集更新位置映射，写成功后引擎再据此发布分配器状态。
     pub(crate) fn positions_missing_from<'a>(
         &'a self,
         other: Option<&'a Self>,
@@ -154,7 +154,7 @@ impl ChunkMeta {
         })
     }
 
-    // 在引用或持久化布局时检查物理段是否合法，错误交给引擎调用方处理。
+    // 分配器在取得首段引用前校验布局，暂存路径仅在存在附加段时调用此检查。
     pub fn validate_positions(&self) -> Result<()> {
         // 首位置为空时走内联规则，不用磁盘容量限制正文长度。
         if self.is_inline() {
@@ -214,7 +214,7 @@ impl ChunkMeta {
                 ));
             }
         }
-        // 有效长度必须能由所有段容纳，物理容量允许留有余量。
+        // 这里只检查逻辑长度能否放进总容量，不要求正文一定延伸到最后一段。
         if u64::from(self.len) > capacity {
             // 报告逻辑长度与实际容量，阻止后续按越界长度读取。
             return Err(Error::MetaError(format!(
@@ -228,7 +228,7 @@ impl ChunkMeta {
 
     /// Refresh both overall checksum and fragment checksums from data.
     /// Each fragment is 64 KiB (FRAGMENT_SIZE bytes).
-    // 整块重写后从完整有效正文重新生成长度、整块校验值和分片列表。
+    // 整块重写和后台补算都从有效正文重建两级校验值，补算方还要比对原整块校验值。
     pub fn update_checksums_for_rewrite(&mut self, data: &[u8]) {
         // 按传入切片确定新长度，调用方应先去掉物理对齐填充。
         self.len = data.len() as u32;
@@ -283,11 +283,11 @@ impl ChunkMeta {
     /// Invariants:
     /// - After a successful call, `fragment_checksums.len()` matches the number of full or
     ///   partial fragments implied by `len` and `FRAGMENT_SIZE`.
-    // 追加时只处理新增的逻辑字节，调用方可依次传入空洞补零和用户数据。
+    // safe_write_impl 写成功后只传入新增的逻辑字节，计入空洞补零，排除块尾对齐或填满容量的补零。
     pub fn update_for_append(&mut self, mut data: &[u8]) -> Result<()> {
-        // 非空块若缺少旧分片值就无法续算尾片，即使本次追加为空也先做此检查。
+        // 非空块即使恰好按片对齐也不能缺表，否则新增的首项会被当作第零片。
         if self.len > 0 && self.fragment_checksums.is_empty() {
-            // 在修改长度前返回参数错误，引擎通常已将这类磁盘块转入写时复制路径。
+            // 此处在修改长度前报错，引擎对缺表的非空磁盘块会预先改走写时复制或分段重写。
             return Err(Error::InvalidArg(
                 "chunk has len > 0 but no fragment_checksums".to_string(),
             ));
@@ -339,7 +339,7 @@ impl Default for ChunkMeta {
     // 初始化空内容和零版本，同时记录构造时间。
     fn default() -> Self {
         Self {
-            // 默认位置用一 GB 大小和零编号构造，并非表示内联的全零位置。
+            // 默认位置的容量为 Size::GB，超过布局上限，分配时须换成实际位置或内联空标记。
             pos: Position::new(GroupId::new(Size::GB, 0, 0), 0),
             // 链版本和块版本都从零开始，更新时再由请求填入。
             chain_ver: 0,

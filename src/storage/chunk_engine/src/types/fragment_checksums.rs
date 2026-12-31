@@ -8,7 +8,7 @@ use thin_vec::ThinVec;
 /// same space as one, without allocating to construct, clone, or decode from a
 /// byte slice. Larger lists use ThinVec to retain amortized append growth.
 /// The wire format remains identical to Vec<u32>: count + little-endian values.
-// 按逻辑分片顺序保存校验值，前三项可直接容纳在对象内，超过三项后用可增长的堆向量。
+// 每 64 KiB 逻辑数据占一项，最多三项可放在对象内，第四项加入时整张表转入 ThinVec。
 pub type FragmentChecksums = InlineVec<u32, 3, ThinVec<u32>>;
 
 /// An owning FragmentChecksums iterator that transfers storage without allocating.
@@ -33,7 +33,7 @@ impl Serialize for FragmentChecksums {
 
 // 从连续字节恢复校验列表，输入地址无需按整数对齐。
 impl<'a> Deserialize<'a> for FragmentChecksums {
-    // 在分配列表之前验证计数、字节长度和剩余输入。
+    // 解码只核对表本身的字节数，读请求准备阶段才按块长检查非空表能否覆盖块尾。
     fn deserialize_from<D: Deserializer<'a>>(buf: &mut D) -> derse::Result<Self> {
         // 把变长计数转换为平台索引，禁止直接截掉高位。
         let len = usize::try_from(VarInt64::deserialize_from(buf)?.0)
@@ -47,7 +47,7 @@ impl<'a> Deserialize<'a> for FragmentChecksums {
             .ok_or_else(|| derse::Error::InvalidValue("checksum byte length overflows".into()))?;
         // Check the full payload before reserving space for an untrusted count.
         // Decode explicit little-endian values; persisted bytes may be unaligned.
-        // 先确认整段存在，截短的记录在按计数分配存储之前就会失败。
+        // 输入不足时先返回解码错误，避免仅凭声明的项数预分配校验表。
         let bytes = buf.pop(byte_len)?;
         Ok(bytes
             // 按四字节切成定长数组，前面的精确乘法保证没有余数。

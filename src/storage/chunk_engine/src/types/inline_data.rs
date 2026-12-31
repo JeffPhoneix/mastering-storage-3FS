@@ -6,14 +6,14 @@ use std::ops::{Deref, DerefMut};
 /// The transparent wrapper preserves ThinVec's niche: Option<InlineData> is
 /// one word, and None and Some(empty) are distinct without allocating. The
 /// wire format is identical to Vec<u8>: a count followed by raw bytes.
-// 内联块的正文随元数据保存，外层可区分未携带正文和携带零字节正文。
+// 内联正文随元数据保存，分页摘要可省略正文，判断内联布局要看 ChunkMeta 的首位置。
 #[derive(Clone, Debug, Eq)]
 #[repr(transparent)]
 pub struct InlineData(thin_vec::ThinVec<u8>);
 
 // 封装正文缓冲区，长度和容量均以字节计。
 impl InlineData {
-    // 构造不分配正文空间的空值，可用于表示存在但长度为零的内容。
+    // 容器可表示零字节正文，但 Engine::update_inline_chunk 会拒绝长度为零的写入。
     pub fn new() -> Self {
         Self(thin_vec::ThinVec::new())
     }
@@ -85,7 +85,7 @@ impl<T: AsRef<[u8]> + ?Sized> PartialEq<T> for InlineData {
     }
 }
 
-// 从借用的写入数据构造独立正文，调用结束后源缓冲即可复用。
+// Chunk::copy_inline_chunk 复制请求切片，让候选版本在请求缓冲区释放后仍持有完整正文。
 impl From<&[u8]> for InlineData {
     // 按输入的实际长度准备容器并复制全部字节。
     fn from(value: &[u8]) -> Self {
@@ -157,7 +157,7 @@ impl Serialize for InlineData {
 
 // 从带长度的元数据字段恢复独立持有的内联正文。
 impl<'a> Deserialize<'a> for InlineData {
-    // 先核实声明长度和输入范围，再为正文分配空间。
+    // 长度前缀只描述本字段占用的字节数，解码时不与外层 ChunkMeta.len 比对。
     fn deserialize_from<D: Deserializer<'a>>(buf: &mut D) -> derse::Result<Self> {
         // 解出变长整数并检查它能否用本机切片长度表示。
         let len = usize::try_from(VarInt64::deserialize_from(buf)?.0)

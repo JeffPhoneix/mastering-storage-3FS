@@ -15,11 +15,11 @@ static HASHER: LazyLock<foldhash::quality::RandomState> = LazyLock::new(Default:
 #[repr(transparent)]
 pub struct ChunkOwner(u32);
 
-// 统一缓存命中、分配和恢复路径的归属标记算法。
+// 同一引擎键的多个版本共用指纹，单凭指纹无法区分某个槽位的两次分配。
 impl ChunkOwner {
-    // 调用方传入带目标前缀的完整引擎键，避免不同目标的同名块总是共用标记。
+    // 调用方传入带目标前缀的完整块标识，同步页中去掉前缀的标识不能直接用于归属检查。
     pub fn from_chunk_id(chunk_id: &[u8]) -> Self {
-        // 只截取散列低三十二位，缓存命中时指纹不符会被引擎判为元数据错误。
+        // 缓存命中和写句柄暂存、提交前都核对散列低 32 位，不符时返回 MetaError。
         Self(HASHER.hash_one(chunk_id) as u32)
     }
 }

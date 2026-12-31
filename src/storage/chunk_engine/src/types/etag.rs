@@ -7,7 +7,7 @@ use std::borrow::Cow;
 /// This occupies 24 bytes on 64-bit targets. Constructing, cloning, or decoding
 /// an inline tag from a byte slice does not allocate. The wire format is length
 /// + raw bytes, identical to the previous representations.
-// 块标签可含任意字节，最多十六字节直接放在对象内，较长标签由定长堆切片持有。
+// 标签按原始字节比较，默认的四字节校验标签可直接放在对象内，超过 16 字节才使用堆切片。
 pub type ETag = InlineVec<u8, 16, Box<[u8]>>;
 
 /// An owning ETag iterator that transfers storage without allocating.
@@ -21,14 +21,14 @@ impl Serialize for ETag {
         // Do not derive on either type: that would add enum/struct framing.
         // 先整体写入有效字节，失败时立即返回，不再写长度。
         serializer.prepend(self.as_slice())?;
-        // 把字节数以变长整数放到最前面，空标签也有零长度前缀。
+        // 空标签照常编码为零长度，加载时由 ChunkMeta::set_default_etag_if_need 按需补值。
         VarInt64(self.len() as u64).serialize_to(serializer)
     }
 }
 
 // 解码后的标签自行持有内容，不依赖输入缓冲区的寿命。
 impl<'a> Deserialize<'a> for ETag {
-    // 先检查声明长度，再根据解码器提供的字节所有权构造标签。
+    // 16 字节只决定存储方式，解码时仍按长度前缀读取完整标签。
     fn deserialize_from<D: Deserializer<'a>>(buf: &mut D) -> derse::Result<Self> {
         // 读取变长字节数并检查本机索引能否表示，避免截断后读错下一个字段。
         let len = usize::try_from(VarInt64::deserialize_from(buf)?.0)

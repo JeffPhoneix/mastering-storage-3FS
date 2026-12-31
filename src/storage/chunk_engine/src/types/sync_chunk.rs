@@ -8,11 +8,11 @@ use crate::{Bytes, ChunkMeta, MetaKey};
 pub struct SyncChunkMeta {
     // 记录这次块更新所属的复制链版本。
     pub chain_ver: u32,
-    // 保留块自身的更新版本，与复制链版本分开比较。
+    // C++ 同步页直接用该值填入更新版本，未提交时将提交版本记为该值减一。
     pub chunk_ver: u32,
-    // 携带整块内容的校验值，供副本间核对数据。
+    // 保留引擎中的整块 CRC32C，C++ 构造同步条目时再按位取反。
     pub checksum: u32,
-    // 标记写入尚未提交，避免把覆盖已提交记录的在写条目当成稳定版本。
+    // 在写项覆盖同名已提交项后仍携带此标志，摘要本身不区分待删除和已中止的写入。
     pub uncommitted: bool,
 }
 
@@ -41,7 +41,7 @@ impl From<&ChunkMeta> for SyncChunkMeta {
 /// All sync filtering, merging and pagination use this same committed-key order.
 // 让过滤、合并和翻页都遵循已提交键的顺序，新编码区在旧编码区之前。
 pub fn compare_sync_chunk_ids(left: &[u8], right: &[u8]) -> Ordering {
-    // 标识已去掉命名空间，前缀长度传零使首字节决定编码方式，再逐字节比较编码结果。
+    // 相对标识无需跳过前缀，首字节大于等于 0x80 时仅将首字节减去 0x80，否则逐字节取反。
     MetaKey::encoded_chunk_id(left, 0).cmp(MetaKey::encoded_chunk_id(right, 0))
 }
 
@@ -64,7 +64,7 @@ pub enum SyncChunkBoundary {
 
 // 在写列表过滤时可直接拿边界和借用的逻辑标识比较。
 impl SyncChunkBoundary {
-    // 返回边界相对候选标识的顺序，起点允许相等，终点必须严格大于候选。
+    // 过滤在写项时要求 begin 不大于候选，合并时还要求 covered_end 严格大于候选。
     pub(crate) fn cmp_chunk_id(&self, id: &[u8]) -> Ordering {
         // 按边界种类判断，只有实际标识才需要执行键编码。
         match self {
@@ -113,16 +113,16 @@ impl PartialOrd for SyncChunkBoundary {
 /// not bound writing entries, so `entries.len()` may exceed that limit.
 ///
 /// Each call creates a new view. Pages and retries do not share a snapshot.
-// 每次调用单独取得一页视图，引擎在持有在写表分片锁时建立数据库迭代器，跨页不共用快照。
+// 引擎在同一前缀分片锁内复制在写摘要并定位数据库迭代器，解锁后扫描合并，重试会重新取视图。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncChunkPage {
     // 按已提交键顺序列出逻辑标识和摘要，同名在写项覆盖已提交项，新增在写项可使总数超过限额。
     pub entries: Vec<(Bytes, SyncChunkMeta)>,
     /// Exclusive coverage end and inclusive start for the next page.
-    // 达到已提交条数上限时用首个未消费的标识续页，本页也排除该处的在写项。
+    // 满额后若区间内还有已提交键，就从下一键续读，与该键同名的在写项也留到下一页。
     pub covered_end: SyncChunkBoundary,
     /// Whether `covered_end` equals the requested exclusive upper bound.
-    // 只有覆盖到请求的排他上界才为真，不能根据合并后的条目数量推断。
+    // 恰好读满配额且区间内再无已提交键时仍为真，剩余在写项一直合并到请求上界之前。
     pub reached_upper_bound: bool,
 }
 

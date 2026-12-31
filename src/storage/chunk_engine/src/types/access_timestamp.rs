@@ -37,7 +37,7 @@ impl<'a> derse::Deserialize<'a> for AccessTimestamp {
 // 分别维护读取和检查时间，供批量读取及写入合并旧记录时使用。
 impl AccessTimestamp {
     /// Create an `AccessTimestamp` from its raw u64 representation.
-    // 接收更新请求携带的打包值，零值是否改用当前时间由调用方判断。
+    // 非删除写入把全零时间换成当前秒数，而更新条件中的全零上限表示跳过时间检查。
     #[inline]
     pub const fn from_u64(v: u64) -> Self {
         Self(v)
@@ -86,10 +86,10 @@ impl AccessTimestamp {
 
     /// Return a new `AccessTimestamp` with `primary_ts` updated to `ts` if `ts` is
     /// greater than the current `primary_ts`.
-    // 用候选读取时间生成新值，访问次数由批量读取路径单独累加。
+    // batch_get 先更新已提交块的访问统计，允许读未提交版本时才用同键在写项替换返回值。
     #[inline]
     pub const fn with_primary_ts(self, ts: u32) -> Self {
-        // 只有严格更新的秒数才替换高位，避免时钟回拨使记录倒退。
+        // 只有采样时间晚于原记录才替换高位，时钟回拨不会使读取时间倒退。
         if ts > self.primary_ts() {
             // 沿用原有检查时间，读取本身不推进低位。
             Self::new(ts, self.secondary_ts())
@@ -120,7 +120,7 @@ impl AccessTimestamp {
     /// This is **not** the same as `std::cmp::max` on the raw u64 (which would pick
     /// the lexicographically larger value), because here each component is maximised
     /// independently.
-    // 非删除更新会合并旧记录与请求时间，两个较新分量可以来自不同记录。
+    // Chunk::update_meta 分别取两个分量的最大值，MetaStore 加载独立访问记录时则按整个整数取大。
     #[inline]
     pub const fn component_max(self, other: Self) -> Self {
         // 先独立选出较晚的读取时间，避免覆盖已有的新读记录。
@@ -135,7 +135,7 @@ impl AccessTimestamp {
         } else {
             other.secondary_ts()
         };
-        // 把各自的最大值重新组合，直接取整个整数的最大值可能丢掉较新的检查时间。
+        // 例如旧值为 (10, 8)、请求为 (12, 5) 时，保留旧检查时间得到 (12, 8)。
         Self::new(primary, secondary)
     }
 }
