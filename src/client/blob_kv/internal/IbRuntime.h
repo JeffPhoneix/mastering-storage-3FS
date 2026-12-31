@@ -31,7 +31,7 @@ class IbRuntime {
     if (!runtime_) {
       // 只有当前尚未初始化时，本组才负责启动和最终停止。
       const bool ownsIb = !net::IBManager::initialized();
-      // 用自定义释放动作管理单例的启停，控制块销毁时不删除单例对象。
+      // 最后一个强引用释放时执行自定义清理，状态中的弱引用只延长控制块的寿命。
       auto runtime = std::shared_ptr<net::IBManager>(&net::IBManager::instance(), [ownsIb](net::IBManager *) {
         // 最后一个持有者按首次取得时记下的归属决定是否重置设备。
         if (ownsIb) net::IBManager::stop();
@@ -40,7 +40,7 @@ class IbRuntime {
       if (ownsIb) {
         // 在发布弱引用前完成设备初始化，其他实例只能看到成功建立的共享关系。
         auto result = net::IBManager::start(config);
-        // 启动失败时局部强引用随栈展开释放，状态中不会留下可复用的凭据。
+        // startImpl 返回错误前已调用 reset，异常展开时局部强引用还会在锁内通过 stop 再次重置。
         if (!result) {
           // 把底层错误带回运行时构造方，阻止继续创建网络客户端。
           throw std::runtime_error(fmt::format("Failed to start IBManager: {}", result.error()));
@@ -78,11 +78,9 @@ class IbRuntime {
     std::weak_ptr<net::IBManager> runtime;
   };
 
-  // 为构造和析构提供相同的进程内共享状态。
+  // 构造和析构通过同一份静态状态串行交接设备。
   static State &state() {
-    // 首次访问时初始化，后续运行时无需各自维护引用计数表。
     static State state;
-    // 返回共享对象的引用，使所有调用者锁住同一把互斥量。
     return state;
   }
 

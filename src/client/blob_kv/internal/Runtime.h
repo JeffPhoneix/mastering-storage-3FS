@@ -38,7 +38,7 @@ class Runtime {
   const maintenance::ServiceConfig &maintenanceConfig() const { return serviceConfig_.maintenance(); }
   // 为新表生成待写入目录的记录，逐表选项由建表入口另行填入。
   TableRecord makeTableRecord(const Uuid &id, std::string_view name, uint64_t createdAtUs) const;
-  // 从目录记录恢复表布局并检查当前客户端能否按该布局读取。
+  // 建表写目录前和开表读目录后都要校验布局，可读性校验通过的表仍可能只读。
   Result<TableConfig> tableConfig(const TableRecord &record) const;
 
   // 让同步接口等待协程返回原类型的结果，包括由上层解释的逐项错误。
@@ -69,7 +69,7 @@ class Runtime {
    public:
     // 集群配置路径不能为空，相对路径以启动时解析出的服务文件目录为基准。
     CONFIG_ITEM(cluster_config, "cluster.toml", [](const auto &path) { return !path.empty(); });
-    // 检查周期默认六十秒，零会让后台循环结束，负值无法通过校验。
+    // 检查周期默认六十秒，启动时设为零会跳过读文件并结束循环，此项不支持热更新。
     CONFIG_ITEM(check_config_interval, 60_s, [](Duration interval) { return interval >= 0_s; });
     // 模板渲染后的日志配置同时供目录准备和日志初始化使用。
     CONFIG_ITEM(log, "INFO:normal; normal=file:path=blobkv_lib.log,async=true");
@@ -139,7 +139,7 @@ class Runtime {
   const Path configPath_;
   // 首次读取服务文件后固定集群文件位置，后续轮次复用该路径。
   Path clusterConfigPath_;  // Resolved at startup; reload never changes either path.
-  // 依次缓存服务和集群文件最近读到的原文，渲染失败的内容也会保留。
+  // 分别缓存最近读到的服务和集群原文，渲染或校验失败后须读到不同内容才会重试。
   std::pair<std::string, std::string> lastConfig_;
   // 物理主机名用于生成两份客户端身份并标识会话所在机器。
   const std::string physicalHostname_;
@@ -155,7 +155,7 @@ class Runtime {
   std::unique_ptr<net::Client> netClient_;
   // 键侧存储借用该管理客户端提供的路由，停止存储后才能释放。
   std::shared_ptr<hf3fs::client::MgmtdClientForClient> keyMgmtd_;
-  // 数据侧独立续期并维护路由，关闭时先于键侧管理客户端停止。
+  // 同集群时两侧共用管理配置，数据侧仍独立维护路由快照和会话版本。
   std::shared_ptr<hf3fs::client::MgmtdClientForClient> chunkMgmtd_;
   // 对外提供统一的键与数据操作，内部依赖两套管理客户端。
   std::unique_ptr<Client> client_;

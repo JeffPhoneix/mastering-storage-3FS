@@ -230,7 +230,7 @@ Runtime::Runtime(const std::string &configPath)
       chunkClientId_(ClientId::random(physicalHostname_)) {
   // 构造函数体抛出异常时对象析构函数不会执行，由此守卫关闭已取得的资源。
   SCOPE_FAIL { close(); };
-  // 在使用日志和网络设施前确认进程已完成 Folly 初始化。
+  // 首次执行静态初始化时按进程阶段决定是否调用 folly::init。
   ensureFollyInited();
   // 先联合校验两份配置，避免布局无效时仍启动网络资源。
   auto loaded = loadConfig();
@@ -278,7 +278,7 @@ Runtime::Runtime(const std::string &configPath)
                                      // 数据侧 Blob 客户端使用数据管理会话提供的路由。
                                      serviceConfig_.chunk_store(),
                                      *chunkMgmtd_);
-  // 两个存储共用选出的后台执行器，依次启动并缓存各自指定版本的链列表。
+  // 两侧共用后台执行器，先键后数据，各自要求链表版本显式非零且能从路由中取到链列表。
   auto started = client_->start(&netClient_->tpg().bgThreadPool().randomPick());
   // 任一存储失败都不能对外提供完整读写能力。
   if (!started) {
@@ -305,12 +305,12 @@ Runtime::Runtime(const std::string &configPath)
       blobKvConfig.chunk_chain_table_version());
   // 在网络后台线程池上建立重载任务管理器，关闭时可单独等待它退出。
   backgroundRunner_ = std::make_unique<BackgroundRunner>(netClient_->tpg().bgThreadPool());
-  // 注册后先执行一轮检查，随后由周期回调决定是否继续。
+  // 异步登记重载任务，构造返回不等待首轮检查，若先收到停止请求则可跳过首轮。
   backgroundRunner_->start(
       "ReloadConfig",
       // 回调借用当前实例，关闭路径必须在销毁配置前等它结束。
       [this] { return tryReloadConfig(); },
-      // 每轮结束读取检查周期，零会使后台循环退出。
+      // 检查耗时计入本轮周期，运行器只等待剩余时间，周期为零则退出。
       serviceConfig_.check_config_interval_getter());
 }
 
@@ -338,7 +338,7 @@ Result<Void> Runtime::loadConfig() {
   return validateConfig(clusterConfig_.blob_kv(), serviceConfig_.blob_kv());
 }
 
-// 后台分别尝试重载两份配置，单文件错误只记告警。
+// 两份文件各自校验并应用，重载不再执行 loadConfig 中跨文件的预算检查。
 CoTask<void> Runtime::tryReloadConfig() {
   // 周期为零时连首次调度也不读文件，随后运行器结束循环。
   if (serviceConfig_.check_config_interval() == 0_s) co_return;
@@ -391,9 +391,9 @@ std::shared_ptr<hf3fs::client::MgmtdClientForClient> Runtime::makeMgmtdClient(
            flat::ReleaseVersion::fromVersionInfo()),
        // 会话载荷使用默认用户信息，数据操作另行构造调用用户。
        flat::UserInfo{}});
-  // 等待管理客户端调度队列消费者和后台任务，启动返回本身不保证会话已建立。
+  // 启动队列和后台任务，若启用自动续期，它就可能先于下方显式续期入队。
   folly::coro::blockingWait(mgmtd->start(&netClient_->tpg().bgThreadPool().randomPick()));
-  // 发起非强制刷新并等待队列返回结果，存储启动还会检查所需链表是否存在。
+  // 非强制刷新可沿用已有路由快照，成功只允许继续建立会话，所需链表由存储启动时检查。
   auto refresh = folly::coro::blockingWait(mgmtd->refreshRoutingInfo(/*force=*/false, "blob_kv_lib_startup"));
   // 刷新失败时不再进入显式会话重试。
   if (!refresh)
@@ -445,7 +445,7 @@ TableRecord Runtime::makeTableRecord(const Uuid &id, std::string_view name, uint
           .keyChainTableVersion = config.key_chain_table_version().toUnderType(),
           // 记录数据块所在的链表编号，打开时须与部署一致。
           .chunkChainTableId = config.chunk_chain_table_id().toUnderType(),
-          // 保存建表时的数据链表版本，后续扩容可推进运行时版本。
+          // 记录建表时的数据链表版本，读取外置值时另按键记录中的版本定位。
           .chunkChainTableVersion = config.chunk_chain_table_version().toUnderType(),
           // 记录键到存储链的映射方式，确保打开时能按原规则查键。
           .keyChainMapper = config.key_chain_mapper(),
@@ -467,7 +467,7 @@ TableRecord Runtime::makeTableRecord(const Uuid &id, std::string_view name, uint
 Result<TableConfig> Runtime::tableConfig(const TableRecord &record) const {
   // 先排除缺失身份、无效布局以及逐表参数与特性位不一致的记录。
   RETURN_ON_ERROR(validateTableRecord(record));
-  // 未知的不兼容特性阻止读取，是否可写由表句柄另外判断。
+  // 未知的不兼容特性阻止打开，归档状态和未知只读兼容位由表句柄另行判定是否禁写。
   RETURN_ON_ERROR(record.features.checkReadable(record.name));
   // 用与启动管理连接相同的缺省规则确定实际数据集群。
   const auto &chunkCluster =
@@ -487,7 +487,7 @@ Result<TableConfig> Runtime::tableConfig(const TableRecord &record) const {
   config.set_key_chain_table_version(flat::ChainTableVersion(record.keyChainTableVersion));
   // 用表记录指定的数据链表编号参与后续部署匹配。
   config.set_chunk_chain_table_id(flat::ChainTableId(record.chunkChainTableId));
-  // 保留目录中的数据版本，客户端校验不要求它等于当前数据链表版本。
+  // 数据侧允许目录版本与当前写版本不同，读块时若缺少键记录指定的历史链表则报路由错误。
   config.set_chunk_chain_table_version(flat::ChainTableVersion(record.chunkChainTableVersion));
   // 恢复查找键记录所需的映射规则。
   config.set_key_chain_mapper(record.keyChainMapper);
@@ -531,7 +531,7 @@ void Runtime::close() {
   }
   // 等待数据侧管理队列和后台任务结束，期间仍可使用网络上下文。
   if (chunkMgmtd_) folly::coro::blockingWait(chunkMgmtd_->stop());
-  // 键侧可能是唯一已启动的会话，也要独立等待退出。
+  // 若数据侧构造失败，只有键侧管理客户端已交给运行时，仍须等待它退出。
   if (keyMgmtd_) folly::coro::blockingWait(keyMgmtd_->stop());
   // 先释放数据侧管理对象及其桩工厂。
   chunkMgmtd_.reset();

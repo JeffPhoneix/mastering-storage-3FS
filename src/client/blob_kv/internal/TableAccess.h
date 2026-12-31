@@ -15,14 +15,14 @@ namespace hf3fs::blob_kv::internal {
 struct TableAccess {
   // 每个请求位置同时返回公开结果和值实际写入的位置。
   struct GetResult {
-    // 状态、命中标志和元数据沿用公开接口的语义，未附加缓冲区时可从这里取值。
+    // 先检查状态和命中标志，整值读取命中后再按下方标志选择数据来源。
     lib::GetResult result;
     // The value was read into the buffer attached by `PreparedBatchGet::setOutputBuffer`; `result.data` is empty.
-    // 仅最终命中且确实写入外部缓冲区时为真，缺块重读可能改用结果自带的数据。
+    // 仅为真时才能使用外部缓冲区，缺块后若读到替代值，标志为假且值在 result.data 中。
     bool readIntoOutputBuffer = false;
   };
 
-  // 先查键记录并保留逐项结果，调用方可按各项逻辑长度分配缓冲区。
+  // 查键后可按 valueSize 返回的非零字节数绑定可写缓冲区，长度不符只让该项报 kInvalidArg。
   /// `Table::batchGet` in two steps, for callers that allocate value buffers on their own
   /// thread between the SSD lookup and the HDD read. See `Client::prepareBatchGet`.
   static PreparedBatchGet prepareBatchGet(const lib::Table &table,
@@ -30,9 +30,10 @@ struct TableAccess {
                                           std::span<const lib::GetRequest> reqs,
                                           // 为真时只取元数据，不为值安排后续磁盘读取。
                                           bool metaOnly,
-                                          // 超时按微秒计，省略或零采用默认值并受上限约束，两阶段共用截止时间。
+                                          // 缺省或零取默认微秒数，再按上限裁剪，两阶段之间分配缓冲区也消耗预算。
                                           std::optional<uint64_t> timeoutUs);
-  // 保持原表及所附缓冲区有效直到返回，无待取数据块时本地收尾，否则等待读块和必要的重读。
+  // 用原表完成计划并保持所附缓冲区有效直到返回，计划可能借用表配置，入口不核对归属。
+  // 无 HDD 读计划时在调用线程收尾，否则等待读块，仅对外置值的 kChunkNotFound 复查一次键记录。
   static std::vector<GetResult> finishBatchGet(const lib::Table &table, PreparedBatchGet prepared);
 };
 
