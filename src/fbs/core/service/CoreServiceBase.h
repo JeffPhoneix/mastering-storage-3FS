@@ -14,7 +14,7 @@ SERDE_SERVICE_2(CoreServiceBase, Core, 10001) {
   static constexpr auto kReadonlyMethodIds = std::array<uint16_t, 4>{1, 2, 3, 5};
   // Admin methods (only callable from the admin whitelist): hotUpdateConfig(4) and
   // shutdown(6), so neither rw nor ro peers can change config or shut down servers.
-  // 框架在分派前要求这两个方法具备管理访问级别，热更新进入业务层后还需校验身份。
+  // 二进制 RPC 关闭 IP 白名单时对端默认具有管理级别，热更新仍须通过业务鉴权，关机只检查框架权限。
   static constexpr auto kAdminMethodIds = std::array<uint16_t, 2>{4, 6};
 // 把清单中的方法号和请求响应类型展开为发送入口及服务端分派所需的反射信息。
 #define DEFINE_SERDE_SERVICE_METHOD_FULL(svc, name, Name, id, reqtype, rsptype) \

@@ -15,7 +15,6 @@ bool isIPTransport(net::Address::Type type) {
 
 // 配置热更新只接受明确列出的服务角色凭登记地址取得节点身份。
 bool isServiceNode(flat::NodeType type) {
-  // 管理、元数据、存储、两类后台工作节点和元数据缓存目录共用允许分支。
   switch (type) {
     case flat::NodeType::MGMTD:
     case flat::NodeType::META:
@@ -27,7 +26,6 @@ bool isServiceNode(flat::NodeType type) {
       return true;
     // 未列出的角色即使发布了相同地址也不能据此取得配置管理权限。
     default:
-      // 将角色不匹配交给上层继续查找其他候选节点。
       return false;
   }
 }
@@ -41,7 +39,7 @@ bool hasRegisteredIP(uint32_t peerIP, flat::NodeId id, const std::vector<flat::S
   for (const auto &group : groups) {
     // 同组可能公布多个地址，任一有效端点匹配即可结束查找。
     for (const auto &addr : group.endpoints) {
-      // 要求登记端口非零且传输支持 IP，只比对源 IP，忽略连接的临时源端口。
+      // 登记端点须使用支持 IP 的传输且端口非零，匹配时只比较 IP，不要求传输类型和源端口相同。
       if (isIPTransport(addr.type) && addr.ip == peerIP && addr.port != 0) return true;
     }
   }
@@ -101,7 +99,6 @@ bool matchesRegisteredServicePeer(uint32_t peerIP, const flat::PersistentNodeInf
 std::optional<flat::NodeId> findRegisteredServicePeer(uint32_t peerIP, const flat::RoutingInfo &routing) {
   // 主机地址不具备区分能力时直接放弃节点身份，调用方仍可验证令牌。
   if (!canIdentifyServiceHost(peerIP)) return std::nullopt;
-  // 将路由记录的状态和应用信息交给配置专用的匹配条件。
   return findRegisteredPeer(peerIP, routing, [](uint32_t ip, flat::NodeId id, const flat::NodeInfo &node) {
     // 要求路由键与应用节点号相同，状态只排除禁用，角色还须属于服务节点。
     return id == node.app.nodeId && node.status != flat::NodeStatus::DISABLED && isServiceNode(node.type) &&

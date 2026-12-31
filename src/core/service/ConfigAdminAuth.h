@@ -28,16 +28,15 @@ class ConfigAdminAuth {
   // 校验器接收连接源 IPv4、请求携带的用户信息和可用时长，异步返回可信身份或错误。
   using Validator = std::function<CoTryTask<Identity>(uint32_t peerIP, const flat::UserInfo &, Duration)>;
 
-  // 服务构造时注入校验策略，管理节点可直接查控制库，其他节点可借助管理客户端。
+  // 管理节点直接查控制库，登记查询失败或未命中时仍可用剩余预算另开事务验令牌。
   explicit ConfigAdminAuth(Validator validate)
-      // 将校验器移入实例，后续请求无需重新绑定管理客户端或管理节点操作对象。
       : validate_(std::move(validate)) {}
 
   // 只有校验成功且请求仍有效才允许调用方进入更新步骤，失败直接返回对应状态。
   CoTryTask<void> authorize(const HotUpdateConfigReq &req, serde::CallContext &ctx);
 
  private:
-  // 保存服务注册时传入的回调及其捕获对象，供各次热更新复用。
+  // 保存回调本身，若回调只捕获服务器的 this，服务器须存活到在途鉴权结束。
   Validator validate_;
   // 每个鉴权实例最多容纳十六个在途校验，名额不覆盖后续配置写入。
   Semaphore slots_{16};
@@ -51,7 +50,7 @@ CoTryTask<ConfigAdminAuth::Identity> validateConfigAdmin(std::shared_ptr<Client>
                                                          Duration budget) {
   // 缺少连接源地址或客户端时无法比对登记端点，仍需走下面的令牌检查。
   if (peerIP && client) {
-    // 持有本次读取的路由快照，查找期间无需主动刷新路由。
+    // 只查客户端已有的路由快照，未命中时不等待刷新，也不向管理服务补查节点登记。
     auto routing = client->getRoutingInfo();
     // 路由包装对象和内部节点表都已就绪时才能按地址查找。
     if (routing && routing->raw()) {
@@ -68,7 +67,7 @@ CoTryTask<ConfigAdminAuth::Identity> validateConfigAdmin(std::shared_ptr<Client>
   }
   // 已有令牌却没有验证通道时报告连接失败，不能据此确认令牌有效。
   if (!client) co_return makeError(RPCCode::kConnectFailed, "Mgmtd client unavailable for config authentication");
-  // 等待管理服务在给定时限内核验令牌所有者的管理员身份和写权限。
+  // 管理客户端在同一预算内可因超时、拒收等错误换址，令牌所有者不是管理员或令牌只读则直接失败。
   auto result = co_await client->validateStorageAdmin(user, budget);
   // 保留管理服务的拒绝原因或通信错误，避免从失败响应读取用户号。
   CO_RETURN_ON_ERROR(result);

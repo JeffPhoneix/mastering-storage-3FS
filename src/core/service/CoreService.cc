@@ -16,9 +16,9 @@ namespace hf3fs::core {
 DEFINE_CORE_METHOD(echo, Echo)
 // 按键读取进程当前配置，应用未就绪或键不存在时将查询错误返回客户端。
 DEFINE_CORE_METHOD(getConfig, GetConfig)
-// 在配置副本上按需试更新，渲染失败直接报错，试更新失败则随渲染文本返回。
+// 模板渲染失败直接报错，副本试写失败则放入响应的 updateStatus，操作统计仍记为成功。
 DEFINE_CORE_METHOD(renderConfig, RenderConfig)
-// 读取配置管理器保存的最近记录，尚无记录也会正常应答。
+// 返回最近一次配置推送的处理记录，直接热改后仍可能查到此前的推送失败。
 DEFINE_CORE_METHOD(getLastConfigUpdateRecord, GetLastConfigUpdateRecord)
 // 按请求向本进程发送终止信号，进程退出可能早于响应送达。
 DEFINE_CORE_METHOD(shutdown, Shutdown)
@@ -29,7 +29,7 @@ DEFINE_CORE_METHOD(shutdown, Shutdown)
 CoTryTask<HotUpdateConfigRsp> CoreService::hotUpdateConfig(serde::CallContext &ctx, const HotUpdateConfigReq &req) {
   // 操作持有请求副本，等待鉴权期间用户信息和更新文本仍归本次操作所有。
   HotUpdateConfigOperation op(req);
-  // 对端信息用于日志，操作从上下文取连接和时限，鉴权或应用更新出错都会结束本次调用。
+  // handle 先在锁外鉴权，再由 ApplicationBase 持锁更新，操作计时覆盖两段等待。
   CO_INVOKE_OP_INFO(op, ctx.peer(), configAdminAuth_, ctx);
 }
 

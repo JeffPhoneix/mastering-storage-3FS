@@ -30,7 +30,7 @@ bool matchesRegisteredServicePeer(uint32_t peerIP, const flat::PersistentNodeInf
 // 按配置鉴权规则在路由中查找首个匹配节点，未命中时由调用方继续核验令牌。
 std::optional<flat::NodeId> findRegisteredServicePeer(uint32_t peerIP, const flat::RoutingInfo &routing);
 
-// 供存储目标管理按路由键返回存储节点号，此查询不套用配置鉴权的主机地址筛选。
+// StorageOperator 开启管理鉴权后先查存储成员，命中即用路由键作为节点身份，跳过远程令牌校验。
 // Storage target administration trusts registered storage membership regardless of node status.
 std::optional<flat::NodeId> findRegisteredStoragePeer(uint32_t peerIP, const flat::RoutingInfo &routing);
 

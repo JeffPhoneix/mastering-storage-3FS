@@ -5,10 +5,10 @@
 #include "fbs/core/service/CoreServiceBase.h"
 
 namespace hf3fs::core {
-// 把 Core 协议绑定到使用全局 ApplicationBase 的实现，供服务注册表按方法号分派。
+// 通过 ApplicationBase 的静态入口访问全局应用，StorageServer 未提供应用指针时注册此实现。
 class CoreService : public serde::ServiceWrapper<CoreService, CoreServiceBase> {
  public:
-  // 注册服务时传入本节点使用的校验策略，管理节点和普通服务节点可选不同实现。
+  // 注册时注入校验回调，存储服务在每次调用时才加载管理客户端。
   explicit CoreService(ConfigAdminAuth::Validator validate)
       // 将回调交给服务成员持有，使同一实例的热更新请求共用鉴权名额。
       : configAdminAuth_(std::move(validate)) {}

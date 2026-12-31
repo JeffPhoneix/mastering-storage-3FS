@@ -35,15 +35,15 @@ struct RenderConfigReq : public serde::SerdeHelper<RenderConfigReq> {
   SERDE_STRUCT_FIELD(configTemplate, std::string{});
   // 默认试更新，关闭后只返回渲染文本，跳过配置克隆和更新验证。
   SERDE_STRUCT_FIELD(testUpdate, bool{true});
-  // 试更新默认按热更新规则检查，设为假则按冷更新规则验证副本。
+  // 仅在试更新时生效，设为假也从当前配置克隆副本，只把校验规则切换为冷更新。
   SERDE_STRUCT_FIELD(isHotUpdate, bool{true});
 };
 
-// 渲染成功即可返回此响应，调用方还需单独判断试更新结果。
+// 请求试更新时，旧版 CoreService 即使渲染成功也可能因缺少运行配置而返回 kNoApplication。
 struct RenderConfigRsp : public serde::SerdeHelper<RenderConfigRsp> {
   // 保存模板展开后的原文，即使副本更新失败也可供调用方检查。
   SERDE_STRUCT_FIELD(configAfterRender, std::string{});
-  // 试更新失败时携带具体错误，未要求试更新时同样返回成功状态。
+  // 副本试写失败由此字段报告，只有请求了试更新时，kOK 才表示副本接受了变更。
   SERDE_STRUCT_FIELD(updateStatus, Status(StatusCode::kOK));
   // 只有试更新成功才填入更新后副本的完整配置，跳过或失败时为空。
   SERDE_STRUCT_FIELD(configAfterUpdate, std::string{});
@@ -59,9 +59,9 @@ struct HotUpdateConfigReq : public serde::SerdeHelper<HotUpdateConfigReq> {
   SERDE_STRUCT_FIELD(userInfo, flat::UserInfo{});
 };
 
-// 配置更新成功并调用应用通知钩子后返回，失败由外层结果传递。
+// 本地热改成功且 onConfigUpdated 已返回，按原模板复查得到 DIRTY 或 FAILED 也不改变此次成功结果。
 struct HotUpdateConfigRsp : public serde::SerdeHelper<HotUpdateConfigRsp> {
-  // 成功响应只需占位字段，客户端根据调用结果判断本次更新是否完成。
+  // 响应不携带配置版本，也不确认快照已写入磁盘。
   SERDE_STRUCT_FIELD(dummy, Void{});
 };
 
@@ -71,7 +71,7 @@ struct GetLastConfigUpdateRecordReq : public serde::SerdeHelper<GetLastConfigUpd
   SERDE_STRUCT_FIELD(dummy, Void{});
 };
 
-// 返回配置管理器最近写入的记录，直接热更新只重算配置状态，不改写此记录。
+// 推送被拒或应用失败也会覆盖旧记录，直接热更新只重算配置状态，不改写此记录。
 struct GetLastConfigUpdateRecordRsp : public serde::SerdeHelper<GetLastConfigUpdateRecordRsp> {
   // 无记录时为空，有记录时可读取更新时间、结果状态和描述，查询成功不代表该次更新成功。
   SERDE_STRUCT_FIELD(record, std::optional<app::ConfigUpdateRecord>{});

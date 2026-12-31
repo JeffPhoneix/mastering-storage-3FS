@@ -12,9 +12,9 @@ CoTryTask<void> ConfigAdminAuth::authorize(const HotUpdateConfigReq &req, serde:
   const auto cancellation = co_await folly::coro::co_current_cancellation_token;
   // 已取消的请求直接中断，不占用并发名额。
   if (cancellation.isCancellationRequested()) co_return makeError(StatusCode::kInterrupted);
-  // 为单次配置鉴权设置五秒上限，未声明超时的请求也受此限制。
+  // 最多给校验器五秒预算，本层等它返回后才判定结果是否超时。
   const Duration maxBudget = 5_s;
-  // 从请求收包后的剩余时长和本地上限中取较短者，扣除已消耗的请求时间。
+  // 请求超时以微秒计，扣除服务端收包后的耗时再取较短者，未提供正超时值时沿用五秒。
   const auto budget = std::min(maxBudget, ctx.remainingTime().value_or(maxBudget));
   // 请求预算已经耗尽时不再联系校验器。
   if (budget <= Duration::zero()) co_return makeError(RPCCode::kRequestExpired);
@@ -29,13 +29,11 @@ CoTryTask<void> ConfigAdminAuth::authorize(const HotUpdateConfigReq &req, serde:
   if (!validate_) co_return makeError(RPCCode::kConnectFailed, "Config admin validator unavailable");
   // 从实际连接提取源地址，缺失时传零让校验器判断令牌路径。
   const auto peerIP = socketPeerIP(ctx);
-  // 等待注入的校验器返回身份，此时仍占用鉴权名额。
+  // 校验器收到的是原预算，外层复查截止时间时才算上申请名额和取址的耗时。
   auto identity = co_await validate_(peerIP, req.userInfo, budget);
-  // 等待期间发生取消时优先返回中断，丢弃随后到达的身份结果。
+  // 恢复后依次检查取消、请求过期和本地超时，任一命中都会覆盖校验器返回的成功或错误。
   if (cancellation.isCancellationRequested()) co_return makeError(StatusCode::kInterrupted);
-  // 原请求自收包起的时限已到时报告请求过期。
   if (ctx.isExpired()) co_return makeError(RPCCode::kRequestExpired);
-  // 原请求尚未过期也可能超过本地鉴权时限，此时按超时拒绝更新。
   if (RelativeTime::now() >= deadline) co_return makeError(RPCCode::kTimeout);
   // 只有请求仍有效时才向上层传递校验器自身的错误。
   CO_RETURN_ON_ERROR(identity);
@@ -52,7 +50,7 @@ CoTryTask<void> ConfigAdminAuth::authorize(const HotUpdateConfigReq &req, serde:
         req.userInfo.uid.toUnderType(),
         req.render,
         req.update);
-  // 通知热更新操作可以继续，配置是否生效由后续应用调用决定。
+  // 返回时归还名额，调用方随后才等待配置锁，锁等待和写入不受这里的五秒预算约束。
   co_return Void{};
 }
 
