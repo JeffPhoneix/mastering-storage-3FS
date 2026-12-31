@@ -110,7 +110,7 @@ auto MetaOperator::runOp(Func &&func, Arg &&arg)
   auto txn = kvEngine_->createReadWriteTransaction();
   // 调用指定的 MetaStore 工厂，返回的操作可在等待期间引用本次请求。
   auto op = ((*metaStore_).*func)(std::forward<Arg>(arg));
-  // 驱动借用操作和参数，二者均保持到本次执行结束。
+  // 各轮尝试复用同一操作对象，驱动在询问重试策略前先调用操作的 retry 钩子。
   auto driver = OperationDriver(*op, arg, deadline);
   // 移交事务所有权，由驱动检查只读限制、按策略重试并调用完成钩子。
   auto result = co_await driver.run(std::move(txn), createRetryConfig(), readonly);
@@ -134,17 +134,17 @@ CoTryTask<Inode> MetaOperator::runBatch(InodeId inodeId,
   assert(op);
   // 先保留超时错误占位，缓存或驱动路径都会写入最终结果。
   Result<Inode> result = makeError(MetaCode::kOperationTimeout);
-  // 前一批可能刚发布结果，逐项回放同步和关闭请求，全部命中才跳过后续执行。
+  // 排队期间前一批可能刚发布结果，命中的同步和关闭项即使本批重试或失败也保留原应答。
   auto cached = op->replayCachedResults();
   // The driver's admission checks, which must also hold once the asynchronous
   // validation of a cached answer has finished.
-  // 缓存同步也要求服务可写且尚未到期，挂起前后都要检查。
+  // 整批历史应答可直接回放，只有用缓存回答新的数据同步时才在验证前后检查可写性和期限。
   const auto admitted = [&] { return !config_.readonly() && (!deadline || SteadyClock::now() < *deadline); };
   // 整批未能回放且允许缓存同步时，才尝试证明无需改动持久字段。
   if (!cached && config_.meta_cache().cached_data_sync() && admitted()) {
     // 仅在读缓存已启用且就绪时借用缓存，缺失时仍可执行正常事务。
     if (auto *cache = metaStore_->readCache()) {
-      // 只接受纯 DataSync 批次，延迟确认长度时还需验证本节点的归属。
+      // 仅限全批都是 DataSync，确认长度超出持久化锚点时还须核实本机仍负责该文件。
       cached = co_await op->tryCachedDataSync(*cache, *kvEngine_);
       // 异步验证期间若转为只读或超过期限，丢弃候选结果交由驱动裁决。
       if (!admitted()) cached.reset();
@@ -152,7 +152,7 @@ CoTryTask<Inode> MetaOperator::runBatch(InodeId inodeId,
   }
   // 全批回放或缓存验证成功都无需启动常规业务事务。
   if (cached) {
-    // 取出代表整批的 inode，已回放的请求仍保留各自的快照。
+    // 全量回放只取首个命中的快照代表整批，各等待项仍返回自己的历史快照。
     result = std::move(*cached);
     // 缓存路径绕过驱动，必须显式完成各等待项并发出通知。
     op->finish(result);
@@ -160,7 +160,7 @@ CoTryTask<Inode> MetaOperator::runBatch(InodeId inodeId,
   } else {
     // 批次获得执行权后才创建事务，排队期间不持有它。
     auto txn = kvEngine_->createReadWriteTransaction();
-    // 整批没有单一请求头，各请求身份和参数保留在等待项中。
+    // 批次没有统一请求头，也不启用驱动的持久幂等记录，各项分别保留请求身份。
     auto driver = OperationDriver(*op, Void{}, deadline);
     // 驱动统一处理提交、可重试错误及最终失败，两种结果都会触发批次完成。
     result = co_await driver.run(std::move(txn), createRetryConfig(), config_.readonly());
@@ -171,7 +171,7 @@ CoTryTask<Inode> MetaOperator::runBatch(InodeId inodeId,
     XLOGF_IF(FATAL, inodeId != result->id, "expected {}, get {}", inodeId, result->id);
   }
 
-  // 与入队使用同一分片锁，在所有等待项完成后原子交接或删除占位。
+  // finish 已逐项通知，跟随者可能已返回，此时才取入队用的分片锁交接执行权。
   batches_.withLock(
       [&](auto &map) {
         // 即使本批执行失败也必须按原批次编号找到占位。
@@ -198,7 +198,7 @@ CoTryTask<Rsp> MetaOperator::runInBatch(InodeId inodeId, Req req) {
   auto deadline = std::optional<SteadyTime>();
   // 非零配置才为当前请求计算操作期限。
   if (config_.operation_timeout() != 0_s) {
-    // 在排队前计时，成为执行者时把这个期限传给整批，等待本身没有定时唤醒。
+    // 排队耗用首项的执行预算，跟随者的期限不参与整批判断，等待信号也没有独立超时。
     deadline = SteadyClock::now() + config_.operation_timeout();
   }
   // req.forward is set when another meta forwarded this request to its owner;
@@ -217,13 +217,13 @@ CoTryTask<Rsp> MetaOperator::runInBatch(InodeId inodeId, Req req) {
     if (BatchedOp::mayHaveCachedResult(req)) {
       // 时间提交标记默认置真，命中时由缓存还原原响应的实际状态。
       bool timesCommitted = true;
-      // 用客户端、请求、方法、文件和用户共同定位重试结果，避免重复应用时间事件。
+      // 五个字段须全部匹配，任一 UUID 为零、结果过期或已淘汰时转入排队流程。
       if (auto cached = metaStore_->getResultCache().get({req.client.uuid, req.uuid, method, req.inode, req.user.uid},
                                                          std::nullopt,
                                                          &timesCommitted)) {
         // 用缓存保存的 inode 快照恢复对应类型的响应，无需等待正在执行的批次。
         Result<Rsp> result = Rsp(std::move(*cached));
-        // 同步响应还要告诉客户端是否已提交时间变化，避免把延迟更新当成完成。
+        // 恢复原同步的时间确认位，FUSE 收到 false 时仍保留脏标记以便后续完整同步。
         if constexpr (std::is_same_v<Req, SyncReq>) result->timesCommitted = timesCommitted;
         // A cache hit must obey the requesting client's capabilities as well.
         // 按当前请求的客户端特性适配旧快照。
@@ -257,7 +257,7 @@ CoTryTask<Rsp> MetaOperator::runInBatch(InodeId inodeId, Req req) {
     // 将适配失败限制在本请求，不影响已完成的同批请求。
     if (!supported) result = makeError(supported.error());
   }
-  // 按排队后是否回放分别记录最终状态。
+  // 创建也可能在事务中凭目录项识别重试，统计时以等待项最终的回放标记为准。
   guard.finish(result, waiter.replayed);
   // 返回单项结果后，本协程持有的等待项即可释放。
   co_return result;
@@ -339,7 +339,7 @@ MetaOperator::MetaOperator(const Config &cfg,
 // 在启动工作协程前按需初始化根布局并准备日志及回收队列。
 CoTryTask<void> MetaOperator::init(std::optional<Layout> layout) {
   XLOGF(INFO, "MetaOperator::init");
-  // 只有服务端提供布局时才请求初始化文件系统。
+  // MetaServer 使用内存库时传入初始根布局，未传布局时不调用 initFs。
   if (layout.has_value()) {
     // 通过普通事务驱动执行根目录初始化，失败时不再启动后续组件。
     CO_RETURN_ON_ERROR(co_await runOp(&MetaStore::initFs, *layout));
@@ -388,7 +388,7 @@ void MetaOperator::start(CPUExecutorGroup &exec) {
         metaStore_->getResultCache().pruneExpired();
         co_return;
       },
-      // 每分钟触发一次清扫，单项有效期由缓存配置决定。
+      // 一分钟是清扫间隔，查找时也会检查到期时间，无需等到下一轮清扫。
       [] { return 1_min; });
   bgRunner_->start(
       "top_inodes",
@@ -409,7 +409,7 @@ void MetaOperator::start(CPUExecutorGroup &exec) {
   bgRunner_->start(
       "idempotent_clean",
       [&]() -> CoTask<void> {
-        // 仅当前路由中编号最小的活动元数据节点执行，缺少路由也跳过本轮。
+        // 每轮只按本机路由快照判断一次，缺少路由或本机不是最小编号的活跃 Meta 就跳过。
         if (!isFirstMeta(*mgmtd_, nodeId_)) co_return;
 
         // 首次从幂等键前缀开始，后续以已完成页的末键继续。
@@ -430,7 +430,7 @@ void MetaOperator::start(CPUExecutorGroup &exec) {
           auto result = co_await kv::WithTransaction(strategy).run(
               std::move(txn),
               [&](kv::IReadWriteTransaction &txn) -> CoTryTask<std::pair<std::string, bool>> {
-                // 每页最多读取两千零四十八条，按记录时间和配置有效期清除过期键。
+                // 从上页末键之后最多读 2048 条，仅当记录时间加保留期严格早于本次扫描时刻才删除。
                 co_return co_await Idempotent::clean(txn, prev, config_.idempotent_record_expire(), 2048, t, c);
               });
           // 读取、删除或提交最终失败时，不能使用本页的游标和统计量。
@@ -482,7 +482,7 @@ void MetaOperator::afterStop() {
   // 启动阶段创建过跟踪器才需要处理剩余访问时间。
   if (atimeTracker_) {
     XLOGF(INFO, "MetaOperator stop atimeTracker");
-    // 停止定时刷新并尽力写出剩余缓冲，失败由跟踪器记录。
+    // 先等定时刷新退出，再尝试写出剩余缓冲，停机这轮不重试失败的事务。
     atimeTracker_->stopAndJoin();
     // 最后一次刷新尝试结束后释放缓冲和跟踪器。
     atimeTracker_.reset();
@@ -592,7 +592,7 @@ CoTryTask<void> MetaOperator::prepareTransfer(SetAttrReq &req) {
   co_return Void{};
 }
 
-// 承接服务包装器已按操作表判定访问级别的 JSON 请求。
+// 管理连接可跳过动态准入，所有 JSON 请求在此仍须通过外层校验和配置要求的认证。
 CoTryTask<JsonRsp> MetaOperator::jsonRequest(JsonReq req) {
   // 在查询用户库前检查载荷、响应容量和绑定 inode 的合法性。
   CO_RETURN_ON_ERROR(req.valid());
@@ -614,7 +614,7 @@ CoTryTask<AuthRsp> MetaOperator::authenticate(AuthReq req) {
 CoTryTask<StatFsRsp> MetaOperator::statFs(StatFsReq req) {
   // 按配置核实查询者，容量查询会沿用该身份。
   AUTHENTICATE(req.user);
-  // 由 StatFsOp 向文件辅助组件取得空间统计或返回查询错误。
+  // FileHelper 按 statfs_cache_time 判断快照是否过期，后台运行中若无有效快照就返回资源忙。
   co_return co_await runOp(&MetaStore::statFs, req);
 }
 
@@ -622,7 +622,7 @@ CoTryTask<StatFsRsp> MetaOperator::statFs(StatFsReq req) {
 CoTryTask<StatRsp> MetaOperator::stat(StatReq req) {
   // 先取得路径权限检查所需的用户身份。
   AUTHENTICATE(req.user);
-  // 工厂按读缓存就绪状态选择查询实现，驱动统一适配返回特性。
+  // 工厂按读缓存就绪状态选择查询实现，runOp 在驱动返回后适配客户端特性。
   co_return co_await runOp(&MetaStore::stat, req);
 }
 
@@ -630,7 +630,7 @@ CoTryTask<StatRsp> MetaOperator::stat(StatReq req) {
 CoTryTask<BatchStatRsp> MetaOperator::batchStat(BatchStatReq req) {
   // 这组编号共用同一请求身份，认证失败时整组提前返回。
   AUTHENTICATE(req.user);
-  // 统一适配旧客户端无法表示的特殊文件及其版本标签。
+  // 旧客户端无法表示的特殊文件会被置为空项，对应版本清零以免被当成缓存命中。
   co_return co_await runOp(&MetaStore::batchStat, req);
 }
 
@@ -654,7 +654,7 @@ CoTryTask<GetRealPathRsp> MetaOperator::getRealPath(GetRealPathReq req) {
 CoTryTask<OpenRsp> MetaOperator::open(OpenReq req) {
   // 在打开目标并检查访问权限前核实调用者。
   AUTHENTICATE(req.user);
-  // 将按编号或路径打开的请求交给同一操作，由驱动处理事务结果。
+  // 仅无会话、不含 O_CREAT 和 O_TRUNC 的纯读打开能跳过写事务提交。
   co_return co_await runOp(&MetaStore::open, req);
 }
 
@@ -686,7 +686,7 @@ CoTryTask<SyncRsp> MetaOperator::sync(SyncReq req) {
   if (node == distributor_->nodeId()) {
     // 先复制调度键，避免依赖移动后请求的内容。
     auto inodeId = req.inode;
-    // 由批次合并长度证据，必要时经 FileHelper 查询存储块长度。
+    // 进入常规批次事务后还会按读版本复核归属，已失去归属时返回 kBusy 让客户端重试。
     co_return co_await runInBatch<SyncReq, SyncRsp>(inodeId, std::move(req));
   // 选中其他节点或尚无归属时交给转发器判断能否发送。
   } else {
@@ -708,7 +708,7 @@ CoTryTask<CloseRsp> MetaOperator::close(CloseReq req) {
     co_return co_await runInBatch<CloseReq, CloseRsp>(inodeId, std::move(req));
   // 非本机归属时不在入口节点重复清除会话。
   } else {
-    // 等待目标节点的关闭响应，转发失败也直接传给原调用方。
+    // 转发排队超时和发出后的 RPC 错误都可返回 kForwardTimeout，后者无法断定远端未关闭。
     co_return co_await forward_->forward<CloseReq, CloseRsp>(node, std::move(req));
   }
 }
@@ -733,7 +733,7 @@ CoTryTask<CreateRsp> MetaOperator::create(CreateReq req) {
     // try open first.
     // 尝试打开已有目标，末项缺失时操作会把请求原地改为父目录编号和文件名。
     auto result = co_await runOp(&MetaStore::tryOpen, req);
-    // 打开成功直接返回，失败后若仍含父路径则没有得到可合批的目标。
+    // 失败后靠路径是否已改写判断能否继续，仅凭 kNotFound 无法区分中间目录和末项缺失。
     if (result.hasValue() || req.path.path->has_parent_path()) {
       // 保留打开结果或原始解析错误，不对未解析路径盲目创建。
       co_return result;
@@ -816,7 +816,7 @@ CoTryTask<ListRsp> MetaOperator::list(ListReq req) {
 CoTryTask<HardLinkRsp> MetaOperator::hardLink(HardLinkReq req) {
   // 使用同一调用者身份解析原目标并检查新父目录权限。
   AUTHENTICATE(req.user);
-  // 由硬链接操作检查重试标识和名称冲突，再更新目录项与目标 inode。
+  // 已有目标目录项的非零 UUID 与请求相同时按重试处理，避免再次增加链接计数。
   co_return co_await runOp(&MetaStore::hardLink, req);
 }
 
@@ -849,7 +849,7 @@ CoTryTask<SetAttrRsp> MetaOperator::setAttr(SetAttrReq req) {
   if (node == distributor_->nodeId()) {
     // 保存直接定位的 inode 编号，随后将请求移入等待项。
     auto parentId = req.path.parent;
-    // 等待本项属性结果，权限错误可独立于同批其他请求返回。
+    // 权限错误按项返回，成功项共享整批最终快照，可能看见同批后续修改。
     co_return co_await runInBatch<SetAttrReq, SetAttrRsp>(parentId, std::move(req));
   // 目标归属其他节点时不在本地改写属性。
   } else {
@@ -926,7 +926,7 @@ CoTryTask<BatchUpdateAtimeRsp> MetaOperator::batchUpdateAtime(BatchUpdateAtimeRe
       local.push_back(id);
     // 其余编号按远端归属分组。
     } else {
-      // 再次读取当前归属作为分组键，两次查询之间节点视图可能变化。
+      // 两次选点之间视图可能变化，若第二次选中本机，Forward::check 会触发禁止自转发的致命检查。
       remote[distributor_->getServer(id)].push_back(id);
     }
   }
@@ -937,7 +937,7 @@ CoTryTask<BatchUpdateAtimeRsp> MetaOperator::batchUpdateAtime(BatchUpdateAtimeRe
   // 没有远端分组即可应答，无需等待后台刷新。
   if (remote.empty()) co_return BatchUpdateAtimeRsp{};
 
-  // 本次各个转发子请求共用访问时间上报的超时配置。
+  // 各组分别使用这个 RPC 超时，等待转发名额另受 queue_timeout 限制。
   auto fwdTimeout = atimeTracker_->forwardTimeout();
   // 收集待执行的协程，等所有节点分组构造完后统一等待。
   std::vector<CoTask<void>> tasks;
@@ -977,11 +977,11 @@ CoTryTask<ReportReadSessionsRsp> MetaOperator::reportReadSessions(ReportReadSess
   // runOp, so it records its own operation metrics, including the directory round trip.
   // 该路径绕过事务驱动，单独统计含目录服务往返的耗时。
   OperationRecorder::Guard guard(OperationRecorder::server(), MetaSerde<>::getRpcName(req), req.user.uid);
-  // 管理器校验编号和上报时间，过期或超前过多的报告不能续期。
+  // 采样早于允许窗口或领先服务端超过 5 秒时整批拒绝，保护期从目录接收时起算。
   auto result = co_await readSessions_->report(req);
   // 将目录未就绪、上报失败或成功记入同一操作指标。
   guard.finish(result);
-  // 将实际报告结果返回挂载端，失败不会被转换为空成功。
+  // 分片出错时将失败返回挂载端，其他分片已接收的续期不会撤销。
   co_return result;
 }
 
@@ -989,7 +989,7 @@ CoTryTask<ReportReadSessionsRsp> MetaOperator::reportReadSessions(ReportReadSess
 CoTryTask<QueryReadSessionsRsp> MetaOperator::queryReadSessions(QueryReadSessionsReq req) {
   // 查询同样不走事务驱动，独立记录请求总耗时。
   OperationRecorder::Guard guard(OperationRecorder::server(), MetaSerde<>::getRpcName(req), req.user.uid);
-  // 目录查询任一分组报错即返回错误，持有项以完整生存期作为上界。
+  // 旧协议无法表示未知状态，任一分片失败即返回首个错误，本机 GC 则通过 check 保留可用项。
   auto result = co_await readSessions_->query(req);
   // 按查询最终状态完成计量，不将查询失败统计为空闲。
   guard.finish(result);

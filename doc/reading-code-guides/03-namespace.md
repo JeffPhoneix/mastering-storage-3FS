@@ -80,7 +80,7 @@ auto requestOpen = [&](SessionId session, bool ownsSession) {
 CoTryTask<OpenRsp> MetaOperator::open(OpenReq req) {
   // 在打开目标并检查访问权限前核实调用者。
   AUTHENTICATE(req.user);
-  // 将按编号或路径打开的请求交给同一操作，由驱动处理事务结果。
+  // 仅无会话、不含 O_CREAT 和 O_TRUNC 的纯读打开能跳过写事务提交。
   co_return co_await runOp(&MetaStore::open, req);
 ```
 

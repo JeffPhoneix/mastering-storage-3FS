@@ -65,7 +65,7 @@ class MetaOperator : public folly::NonCopyableNonMovable {
   // 让服务包装器和 JSON 分派读取同一份实时策略。
   const Config &config() const { return config_; }
 
-  // 有根布局时先初始化文件系统，再准备事件日志和回收组件。
+  // MetaServer 仅为内存库传入根布局，其他后端直接准备事件日志和回收组件。
   CoTryTask<void> init(std::optional<Layout> rootLayout);
 
   // 由服务端提供后台执行器组，在初始化成功后启动各组件。
@@ -81,13 +81,13 @@ class MetaOperator : public folly::NonCopyableNonMovable {
   // 返回按当前认证策略处理后的调用者身份。
   CoTryTask<AuthRsp> authenticate(AuthReq req);
 
-  // 查询文件系统容量，具体空间统计由文件辅助组件提供。
+  // 读取后台刷新的容量快照，过期时让调用方稍后重试。
   CoTryTask<StatFsRsp> statFs(StatFsReq req);
 
-  // 按请求中的定位信息读取属性，允许客户端携带已缓存的版本。
+  // 按路径或 inode 查询属性，条件查询可用版本确认客户端已有副本。
   CoTryTask<StatRsp> stat(StatReq req);
 
-  // 将请求指定的路径解析为客户端所需的真实路径。
+  // 有路径时跟随链接解析，仅给 inode 时只支持回溯目录的绝对路径。
   CoTryTask<GetRealPathRsp> getRealPath(GetRealPathReq req);
 
   // 打开已存在的目标，具体访问检查和会话处理交给存储层操作。
@@ -105,7 +105,7 @@ class MetaOperator : public folly::NonCopyableNonMovable {
   // 创建保存目标路径的符号链接。
   CoTryTask<SymlinkRsp> symlink(SymlinkReq req);
 
-  // 按请求中的特殊文件类型创建目录项。
+  // 在父目录下创建特殊文件，例如命名管道或套接字。
   CoTryTask<MknodRsp> mknod(MknodReq req);
 
   // 删除请求由入口节点执行，递归策略由请求和服务端检查共同决定。
@@ -129,7 +129,7 @@ class MetaOperator : public folly::NonCopyableNonMovable {
   // 有路径时单独解析目标，仅有 inode 时与同一目标的其他请求合批。
   CoTryTask<SetAttrRsp> setAttr(SetAttrReq req);
 
-  // 为客户端指定的会话写入清理记录。
+  // 成功只确认清理记录已写入，会话管理器扫描后才删除匹配会话并按配置安排补充关闭。
   CoTryTask<PruneSessionRsp> pruneSession(PruneSessionReq req);
 
   CoTryTask<DropUserCacheRsp> dropUserCache(DropUserCacheReq req);
@@ -139,7 +139,7 @@ class MetaOperator : public folly::NonCopyableNonMovable {
 
   CoTryTask<TestRpcRsp> testRpc(TestRpcReq req);
 
-  // 按输入编号批量查询属性，结合返回版本判断空项是否表示缓存仍有效。
+  // 按编号批查属性，空项只有回显同一位置的非零请求版本才表示客户端副本仍有效。
   CoTryTask<BatchStatRsp> batchStat(BatchStatReq req);
 
   // 按路径批量查询，每个位置可独立携带 inode 或失败状态。
@@ -158,7 +158,7 @@ class MetaOperator : public folly::NonCopyableNonMovable {
   CoTryTask<BatchUpdateAtimeRsp> batchUpdateAtime(BatchUpdateAtimeReq req);
   // 向目录服务上报挂载端仍在读取的 inode。
   CoTryTask<ReportReadSessionsRsp> reportReadSessions(ReportReadSessionsReq req);
-  // 按输入顺序返回读会话保护状态，持有时用完整生存期表示。
+  // 按输入顺序返回保护期上界，持有时用向上取整的完整秒数，空闲时为零。
   CoTryTask<QueryReadSessionsRsp> queryReadSessions(QueryReadSessionsReq req);
 
  private:
@@ -173,7 +173,7 @@ class MetaOperator : public folly::NonCopyableNonMovable {
   template <typename>
   FRIEND_TEST(TestCreate, batch);
 
-  // 映射项存在即表示该 inode 已有批次占位，项内只登记下一批。
+  // 本节点每个调度键只有一个执行批次，映射项只保存仍可追加请求的下一批。
   class Batch {
    public:
     // 在分片锁内同时登记下一批及其首个请求的唤醒信号。
@@ -191,7 +191,7 @@ class MetaOperator : public folly::NonCopyableNonMovable {
         // 通知调用方可删除占位，让下次请求直接启动。
         return false;
       }
-      // 只唤醒后继批次的执行者，其余请求等待各自结果。
+      // 只通知后继批次的执行者，分片锁阻止新请求在通知和清空指针之间追加。
       nextBaton->post();
       // 清除已交接的批次地址，后续到达的请求必须另组一批。
       next = nullptr;
@@ -213,7 +213,7 @@ class MetaOperator : public folly::NonCopyableNonMovable {
 
   // 为一次事务执行读取退避上限、重试次数及提交结果不明时的默认策略。
   kv::FDBRetryStrategy::Config createRetryConfig() const;
-  // 每次构造独立的重试策略，避免跨操作共享重试状态。
+  // 用当前配置构造独立策略，runOp 和 runBatch 则把配置交给驱动按操作调整。
   kv::FDBRetryStrategy createRetryStrategy() const { return kv::FDBRetryStrategy(createRetryConfig()); }
 
   // 用 MetaStore 的成员函数创建具体操作，由返回类型推导对应响应。
@@ -272,7 +272,7 @@ class MetaOperator : public folly::NonCopyableNonMovable {
           if (num_reqs && num_reqs % 1024 == 0) {
             XLOGF(WARN, "{} batch operations on {}", num_reqs, inodeId);
           }
-          // 只登记引用，由批次完成逻辑填写结果并唤醒本请求。
+          // 跟随者的等待项留在自身协程中，直到整批收尾时收到单项结果。
           next->add(waiter);
         }
         // 追加和拒绝都不转交执行权，调用方只读取等待项。
@@ -335,7 +335,7 @@ class MetaOperator : public folly::NonCopyableNonMovable {
   // 拥有构造具体操作的 MetaStore 及其中的同步和关闭结果缓存。
   std::unique_ptr<MetaStore> metaStore_;
 
-  // 按 inode 哈希到六十三个互斥分片，同一分片的入队与交接串行修改映射。
+  // 创建按父目录编号、其余批请求按目标编号分到 63 片，片锁只保护排队和交接，不覆盖事务执行。
   Shards<std::map<InodeId, Batch>, 63> batches_;
 
   // 停止阶段置位，幂等记录扫描在下一页开始前观察该标志。

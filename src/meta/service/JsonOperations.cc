@@ -47,9 +47,9 @@ struct Parsed {
   // 持有参数对象，允许处理协程挂起后继续读取字段。
   folly::dynamic args;
 };
-// 准入与执行分别调用同一解析器，确保两次按相同规则选择操作。
+// 动态准入与执行共用解析规则，跳过动态准入的管理连接也须在执行时解析。
 Result<Parsed> parse(const JsonReq &req) {
-  // 先限制请求和响应容量并排除虚拟 inode，再解析不透明正文。
+  // 正文和响应上限都须在 1 字节到 16 MiB 之间，绑定目标不能是虚拟 inode。
   RETURN_ON_ERROR(req.valid());
   try {
     // 将正文解析为动态对象，语法错误在本函数内转换为参数错误。
@@ -68,9 +68,8 @@ Result<Parsed> parse(const JsonReq &req) {
       // 格式不符时停止分派，不尝试隐式转换。
       return makeError(StatusCode::kInvalidArg, "version must be an integer and args an object");
     }
-    // 逐项查找受支持的名称与版本组合，任一匹配即可结束扫描。
+    // 同名操作可有多个版本，查找时不回退到其他版本。
     for (const auto &operation : operations) {
-      // 两个字段必须同时命中，防止同名不同版本误用处理函数。
       if (doc["op"].asString() == operation.name && version.asInt() == operation.version) {
         // 将参数移出局部变量，表项本身仍由静态数组持有。
         return Parsed{&operation, std::move(args)};
@@ -78,9 +77,8 @@ Result<Parsed> parse(const JsonReq &req) {
     }
     // 格式正确但找不到对应版本时返回不支持，区别于参数错误。
     return makeError(StatusCode::kNotSupported, "unsupported JSON operation or version");
-  // 在 Folly 解析和取值边界截获标准异常。
   } catch (const std::exception &) {
-    // 向 RPC 调用方统一报告无效报文。
+    // 将解析或字段取值抛出的标准异常统一转成参数错误。
     return makeError(StatusCode::kInvalidArg, "invalid JSON request");
   }
 }
@@ -178,11 +176,11 @@ CoTryTask<OperationResult> chown(MetaOperator &meta, const JsonReq &req, const f
   // Keep the caller's identity, request id, addresses and features for auditing and capability checks.
   // 覆盖新请求的公共头，沿用外层请求标识、身份、地址和客户端特性。
   static_cast<ReqBase &>(setAttr) = static_cast<const ReqBase &>(req);
-  // 等待普通属性入口重新核实权限，并按路径或 inode 选择执行方式。
+  // setAttr 先清除传入的能力和转让目标，再按配置认证，子项走路径解析，绑定对象按编号分派。
   auto rsp = co_await meta.setAttr(std::move(setAttr));
   // 权限、转发或事务失败时不构造成功正文和失效列表。
   CO_RETURN_ON_ERROR(rsp);
-  // 从返回的 inode 快照读取实际生效的权限，避免回显未生效的输入。
+  // 直接按编号合批时，快照还可能包含同批后续请求对属主或权限的修改。
   const auto &acl = rsp->stat.acl;
   // 响应使用解析后的真实目标编号及最终属主、组和权限位。
   folly::dynamic result = folly::dynamic::object("inode", rsp->stat.id.toHexString())("uid", acl.uid.toUnderType())(
@@ -190,7 +188,7 @@ CoTryTask<OperationResult> chown(MetaOperator &meta, const JsonReq &req, const f
       acl.gid.toUnderType())("perm", acl.perm.toUnderType());
   // 仅在快照保留原属主时输出该字段。
   if (rsp->stat.originalOwner) result["original_owner"] = rsp->stat.originalOwner->toUnderType();
-  // 将真正改动的 inode 交给 FUSE 失效，子项操作不能只失效父目录。
+  // 即使属性值未变也返回目标编号，供 FUSE 在子项操作成功时失效子项而非父目录。
   co_return OperationResult{std::move(result), {rsp->stat.id}};
 }
 }  // namespace
@@ -200,7 +198,7 @@ serde::MethodAccess JsonOperations::access(const JsonReq &req) {
   // 此处只解析注册项，不调用处理函数。
   auto parsed = parse(req);
   // Invalid/unknown requests are rejected without execution, even for read peers.
-  // 解析失败按读级别进入报错路径，执行阶段会再次解析并拒绝。
+  // 读级别只影响连接准入，后续外层校验或认证也可能先于再次解析返回错误。
   return parsed ? parsed->operation->access : Access::Read;
 }
 
@@ -219,19 +217,17 @@ CoTryTask<JsonRsp> JsonOperations::execute(MetaOperator &meta, const JsonReq &re
   auto result = co_await parsed->operation->handler(meta, req, parsed->args);
   // 业务错误直接沿 RPC 返回，无需再序列化正文。
   CO_RETURN_ON_ERROR(result);
-  // 用编码后的字符串长度衡量实际响应字节数。
   std::string payload;
   try {
     // 处理函数可能已完成元数据写入，此处才开始构造传输正文。
     payload = folly::toJson(result->body);
-  // 将编码库抛出的异常限制在响应转换边界。
   } catch (const std::exception &) {
     // 序列化失败返回 I/O 错误，不能据此推断此前的变更已回滚。
     co_return makeError(StatusCode::kIOError, "cannot serialize JSON response");
   }
-  // 正文恰好填满调用方声明的可用容量时仍可返回。
+  // 按编码后的字节数比较，FUSE 的 ioctl 传入容量减一，为末尾的零字节留出空间。
   if (payload.size() > req.maxResponseSize) {
-    // 超限时不截断 JSON，也不会撤销已完成的操作。
+    // 超限不撤销写入，也不返回失效列表，绑定目录的 ioctl 此时只能按绑定编号失效目录。
     co_return makeError(MetaCode::kFileTooLarge, "JSON response exceeds caller limit");
   }
   // 正文与缓存失效列表分别移交给响应，后者不占正文容量。
