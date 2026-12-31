@@ -52,20 +52,20 @@ Result<Void> EcWorkerServer::beforeStart() {
   std::weak_ptr<core::NewCoreService> weakCoreService = coreService_;
   // 将节点身份和服务组信息交给管理客户端构造心跳。
   mgmtdClient_->setAppInfoForHeartbeat(appInfo());
-  // 安装心跳响应中的配置接收器，监听器失败时管理客户端不推进配置版本。
+  // 心跳成功后序号已递增，若监听器返回错误，下次心跳仍上报旧配置版本。
   mgmtdClient_->setServerConfigListener(
       // 管理端下发配置正文，并将版本号作为此次更新的描述。
       [weakCoreService](const String &configContent, const String &configDesc) -> Result<Void> {
         // 临时取得强引用，使 Core 在本次配置更新结束前保持存活。
         if (auto coreService = weakCoreService.lock()) {
-          // Core 在应用互斥锁下检查是否允许推送并应用配置，成功后通知应用保存配置。
+          // Core 持锁检查推送权限，指定配置文件或使用本地默认配置时返回 kCannotPushConfig。
           return coreService->updateConfig(configContent, configDesc);
         } else {
           // Core 已销毁时明确报告更新失败，避免将未生效的版本确认为已应用。
           return makeError(StatusCode::kConfigUpdateFailed, "core service is dead!");
         }
       });
-  // 心跳组装时调用此函数取得节点当前的配置状态。
+  // 心跳另行读取运行配置与预期配置的比对状态，更新成功也可能报 DIRTY。
   mgmtdClient_->setServerConfigStatusGetter([weakCoreService]() -> ConfigStatus {
     // 只在查询期间持有 Core，避免停机后访问失效对象。
     if (auto coreService = weakCoreService.lock()) {
@@ -100,7 +100,7 @@ Result<Void> EcWorkerServer::beforeStart() {
                                                           *mgmtdClientForServer_,
                                                           // 从服务器后台线程池选取执行器供存储客户端启动。
                                                           &tpg().bgThreadPool().randomPick());
-  // 工厂无法创建或启动客户端时返回空指针，此处按致命错误终止启动。
+  // 工厂创建或启动失败会返回空指针，此检查无法识别成功启动的非 Blob 实现。
   XLOGF_IF(FATAL, !storageClient_, "Failed to create storage client!");
 
   // 构造操作器即启动转换、重同步、回收和校验任务，无需等待 echo 请求。
@@ -110,7 +110,7 @@ Result<Void> EcWorkerServer::beforeStart() {
   auto appInfo = this->appInfo();
   // 节点编号无效会触发致命日志，此检查位于操作器创建之后。
   XLOGF_IF(FATAL, !appInfo.nodeId, "Invalid nodeId {}", appInfo.nodeId);
-  // 严格按 EcWorkerSerde 匹配服务组，找不到时返回无效服务名错误，不回退到首组。
+  // 未匹配到 EcWorkerSerde 时，Server::start 将 kInvalidServiceName 传回两阶段应用，应用按致命错误终止启动。
   RETURN_ON_ERROR(addSerdeService(std::make_unique<EcWorkerService>(*operator_), true));
   // 共享注册 Core，未匹配名称时默认回退到首组，注册错误直接返回。
   RETURN_ON_ERROR(addSerdeService(coreService_));
@@ -123,7 +123,7 @@ Result<Void> EcWorkerServer::beforeStart() {
 
 // 先停止会提交存储请求的后台任务，此时服务组和客户端仍在。
 Result<Void> EcWorkerServer::beforeStop() {
-  // 把停止协程调度到处理线程池并同步等待，期间先请求取消编码，再停止扫描和协调器并回收执行器。
+  // 同步等待停机协程，先请求取消编码并等扫描退出，避免遍历协调器表时重同步扫描仍在增删表项。
   operator_->stop().scheduleOn(&tpg().procThreadPool().randomPick()).start().wait();
   // 停止协程返回后销毁操作器，尚未停掉的回显接口不会访问其引用。
   operator_.reset();
@@ -137,7 +137,6 @@ Result<Void> EcWorkerServer::afterStop() {
   if (storageClient_) {
     // 先停用依赖管理路由的存储客户端，再关闭管理请求循环。
     storageClient_->stop();
-    // 释放服务器持有的存储客户端引用。
     storageClient_.reset();
   }
   // 把异步管理客户端的停止流程接入同步钩子，等待结束后才能拆除底层网络。
@@ -150,11 +149,10 @@ Result<Void> EcWorkerServer::afterStop() {
       mgmtdClient_.reset();
     }
   }());
-  // 最后检查为管理桩提供通信上下文的网络客户端是否存在。
+  // 管理请求循环已退出，桩工厂不再需要从后台客户端取得通信上下文。
   if (backgroundClient_) {
     // 等待出站网络客户端停机，避免在管理请求仍使用通信资源时提前回收。
     backgroundClient_->stopAndJoin();
-    // 网络停止完成后释放服务器独占的客户端对象。
     backgroundClient_.reset();
   }
   // 交还控制权，由网络基类继续停止共享和独立线程池。

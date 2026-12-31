@@ -49,7 +49,7 @@ class EcWorkerServer : public net::Server {
     // 将启动器中的通用管理客户端配置初始化为服务端默认值。
     LauncherConfig() { mgmtd_client() = hf3fs::client::MgmtdClientForServer::Config{}; }
   };
-  // 启动时从管理端取得配置模板，并从路由中的节点记录补充标签。
+  // 启动时通过管理端补齐节点信息，只有未指定配置文件且未选用本地默认配置时才向它取模板。
   using RemoteConfigFetcher = core::launcher::ServerMgmtdClientFetcher;
   // 将本节点类型、配置获取器和实际服务器绑定到通用启动流程。
   using Launcher = core::ServerLauncher<EcWorkerServer>;
@@ -90,9 +90,9 @@ class EcWorkerServer : public net::Server {
   // 正常退出由应用先调用 stopAndJoin，再销毁服务器对象。
   ~EcWorkerServer() override;
 
-  // 服务组启动前建立路由、启动后台操作器并注册两个 RPC 服务。
+  // 服务组已完成 setup，先刷新路由并启动后台任务，再注册 RPC，返回成功后各组才开始接收请求。
   Result<Void> beforeStart() final;
-  // 服务组停止前等待操作器退出，此时处理线程池仍可调度协程。
+  // 正常停机时操作器已构造，服务组尚未停止，借处理线程池等待后台任务退出。
   Result<Void> beforeStop() final;
   // 各组停止后按依赖顺序关闭存储、管理和出站网络客户端。
   Result<Void> afterStop() final;

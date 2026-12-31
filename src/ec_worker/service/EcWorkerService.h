@@ -6,7 +6,7 @@
 
 namespace hf3fs::ec_worker::server {
 
-// 沿用 EcWorkerSerde 的服务号和访问表，方法号 1 的 echo 可由只读白名单中的调用方访问。
+// 框架按 EcWorkerSerde 的服务号 0xF0 分派请求，方法号 1 的 echo 通过只读白名单检查。
 class EcWorkerService : public serde::ServiceWrapper<EcWorkerService, EcWorkerSerde> {
  public:
   // 注册服务时借用服务器已创建的操作器，构造包装对象不会再启动一套后台任务。
@@ -17,7 +17,7 @@ class EcWorkerService : public serde::ServiceWrapper<EcWorkerService, EcWorkerSe
 #define DEFINE_SERDE_SERVICE_METHOD_FULL(svc, name, Name, id, reqtype, rsptype) \
   CoTryTask<rsptype> name(serde::CallContext &ctx, const reqtype &req);
 
-// 按协议清单展开声明，当前仅包含 echo。
+// 这份方法表也供操作器声明接口，当前服务直接实现唯一的 echo，无需转交操作器。
 #include "ec_worker/protocol/EcWorkerServiceDef.h"
 
 // 结束本次声明展开，避免后续包含协议表时沿用这里的宏。

@@ -12,7 +12,7 @@ void EcWorkerChainData::clear() {
   reconstructRemainChains.clear();
 }
 
-// 调用方须排除并发写入，此处只通过原子指针同步快照读者。
+// 调用方须排除并发写入，此处重置工作副本并发布快照，不会清除 KV 中的活跃索引。
 void EcWorkerChainState::clear() {
   // 先在写侧完成两项重置，读者此时仍可使用旧快照。
   mutableData.clear();
@@ -24,19 +24,17 @@ void EcWorkerChainState::clear() {
 std::shared_ptr<EcWorkerChainState> EcWorkerState::getChain(flat::ChainId chainId) const {
   // 只查询本进程已登记的链，不在此处访问持久化记录。
   auto it = chainStates.find(chainId);
-  // 命中时复用写侧发布快照所用的同一对象。
   if (it != chainStates.end()) {
     // 复制共享指针，使调用者可在迭代器销毁后继续持有该对象。
     return it->second;
   } else {
-    // 未命中时临时提供 NORMAL 快照，对这个临时对象的修改不会进入表中。
+    // 首次巡检若尚无表项，withConstData 从临时快照读到 NORMAL，后续写入另行登记。
     return std::make_shared<EcWorkerChainState>();
   }
 }
 
 // 供 withMutableData 在写入前登记链，避免只更新临时返回值。
 void EcWorkerState::ensureChainExist(flat::ChainId chainId) {
-  // 先查询已有表项，常规进度更新可复用原状态。
   auto it = chainStates.find(chainId);
   // 仅缺失时才分配写侧数据和初始快照。
   if (it == chainStates.end()) {

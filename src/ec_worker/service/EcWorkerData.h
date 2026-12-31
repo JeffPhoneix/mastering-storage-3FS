@@ -14,27 +14,27 @@ namespace hf3fs::ec_worker::server {
 enum class ChainResyncState {
   // 检查链健康状况，持久化此状态时移除活跃恢复索引。
   NORMAL = 0,
-  // 已决定恢复或需重新选盘，下一步创建备用目标和临时链。
+  // 初次恢复或重新选盘都先禁用原链各目标，再中断关联 CR 链上的编码，随后创建备用目标和临时链。
   NEED_RESYNC = 1,
   // 临时链已建立，按剩余 CR 链逐条重建，选盘时仍需计入空间预留。
   TARGET_CREATED = 2,
-  // 重建清单已耗尽，仍须启用恢复目标并检查原 EC 链的新版本。
+  // 重建清单已耗尽，启用前若找不到备用目标或查出盘故障，仍要退回 NEED_RESYNC。
   RECONSTRUCTED = 3,
 };
 
-// 按原 EC 链编号存入 KV 的恢复记录，协调器初始化时读取它并校正活跃索引。
+// 协调器按原 EC 链号读取恢复记录，初始化时即使校正活跃索引失败，仍用读到的记录发布快照。
 DEFINE_SERDE_HELPER_STRUCT(ResyncChainStatus) {
   // 与活跃索引在同一事务更新，只有非 NORMAL 状态保留索引键。
   SERDE_STRUCT_FIELD(state, ChainResyncState::NORMAL);
-  // 保存尚未完成的 CR 链编号，每完成一条就从尾部移除并写回进度。
+  // 仅在整条 CR 链重建完成后移除尾项并写回，重启时没有页内游标可供续读。
   SERDE_STRUCT_FIELD(reconstructRemainChains, std::vector<flat::ChainId>{});
   // 标识接收重建数据的备用目标，供查盘和启用阶段定位。
   SERDE_STRUCT_FIELD(backupTargetId, flat::TargetId{});
   // 记录创建备用目标时为其分配的临时链编号，与原 EC 链编号分开。
   SERDE_STRUCT_FIELD(backupChainId, flat::ChainId{});
-  // 离线时长从上次记录的健康检查时间起算，零值不能单凭超时触发恢复。
+  // 离线超时从最近写入的巡检或恢复完成时间起算，零值不能单凭超时触发恢复。
   SERDE_STRUCT_FIELD(lastServeTime, UtcTime{});
-  // 保存健康检查时的 EC 链版本，启用后刷新到的版本必须严格更大。
+  // 启用后刷新到的链版本须严格大于此记录值，写回 NORMAL 时仍保留原值。
   SERDE_STRUCT_FIELD(ecChainVersion, flat::ChainVersion{});
   // where the backup target was placed, recorded so reservation accounting does not depend on
   // the backup target being visible in a routing info snapshot. 0 = written by an old version.
@@ -44,24 +44,24 @@ DEFINE_SERDE_HELPER_STRUCT(ResyncChainStatus) {
   SERDE_STRUCT_FIELD(backupDiskIndex, uint32_t{0});
 };
 
-// 协调器每步从已发布快照复制一份工作数据，持久化成功后再发布修改。
+// handle 在局部副本上推进一步，persistData 的事务返回错误时不替换已发布的快照。
 struct EcWorkerChainData {
   // 只清除恢复阶段和待重建清单，保留目标位置、时间及版本。
   void clear();
 
   // 默认先检查健康状况，后续由 handle 按阶段分派。
   ChainResyncState state{ChainResyncState::NORMAL};
-  // 尾元素是本步重建的 CR 链，保留它可在本步失败后重新处理。
+  // 若失败后仍处于 TARGET_CREATED，下次从尾项所指 CR 链的 Blob 范围起点重新列举。
   std::vector<flat::ChainId> reconstructRemainChains;
   // 当前恢复使用的目标编号，重建和启用时据此核对目标。
   flat::TargetId backupTargetId;
-  // 临时链为重建写入提供路由，启用时与原链区分。
+  // 重建分片写入此临时链，启用时先请求从该链移除备用目标。
   flat::ChainId backupChainId;
   // 缓存创建目标时选定的节点，路由尚未包含新目标时仍可定位备用盘。
   flat::NodeId backupNodeId;
-  // 节点内的磁盘下标，检查故障时可匹配同盘的其他目标。
+  // 仅在记录了备用节点号时，才把该节点同盘其他目标报告的盘错误也算作恢复盘故障。
   uint32_t backupDiskIndex = 0;
-  // 检查链时更新的 UTC 时间，按健康记录间隔决定是否写回。
+  // 例行巡检未超过记录间隔时只改局部时间，下次仍按快照中的旧时间判断。
   UtcTime lastServeTime;
   // 用于判断启用后的路由是否已经越过恢复前的链版本。
   flat::ChainVersion ecChainVersion;
