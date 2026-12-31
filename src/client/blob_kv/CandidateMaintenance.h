@@ -35,7 +35,6 @@ inline ChunkId makeCandidateChunkId(const Uuid &table, const Uuid &chunk) {
   id.append(table.asStringView());
   // 末尾的块标识可用于重新构造 HDD 上的 Blob 键。
   id.append(chunk.asStringView());
-  // 把拼好的二进制串交给存储接口使用。
   return ChunkId(std::move(id));
 }
 
@@ -81,9 +80,9 @@ DEFINE_SERDE_HELPER_STRUCT(ChunkCandidateRecord) {
   SERDE_STRUCT_FIELD(offsets, std::vector<Varint64>{});  // N+1 immutable payload boundaries, starting at zero.
   // 每个目录项对应一位，置位表示该位置已退役，合并时只置位不清位。
   SERDE_STRUCT_FIELD(retired, std::vector<uint64_t>{});  // One bit per entry; fixed word count.
-  // 最近一次记录检查结果的 UTC 微秒时间，未检查时为零。
+  // 最近一次更新观测的 UTC 微秒时间，检查失败或凭满位图记零也会更新。
   SERDE_STRUCT_FIELD(checkedAtUs, uint64_t{});
-  // 保存完整观测的存活载荷字节数，零值还需结合完成标记解释。
+  // 完整检查得到的存活载荷字节数，满位图按零记，检查未完成时零值无效。
   SERDE_STRUCT_FIELD(liveBytes, uint64_t{});  // Full-check result for reclamation/old readers, not bitmap accounting.
   // 检查不完整时不能凭零字节启动读者宽限期。
   SERDE_STRUCT_FIELD(observationComplete, bool{false});
@@ -129,7 +128,7 @@ DEFINE_SERDE_HELPER_STRUCT(ChunkCandidateRecord) {
   // bytes scaled by the unretired count. Selection only. The average errs high when retired entries had larger
   // keys/tags than the rest, which can delay re-selection until more entries retire. nullopt for old records
   // and for lengths that cannot belong to the Blob, so callers fall back to the full check.
-  // 按存活项比例估算尾部开销，无法估算时由压缩流程完整检查。
+  // 压缩预筛将未知的尾部估值按零字节处理，载荷利用率达到阈值仍会排除该块。
   std::optional<uint64_t> estimatedLiveFooterBytes() const;
   // 仅接受与某个目录项完全重合的字节范围，重复退役同一项也成功。
   Result<Void> retire(uint64_t offset, uint64_t size);
@@ -161,7 +160,7 @@ inline bool isUnderutilized(const TableConfig &config, double threshold, uint64_
 struct CandidatePassOptions {
   // 模式决定扫描哪类记录以及是否允许删除对应的 Blob。
   enum class Mode {
-    // 消费 Pending，只有整块均未发布且启用删除时才直接移除 Blob。
+    // 消费 Pending，仅当闭合结果将整块各项都标为未发布且允许删除时才直接移除 Blob。
     kCollect,  // Consume Pending hints. Removes Blobs only for never-published chunks (removeUnpublished).
     // 刷新观测，发现 Blob 已经缺失时仍可清理残留候选记录。
     kCheck,    // Refresh Candidate observations, never remove Blobs.
@@ -174,7 +173,7 @@ struct CandidatePassOptions {
   enum class Selection {
     // 不限定候选类别，仍要遵守检查间隔和读者宽限期。
     kAll,
-    // 优先检查未完成或已到期的观测，把已计时的零引用记录留给回收轮。
+    // 补做未完成或缺起点的观测，复查到期的正值，已计时的零引用留给回收轮。
     kNeedsObservation,  // Incomplete or expired positive observations; leave complete zeros to the reclaim pass.
     // 只接手已记录零引用且读者等待期已满的候选项。
     kReadyToReclaim,    // Complete zero observations whose reader grace has elapsed.
@@ -191,7 +190,7 @@ struct CandidatePassOptions {
   TableScanOptions scan{};          // Bounds active chains and their shared Chunk-processing concurrency.
   // 分配记录和缺少精确范围的删除提示要等待最小年龄。
   Duration pendingMinAge = 10_min;  // Allocation and legacy RemoveRef only; explicit refs can be merged immediately.
-  // 两次常规完整检查之间默认至少间隔三十分钟。
+  // 非满位图有存活字节时默认等三十分钟再查，kCheck 配合 kAll 时完整零观测也用此间隔。
   Duration checkInterval = 30_min;
   // 从零引用起点计时，回收模式会校验配置下限。
   Duration reclaimGrace = kCandidateReclaimGrace;
@@ -206,7 +205,7 @@ struct CandidatePassOptions {
   // Collect only: an unclosed Allocation waits this long (at least pendingMinAge), then the entries of its chunks
   // that no KeyRecord references are retired. Every publication of the group has ended by then. Unset registers
   // its chunks at pendingMinAge without a reference check.
-  // 设置后按创建和存储时间共同判龄，未设置时只登记未闭合分配的块。
+  // 未设置时按 pendingMinAge 登记块，设置后从创建和存储两个时刻算起都须等满两项时长的较大值。
   std::optional<Duration> settleUnclosedAfter{};
   // Service only: populate `CandidatePassResult::reclaimHints` for in-process FastReclaim. CLI leaves this false so
   // whole-table scans never accumulate unconsumed hints.
@@ -299,7 +298,7 @@ inline void maybeRecordReclaimHint(const ChunkId &candidateId,
 
 // 链扫描与按键回收共用的结果，区分实际删除、检查延期及单项失败。
 struct CandidatePassResult {
-  // 统计列举发现的记录数，包含后来跳过的无效项。
+  // 统计列举发现的记录数，包含无效项，按键回收没有列举因而保持为零。
   uint64_t scanned = 0;
   // 统计成功创建或改写的候选记录，重复置位而未写回的不计。
   uint64_t updated = 0;
@@ -314,7 +313,7 @@ struct CandidatePassResult {
   // 因未到期或分属其他轮次而暂缓的候选项数量。
   uint64_t deferred = 0;  // Left untouched: not due yet, or assigned to another pass; no HDD IO or mutation.
   // Earliest inspectionDueUs among `deferred` Candidates; nullopt if none becomes due by time alone.
-  // 服务按最早到期时刻安排后续扫描，没有定时可处理项时留空。
+  // 延期项中最早的 UTC 到期时间（微秒），服务仅在整轮非空、全部延期、无跳过且规则稳定时留作调度依据。
   std::optional<uint64_t> nextDueUs{};
   // 汇总条目失败或分片失败，调用成功时也可能有跳过项。
   uint64_t skipped = 0;
@@ -332,7 +331,7 @@ struct CandidatePassResult {
   // 暂存已确认删除产生的表统计增量，返回前转入调用者的输出参数。
   TableStatsDelta statsDelta{};
   // Candidates that became fullyRetired or zeroObserved during this pass (waiting out reader grace in ReclaimQueue).
-  // 供维护循环在成功返回后送入快速回收队列的提示。
+  // 维护循环仅在成功返回后转交提示，调用失败时已写回的候选仍可通过扫描发现。
   std::vector<ReclaimCandidateHint> reclaimHints;
 
   // 把各块、批次或链的局部结果合并到上层汇总。
@@ -403,9 +402,9 @@ struct ChunkRetirement {
 // when the chunk has no Candidate, or an error (conflicts persisted, the Candidate disagrees with a range, IO).
 // 首次尝试也计入十轮上限，只有条件冲突才进入下一轮。
 inline constexpr uint32_t kCandidateRetireAttempts = 10;
-// 每块结果区分错误、没有候选记录和新增退役位数，零表示位已全部设置。
+// 空值表示缺少候选，零表示本次列出的范围都已退役，块内其他条目仍可能存活。
 using RetirementOutcome = Result<std::optional<uint64_t>>;
-// 按输入顺序返回退役结果，压缩方对缺失或失败的来源块补写删除提示。
+// 按输入顺序返回逐块结果，压缩方对缺失或失败的块尝试补写 RemoveRef，批级错误则整批回退。
 CoTryTask<std::vector<RetirementOutcome>> retireInCandidates(KeyStore &keyStore,
                                                              Uuid table,
                                                              const TableConfig &config,

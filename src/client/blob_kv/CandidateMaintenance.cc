@@ -118,12 +118,12 @@ Result<ChunkCandidateRecord> decodeCandidate(const KeyStore::ReadResult &read, c
 struct ClosedChunk {
   // 用分配结果给出的条目数核对已有目录的位图规模。
   uint64_t entries = 0;               // entryCounts of the Chunk; must match the Candidate directory.
-  // 这些块内序号可直接置为退役，无需查询当前键位置。
+  // 这些条目已确定不会再被引用，可能曾提交后又被覆盖，因此同一位置还可能收到 RemoveRef。
   std::vector<uint64_t> unpublished;  // Never published by the group: as good as retired.
   // 有逐项长度时保存累加边界，新建候选记录可省去一次读尾部。
   std::vector<Varint64> offsets;      // From entryLengths: a new Candidate's directory without a Footer read.
 
-  // 全部位置均已确认无引用时可走整块直接删除路径。
+  // 按闭合结果判断本块是否每项都标为未发布，其他块的发布结果不影响此判断。
   bool allUnpublished() const { return unpublished.size() == entries; }
 };
 
@@ -377,7 +377,7 @@ CoTryTask<CandidatePassResult> CandidatePass::run(std::span<ChainScanCursor> cur
   if (!sliced) cursors = local;
   // 每条链独占一个结果槽，扫描期间无需互斥合并计数。
   std::vector<CandidatePassResult> results(keys_.chains().size());
-  // 用同一链下标关联存储链、游标和结果。
+  // 同一链下标对应一份游标和结果，单链内按页串行推进。
   const auto scanChain = [&](size_t chain) -> CoTryTask<void> {
     // 收集模式从 Pending 键空间寻找可合并的线索。
     if (options_.mode == CandidatePassOptions::Mode::kCollect) {
@@ -395,7 +395,7 @@ CoTryTask<CandidatePassResult> CandidatePass::run(std::span<ChainScanCursor> cur
     if (!part) {
       // 整表扫描无法交还续扫游标，通知其他链停止开启新页。
       if (!sliced) failed_.store(true, std::memory_order_relaxed);
-      // 将该链下次可运行时间推迟十秒，游标仍指向未完成部分。
+      // 分片调用保留失败页的入口，十秒后可重选该链，整表调用的临时游标随本轮销毁。
       cursors[chain].retryLater();
     }
     co_return part;
@@ -470,7 +470,7 @@ CoTryTask<ETag> CandidatePass::write(const ChunkId &id, const CandidateItem &ite
       // 空版本只允许首次创建，若被抢先创建则返回冲突。
       .failIfExists = item.etag.empty(),
   };
-  // 等待批写调度完成，批级失败直接向上传播。
+  // KeyStore 会把重发时命中自身目标版本的冲突认作成功，这里只处理它交回的最终状态。
   CO_RETURN_ON_ERROR(co_await keys_.batchWrite(table_, {&op, 1}, user_, deadline_));
   // 再检查单项状态，条件冲突由调用路径决定是否重读。
   if (!op.result.isOK()) co_return makeError(std::move(op.result));
@@ -478,7 +478,7 @@ CoTryTask<ETag> CandidatePass::write(const ChunkId &id, const CandidateItem &ite
   if (op.resultEtag.empty()) co_return makeError(StatusCode::kDataCorruption, "Candidate write returned no ETag");
   // 回收轮自行处理到期项，只有启用提示的其他轮次才向队列提供线索。
   if (options_.collectReclaimHints && options_.mode != CandidatePassOptions::Mode::kReclaim) {
-    // 没有结果接收者时传空指针，避免失败观测产生队列输出。
+    // 收集方写回检查失败状态时不接收提示，即使位图已满也不在此入队。
     maybeRecordReclaimHint(id, item.record, outResult != nullptr ? &outResult->reclaimHints : nullptr);
   }
   // 把本次写入安装的版本交给回收准备阶段。
@@ -572,7 +572,7 @@ CoTryTask<CandidatePassResult> CandidatePass::collectChunk(const CandidateHints 
   auto lock = co_await pendingLocks_->co_scoped_lock(hint.uuid);
   // 在锁内申请共享额度，离开作用域时先归还额度再释放锁。
   SemaphoreGuard guard(chunkSlots_);
-  // 等锁耗去的时间也计入预算，只用剩余时间等待额度。
+  // 分桶锁本身没有超时，拿锁后只用截止前剩余的时间等待额度。
   if (!co_await guard.coTryWaitFor(deadline_.timePoint() - SteadyClock::now()))
     // 未取得额度就退出，关联的 Pending 留待以后处理。
     co_return makeError(deadlineExceeded("Pending chunk slot"));
@@ -623,7 +623,7 @@ CoTryTask<CandidatePassResult> CandidatePass::collectChunk(const CandidateHints 
 
   // 保存本轮完整检查，写冲突时不能把这份快照套到新版本。
   std::optional<ChunkInspection> observation;
-  // 旧式删除提示缺少范围，未闭合分配也缺少明确发布结果，两者都要核实当前引用。
+  // 旧式删除提示或已到结算年龄的未闭合分配才触发引用核查，单纯登记分配不查键。
   if (hint.hasLegacyRemoveRef || hint.settleUnclosed) {
     // 从尾部和键记录提取可以安全置位的无引用条目。
     auto inspected = co_await inspectUnreferenced(hint, item);
@@ -742,7 +742,7 @@ CoTryTask<CandidatePassResult> CandidatePass::collectChunk(const CandidateHints 
     // 逐个核对精确旧位置，任一范围错位都放弃整份副本。
     for (const auto &range : hint.retiredRanges) CO_RETURN_ON_ERROR(item.record.retire(range.offset, range.size));
     // In range: the entry count matches the directory, which sizes the bitmap.
-    // 闭合结果还可提供从未留下引用的条目。
+    // 闭合结果与精确删除提示可能指向同一项，重复置位不改变其他条目。
     if (hint.closed) {
       // 将已转换为块内编号的未发布项并入已有退役位图。
       for (auto entry : hint.closed->unpublished) Bits::set(item.record.retired.data(), entry);
@@ -765,7 +765,7 @@ CoTryTask<CandidatePassResult> CandidatePass::collectChunk(const CandidateHints 
       // 没有新观测且旧记录位图未变时免写，新建的全零记录仍需登记。
       if (!item.etag.empty() && item.record.retired == previousBits) co_return CandidatePassResult{};
       // The write that fills the bitmap also records the zero observation that starts the reader grace.
-      // 最后一位置满时把零引用起点与位图放在同一次条件写中。
+      // 补齐最后一个退役位时同步记零，已有连续零观测的块沿用原起点。
       if (item.record.fullyRetired()) item.record.recordObservation(UtcTime::now().toMicroseconds(), 0);
     }
     // 预备成功结果，只有写入成功才把更新次数交给页级汇总。
@@ -778,7 +778,7 @@ CoTryTask<CandidatePassResult> CandidatePass::collectChunk(const CandidateHints 
     }
     // 非条件冲突直接报错，带检查快照的冲突也必须留到后续重新检查。
     if (!KeyStore::isWriteConflict(written.error()) || observation) co_return makeError(std::move(written.error()));
-    // 可重复置位的冲突固定退避一毫秒，此时仍持有本轮锁和额度。
+    // 收集冲突每次等一毫秒，期间保留锁和额度，重读受停止标记和截止时间限制，没有固定轮数。
     co_await folly::coro::sleep(kCasBackoff);
     // 再读最新版本以保留竞争者写入的位和观测状态。
     found = co_await read(id);
@@ -1018,7 +1018,7 @@ CoTryTask<void> CandidatePass::collectPending(size_t chainIndex,
       } else {
         // 单块失败按任务计一次跳过，其他块的成功修改仍然保留。
         ++result.skipped;
-        // 将所有依赖失败块的记录留在 SSD 上，成功块可在下轮幂等重放。
+        // 本页不确认依赖失败块的 Pending，游标仍可越过它们，后续整轮再扫时可重放成功块。
         for (size_t pendingIndex : hints[i].pendingIndices) pendingComplete[pendingIndex] = false;
         // 上报单块故障，继续确认不受影响的记录。
         recordMaintenanceIssue(table_, "pending", handled[i].error());
@@ -1034,7 +1034,7 @@ CoTryTask<void> CandidatePass::collectPending(size_t chainIndex,
     CO_RETURN_ON_ERROR(running());
     // 只为全部依赖都已满足的 Pending 组装条件删除。
     std::vector<KeyStore::RemoveOp> removes;
-    // 记录压缩后删除数组与原页记录的下标关系，供成功后计算统计变化。
+    // 删除批次跳过了尚不能确认的记录，需保留原页下标才能找到对应的统计依据。
     std::vector<size_t> removedItems;
     // 逐条复查最终确认资格，包含无需登记任何块的已完成分配。
     for (size_t i = 0; i < items.size(); ++i) {
@@ -1112,7 +1112,7 @@ CoTryTask<CandidatePassResult> CandidatePass::checkCandidate(const ChunkId &id,
   // 普通检查可以更新观测，只有回收模式能准备物理删除。
   const bool reclaim = options_.mode == CandidatePassOptions::Mode::kReclaim;
   // Capture the previous observation's age: this pass cannot start and finish the grace period.
-  // 在刷新观测之前核实旧计时，防止本次刚发现零引用就删除数据。
+  // 解码已确认非零起点属于完整零观测，先核对旧起点，防止本次刚发现零引用就删除数据。
   const bool waited = hasElapsed(now, item.record.unreferencedSinceUs, options_.reclaimGrace);
   // 从候选键核对表归属并提取对应的物理块标识。
   auto parsed = parseCandidateChunkId(table_, id);
@@ -1252,7 +1252,7 @@ CoTryTask<void> CandidatePass::reclaimPrepared(std::span<const PreparedReclaim> 
   std::vector<ChunkStore::RemoveOp> blobs;
   // 按计划顺序复制，使每个删除结果能映射回原记录。
   for (const auto &item : prepared) blobs.push_back(item.blob);
-  // 等待精确范围删除，批级失败时不启动候选清理。
+  // HDD 按链和 Blob 键删除，候选的 ETag 只约束下一批 SSD 清理，两批之间没有原子提交。
   CO_RETURN_ON_ERROR(co_await chunks_.batchRemove(table_, blobs, user_, deadline_));
   // 使用统一时间计算这批失败记录的等待年龄。
   const uint64_t nowUs = UtcTime::now().toMicroseconds();
@@ -1439,7 +1439,7 @@ CoTryTask<void> CandidatePass::scanCandidates(flat::ChainId chain,
       }
       // Listing may be stale: it can defer work, never authorize a mutation. Selected records are re-read below.
       // Keep the full-scan CLI path unchanged; split service passes use this to cross irrelevant pages cheaply.
-      // 只有分工扫描且内联值完整时才尝试提前排除，全量扫描直接点读。
+      // 仅专门筛选可用完整内联值排除记录，选择 kAll 时即使分片扫描也要点读。
       if (options_.selection != CandidatePassOptions::Selection::kAll && !meta.inlineData.empty() &&
           meta.inlineData.size() == meta.length) {
         // 先校验内联记录的目录、位图和观测状态。
@@ -1505,7 +1505,7 @@ uint64_t ChunkCandidateRecord::estimatedLiveBytes() const {
   return living;
 }
 
-// 估算压缩后存活条目所需的尾部字节数，无法可靠推算时交给完整检查。
+// 保留尾部固定开销，只按未退役条目的比例折算可变部分。
 std::optional<uint64_t> ChunkCandidateRecord::estimatedLiveFooterBytes() const {
   // 表标识所在的固定部分和尾部定位信息不随条目数缩减。
   const uint64_t fixedBytes = ChunkFooter::bodyFixedWireSize(kTableIdSize) + ChunkFooter::TRAILER_SIZE;
@@ -1586,9 +1586,8 @@ void ChunkCandidateRecord::recordObservation(uint64_t nowUs, std::optional<uint6
   // 有效零值与检查未完成都可能存零字节，靠完成标记区分。
   observationComplete = true;
   liveBytes = 0;
-  // 首次确认无引用或时钟退回旧起点之前时重新计时。
+  // 重复零观测沿用旧起点，首次确认或时钟退到旧起点之前才重新计时。
   if (unreferencedSinceUs == 0 || unreferencedSinceUs > nowUs) {
-    // 常规重复零观测保留原起点，避免每次重查都延后回收。
     unreferencedSinceUs = nowUs;
   }
 }
@@ -1818,7 +1817,7 @@ CoTryTask<std::vector<RetirementOutcome>> retireInCandidates(KeyStore &keyStore,
   std::vector<size_t> unsettled(chunks.size());  // Indices into `chunks` still to read and write.
   // 首轮覆盖全部输入块，空输入直接返回空结果。
   std::iota(unsettled.begin(), unsettled.end(), 0);
-  // 有未决块且尚未达到尝试上限才再次读改写。
+  // 后续轮次若整批失败，先前成功的置位不会撤销，压缩方可为全部来源重放提示。
   for (uint32_t attempt = 0; attempt < kCandidateRetireAttempts && !unsettled.empty(); ++attempt) {
     // 首轮立即执行，之后等待时间从一毫秒翻倍到三十二毫秒封顶。
     if (attempt) co_await folly::coro::sleep(kCasBackoff * (1u << std::min(attempt - 1, 5u)));
@@ -1850,9 +1849,9 @@ CoTryTask<std::vector<RetirementOutcome>> retireInCandidates(KeyStore &keyStore,
       RetirementOutcome &result = results[chunk];
       // 单项未找到内容时区分明确缺失与读故障。
       if (!read.found) {
-        // 没有候选目录就无法直接置位，留给压缩方补写删除提示。
+        // 只有明确缺块才返回空值，其他读错误保留原状态。
         if (read.status.code() == StorageClientCode::kChunkNotFound) {
-          // 空值表示缺少记录，区别于已全部退役的零增量。
+          // 缺少候选时不在压缩路径重建目录，交由 Pending 收集方处理。
           result = std::nullopt;
         } else {
           // 单项读取故障只结束本块，不重试未确认的读错误。
@@ -1876,7 +1875,7 @@ CoTryTask<std::vector<RetirementOutcome>> retireInCandidates(KeyStore &keyStore,
       }
       // 暂存新增数量，若条件写失败会改为冲突或单项错误。
       result = *newlyRetired;
-      // 旧范围已全部置位时直接返回零，避免重复写回和重复排队。
+      // 本次范围都已置位则免写，压缩方仍按迁走的旧范围扣减键数和逻辑字节。
       if (!*newlyRetired) continue;
       // The write that fills the bitmap also records the zero observation that starts the reader grace.
       // 默认本次写入不产生快速回收提示。
@@ -1938,7 +1937,7 @@ CoTryTask<std::vector<RetirementOutcome>> retireInCandidates(KeyStore &keyStore,
       }
     }
   }
-  // 按输入顺序交回逐块结果，压缩方对失败或缺失项补写 RemoveRef。
+  // 最后一轮仍冲突的块保留版本不匹配错误，与缺少候选的块一起交给压缩方尝试补写 RemoveRef。
   co_return results;
 }
 
