@@ -54,7 +54,7 @@ CoTryTask<RotateLastSrvRsp> RotateLastSrvOperation::handle(MgmtdState &state) {
 
     // 两种选头方式都先生成候选序列，再统一判断是否需要提交。
     std::vector<ChainTargetInfoEx> newTargets;
-    // 未提供 first 时采用管理命令的默认轮换策略。
+    // 未指定接替者时按当前位置轮换，若应答丢失后重发，可能再次移走新链头。
     if (!req.first) {
       // 至少两个成员且链头为 LASTSRV 才把链头移到末尾，由次位接任，其余置为 OFFLINE。
       newTargets = rotateLastSrv(oldTargets);
@@ -63,7 +63,7 @@ CoTryTask<RotateLastSrvRsp> RotateLastSrvOperation::handle(MgmtdState &state) {
       auto id = *req.first;
       // 先确认目标在链内，避免轮换函数使用无效的位置下标。
       if (!std::any_of(oldTargets.begin(), oldTargets.end(), [id](const ChainTargetInfoEx &info) {
-            // 只匹配目标号，不要求原链头处于 LASTSRV 状态。
+            // 只检查成员身份，不要求原链头为 LASTSRV，也不要求接替者本地在线。
             return info.targetId == id;
           })) {
         // 指定链外成员时拒绝请求，不能通过轮换添加成员。
@@ -92,7 +92,7 @@ CoTryTask<RotateLastSrvRsp> RotateLastSrvOperation::handle(MgmtdState &state) {
     auto commitRes =
         // 事务重试时复用已选出的链头，不会再次把次位提升。
         co_await logAndUpdateStoredRoutingInfo(state, *this, [&](kv::IReadWriteTransaction &txn) -> CoTryTask<void> {
-          // 以原链号写回完整记录，等待事务层确认提交。
+          // 此处只将链记录写入事务，提交由外层完成。
           co_return co_await state.store_.storeChainInfo(txn, chainInfo);
         });
     // 未确认成功便返回错误，跳过本机发布。
@@ -120,7 +120,7 @@ CoTryTask<RotateLastSrvRsp> RotateLastSrvOperation::handle(MgmtdState &state) {
       }
     });
 
-    // 返回已发布的链，EC 恢复调用方随后还会主动刷新路由。
+    // EC 恢复随后刷新路由并检查链版本是否超过恢复前的基准，不等待新头进入 SERVING。
     co_return RotateLastSrvRsp::create(std::move(chainInfo));
   };
   // 先检查本机主租约，失败返回 kNotPrimary 且不会进入选头流程。

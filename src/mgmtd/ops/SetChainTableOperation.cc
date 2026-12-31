@@ -28,7 +28,7 @@ Result<Void> checkChains(core::ServiceOperation &ctx,
     }
   }
 
-  // 零同时表示尚未取得非零基准，因此开头的空链不会固定比较值。
+  // 零表示尚无基准，需检查成员数时 [0,2] 能通过，[2,0] 会因第二条链为空而失败。
   size_t expectedTargets = 0;
   // 按配置次序验证各位置，不排序或去重链号。
   for (auto cid : chains) {
@@ -41,7 +41,7 @@ Result<Void> checkChains(core::ServiceOperation &ctx,
     }
     // 借用已找到的链读取目标总数，不按在线状态过滤。
     const auto &ci = *p;
-    // 基准仍为零时继续尝试从当前链取值。
+    // 若整张表引用的都是空链，基准始终为零，也不会触发数量不符。
     if (expectedTargets == 0) {
       // 首个非空链的成员数将用于后续比较。
       expectedTargets = ci.targets.size();
@@ -119,13 +119,12 @@ CoTryTask<SetChainTableRsp> SetChainTableOperation::handle(MgmtdState &state) {
     auto commitRes =
         // 重试沿用已选定的表版本，启用写租约检查时核对同一租期。
         co_await logAndUpdateStoredRoutingInfo(state, *this, [&](kv::IReadWriteTransaction &txn) -> CoTryTask<void> {
-          // 存储层按表号和版本组成键，写入前检查最终编码大小。
+          // 存储层按表号和版本组成键，只对最终写入的值检查 1,000,000 字节上限。
           co_return co_await state.store_.storeChainTable(txn,
-                                                          // 使用已确定描述和版本的候选表。
                                                           newChainTable,
                                                           // 配置关闭压缩时直接保存序列化结果。
                                                           state.config_.compress_chain_table(),
-                                                          // 开启压缩后，原始字节数达到阈值才走压缩路径。
+                                                          // 原始序列化字节数达到阈值才压缩，压缩失败不回退。
                                                           state.config_.compress_chain_table_min_size());
         });
     // 编码、大小检查或事务最终失败时不发布候选表。

@@ -17,7 +17,7 @@ struct UpdateChainOperation : core::ServiceOperationWithMetric<"MgmtdService", "
   // 日志以链号关联该链上不同目标的连续变更。
   String toStringImpl() const final { return fmt::format("UpdateChain {}", req.chainId); }
 
-  // 主节点按模式检查成员资格，成功时返回处理后的完整链。
+  // 成功时返回完整链，强制增删若已满足成员要求可直接返回原版本。
   CoTryTask<UpdateChainRsp> handle(MgmtdState &state);
 };
 }  // namespace hf3fs::mgmtd

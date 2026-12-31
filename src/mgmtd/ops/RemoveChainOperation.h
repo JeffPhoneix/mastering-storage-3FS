@@ -5,7 +5,7 @@
 #include "mgmtd/service/MgmtdState.h"
 
 namespace hf3fs::mgmtd {
-// 管理端用此操作删除空链，成员须由 UpdateChain 先移除。
+// 管理端须先用 UpdateChain 移走全部成员，删链不会级联修改链表。
 struct RemoveChainOperation : core::ServiceOperationWithMetric<"MgmtdService", "RemoveChain", "op"> {
   // 集群和用户用于鉴权，链号指定待删除的记录。
   RemoveChainReq req;

@@ -26,13 +26,11 @@ CoTryTask<SetPreferredTargetOrderRsp> SetPreferredTargetOrderOperation::handle(M
 
   // 单独保存去重后的标识，避免排序改变调用者的优先级。
   std::set<flat::TargetId> uniqueIds;
-  // 遍历整个请求，使不相邻的重复目标也能被识别。
+  // 全部插入后比较长度，不相邻的重复项也会被发现。
   for (auto id : req.preferredTargetOrder) {
-    // 相同标识只占集合中的一个位置。
     uniqueIds.insert(id);
   }
 
-  // 集合比原序列短说明同一成员被分配了多个位置。
   if (uniqueIds.size() != req.preferredTargetOrder.size()) {
     // 直接拒绝重复项，不替调用者选择保留哪个位置。
     CO_RETURN_AND_LOG_OP_ERR(*this, StatusCode::kInvalidArg, "Found duplicated target id in preferredTargetOrder");
@@ -40,7 +38,7 @@ CoTryTask<SetPreferredTargetOrderRsp> SetPreferredTargetOrderOperation::handle(M
 
   // 只有链成员关系需要在主节点的当前快照中验证。
   auto handler = [&]() -> CoTryTask<SetPreferredTargetOrderRsp> {
-    // 全局写锁覆盖成员检查到发布，避免并发移除让偏好引用已离链目标。
+    // 与 UpdateChain 共用写锁，避免检查后又把已被移除的成员写回链记录。
     auto writerLock = co_await state.coScopedLock<"SetPreferredTargetOrder">();
 
     // 复制完整链以便只替换偏好字段后写回。
@@ -102,7 +100,7 @@ CoTryTask<SetPreferredTargetOrderRsp> SetPreferredTargetOrderOperation::handle(M
     // 最终未确认提交成功时不发布偏好，也不刷新目标时间。
     CO_RETURN_ON_ERROR(commitRes);
 
-    // 直接在管理数据副本上修改，按路由版本刷新时不会因此单独收到新版。
+    // 本机发布新偏好但路由版本不变，持有同版的客户端按版本查询仍会收到空快照指针。
     state.rcuUpdateData([&](MgmtdData &data) {
       // 在替换前取得旧值用于记录偏好变化。
       const auto &oldChain = data.routingInfo.getChain(chainInfo.chainId);
@@ -117,7 +115,8 @@ CoTryTask<SetPreferredTargetOrderRsp> SetPreferredTargetOrderOperation::handle(M
       auto steadyNow = SteadyClock::now();
       // 仅遍历新偏好中的目标，未列出的成员不刷新时间。
       for (auto tid : req.preferredTargetOrder) {
-        // 后台更新器按时间筛选候选链，是否自动调序还取决于配置和成员状态。
+        // 该时间也用于心跳超时判断，更新它不代表收到了新心跳。
+        // 后台选中链后，只有开启自动调序且重算后链尾为 SERVING 才会尝试按偏好移位。
         state.hotData_.getOrCreateTarget(tid).setSteadyTs(steadyNow);
       }
     });

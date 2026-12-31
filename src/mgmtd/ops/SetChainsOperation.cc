@@ -20,7 +20,7 @@ flat::ChainInfo makeChainInfo(const flat::ChainSetting &setting) {
     cti.targetId = t.targetId;
     // 建链时公开状态设为 SERVING，插入目标索引时本地状态仍从 OFFLINE 开始。
     cti.publicState = flat::PublicTargetState::SERVING;
-    // 保存当前成员的位置，后续比较已有链时不会重排这里的列表。
+    // 直接按配置顺序追加，不采用查重集合的遍历顺序。
     info.targets.push_back(cti);
     // 只有显式要求记录偏好时才把初始顺序作为调序依据。
     if (setting.setPreferredTargetOrder) {
@@ -121,7 +121,7 @@ Result<Void> checkChains(core::ServiceOperation &ctx,
       // new chain
       // 对新链的每个目标同时检查存量占用和本批重复。
       for (const auto &cti : chain.targets) {
-        // 已登记的目标直接冲突，否则首次插入集合才算成功。
+        // 正式目标表中即使是强制摘除后保留的目标也算占用，仅有孤立上报则不算。
         if (ri.getTargets().count(cti.targetId) || !newTargets.insert(cti.targetId).second) {
           // 同链重复和跨链复用都会拒绝整批配置。
           RETURN_AND_LOG_OP_ERR(ctx,
@@ -131,7 +131,7 @@ Result<Void> checkChains(core::ServiceOperation &ctx,
                                 chain.chainId.toUnderType());
         }
       }
-      // 全部目标通过后才构造候选链，此处没有单独对本批新链号去重。
+      // 集合只对目标号去重，若两条新链同号但目标互不重叠，两条都会进入待写列表。
       newChains.push_back(makeChainInfo(chain));
     }
   }
@@ -201,11 +201,12 @@ CoTryTask<SetChainsRsp> SetChainsOperation::handle(MgmtdState &state) {
     co_await updateMemoryRoutingInfo(state, *this, [&](RoutingInfo &ri) {
       // 遍历全部新链，日志截断不影响发布范围。
       for (auto &newChain : newChains) {
-        // 同步登记目标、移除孤立标记并记录新生时间，重复链号会触发致命检查。
+        // 此时事务已提交，同批重复链号会在第二次插入时触发致命检查。
+        // 正常插入会清除同号目标的孤立标记，后台重算会跳过仍在保护期内的新链。
         ri.insertNewChain(newChain);
       }
     });
-    // 本机路由已发布，响应不等待各存储节点上报状态。
+    // EC 恢复收到建链成功后才记录 TARGET_CREATED，此时管理端可能还没收到目标心跳。
     co_return SetChainsRsp::create();
   };
   // 只有持有可信主租约的节点执行建链，否则返回 kNotPrimary。

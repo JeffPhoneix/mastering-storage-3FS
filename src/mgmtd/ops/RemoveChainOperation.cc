@@ -11,7 +11,7 @@ CoTryTask<RemoveChainRsp> RemoveChainOperation::handle(MgmtdState &state) {
   // 启用鉴权时要求管理员持有可写令牌，查用户失败也直接返回。
   CO_RETURN_ON_ERROR(co_await state.validateAdmin(*this, req.user));
 
-  // 保存同一个链号用于快照查询、清键和内存删除。
+  // 直接按链号查记录，不检查是否还有链表版本引用它。
   auto chainId = req.chainId;
   // 延后执行删除步骤，主节点检查失败时不会进入临界区。
   auto handler = [&]() -> CoTryTask<RemoveChainRsp> {
@@ -24,7 +24,7 @@ CoTryTask<RemoveChainRsp> RemoveChainOperation::handle(MgmtdState &state) {
       const auto &ri = dataPtr->routingInfo;
       // getChain 缺项会触发致命检查，先把不存在的链转为参数错误。
       if (!ri.chains().count(chainId)) {
-        // 重复删除已不存在的链也会失败。
+        // 若首次删除成功但应答丢失，重发到这里会得到 kInvalidArg。
         CO_RETURN_AND_LOG_OP_ERR(*this, StatusCode::kInvalidArg, "chain {} not found", chainId);
       }
       // 确认存在后借用链记录，引用只在快照作用域内使用。
@@ -40,7 +40,7 @@ CoTryTask<RemoveChainRsp> RemoveChainOperation::handle(MgmtdState &state) {
     auto persistRes =
         // 事务可重试相同的删除，启用写租约校验时每次核对原租期。
         co_await logAndUpdateStoredRoutingInfo(state, *this, [&](kv::IReadWriteTransaction &txn) -> CoTryTask<void> {
-          // 只清除按链号定位的 ChainInfo 键，不改写引用它的链表。
+          // 只清除 ChainInfo 键，旧表仍能解析出链号，但刷新后按该号可能查不到链。
           co_return co_await state.store_.clearChainInfo(txn, chainId);
         });
     // 未获提交成功时返回错误，跳过本地快照发布。

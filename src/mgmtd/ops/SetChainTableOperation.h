@@ -17,7 +17,7 @@ struct SetChainTableOperation : core::ServiceOperationWithMetric<"MgmtdService",
   // 用表号关联同一张表的多次上传日志。
   String toStringImpl() const final { return fmt::format("SetChainTable {}", req.chainTableId); }
 
-  // 返回采用的表版本，内容未变时复用最新版。
+  // 空描述沿用旧值，链号序列和最终描述均与最新版一致时返回原版本。
   CoTryTask<SetChainTableRsp> handle(MgmtdState &state);
 };
 }  // namespace hf3fs::mgmtd

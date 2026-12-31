@@ -17,7 +17,7 @@ struct RotateLastSrvOperation : core::ServiceOperationWithMetric<"MgmtdService",
   // 日志按链号标识轮换，成员变化由处理函数记录。
   String toStringImpl() const final { return fmt::format("RotateLastSrv {}", req.chainId); }
 
-  // 在主节点计算恢复顺序，返回含各成员公开状态的链记录。
+  // 返回轮换后的公开状态，缺省轮换条件不满足时也可成功返回原链。
   CoTryTask<RotateLastSrvRsp> handle(MgmtdState &state);
 };
 }  // namespace hf3fs::mgmtd

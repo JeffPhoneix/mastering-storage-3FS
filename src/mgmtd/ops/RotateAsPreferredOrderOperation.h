@@ -5,7 +5,7 @@
 #include "mgmtd/service/MgmtdState.h"
 
 namespace hf3fs::mgmtd {
-// 根据链上已有的偏好推进一轮调序。
+// 每次最多移走一个占位成员，首选目标可能要经过多轮才到位。
 struct RotateAsPreferredOrderOperation
     : core::ServiceOperationWithMetric<"MgmtdService", "RotateAsPreferredOrder", "op"> {
   // 请求指定链和调用身份，偏好顺序从服务端快照读取。

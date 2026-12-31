@@ -66,7 +66,7 @@ CoTryTask<UpdateChainRsp> UpdateChainOperation::handle(MgmtdState &state) {
       }
       // 强制加入用于重新挂接已有目标，需验证该目标已离开其他链。
       if (req.mode == UpdateChainReq::Mode::FORCE_ADD) {
-        // 必须有可供复用的目标记录。
+        // 换主时按链成员重建目标索引，若目标当时已脱链，仅保留存储中的目标键也无法通过此检查。
         if (!tp) {
           // 缺少原记录时返回 kTargetNotFound，不能走新建目标路径。
           CO_RETURN_AND_LOG_OP_ERR(*this, MgmtdCode::kTargetNotFound, "target: {}", req.targetId.toUnderType());
@@ -89,15 +89,13 @@ CoTryTask<UpdateChainRsp> UpdateChainOperation::handle(MgmtdState &state) {
             }
           }
         }
-        // 另行记录请求是否已在本链生效。
+        // 排除其他链占用后，才能把本链已有成员视为加入成功。
         bool targetAlreadyInChain = false;
         // 按当前链的实际成员检查强制加入的重放请求。
         for (auto &target : cp->targets) {
           // 命中相同目标号即视为已完成加入。
           if (target.targetId == req.targetId) {
-            // 标记为已存在，避免后续重复追加。
             targetAlreadyInChain = true;
-            // 确认命中即可结束本链扫描。
             break;
           }
         }
@@ -175,7 +173,7 @@ CoTryTask<UpdateChainRsp> UpdateChainOperation::handle(MgmtdState &state) {
                                    req.targetId.toUnderType(),
                                    req.chainId.toUnderType());
         } else {
-          // 强制移除的目的已达成，直接返回现有链且不再递增版本。
+          // 强制移除只要求本链不再含该成员，即使它已转入另一条链也直接成功。
           co_return UpdateChainRsp::create(std::move(chainInfo));
         }
       }
@@ -256,7 +254,7 @@ CoTryTask<UpdateChainRsp> UpdateChainOperation::handle(MgmtdState &state) {
       }
     });
 
-    // 返回已发布的链供管理端展示，响应不等待存储节点刷新路由。
+    // EC 恢复在强制摘除成功后禁用并迁移目标，强制加入成功后再单独请求选头。
     co_return UpdateChainRsp::create(std::move(chainInfo));
   };
   // 主租约不可用或不属于本机时返回 kNotPrimary，否则等待成员变更完成。

@@ -5,7 +5,7 @@
 #include "mgmtd/service/MgmtdState.h"
 
 namespace hf3fs::mgmtd {
-// 批量登记新链，已有链只允许重复声明相同成员。
+// 批量登记新链，已有链按目标号核对成员，重传顺序和偏好开关都不会改写旧链。
 struct SetChainsOperation : core::ServiceOperationWithMetric<"MgmtdService", "SetChains", "op"> {
   // 持有整批配置，校验时可直接借用其中的连续序列。
   SetChainsReq req;

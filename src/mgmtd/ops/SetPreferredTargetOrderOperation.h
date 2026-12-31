@@ -18,7 +18,7 @@ struct SetPreferredTargetOrderOperation
   // 按链号标识偏好变更，便于与后续轮换对应。
   String toStringImpl() const final { return fmt::format("SetPreferredTargetOrder {}", req.chainId); }
 
-  // 返回含新偏好的链记录，不等待成员完成调序。
+  // 响应直接携带已确认的偏好，单独修改偏好不递增链版本或路由版本。
   CoTryTask<SetPreferredTargetOrderRsp> handle(MgmtdState &state);
 };
 }  // namespace hf3fs::mgmtd
