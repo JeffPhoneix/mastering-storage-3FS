@@ -102,7 +102,7 @@ struct ChunkEngine {
     CONFIG_HOT_UPDATED_ITEM(point_query_strategy, PointQueryStrategy::NONE);
     // 全局启用精确分配时单个请求无需再携带精确尺寸标志。
     CONFIG_HOT_UPDATED_ITEM(exact_chunk_size, false);
-    // 传给 Rust 时取反，关闭后限制常规布局的追加复用。
+    // 常规布局超出原容量时才检查此开关，开启后仍须满足容量档位等条件才能追加扩容。
     CONFIG_HOT_UPDATED_ITEM(enable_append_optimization, false);
     // 非精确分配时可采用按 64 KiB 分段增长的磁盘布局。
     CONFIG_HOT_UPDATED_ITEM(use_64kib_extents, false);
@@ -191,9 +191,9 @@ struct ChunkEngine {
     out.checksumType = ChecksumType::CRC32C;
     // 按位取反以还原 C++ 侧的校验表示，写入时执行逆向转换。
     out.checksumValue = ~in.checksum;
-    // 构造兼容文件标识，块尺寸下限为 512 KiB，文件内块索引固定为 256。
+    // 兼容字段把容量下限设为 512 KiB、索引固定为 256，不能据此定位实际文件槽位。
     out.innerFileId = ChunkFileId{std::max(capacity, 512u * 1024), 256};
-    // 保留引擎位置值，不能用逻辑数据长度推算它。
+    // innerOffset 保存首个物理位置的编码，内联块为零，文件内字节偏移要由 Position::offset 另算。
     out.innerOffset = in.pos;
     // 将引擎记录的微秒时间转换为存储层 UTC 时间。
     out.timestamp = UtcTime::fromMicroseconds(in.timestamp);
@@ -229,7 +229,7 @@ struct ChunkEngine {
     return rust::Slice<const T>{vec.data(), vec.size()};
   }
 
-  // 批量取得读引用并计算有效读区间，逐项检查 preparedResult 后才能安排数据读取。
+  // 同一目标的任务须全部已有块视图或全部需要查表，返回后逐项检查 preparedResult 再安排读取。
   static void aioPrepareBatchRead(chunk_engine::Engine &engine,
                                   std::span<AioReadJob *> jobs,
                                   PrefixId prefixId,
@@ -246,7 +246,7 @@ struct ChunkEngine {
   static void batchPersistAndCommit(chunk_engine::Engine &engine, std::span<UpdateJob *> jobs, bool sync);
 
   // Each page has a fresh coordinated committed/writing view. Boundaries exclude the engine prefix.
-  // 同步分页以已提交记录数为限，同区间的在写记录可使结果条数超过上限。
+  // 同步页以首个超额的已提交键为排他终点，若没有超额键则覆盖到请求上界，区间内的在写项另行合并。
   static Result<SyncChunkPage> querySyncChunkPage(chunk_engine::Engine &engine,
                                                   PrefixId prefixId,
                                                   const SyncChunkBoundary &begin,
@@ -416,7 +416,7 @@ struct ChunkEngine {
   static Result<std::vector<MergeQueryChunk>> mergeQueryChunks(std::span<const MergeQuerySource> sources,
                                                                const ChunkIdRange &chunkIdRange);
 
-  // 按更新时间扫描目标的时间索引，同一时间内可从上一块标识之后续读。
+  // 只为非内联块建立更新时间索引，续页时用上条记录的微秒时间和块标识排除已读项。
   static Result<std::vector<ChunkMeta>> queryChunksByTimestamp(chunk_engine::Engine &engine,
                                                                const TimestampRange &range,
                                                                uint32_t maxNumChunkIdsToProcess,
@@ -459,9 +459,9 @@ struct ChunkEngine {
       auto chunkId = chunks->chunk_id(i);
       // 时间索引保存的是序列化时的元数据。
       auto &in = chunks->chunk_meta(i);
-      // 标签和内联内容均需在查询容器销毁前复制。
+      // 旧索引记录若缺少标签，Rust 会先从整块校验值补出默认标签。
       auto etag = chunks->chunk_etag(i);
-      // 取出随该索引记录保存的内联负载。
+      // 沿用通用元数据接口，当前写入时间索引的非内联块在这里返回空切片。
       auto inlineData = chunks->chunk_inline_data(i);
       // 直接在返回向量中构造本条记录。
       out.emplace_back();
@@ -485,7 +485,6 @@ struct ChunkEngine {
       meta.timestamp = UtcTime::fromMicroseconds(in.timestamp);
       // 保存独立的标签副本供后续条件操作使用。
       meta.etag.assign(etag.begin(), etag.end());
-      // 复制内联内容，退出函数后不再依赖切片。
       meta.inlineData.assign(inlineData.begin(), inlineData.end());
       // 此处不合并独立访问索引，时间可能早于普通范围查询的结果。
       meta.accessTimestamp = chunks->chunk_access_timestamp(i);
@@ -496,7 +495,7 @@ struct ChunkEngine {
     return out;
   }
 
-  // 列出目标写入表中的块标识，查询本身不提交或清除待恢复记录。
+  // 枚举写入表中活跃和已中止的键，尚未登记的候选不会单独列出，结果不保证有序。
   static Result<std::vector<ChunkId>> queryUncommittedChunks(chunk_engine::Engine &engine, PrefixId chainId) {
     // 借用目标前缀的字节，仅查看这个命名空间。
     rust::Slice<const uint8_t> prefix{(const uint8_t *)&chainId, sizeof(chainId)};
@@ -528,13 +527,13 @@ struct ChunkEngine {
   }
 
   // The caller must quiesce foreground operations in this namespace until recovery finishes.
-  // 恢复期间调用方须暂停该目标前台操作，引擎会以指定链版本提交待处理项。
+  // 目标从 LASTSRV 转回服务、同步或等待状态时，调用方须暂停前台操作，按新链版本恢复整个前缀。
   static Result<Void> resetUncommittedChunks(chunk_engine::Engine &engine, PrefixId chainId, ChainVer chainVer) {
     // 恢复范围限定在当前目标的写入表。
     rust::Slice<const uint8_t> prefix{(const uint8_t *)&chainId, sizeof(chainId)};
 
     std::string error;
-    // Rust 持写入表分片锁改链版本并复制写对象，释放该锁后以非同步模式提交。
+    // Rust 在分片锁内改链版本并保留各项删除意图，解锁后以 sync=false 提交，返回前仍会等待写库结果。
     auto chunks = engine.handle_uncommitted_raw_chunks(prefix, chainVer, error);
     // 提交失败时链版本可能已经改写，不能假定写入表仍是调用前的状态。
     if (UNLIKELY(!error.empty())) {
@@ -599,7 +598,7 @@ struct ChunkEngine {
     return Void{};
   }
 
-  // 向输出向量追加全量或分页元数据，同名在写记录覆盖已提交记录。
+  // 向输出向量追加元数据，同键只保留在写版本，限额按合并后的不同键计数。
   static Result<Void> getAllMetadata(chunk_engine::Engine &engine,
                                      PrefixId chainId,
                                      ChunkMetaVector &metadataVec,
@@ -612,14 +611,14 @@ struct ChunkEngine {
     bool invalidArg = false;
     // 在相同返回类型下选择全量视图或有上限的单页视图。
     auto chunks = [&] {
-      // 未提供条数上限才查全量，显式零值仍走分页校验。
+      // 省略上限才走全量接口，显式传零返回空页，传 uint32_t 最大值仍受分页结果上限约束。
       if (!maxCount) return engine.query_all_raw_chunks(prefix, error);
       // The storage RPC cursor is target-relative. The engine resumes at a full chunk ID.
       // 从命名空间起点构造完整下界。
       std::string beginKey(reinterpret_cast<const char *>(&chainId), sizeof(chainId));
       // 提供游标时追加相对标识，分页下界包含该键。
       if (pageBegin) beginKey.append(pageBegin->data());
-      // Rust 按提交键顺序生成新视图，下一页可从首个未消费键继续。
+      // Rust 按编码键序归并在写项和已提交项，下一页从首个未消费键重新取视图。
       return engine.query_raw_chunk_metadata_page(prefix, toSlice(beginKey), *maxCount, invalidArg, error);
     }();
     // 查询失败时尚未向调用方的向量追加记录。
@@ -653,7 +652,7 @@ struct ChunkEngine {
       out.updateVer = ChunkVer{in.chunk_ver};
       // 在写记录覆盖旧值后仍要区分待提交版本和已提交版本。
       if (chunks->chunk_uncommitted(i)) {
-        // 用前一版本表示提交进度，不能把新数据标为已提交。
+        // 用更新版本减一表示待提交状态，同键旧记录已被覆盖，不能据此确认其实际版本。
         out.commitVer = ChunkVer{in.chunk_ver - 1};
         // 将在写项映射为同步协议中的 CLEAN 状态。
         out.chunkState = ChunkState::CLEAN;
@@ -681,7 +680,7 @@ struct ChunkEngine {
       // 带回这份记录中的访问次数。
       out.accessCount = chunks->chunk_access_count(i);
     }
-    // 排序取决于是否提供起点指针，带游标时保留引擎顺序。
+    // 是否重排只看起点指针，分页首键即使为空，只要传入了指针也保留引擎顺序。
     if (!pageBegin) {
       // 无起点时按块标识降序重排整个输出向量，包括已有元素。
       std::sort(metadataVec.begin(), metadataVec.end(), [](auto &a, auto &b) { return a.chunkId > b.chunkId; });
@@ -690,7 +689,7 @@ struct ChunkEngine {
     return Void{};
   }
 
-  // 按已占用位置的分配容量统计目标用量，计数键缺失和读取失败都可能返回零。
+  // 按已提交映射占用的物理段容量统计字节数，内联内容和仅暂存的新位置不增加此计数。
   static uint64_t chainUsedSize(chunk_engine::Engine &engine, PrefixId chainId) {
     // 使用目标前缀定位数据库中的空间计数键。
     rust::Slice<const uint8_t> slice{(const uint8_t *)&chainId, sizeof(chainId)};

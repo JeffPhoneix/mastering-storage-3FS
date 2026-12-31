@@ -31,7 +31,6 @@ class ChunkHolder {
       // 写对象的唯一释放权也随原指针转移。
       writing_chunk_ = std::exchange(other.writing_chunk_, nullptr);
     }
-    // 返回接管后的持有器以支持连续移动赋值。
     return *this;
   }
 
@@ -74,7 +73,7 @@ class ChunkHolder {
   // 仅允许带归还入口的独立读指针参与 Rust 强引用计数和降级。
   const chunk_engine::Chunk *ownedReadChunk() const { return engine_ && !writing_chunk_ ? chunk_ : nullptr; }
 
-  // 为热块缓存生成弱身份，缓存不必靠这份强引用延长块的寿命。
+  // 热块缓存用弱引用比对当前读对象的地址，同键换了对象就不能复用旧数据，也无需长期占用磁盘槽位。
   std::optional<rust::Box<chunk_engine::WeakChunk>> downgrade() const {
     // Rust 从现有强引用建立弱引用，原强引用仍由本对象释放。
     if (auto *chunk = ownedReadChunk()) return engine_->downgrade_raw_chunk(chunk);
@@ -82,10 +81,10 @@ class ChunkHolder {
     return std::nullopt;
   }
 
-  // 持久化只借用写指针，返回后原提交上下文仍能转发并提交它。
+  // 暂存只借用写指针，成功后提交上下文继续持有原对象，在写表另存块副本。
   auto writing_chunk() { return writing_chunk_; }
 
-  // 将写对象交给提交或丢弃批次，接收方负责让 Rust 恢复所有权。
+  // 提交和显式丢弃都会把写对象交回 Rust，即使写库失败也不能用这个句柄重试。
   chunk_engine::WritingChunk *releaseWritingChunk() {
     // 只有确实移走写对象时才解除引擎绑定，不能切断普通读引用的释放路径。
     if (writing_chunk_) {
@@ -106,7 +105,7 @@ class ChunkHolder {
         engine_->release_raw_chunk(chunk_);
       // 尚未移交的写对象需要走独占所有权的销毁路径。
       } else if (writing_chunk_) {
-        // Rust 回收 Box，未成功提交时若写入表仍有对应项则将其标为中止。
+        // Rust 回收写句柄时只把已有的同键表项标为中止，表项仍持有位置引用，这里不会删除暂存日志。
         engine_->release_writing_chunk(writing_chunk_);
       }
     }

@@ -105,9 +105,9 @@ void StorageTarget::commitChunks(std::span<UpdateJob *> jobs) {
 engine.persist_and_commit_raw_chunks(
     // 持久化指针只借用，失败后仍由提交上下文管理。
     rust::Slice<const chunk_engine::WritingChunk *const>{persistReqs.data(), persistReqs.size()},
-    // Rust 入口即将提交指针还原为 Box，所有返回路径都消费这些对象。
+    // Rust 入口先用 Box 收回全部提交对象，即使随后拒绝重复键，也不能用原指针重试。
     rust::Slice<chunk_engine::WritingChunk *const>{commitReqs.data(), commitReqs.size()},
-    // 此标志控制 RocksDB 写批次同步策略，块数据写入早在更新阶段执行。
+    // sync 只选择 RocksDB 写批次的同步选项，外部块在更新阶段写文件，内联内容随元数据写入。
     sync,
     metrics,
     error);

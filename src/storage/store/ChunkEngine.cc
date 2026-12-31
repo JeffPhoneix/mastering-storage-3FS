@@ -339,7 +339,7 @@ Result<SyncChunkPage> ChunkEngine::querySyncChunkPage(chunk_engine::Engine &engi
   // 前缀单独传递，副本之间可以沿用同一组相对边界。
   rust::Slice<const uint8_t> prefix{reinterpret_cast<const uint8_t *>(&prefixId), sizeof(prefixId)};
   std::string error;
-  // Rust 持写入表分片锁复制在写项并定位数据库迭代器，避免提交切换时漏掉记录。
+  // Rust 在写入表分片锁内复制区间内的候选并建立迭代器，锁外只合并落在本页覆盖范围内的候选。
   auto rawPage = engine.query_raw_sync_chunk_page(prefix, rawBegin, rawUpperBound, maxCommitted, error);
   // 获取视图或遍历失败时不能依赖返回的占位页。
   if (UNLIKELY(!error.empty())) {
@@ -390,7 +390,7 @@ Result<SyncChunkPage> ChunkEngine::querySyncChunkPage(chunk_engine::Engine &engi
     entry.chunkId = ChunkId(std::string_view(reinterpret_cast<const char *>(chunkId.data()), chunkId.size()));
     // 当前记录版本始终作为更新进度。
     entry.updateVer = ChunkVer{meta.chunk_ver};
-    // 在写记录的提交进度落后一版，已提交记录则两者相等。
+    // 在写项按协议用更新版本减一填充提交版本，未另查旧块，同步写指定的版本可能不连续。
     entry.commitVer = ChunkVer{meta.uncommitted ? meta.chunk_ver - 1 : meta.chunk_ver};
     // 带回链版本，便于副本判断记录所属的复制链状态。
     entry.chainVer = ChainVer{meta.chain_ver};
@@ -464,7 +464,7 @@ void ChunkEngine::aioPrepareBatchRead(chunk_engine::Engine &engine,
     // Per-chunk access timestamp flags: merge ReadIO::flags with the request-level FeatureFlags.
     // 将逐项标志展开为位掩码，便于和整批开关组合。
     auto readFlags = static_cast<uint8_t>(job->readIO().flags);
-    // 任一层要求更新主时间即开启，命中已提交块时还会饱和递增访问次数。
+    // 逐项或整批均可请求更新主时间，Rust 按完整键去重，同键只保留一组选项，访问次数至多加一。
     req.update_primary_ts =
         updateAccessTsPrimary || (readFlags & static_cast<uint8_t>(ReadFlags::UPDATE_ACCESS_TS_PRIMARY));
     // 次时间独立启用，单独更新它不会增加访问次数。
@@ -480,9 +480,9 @@ void ChunkEngine::aioPrepareBatchRead(chunk_engine::Engine &engine,
   } else if (jobs.size() == reqs.size()) {
     // need query all chunks.
     std::string error;
-    // Rust 按完整键合并查询并逐请求克隆命中引用，允许未提交读时再以在写项覆盖旧值。
+    // Rust 先更新已提交块的访问统计，再按开关用在写副本覆盖读结果，最后按原请求逐项交出引用。
     auto stalled = engine.get_raw_chunks(toSlice(reqs), readUncommitted, error);
-    // 返回布尔量表示访问统计写批次未能直接入队，查询错误另由字符串传回。
+    // 首次非阻塞入队失败即记为阻滞，后续重送即使失败也不算查块出错，查块错误另看 error。
     if (stalled) {
       // 以批为单位计一次后台队列阻滞，不按命中块数重复累计。
       get_access_timestamp_stall.addSample(1);
@@ -520,7 +520,7 @@ void ChunkEngine::aioPrepareBatchRead(chunk_engine::Engine &engine,
       // 这里只确认查表成功，后续分片校验仍可能改写准备结果。
       job->state().preparedResult = Void{};
     }
-  // 混合批次跳过了部分请求，无法直接按任务下标关联返回值。
+  // 普通批读全部查表，转发补读单独传一个任务，混入部分已有视图的任务会破坏下标对应关系。
   } else {
     XLOGF(DFATAL, "invalid aioPrepareBatchRead");
     // 若诊断日志后继续执行，则对整批标记准备失败。
@@ -557,7 +557,7 @@ void ChunkEngine::aioPrepareBatchRead(chunk_engine::Engine &engine,
       // 在写版本可读，提交版本仍按前一版报告。
       result.commitVer = ChunkVer{meta.chunk_ver - 1};
     } else {
-      // 普通读视图将当前块版本作为已提交进度。
+      // 转发补读默认也走此分支，借来的候选按自身版本填报，不能据此判断本地已提交。
       result.commitVer = ChunkVer{meta.chunk_ver};
     }
     // 更新版本始终反映这次取到的数据版本。
@@ -587,7 +587,7 @@ void ChunkEngine::aioPrepareBatchRead(chunk_engine::Engine &engine,
       continue;
     }
 
-    // 将请求裁到块尾，并按分片或 AIO 对齐粒度计算首尾补读长度。
+    // 返回长度裁到块尾，启用分片核验且有校验表时按 64 KiB 补读，否则按 4 KiB 对齐。
     job->updateReadLength();
     // 保存此次读的描述符选择，后续按段取普通或直接读文件描述符。
     state.useBufferIO = useBufferIO;
@@ -647,9 +647,9 @@ Result<uint32_t> ChunkEngine::update(chunk_engine::Engine &engine,
   }
   // 同步写采用传入版本并要求从零偏移开始，普通写需检查版本连续性。
   req.is_syncing = options.isSyncing;
-  // 普通更新传零时由引擎递增旧版本，显式版本可识别重放和缺口。
+  // 普通更新传零时递增旧版本，显式版本须连续，删除缺失块且指定非零版本时以该版本减一为基线。
   req.update_ver = updateIO.updateVer;
-  // 同步取指定提交链版本，普通更新取请求键的链版本。
+  // 同步取指定提交链版本，普通更新取请求键的链版本，两者都不能低于已有块的链版本。
   req.chain_ver = job.commitChainVer();
   // 截断和扩展没有待核验的用户负载。
   if (req.is_truncate) {
@@ -692,7 +692,7 @@ Result<uint32_t> ChunkEngine::update(chunk_engine::Engine &engine,
   req.desired_tag = toSlice(updateIO.desiredTag);
   // 普通更新发现已有块时可按此标志拒绝覆盖。
   req.fail_if_exists = uint8_t(updateIO.flags) & uint8_t(UpdateFlags::FailIfExists);
-  // 内联替换要求从零偏移写入非空内容，引擎将内容保存在元数据中。
+  // 内联写只能从零偏移写入非空内容，普通写要把已有内联块换成外部块还须指定 PutChunk。
   req.inline_chunk = uint8_t(updateIO.flags) & uint8_t(UpdateFlags::InlineChunk);
   // 整块替换无需保留本次负载以外的旧字节。
   req.is_put = uint8_t(updateIO.flags) & uint8_t(UpdateFlags::PutChunk);
@@ -702,13 +702,13 @@ Result<uint32_t> ChunkEngine::update(chunk_engine::Engine &engine,
   req.use_normal_fd = config.use_buffer_io_for_write();
   // 全局或本次请求任一启用精确尺寸，即优先采用精确分配策略。
   req.exact_chunk_size = config.exact_chunk_size() || (uint8_t(updateIO.flags) & uint8_t(UpdateFlags::ExactChunkSize));
-  // 配置表达允许优化，桥接字段表达禁用，布尔极性相反。
+  // 常规布局追加超过容量时，关闭优化会触发写时复制，容量内追加仍可能复用原位置。
   req.disable_append_optimization = !config.enable_append_optimization();
   // 选用 64 KiB 分段布局时可复用未改动段，精确分配优先于该开关。
   req.use_64kib_extents = config.use_64kib_extents();
   // 普通更新的非零上限同时约束主次访问时间，任一超限都会拒绝更新。
   req.max_access_timestamp = updateIO.maxAccessTimestamp;
-  // 非删除更新将指定时间或零值对应的当前时间与旧时间逐分量取最大值。
+  // 高低 32 位分别是主、次访问时间的纪元秒数，非删除更新在整字段为零时取当前秒，再逐项与旧值取大。
   req.access_timestamp = updateIO.accessTimestamp.raw();
 
   std::string error{};
@@ -759,7 +759,7 @@ Result<uint32_t> ChunkEngine::update(chunk_engine::Engine &engine,
   }
   // 成功时输出字段装的是新版本，错误路径可能仍保留旧值或初值。
   result.updateVer = ChunkVer{req.out_commit_ver};
-  // 按待提交状态填写前一版，错误返回时不能据此推断真实提交进度。
+  // 这里直接减一，错误时输出可能仍为零，同步写也可跳版，不能据此还原旧块版本。
   result.commitVer = ChunkVer{req.out_commit_ver - 1};
   // 带回引擎当前输出的链版本，供转发和错误处理使用。
   result.commitChainVer = ChainVer{req.out_chain_ver};
@@ -774,7 +774,7 @@ Result<uint32_t> ChunkEngine::update(chunk_engine::Engine &engine,
 
   // 错误文本非空时没有可接管的写对象，先处理错误再解引用。
   if (UNLIKELY(!error.empty())) {
-    // 从 Rust 的错误映射取得存储层状态码。
+    // handleUpdate 按整批结果判断能否接受已提交的重放，遇到版本缺口则标记整批失败，桥接层不重试。
     auto errorCode = req.out_error_code;
     // 通用 I/O 错误先映射为写失败，只有明确来自旧数据读取才改判。
     if (errorCode == StorageCode::kChunkWriteFailed &&
@@ -810,7 +810,7 @@ Result<uint32_t> ChunkEngine::update(chunk_engine::Engine &engine,
   result.accessCount = chunk->raw_access_count();
   // 返回新版本携带的主次访问时间。
   result.accessTimestamp = AccessTimestamp{chunk->raw_access_timestamp()};
-  // 由提交上下文接管写对象，持久化和转发可借用，提交或丢弃时再移交。
+  // 提交上下文保留候选供暂存和转发重试使用，后继拒绝时是否显式丢弃由 shouldDiscardWrites 决定。
   job.chunkHolder().set(&engine, chunk);
 
   // report metrics.
@@ -926,7 +926,7 @@ void ChunkEngine::batchPersistAndCommit(chunk_engine::Engine &engine, std::span<
     LIST_FOREACH(item, job->commitCtx()) {
       // 每个操作从独立的空结果开始，避免上一项字段残留。
       IOResult result{};
-      // 当前阶段不传输用户字节，预填零表示暂未发现错误。
+      // 先用零占位，批次失败会替换整条结果链，提交成功后 handleUpdate 逐项补回更新长度和校验值。
       result.lengthInfo = 0;
       // 持久化路径要保留原写对象供可靠转发和后续提交。
       if (persist) {
@@ -936,7 +936,7 @@ void ChunkEngine::batchPersistAndCommit(chunk_engine::Engine &engine, std::span<
           persistReqs.push_back(item->chunk.writing_chunk());
         }
       } else {
-        // 提交结果需要携带任务选定的链版本，读锁也保留此字段。
+        // 同步任务用指定链版本，普通提交共用上下文链首的提交链版本，读锁结果也填此值。
         result.commitChainVer = job->commitChainVer();
         // 仅变更项能交出写对象，不能对读锁执行解引用。
         if (!item->isReadLock) {
@@ -978,15 +978,15 @@ void ChunkEngine::batchPersistAndCommit(chunk_engine::Engine &engine, std::span<
     engine.persist_and_commit_raw_chunks(
         // 持久化指针只借用，失败后仍由提交上下文管理。
         rust::Slice<const chunk_engine::WritingChunk *const>{persistReqs.data(), persistReqs.size()},
-        // Rust 入口即将提交指针还原为 Box，所有返回路径都消费这些对象。
+        // Rust 入口先用 Box 收回全部提交对象，即使随后拒绝重复键，也不能用原指针重试。
         rust::Slice<chunk_engine::WritingChunk *const>{commitReqs.data(), commitReqs.size()},
-        // 此标志控制 RocksDB 写批次同步策略，块数据写入早在更新阶段执行。
+        // sync 只选择 RocksDB 写批次的同步选项，外部块在更新阶段写文件，内联内容随元数据写入。
         sync,
         metrics,
         error);
   }
 
-  // 在写表登记也可能于数据库写完后失败，错误不代表已回滚全部副作用。
+  // 若暂存时碰到同键且未中止的在写项，写库和提交组发布已完成，先前登记的暂存项也不会回滚。
   if (UNLIKELY(!error.empty())) {
     // 批级错误覆盖每个任务，包括同批中只有读锁的任务。
     for (auto job : jobs) {
@@ -1019,7 +1019,7 @@ void ChunkEngine::batchPersistAndCommit(chunk_engine::Engine &engine, std::span<
   }
 }
 
-// 将多个目标内区间送入同一快照查询，并按输入行组织独立结果。
+// 同一目标的多个区间共用一个快照，每个输入区间对应一行结果。
 Result<std::vector<std::vector<std::pair<ChunkId, ChunkMetadata>>>> ChunkEngine::batchQueryChunks(
     chunk_engine::Engine &engine,
     const std::vector<ChunkIdRange> &chunkIdRanges,
