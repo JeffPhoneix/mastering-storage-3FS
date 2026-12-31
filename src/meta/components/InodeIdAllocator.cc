@@ -53,13 +53,13 @@ CoTryTask<meta::InodeId> InodeIdAllocator::allocateSlow(std::chrono::microsecond
 
 // 在后台把一个事务分配的批号转换成可被并发请求逐个领取的编号。
 CoTask<void> InodeIdAllocator::allocateFromDB() {
-  // 等待分片计数器事务完成，成功值已包含分片号。
+  // 独立事务提交后才取得批号，值为递增前的分片计数乘 32 再加分片号。
   auto result = co_await allocator_.allocate();
-  // 底层事务重试后仍失败时，没有可安全展开的批号。
+  // 不可重试的错误和重试耗尽都走这里，等待出队的请求不会直接收到数据库错误。
   if (UNLIKELY(result.hasError())) {
     XLOGF(CRITICAL, "Failed to allocate InodeId {}", result.error().describe());
     // allocation failed, wait sometime and retry in new task
-    // 保持忙标志并直接派发后继任务，此处没有向新任务传入延时。
+    // 保持忙标志直接派发后继任务，后继任务取得实例后会用新的事务重试额度取批号。
     startAllocateTask(co_await folly::coro::co_current_executor);
     // 当前任务退出，避免执行成功路径的清标志操作。
     co_return;
@@ -87,7 +87,7 @@ CoTask<void> InodeIdAllocator::allocateFromDB() {
   // 整批入队后先释放启动权，让并发消费者也能发起下一批。
   allocating_.store(false);
 
-  // 消费者可能在忙标志清除前已取走大半批，收尾时需补查水位。
+  // 若队列在清标志前已降至不足 2048 个，消费者当时无法启动补号，这里需再查一次。
   if (UNLIKELY(queue_.size() < kAllocateBatch / 2)) {
     // 再次竞争启动权，避免与刚触发补号的消费者重复派发。
     tryStartAllocateTask(co_await folly::coro::co_current_executor);

@@ -49,7 +49,7 @@ namespace hf3fs::meta::server {
  * InodeIdAllocator first use IdAllocator to generate a 44bits value, then left shift 12 bits and generate lower 12 bits
  * locally. So it only need to access the FoundationDB after generate 4096 InodeIds.
  */
-// 元数据操作共享号池，后台按批申请高位，前台从队列独占取走一个完整编号。
+// MetaOperator 让元数据操作和 GC 目录初始化共用号池，每次出队消费一个完整编号。
 class InodeIdAllocator : public std::enable_shared_from_this<InodeIdAllocator> {
   // These values are used in FoundationDB
   // 各元数据实例用相同前缀定位持久计数器，分片号由底层追加。
@@ -83,9 +83,9 @@ class InodeIdAllocator : public std::enable_shared_from_this<InodeIdAllocator> {
     return std::make_shared<InodeIdAllocator>(Tag{}, std::move(kvEngine));
   }
 
-  // 尝试立即领号，队列为空时才按传入时限等待，默认等两秒。
+  // 默认两秒只限制慢路径的出队等待，到期会请求取消，仍可收到同时出队的编号。
   CoTryTask<InodeId> allocate(std::chrono::microseconds timeout = std::chrono::seconds(2)) {
-    // 统计慢路径最终交给调用方的失败，后台重试另行记录。
+    // 只统计本次领号返回的错误，后台取批号失败和调用方查重失败都不计入。
     static monitor::CountRecorder failed("meta_inodeid_alloc_failed");
 
     // 非阻塞出队成功即消费该号，外层创建事务失败也不会把它放回。
@@ -104,7 +104,6 @@ class InodeIdAllocator : public std::enable_shared_from_this<InodeIdAllocator> {
     auto result = co_await allocateSlow(timeout);
     // 等待出错时保留慢路径转换后的元数据错误码。
     if (result.hasError()) {
-      // 每个失败请求只在这里给等待错误计一次数。
       failed.addSample(1);
       co_return result;
     }
@@ -116,12 +115,12 @@ class InodeIdAllocator : public std::enable_shared_from_this<InodeIdAllocator> {
       // 禁止把带保留位的编号交给创建操作。
       co_return makeError(MetaCode::kInodeIdAllocFailed, "InodeId too large, shouldn't happen");
     }
-    // 上层还可在自己的事务中按配置检查该编号是否已存在。
+    // 普通创建按配置在外层事务中查重，GC 初始化缺失目录时直接查重。
     co_return result;
   }
 
  private:
-  // 允许提交结果不明时重试，已提交但未取回的批号可能留下空洞。
+  // 单次取批号沿用默认的十次重试上限，允许重试结果不明的提交，可能跳过已提交的整批编号。
   static kv::FDBRetryStrategy createRetryStrategy() { return kv::FDBRetryStrategy({.retryMaybeCommitted = true}); }
 
   // 调度期间仅携带弱引用，真正补号时才延长分配器寿命。
@@ -147,7 +146,7 @@ class InodeIdAllocator : public std::enable_shared_from_this<InodeIdAllocator> {
   void tryStartAllocateTask(folly::Executor *exec) {
     // 原子交换返回旧状态，只有从空闲切到忙的调用者获得启动权。
     if (!allocating_.exchange(true)) {
-      // 后续请求看到忙标志后直接复用这一轮生产结果。
+      // 其他调用者看到忙标志就跳过派发，仍各自从队列取号。
       startAllocateTask(exec);
     }
   }

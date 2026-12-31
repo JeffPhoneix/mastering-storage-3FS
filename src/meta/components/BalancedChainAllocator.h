@@ -68,7 +68,7 @@ class BalancedChainAllocator : public IChainAllocator {
     // "both": consider both, take max usage
     // 统计模式改变桶的空间依据，发给布局的索引仍取自原表。
     CONFIG_ITEM(space_mode, std::string("cr_only"));
-    // 最多追加 32 项，与默认项一起按名称和分配键去重。
+    // 预留 32 个槽位，默认启用零项，只有有效长度内的配置才参与去重。
     CONFIG_OBJ_ARRAY(extra_tables, ExtraTableConfig, 32, [](auto &) { return 0; });
     // 期望单盘容量为零时跳过容量筛选，否则允许上下各偏差百分之十五。
     CONFIG_HOT_UPDATED_ITEM(expected_disk_capacity, 0_GB);
@@ -76,7 +76,7 @@ class BalancedChainAllocator : public IChainAllocator {
     // Operators keep valid ranges aligned with the EC worker's [min, max) range.
     // 备份目标过滤区间包含这个下界，缺少任一端时关闭过滤。
     CONFIG_HOT_UPDATED_ITEM(min_resync_target_id, std::optional<uint64_t>());
-    // 上界本身仍参加统计，只有严格大于下界时区间才有效。
+    // 上界须严格大于下界，编号等于上界的目标不受此过滤影响。
     CONFIG_HOT_UPDATED_ITEM(max_resync_target_id, std::optional<uint64_t>());
 
     // Disk space state thresholds
@@ -89,11 +89,11 @@ class BalancedChainAllocator : public IChainAllocator {
     CONFIG_HOT_UPDATED_ITEM(recovery_margin, 0.005);
 
     // Timer configuration
-    // 控制后台轮次的起始间隔，每轮完成后重新读取。
+    // 每轮结束后从本轮起点计算剩余等待时间，间隔为零时退出刷新循环。
     CONFIG_HOT_UPDATED_ITEM(query_disk_interval, 5_s);
     // 采样缓存可以更频繁地更新，正常分桶重建受此间隔限制。
     CONFIG_HOT_UPDATED_ITEM(update_state_interval, 30_s);
-    // 单个目标样本达到该年龄后不再归入链，缓存记录仍可保留。
+    // 仅在重建时按目标检查样本年龄，过期不会立即改变前台已发布的桶等级。
     CONFIG_HOT_UPDATED_ITEM(ignore_chain_after, 15_min);
 
     // Bucket selection strategy configuration
@@ -119,7 +119,7 @@ class BalancedChainAllocator : public IChainAllocator {
     // difference threshold is then capped at 5% of the emptier bucket's free space.
     // 两候选使用率差足够小时等概率挑选，紧急组还会收紧容差。
     CONFIG_HOT_UPDATED_ITEM(p2c_usage_diff_threshold, 0.005, LessThanOne);
-    // 差距明显时选较空桶的概率，另一桶仍有机会被选中。
+    // 需要按使用率区分候选时，以此概率选择使用率较低的桶。
     CONFIG_HOT_UPDATED_ITEM(p2c_preference_fraction, 0.75, LessThanOne);
 
    public:
@@ -137,9 +137,9 @@ class BalancedChainAllocator : public IChainAllocator {
 
     // 请求选桶时用策略名决定是否走双候选路径。
     bool p2c() const { return selection_strategy() == "p2c"; }
-    // 默认表仅在纯纠删码或混合模式下查找纠删码映射。
+    // 判断顶层模式是否包含纠删码链，实际建桶按各项的 EntrySpec 判断。
     bool useEc() const { return space_mode() == "ec_only" || space_mode() == "both"; }
-    // 默认表只有纯纠删码模式会排除常规副本链统计。
+    // 顶层模式是否默认计入副本链，纯纠删码模式下的缺映射补计另由建桶逻辑处理。
     bool useCr() const { return space_mode() != "ec_only"; }
   };
 
@@ -326,7 +326,7 @@ class BalancedChainAllocator : public IChainAllocator {
     size_t id;
     // 记录这段链位置所属的表。
     flat::ChainTableId tableId;
-    // 固定桶构建时的表版本，使位置解释与采样时一致。
+    // 桶内位置按重建时的表版本解释，参与统计的目标样本可以来自更早的轮次。
     flat::ChainTableVersion tableVersion;
     // 桶内首条链在表中的一基位置。
     size_t chainStart;  // base-1
@@ -404,7 +404,7 @@ class BalancedChainAllocator : public IChainAllocator {
     bool allocateBucketP2C(size_t &bucketIdx, const Config &config);
 
     // P2C between two distinct EMERGENCY buckets, used by both strategies when no HEALTHY or LOW bucket exists.
-    // 普通组耗尽时从紧急组取不同候选，只有一个桶时直接使用。
+    // 健康组和低空间组都为空时才从紧急组抽两个不同的桶，只有一个桶时直接使用。
     bool allocateEmergencyP2C(size_t &bucketIdx, const Config &config);
   };
 

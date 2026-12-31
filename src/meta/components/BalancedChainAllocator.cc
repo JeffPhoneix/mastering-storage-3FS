@@ -163,9 +163,9 @@ CoTask<std::unordered_map<flat::TargetId, BalancedChainAllocator::TargetSpace>> 
   std::vector<folly::SemiFuture<Result<storage::SpaceInfoRsp>>> reqs;
   // 从本轮路由筛出活跃的存储节点，其他类型的节点不提供磁盘样本。
   auto nodes = routingInfo.getNodeBy(flat::selectNodeByType(flat::NodeType::STORAGE) && flat::selectActiveNode());
-  // 每个节点发起一次查询，一次响应可以覆盖多条路径。
+  // 每个节点准备一个查询，收集完全部异步结果句柄后再统一等待。
   for (auto &node : nodes) {
-    // 存储客户端按节点号寻址，服务端可能返回仍在有效期内的空间缓存。
+    // 存储客户端用自己的当前路由解析节点号，服务端可能返回缓存的路径空间。
     auto req = storageClient_->querySpaceInfo(storage::NodeId(node.app.nodeId)).semi();
     // 将异步结果移交给请求列表，避免逐节点串行等待。
     reqs.push_back(std::move(req));
@@ -181,7 +181,7 @@ CoTask<std::unordered_map<flat::TargetId, BalancedChainAllocator::TargetSpace>> 
     const auto &node = nodes.at(i);
     // 单节点错误封装在各自的结果中，可与其他成功响应并存。
     const auto &result = results.at(i);
-    // 节点查询失败时本轮不产生该节点的新样本。
+    // 单节点返回错误时本轮不补查，下一轮按当时的活跃节点列表重新查询。
     if (result.hasError()) {
       XLOGF(ERR, "failed to querySpaceInfo of {}, error {}", node, result.error());
       // 保留其他节点的结果，旧样本仍受后续过期判断约束。
@@ -212,7 +212,7 @@ CoTask<std::unordered_map<flat::TargetId, BalancedChainAllocator::TargetSpace>> 
             .available = spaceInfo.available,
             // 墙钟时间用于展示本地处理时间，不代表磁盘实际采样时刻。
             .utctime = UtcClock::now(),
-            // 另记单调时间供跨轮缓存过期判断。
+            // 即使存储端复用缓存，样本年龄也从本地处理这批响应时重新起算。
             .timestamp = SteadyClock::now(),
         };
       }
@@ -473,7 +473,7 @@ std::unique_ptr<BalancedChainAllocator::State> BalancedChainAllocator::createSta
         }
       }
     }
-    // 只在映射部分覆盖当前桶时汇报缺口，包含没有样本的缺失链。
+    // 映射表非空时，整桶都未命中也会告警，计数不取决于能否取得副本样本。
     if (unmappedChains) {
       XLOGF(WARN,
             "BalancedChainAllocator: entry {} bucket {}({}, chain {}-{}): {} CR chains not in EC mapping, count their "
@@ -547,7 +547,7 @@ std::unique_ptr<BalancedChainAllocator::State> BalancedChainAllocator::createSta
     // 无法比较两端目标时，差值指标保持为零。
     double usedDiffPercent = 0.0;
 
-    // 所选链都没有可用样本时不能据此认定空间充足。
+    // 只要有一条链提供样本就按已有样本分级，桶内轮转仍覆盖全部条带。
     if (chainSpaces.empty()) {
       XLOGF(CRITICAL,
             "Failed to get entry {} bucket {}({}, chain {}-{}) space, set to EMERGENCY",
@@ -776,7 +776,7 @@ CoTask<void> BalancedChainAllocator::update(bool print) {
       // 上次构建失败也算已尝试，避免每次查询都为缺表重复重建。
       return guard->contains(key) || attemptedKeys_.contains(key);
     });
-    // 过滤范围未变、所有键已知且未到重建时间时，只刷新缓存。
+    // 备份区间未变且没有新键时，即使路由已有新版链表，也要等重建间隔届满。
     if (!backupRangeChanged && allKnown && lastUpdate_ + config.update_state_interval() > SteadyClock::now()) {
       // 退出时自动释放锁，前台继续使用上一轮已发布状态。
       co_return;
@@ -826,7 +826,7 @@ CoTask<void> BalancedChainAllocator::update(bool print) {
     return seta == setb;
   };
 
-  // 重新加锁读取前台刚推进的游标，直到整表发布才允许下一次分配。
+  // 重新加锁接续构建期间前台推进的游标，整表替换前其他请求不能再从旧表选桶。
   auto state = state_.lock();
   // 逐个为构建成功的状态寻找可继承的旧进度。
   for (auto &[key, newState] : newStates) {
@@ -1081,7 +1081,7 @@ CoTryTask<void> BalancedChainAllocator::allocateChainsForLayout(Layout &layout) 
     if (iter != guard->end()) {
       // 裸指针仅在持锁期间有效，解锁后更新线程可销毁旧表。
       auto state = iter->second.get();
-      // 未指定版本可接受当前状态，显式版本必须完全一致。
+      // 版本为零时沿用上次发布的版本，显式版本不符则交给轮转路径重新查表。
       if (layout.tableVersion == flat::ChainTableVersion{} || layout.tableVersion == state->tableVersion) {
         // 桶号用于取等级和生成指标标签。
         size_t bucket;
@@ -1101,7 +1101,7 @@ CoTryTask<void> BalancedChainAllocator::allocateChainsForLayout(Layout &layout) 
           // find safe shuffle seed
           // 为当前条带宽度寻找可跨洗牌实现复现的排列种子。
           auto seed = find_safe_seed(layout.stripeSize);
-          // 找不到种子直接报参数错误，已写版本和推进的游标均不撤销，也不再回退。
+          // 若种子搜索返回空值，直接报参数错误，保留已写版本和游标进度，不再尝试轮转。
           if (!seed) co_return makeError(StatusCode::kInvalidArg);
           // 写入范围起点、算法和种子，后续按块号选择展开后的条带槽位。
           layout.chains = Layout::ChainRange(chainStart, Layout::ChainRange::STD_SHUFFLE_MT19937, *seed);
@@ -1111,7 +1111,7 @@ CoTryTask<void> BalancedChainAllocator::allocateChainsForLayout(Layout &layout) 
           num_allocated.addSample(1,
                                   {{monitor::TagKey::kInstance, instance},
                                    {monitor::TagKey::kTag, std::string(magic_enum::enum_name(status))}});
-          // 将补齐的布局交回上层，不在分配器中写入 inode。
+          // 这里不再逐链查目标，创建文件、创建 Blob 目录或启动迁移的调用方负责把布局写入 inode。
           co_return Void{};
         }
       }

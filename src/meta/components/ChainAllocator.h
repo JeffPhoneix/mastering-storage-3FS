@@ -39,7 +39,7 @@ class IChainAllocator {
     // 先校验块大小、条带宽度、增长策略和布局形式，失败即返回原错误。
     CO_RETURN_ON_ERROR(layout.valid(true));
 
-    // 空布局还没有链可查，表是否可用留到实际分配时判断。
+    // 空模板也须指定非零表号，但普通目录可在尚未查到这张表时保存模板。
     if (!layout.empty()) {
       // 保留路由共享指针，防止遍历期间所查表和链失去所属视图。
       auto routing = getRoutingInfo();
@@ -58,12 +58,12 @@ class IChainAllocator {
         // 即使链记录存在，空目标列表也无法承载数据。
         } else if (chain->targets.empty()) {
           XLOGF(ERR, "Chain {} has no target", chain->chainId);
-          // 返回具体链号，此处只查目标是否存在，不检查各副本在线状态。
+          // 这里只要求链记录列出目标，不逐个查目标记录或检查副本是否在线。
           co_return makeError(MetaCode::kInvalidFileLayout, fmt::format("Chain {} has no target", chain->chainId));
         }
       }
     }
-    // 通过此检查只代表布局结构和已有引用满足上述条件。
+    // 已有布局到此完成检查，空模板随后选出的链不会自动再经过这段逐链校验。
     co_return Void{};
   }
 
@@ -71,7 +71,7 @@ class IChainAllocator {
   virtual CoTryTask<void> allocateChainsForLayout(Layout &layout) = 0;
 
  protected:
-  // 向管理客户端取共享视图，返回的内部指针依赖视图存活。
+  // 轮转路径借用 raw() 中的链表指针，须持有这份共享视图直到读完表。
   std::shared_ptr<RoutingInfo> getRoutingInfo() { return mgmtdClient_->getRoutingInfo(); }
 
   // 与服务及回退分配器共享客户端，路由更新由客户端管理。
@@ -148,7 +148,7 @@ class RoundRobinChainAllocator : public IChainAllocator {
       co_return makeError(MetaCode::kInvalidFileLayout,
                           fmt::format("Invalid chain table {} version {}", tableId, tableVersion));
     }
-    // 用表中链位置的数量限定本轮选择。
+    // 轮转只要求表能容纳一个完整条带，表长可以不是条带宽度的整数倍。
     auto chainCnt = table->chains.size();
     // 空表不能取模，链数不足则一个条带会重复经过同一表位置。
     if (chainCnt < layout.stripeSize || chainCnt == 0) {
@@ -167,7 +167,7 @@ class RoundRobinChainAllocator : public IChainAllocator {
     // pick a shuffle seed
     // 最多尝试一千个种子，要求兼容的洗牌实现给出相同排列。
     auto seed = find_safe_seed(layout.stripeSize);
-    // 未找到一致排列时不能生成可供其他客户端复现的布局。
+    // 搜索耗尽会先记录 DFATAL，若继续执行则以空值表示失败。
     if (!seed) {
       // 轮转路径把种子耗尽报告为忙，此时尚未回填版本和范围。
       co_return makeError(MetaCode::kBusy, "Failed to find safe shuffle seed");
@@ -176,7 +176,7 @@ class RoundRobinChainAllocator : public IChainAllocator {
     layout.tableVersion = table->chainTableVersion;
     // 只保存起点、洗牌算法和种子，读写时按条带宽度还原链序列。
     layout.chains = Layout::ChainRange(chainBegin, Layout::ChainRange::STD_SHUFFLE_MT19937, *seed);
-    // 按禁止空布局的规则复检刚写入的结构。
+    // 只复检新范围的布局结构，不再调用 checkLayoutValid 解析每条链。
     if (auto valid = layout.valid(false); valid.hasError()) {
       XLOGF(DFATAL, "Layout is not valid after alloc {}, error {}", layout, valid.error());
       // 透传校验错误，已经写入的布局字段不会在此恢复。
