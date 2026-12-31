@@ -115,7 +115,7 @@ void DirectoryController::prepare(uint32_t shard, std::vector<DueProbe> &probes,
   // 控制操作失败后的冷却期内暂不安排此分片的工作。
   if (now < s.retryAt) return;
 
-  // 观察到排空即可接手，已有确认进度时也应继续推进。
+  // 即使本机未发起退役，也可接手已观察到的排空，无需重新累计探测失败。
   if (control.mode == Control::Mode::Drain || s.deactivation) {
     // 首次创建绑定描述符的上下文，安全计时要等控制库确认。
     if (!s.deactivation) s.deactivation.emplace(descriptor);
@@ -143,7 +143,7 @@ void DirectoryController::applyProbes(const std::vector<DueProbe> &probes,
                                       std::vector<Transition> &transitions) {
   // A batch-level failure (transport, short response) fails every probed shard:
   // the batch is per server group, so that is exactly the node-level outcome.
-  // 外层错误或总数不符时整批无法对齐，正常返回时仍逐项判定。
+  // RpcDirectory 已把单个地址组的错误填到对应项，只有外层失败或总数不符才判本轮所有探测失败。
   const bool rpcBatch = rpc && rpc->size() == probes.size();
   // 按发出顺序配对结果，不依赖各节点应答先后。
   for (size_t index = 0; index < probes.size(); ++index) {
@@ -161,18 +161,16 @@ void DirectoryController::applyProbes(const std::vector<DueProbe> &probes,
     if (s.descriptor != probe.descriptor) continue;
     // 只有本项探测成功才能中断连续失败。
     if (rpcOk) {
-      // 下一次失败将从新的首次应答时间开始计时。
       s.failedSince.reset();
     } else {
-      // 后续失败保留起点，否则每轮都会重新计时。
+      // 等全部地址组返回后才记首次失败，先返回的组也从此处起算。
       if (!s.failedSince) s.failedSince = BootClock::now();
     }
 
-    // 已提交的决定继续生效，首次触发则要求从首个失败结果起达到阈值。
+    // 首次触发只在归并探测结果时判断，两个探测之间即使已过阈值也不提交。
     const bool submit =
         s.submitted || (s.failedSince && BootClock::now() - *s.failedSince >=
                                              std::chrono::nanoseconds(config_.retire_after_probe_failure()));
-    // 未达阈值时保留计时器，后续探测再判断。
     if (submit) {
       // 在异步提交前记录决定，即使事务结果未知也能重试。
       s.submitted = true;
@@ -188,7 +186,7 @@ CoTryTask<bool> DirectoryController::runTransition(const Transition &transition)
   if (transition.deactivate) {
     // The continuation retains its fresh DRAIN confirmation across rounds and
     // errors. No safety wait blocks this round.
-    // 首次从库确认排空并起算等待，到期后复核实例再写旁路。
+    // 独立读确认同一实例处于排空后才起算安全等待，若已旁路则直接完成。
     auto completed = co_await store_.tryDeactivate(*states_.at(transition.shard).deactivation);
     // 读写失败交由本轮统一退避，保留已确认的截止点。
     CO_RETURN_ON_ERROR(completed);
@@ -206,7 +204,7 @@ CoTryTask<bool> DirectoryController::runTransition(const Transition &transition)
   // 提交失败或结果未知时保留提交标记，稍后再核对。
   CO_RETURN_ON_ERROR(changed);
   drainSubmitted.addSample(1);
-  // 已旁路即可收尾，排空仍需等待视图观察并确认。
+  // 返回排空时保留提交标记，若下轮仍观察到同一目标在服务，就再次调用 drain。
   co_return changed->mode == Control::Mode::Bypass;
 }
 
@@ -226,7 +224,7 @@ CoTryTask<void> DirectoryController::pollOnce() {
 
   // Phase 1: advance every shard to its next I/O point. This only reads the
   // permit snapshot held in memory; no kv or network access happens here.
-  // 遍历固定布局，每个分片分别读取当时可见的观察。
+  // 每片单独调用 observe，周期刷新可能在两片之间换代，写控制记录前还须复核目标。
   for (uint32_t shard = 0; shard < Layout::shardCount(); ++shard) prepare(shard, probes, transitions);
 
   // Phase 2: one probe RPC per server for the whole round. The batch groups by

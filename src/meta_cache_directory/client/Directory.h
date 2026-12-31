@@ -36,7 +36,7 @@ struct Registration {
 struct BeginResult {
   // 逐项返回服务端状态或整组传输错误。
   Result<Void> status = Void{};
-  // 只有证实未交给传输层才置假，丢应答时仍须保留完成项。
+  // 只有确定未交给传输层才置假，Writer 会为其余项保留完成通知，即使登记返回错误。
   bool mayHaveRegistered = true;
 };
 // upperBound: definite commit version or a bound obtained from commitFence;
@@ -88,7 +88,7 @@ class Directory {
   // Finish preserves successful groups and reports transport/protocol errors
   // on the affected items, so callers can account for server-side recovery.
   // An outer error from an implementation still leaves all outcomes unknown.
-  // 写方按项统计清理失败，遗留登记由服务端恢复。
+  // Writer 只发一次完成通知，未确认项若仍在服务端登记则留待恢复，不改变业务提交结果。
   virtual CoTryTask<std::vector<Result<Void>>> finishBatch(std::vector<Completion> requests) = 0;
   // Reads the published word of every `reads[i]` into `words[i]` (the spans
   // have equal sizes, and both must outlive the call). Every slot is assigned:
@@ -99,7 +99,7 @@ class Directory {
   // one bad shard or NIC does not discard the others. Positions are neither
   // sorted nor deduplicated, and there is no cross-bucket snapshot: a large
   // request is split into waves that observe different instants.
-  // 等长输入输出需跨等待存活，每个位置返回原始发布字或该位置的错误。
+  // 等长输入输出需跨等待存活，目录逐项回填，Validator::observeMany 遇读错误再放弃同分片的实际读取结果。
   virtual CoTask<void> readWords(std::span<const WordRead> reads, std::span<Result<uint64_t>> words) = 0;
   // Liveness probe over the RPC path: each shard must be hosted by the node its
   // descriptor names, with a matching instance. Probes are readonly, so failures
@@ -115,7 +115,7 @@ class Directory {
     // 默认实现逐批返回不支持，保持调用方的下标对应关系。
     co_return std::vector<Result<Void>>(batches.size(), makeError(StatusCode::kNotImplemented));
   }
-  // 查询返回各分片的会话状态和有效期，由上层校验并还原顺序。
+  // ReadSessionClient 按分片核对有效期秒数、状态数量和枚举值，任一不符则该片所有答案留空。
   virtual CoTryTask<std::vector<Result<ReadSessionReply>>> queryReadSessions(std::vector<ReadSessionBatch> batches) {
     // 不支持查询时不能将未知状态误判为空闲。
     co_return std::vector<Result<ReadSessionReply>>(batches.size(), makeError(StatusCode::kNotImplemented));
@@ -128,7 +128,7 @@ class Directory {
 // 变更与探测走序列化调用，桶校验直接读取实例发布的远端内存。
 class RpcDirectory final : public Directory {
  public:
-  // 将控制请求超时与单批远端读取超时分开配置。
+  // 目录 RPC 与单边读分别计时，读缓冲池在构造时按配置分配。
   struct Config : ConfigBase<Config> {
     // Shared begin/finish/probe budget for each phase: connection acquisition
     // and response wait. All three RPCs are sent once, without transport retries.
@@ -137,7 +137,7 @@ class RpcDirectory final : public Directory {
     // Per RDMA batch, including WR admission wait. Expiration forces QP error,
     // then awaits terminal completions before releasing buffers. Acquiring the
     // connection and read-buffer slots never waits.
-    // 每波单独计时，超时触发错误处理后仍须等待在途操作结束。
+    // 每波的超时预算包含等待工作请求额度的时间，到期后仍须等已提交的请求收尾。
     CONFIG_HOT_UPDATED_ITEM(rdma_read_timeout, 2_s, [](Duration v) { return v > 0_ns; });
     // 构造时用于分配并注册本地读缓冲区。
     CONFIG_OBJ(read_buffer, ReadBufferPool::Config);
@@ -172,7 +172,7 @@ class RpcDirectory final : public Directory {
   // 调用时读取热更新的超时配置，配置对象由外部保活。
   const Config &config_;
   // Bound per-post bookkeeping while keeping many small slots in one batch.
-  // 限制一次提交的发布字数，超出后顺序执行多波。
+  // 每个地址组按此上限分波，底层可将一波拆成多条工作请求链。
   static constexpr size_t kBatchWords = 1024;
   // 池持有预注册内存，须覆盖所有租约和在途读取的寿命。
   ReadBufferPool buffers_;

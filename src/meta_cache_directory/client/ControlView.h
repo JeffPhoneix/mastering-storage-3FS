@@ -25,9 +25,9 @@ struct Permit {
   std::shared_ptr<const Control> control;  // empty: record absent, implicit BYPASS
   // 到达截止点即失效，提交前仍须复查已取得的许可。
   bool valid() const { return BootClock::now() < deadline; }
-  // 缺键和显式旁路都允许写方跳过目录登记。
+  // 有效许可中，缺键和显式旁路都可跳过目录登记，常规写入仍保留控制键冲突。
   bool bypass() const { return !control || control->mode == Control::Mode::Bypass; }
-  // 排空和只写阶段仍须向原实例登记，借用的描述符依赖控制记录存活。
+  // 只写、激活和排空都指向记录中的实例，写登记与读会话路由共用此判断。
   const ShardDescriptor *writeTarget() const { return bypass() ? nullptr : &control->descriptor; }
   // 这里只判断模式是否允许缓存读，时间条件由调用方另查。
   bool canCacheRead() const { return control && control->mode == Control::Mode::Active; }
@@ -147,7 +147,7 @@ class ControlView {
   // Retryable transaction errors are retried a bounded number of times.
   // 尝试发布完整一代，失败时原许可仍按原截止点失效。
   CoTryTask<void> refresh();
-  // 写方逐分片取当前许可，缺失时交由事务重试。
+  // Writer 逐片取许可，片间可能换代，提交前由 TrackedTransaction 复查所有副本的期限。
   std::optional<Permit> permit(uint32_t shard) const { return snapshot()->permit(shard); }
   // The permit a cache read may use for `shard` (its descriptor), or
   // nullopt when the cache must not be read now: missing/expired snapshot,
@@ -155,7 +155,7 @@ class ControlView {
   // uncached path; observe() tells those apart.
   // 按当前快照返回可独立持有的激活许可。
   std::optional<Permit> readPermit(uint32_t shard) const { return snapshot()->readPermit(shard); }
-  // 查询最近一次观察，无需仍在有效期内的许可。
+  // 控制器即使在许可过期后仍可据此安排探测，变更实例前由控制库复核。
   Observation observe(uint32_t shard) const {
     // 固定本次查询的快照，防止取数组元素时被替换释放。
     auto current = snapshot();

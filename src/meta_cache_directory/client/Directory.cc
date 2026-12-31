@@ -72,7 +72,7 @@ ReadSessionItem readSessionItem(ReadSessionBatch &batch) {
   item.shard = batch.descriptor.shard;
   // 服务端用实例标识拒绝发往已替换实例的会话操作。
   item.instanceId = batch.descriptor.instanceId;
-  // 转移节点号数组并保留查询应答所依赖的顺序。
+  // 移交 inode 号数组，查询时按这个顺序匹配会话状态。
   item.inodes = std::move(batch.inodes);
   // 本地地址信息留给分组层，协议项只携带路由身份和负载。
   return item;
@@ -87,7 +87,7 @@ CoTryTask<std::vector<ItemResult>> batchRpc(net::Client &rpc,
                                             std::vector<Request> requests,
                                             MakeItem makeItem,
                                             Call call) {
-  // 登记的线上结果只有状态，是否可能发出由本地传输观察补充。
+  // 登记应答只携带状态，是否可能已发送由本地调用上下文补充。
   using ItemStatus = std::conditional_t<std::is_same_v<ItemResult, BeginResult>, Result<Void>, ItemResult>;
   // Every slot is assigned below: each request belongs to exactly one group.
   // 预先分配全部输出位置，避免并发回填时扩容或默认报成功。
@@ -125,7 +125,7 @@ CoTryTask<std::vector<ItemResult>> batchRpc(net::Client &rpc,
     options.timeout = timeout;
     // 禁止传输层自动重发，让写方依据这次结果决定清理范围。
     options.sendRetryTimes = 0;
-    // 上下文在交给传输层之前置真，之后发送失败也不能回退。
+    // ClientContext 在取连接前清零，调用 send 前置真，之后即使发送报错也不再清零。
     options.mayHaveBeenSent = &mayHaveBeenSent;
     // 等待具体接口返回整组应答或调用错误。
     auto response = co_await call(context, request, &options);
@@ -172,7 +172,7 @@ CoTryTask<std::vector<ItemResult>> batchRpc(net::Client &rpc,
   co_return results;
 }
 
-// 每个租约容纳的发布字数决定波内槽号和字节偏移。
+// 每个租约占一个 128 字节的槽，可连续接收 16 个八字节发布字。
 constexpr size_t kWordsPerSlot = ReadBufferPool::kWordsPerSlot;
 
 // A bucket outside the layout or of another shard fails that read only:
@@ -295,7 +295,7 @@ const RpcDirectory::Config RpcDirectory::kDefaultConfig;
 RpcDirectory::RpcDirectory(net::Client &rpc, const Config &config)
     : rpc_(rpc),
       config_(config),
-      // 启动时按分片数和容量分配注册内存，读路径只借用槽位。
+      // 按缓冲池自身的分片数和每片字节数注册内存，借槽时无需匹配目录分片号。
       buffers_(config.read_buffer()) {}
 
 // 写方在业务提交前登记各分片涉及的桶。
@@ -350,13 +350,13 @@ CoTryTask<std::vector<Result<Void>>> RpcDirectory::finishBatch(std::vector<Compl
         item.shard = c.descriptor.shard;
         // 防止重启后的新实例接受旧登记的完成操作。
         item.instanceId = c.descriptor.instanceId;
-        // 让服务端找回原尝试登记的桶集合。
+        // 服务端凭尝试标识和分片号查找登记，完成先到时也会记下关闭标记以拒绝迟到的登记。
         item.attempt = c.attempt;
         // 有值时与桶的已有上界合并，空值表示确定未提交。
         item.upperBound = c.upperBound;
         return item;
       },
-      // 服务端在锁内移除对应写者，若完成先于登记到达则记为已关闭以拒绝迟到的登记。
+      // 服务端关闭本次登记，同桶仍有其他写者时即使完成应答成功也继续发布锁标记。
       [](auto &ctx, const FinishReq &req, auto *opts) { return MetaCacheDirectorySerde<>::finish(ctx, req, opts); });
 }
 
@@ -413,7 +413,7 @@ CoTask<void> RpcDirectory::readOne(const WordRead &read, Result<uint64_t> &word)
   }
   // post() drains terminal completions on errors too: the lease outlives every
   // in-flight WR, and a timeout never recycles a slot still being written.
-  // 超时会触发队列对错误处理，仍须持有连接和租约直到在途请求收齐终态。
+  // 超时巡检会尝试将队列对置为错误状态，若此时网卡已报告成功，仍以 post 的结果为准。
   auto posted = co_await batch.post(config_.rdma_read_timeout());
   // 以提交协程的最终返回值判断是否可读取槽内数据。
   if (!posted) {
@@ -466,13 +466,11 @@ CoTask<void> RpcDirectory::readMany(std::span<const WordRead> reads, std::span<R
   }
   // 比较下标对应的服务器，地址相同时按原位置排序。
   auto before = [&](uint32_t a, uint32_t b) {
-    // 从左侧输入取得其目标地址列表所在的描述符。
+    // 只比较借用的描述符，排序时移动的是下标。
     const auto &x = *reads[a].descriptor;
-    // 右侧同样只借用目标，不移动调用方的请求。
     const auto &y = *reads[b].descriptor;
-    // 左侧端点序列较小时排在前面。
+    // 双向比较都不成立时，两个请求属于同一地址组。
     if (serverBefore(x, y)) return true;
-    // 反向比较排除左侧序列较大的情况。
     if (serverBefore(y, x)) return false;
     // 同节点保持调用顺序，重复读取也各有位置。
     return a < b;
@@ -529,7 +527,7 @@ CoTask<void> RpcDirectory::readMany(std::span<const WordRead> reads, std::span<R
       // 将归还责任转移到跨波次的租约数组。
       buffers.push_back(std::move(*lease));
     }
-    // 不足一波时本组不发起任何读取。
+    // 凑不齐计划中最大一波的槽就放弃整组，不缩小波次重试。
     if (buffers.size() < needed) {
       // 析构本组新取得的租约，保留之前可复用的槽。
       buffers.erase(buffers.begin() + previous, buffers.end());
@@ -559,7 +557,7 @@ CoTask<void> RpcDirectory::readMany(std::span<const WordRead> reads, std::span<R
         // 作废故障传输，剩余波次不能继续使用它。
         connection->transport->invalidate();
         // A failed wave fails the whole server group, completed waves included.
-        // 统一覆盖本组先前成功、当前失败和尚未提交的所有位置。
+        // 提交错误覆盖本地址组全部入组项，包括先前成功和加入失败的项，归属检查失败的桶未入组。
         fail(group, posted.error());
         // 停止当前节点的后续波次，外层继续访问其他节点。
         break;
@@ -593,7 +591,7 @@ CoTryTask<std::vector<Result<Void>>> RpcDirectory::probeBatch(std::vector<ShardD
       });
 }
 
-// 上报按分片聚合的读会话，调用方根据失败状态决定是否重报。
+// ReadSessionClient 将上报失败统一转为会话未就绪，已成功的分片可随整批重报。
 CoTryTask<std::vector<Result<Void>>> RpcDirectory::reportReadSessions(std::vector<ReadSessionBatch> batches) {
   // 等所有节点应答后按分片批次返回上报状态。
   co_return co_await batchRpc<ReportReadSessionsReq, Result<Void>>(

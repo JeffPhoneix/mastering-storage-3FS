@@ -33,7 +33,7 @@ class DirectoryController final {
     // Retire after probes have failed continuously for this long, measured
     // from the first failed response. Success resets the timer. This starts
     // DRAIN; the safety wait before BYPASS is separate from this timeout.
-    // 从首次失败应答起累计，触发退役后仍需满足控制库的安全等待。
+    // 从归并首次探测失败起计时，后续探测仍失败且达到阈值才请求退役。
     CONFIG_HOT_UPDATED_ITEM(retire_after_probe_failure, 10_s, [](Duration v) { return v > 0_ns; });
     // Backoff (plus up to 100% jitter) after a failed control transition.
     // 控制操作失败的基础退避，随机增量按该值另算。
@@ -62,13 +62,13 @@ class DirectoryController final {
   struct State {
     // 描述符变化会清除旧实例的失败历史和未决操作。
     ShardDescriptor descriptor;
-    // 首次失败应答的本机时刻，空值表示没有连续失败。
+    // 本地首次记下失败的时刻，探测成功即清空，传输错误也算失败。
     std::optional<BootTime> failedSince;
     // 前者限制探测频率，后者在控制操作失败后暂停该分片的推进。
     BootTime nextProbe{}, retryAt{};
     // 已决定请求排空，即使响应丢失也要继续核对。
     bool submitted = false;
-    // 保存已确认的排空状态和安全截止点，跨轮复用。
+    // 观察到排空时即创建，只有控制库复核通过后才有安全等待截止点。
     std::optional<ControlStore::Deactivation> deactivation;
   };
   // One shard whose probe is due in the serialized pollOnce round.
@@ -94,7 +94,7 @@ class DirectoryController final {
   // due probes into one RPC per server (applyProbes), then runs the rare
   // per-shard control transactions. A successful probe RPC is the liveness
   // signal; the RDMA path is not probed.
-  // 只按本地观察和计时器分派工作，等待期间不占用本轮协程。
+  // 只按本地观察和计时器分派工作，安全等待未到期的分片留到后续轮次。
   void prepare(uint32_t shard, std::vector<DueProbe> &probes, std::vector<Transition> &transitions);
   // 按原顺序归并探测结果，将连续失败已达阈值的分片追加到变更列表。
   void applyProbes(const std::vector<DueProbe> &probes,

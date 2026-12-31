@@ -24,7 +24,7 @@ ControlView::~ControlView() { folly::coro::blockingWait(stop()); }
 
 // 启动首读、周期刷新和退役后的立即刷新都经此处发布。
 CoTryTask<void> ControlView::refresh() {
-  // 从发起时计时，连接和重试消耗本轮许可的可用时间。
+  // 在取得读版本前固定起点，重试取得的新版本也沿用这一时刻计算许可期限。
   const auto started = BootClock::now();
   // 无论读取失败还是发布成功，耗时都包含全部尝试。
   SCOPE_EXIT { refreshLatency.addSample(BootClock::now() - started); };
@@ -44,7 +44,7 @@ CoTryTask<void> ControlView::refresh() {
   size_t attempts = 0;
   // 单独创建控制事务，避免沿用业务事务的旧读版本。
   auto txn = store_.newTransaction();
-  // 将读版本和整组记录作为同一次尝试的结果返回。
+  // 只重试策略认可的事务错误，配置和后续发布检查不在重试范围内。
   auto read =
       // 只读操作可安全重试提交结果不明类错误，仍受次数和退避限制。
       co_await kv::WithTransaction(kv::FDBRetryStrategy({retry_.maxBackoff, retry_.maxRetries, true}))
@@ -81,7 +81,7 @@ CoTryTask<void> ControlView::refresh() {
   auto next = std::make_shared<Snapshot>();
   // 每轮只采样一次跳过写栅栏的配置，统一检查所有分片。
   const bool bypassRequired = bypassRequired_ && bypassRequired_();
-  // 负读版本违反缓存协议，不能拿来与初始版本比较。
+  // 引擎返回负读版本会触发致命检查，不能把它当作尚未发布的初始版本。
   next->version = int64_t(requireCacheVersion(version));
   // 保留发起时刻，以便同版本竞争时排除迟到的旧请求。
   next->started = started;
@@ -91,7 +91,7 @@ CoTryTask<void> ControlView::refresh() {
   for (uint32_t shard = 0; shard < controls.size(); ++shard) {
     // 引用本槽便于把存在的记录移入只读共享对象。
     auto &control = controls[shard];
-    // 跳过旁路写栅栏时发现任一非旁路实例即终止，避免写入绕过保护。
+    // 跳过写栅栏时发现非旁路记录即终止，版本落后的刷新也要在比较版本前通过此检查。
     XLOGF_IF(FATAL,
              bypassRequired && control && control->mode != Control::Mode::Bypass,
              "unsafe_skip_bypass_write_fences is enabled but cache shard {} is {}",
@@ -105,7 +105,7 @@ CoTryTask<void> ControlView::refresh() {
     observation.valid = true;
     // 只为存在的控制记录分配共享存储。
     if (control) observation.control = std::make_shared<const Control>(std::move(*control));
-    // 写方凭空控制指针识别旁路，读取方仍会拒绝缓存读。
+    // 缺键也发放限时许可，写方可据此旁路，校验器则找不到可读实例。
     next->permits[shard] = Permit{deadline, observation.control};
   }
   {
@@ -114,7 +114,7 @@ CoTryTask<void> ControlView::refresh() {
     // 加锁后直接取全局最新代，绕开线程缓存。
     auto current = snapshot_.load();
     // Equal snapshot versions renew by request start, never by response arrival.
-    // 优先采用较高读版本，同版本只允许更晚发起的刷新续期。
+    // 较高读版本优先，即使其许可更早到期，只有同版本才比较刷新起点。
     if (next->version > current->version || (next->version == current->version && next->started > current->started)) {
       // 一次原子替换同时更新所有观察和许可。
       snapshot_.store(std::move(next));
@@ -143,7 +143,7 @@ bool ControlView::start(CPUExecutorGroup &executor) {
         // 本轮失败只记录告警，旧许可自然过期，之后仍可再读。
         if (!result) XLOGF(WARN, "Cache control record refresh failed: {}", result.error());
       },
-      // 以许可寿命的三分之一为周期，给失败后的再次刷新留出时间。
+      // 后台循环从本轮起点算起，刷新耗时已达许可寿命的三分之一时不再额外睡眠。
       [this] { return Duration(std::chrono::nanoseconds(store_.permitTTL().count() / 3)); });
 }
 
