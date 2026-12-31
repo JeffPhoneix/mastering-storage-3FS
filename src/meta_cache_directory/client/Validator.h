@@ -10,15 +10,23 @@ namespace hf3fs::meta_cache_directory::client {
 
 // One cached value to validate: the bucket of its dependency and the read
 // version at which the value was loaded.
+// 一条探测把缓存副本的版本与它依赖的全局桶号配对。
 struct Probe {
+  // 由点键或前缀依赖映射而来，越界时拒绝使用缓存。
   uint64_t bucket = 0;
+  // 副本所带的版本，必须同时覆盖分片下限和桶内写入上界。
   uint64_t readVersion = 0;
 };
 
+// 将缓存校验结果直接交给 MetaCache 决定是否回源。
 enum class Verdict : uint8_t {
+  // 当前观察允许使用该版本的副本。
   Valid,        // every write that may have touched the bucket is visible at readVersion
+  // 副本早于分片下限或目录记录的写入上界。
   Stale,        // a later write committed, or the value predates the shard's cache floor
+  // 桶内仍有写入登记，不能据此给回源结果确定缓存版本。
   Locked,       // a write is in flight; reload now and do not cache the result
+  // 许可、通信或编码检查失败，无法证明副本有效。
   Unavailable,  // the shard is not readable now, or the read failed
 };
 
@@ -26,8 +34,11 @@ enum class Verdict : uint8_t {
 // floor. Only Valid carries a stamp. A value loaded after this observation may
 // be cached at cacheStamp if its actual read version is at least cacheStamp;
 // subsequent use must still validate against the directory.
+// 一次桶观察可以复用于多个候选版本的比较。
 struct Observation {
+  // 默认拒绝缓存命中，只有成功读取或已知下限时才显式赋值。
   Verdict verdict = Verdict::Unavailable;
+  // 有效观察要求的最低版本，锁定或不可用时忽略此字段。
   uint64_t cacheStamp = 0;
 };
 
@@ -40,39 +51,52 @@ struct Observation {
 // until the reads complete. A batch looks up each shard's permit once, reads
 // each distinct bucket once in one directory call, and treats a shard with any
 // failed read as unavailable.
+// 根据控制许可和目录公开字校验缓存，各桶独立观察，不提供跨桶原子快照。
 class Validator {
  public:
+  // 借用目录和控制视图，两者必须覆盖所有异步观察。
   Validator(Directory &directory, ControlView &view)
       : directory_(directory),
         view_(view) {}
 
   // Whether a value loaded now from `shard` could ever validate; callers skip
   // caching when this is false.
+  // 填充前快速检查分片当前是否有未过期的 ACTIVE 许可。
   bool readable(uint32_t shard) const { return view_.snapshot()->readPermitRef(shard) != nullptr; }
   // One probe. Never fails: every problem is a verdict.
+  // 校验单个候选，通信失败通过判定值返回。
   CoTask<Verdict> validateOne(Probe probe);
   // Aligned with `probes`. Never fails as a whole: every problem is a verdict.
+  // 接管探测数组并按原顺序逐项返回判定，允许部分分片不可用。
   CoTask<std::vector<Verdict>> validate(std::vector<Probe> probes);
   // Observe one bucket before loading data. Returns Valid, Locked or Unavailable.
+  // 回源前观察单桶，供父目录列表等路径确定可用的版本下限。
   CoTask<Observation> observe(uint64_t bucket);
   // observe() for many buckets in one directory call, aligned with `buckets`.
   // A probe at readVersion R is Valid exactly when the observation is Valid
   // and cacheStamp <= R, so one read can judge several versions of a value.
+  // 批量观察不预设副本版本，相同桶共享一次读取。
   CoTask<std::vector<Observation>> observe(std::span<const uint64_t> buckets);
   // The verdict validate() would give a probe at `readVersion`, judged from an
   // observation already made.
+  // 用既有观察判断指定读版本，避免为不同副本重复访问目录。
   static Verdict verdictOf(const Observation &observed, uint64_t readVersion) {
+    // 锁定和不可用没有可比较的版本，直接沿用原判定。
     if (observed.verdict != Verdict::Valid) return observed.verdict;
+    // 等于下限即可通过，只有更旧的副本需重新加载。
     return observed.cacheStamp <= readVersion ? Verdict::Valid : Verdict::Stale;
   }
 
  private:
   // observe() for several buckets. With `readVersions` (aligned), one below its
   // shard's floor is observed as the floor without a read.
+  // 可选版本数组与桶号逐项对齐，传空数组时禁用低版本短路。
   CoTask<std::vector<Observation>> observeMany(std::span<const uint64_t> buckets,
                                                std::span<const uint64_t> readVersions);
 
+  // 目录实现负责把远端公开字或读取错误填回指定位置。
   Directory &directory_;
+  // 每轮校验从这里取得持有许可和描述符的快照。
   ControlView &view_;
 };
 
