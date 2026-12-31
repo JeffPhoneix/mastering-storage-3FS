@@ -30,7 +30,7 @@ class FileOperation {
           removeChunksLatency(fmt::format("{}.remove_chunks_latency", prefix)),
           truncateChunkLatency(fmt::format("{}.truncate_latency", prefix)) {}
 
-    // 累计各成功子操作实际删除的块数。
+    // 只累计成功范围报告的删除数，失败范围在报错前删掉的块不计入。
     monitor::CountRecorder removeChunksCount;
     // 按块容量折算删除字节数，尾块也按整块计。
     monitor::CountRecorder removeChunksSize;
@@ -83,13 +83,13 @@ class FileOperation {
   // using one zero-length point read with the normal StorageClient read policy.
   // No tail (including an empty file) returns nullopt; an existing empty chunk
   // returns 0. Interpreting a missing chunk and calculating EOF belong to callers.
-  // 仅探测锚点所在块，交由客户端或 Meta 分别解释缺块和零长度。
+  // 副布局状态必须为 INVALID，返回的是块内已提交字节数，调用方再加上块起点。
   CoTryTask<std::optional<uint64_t>> queryTailChunkLength();
 
   // 只返回命中块的链，键为解析后的链 ID，任一不可忽略的错误终止汇总。
   CoTryTask<std::map<flat::ChainId, QueryResult>> queryChunksByChain(bool queryTotalChunk, bool dynStripe);
 
-  // 每条链最多删一批目标字节长度以外的整块，返回删除数和是否还需继续。
+  // 每个选中槽位提交一次整块后缀删除，只有主布局可按 dynStripe 开关缩小范围。
   CoTryTask<std::pair<uint32_t, bool>> removeChunks(size_t targetLength,
                                                     size_t removeChunksBatchSize,
                                                     bool dynStripe,
@@ -98,7 +98,7 @@ class FileOperation {
 
   // Remove from one layout directly; GC no longer has a filesystem inode. A zero dynStripe
   // uses every stripe in the layout.
-  // 供 GC 用已保存的文件号和布局清理单个版本，重试策略传给存储客户端。
+  // 单批成功返回删除数和剩余标志，调用方据此续删同一区间，失败不会回滚已删块。
   static CoTryTask<std::pair<uint32_t, bool>> removeChunks(
       storage::client::StorageClient &storage,
       const flat::RoutingInfo &routing,
@@ -111,10 +111,10 @@ class FileOperation {
       storage::client::RetryOptions retry,
       std::optional<std::reference_wrapper<Recorder>> recorder = {});
 
-  // 只调整保留的最后一块，目标长度为零时无需发请求。
+  // 按目标文件字节数调整或补建尾块，截到零时只需此前的范围删除。
   CoTryTask<void> truncateChunk(size_t targetLength);
 
-  // 按左闭右开的块号区间逐块查长度，缺失块不进入映射。
+  // 逐块查询半开区间内的字节长度，缺块不入表，非空区间的排他上界也须能编码为 32 位块号。
   CoTryTask<std::map<uint32_t, uint32_t>> queryAllChunks(uint64_t begin, uint64_t end);
 
  private:

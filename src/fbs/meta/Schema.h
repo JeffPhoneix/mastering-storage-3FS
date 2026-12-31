@@ -79,7 +79,7 @@ struct Acl {
   // GC 根目录仅给属主开放访问位，同样标记为不可变。
   static Acl gcRoot() { return Acl(Uid(0), Gid(0), Permission(0700), IFlags(FS_IMMUTABLE_FL)); }
 
-  // 按请求身份检查全部访问位，失败返回无权限错误。
+  // 只核对模式位，UID 为零时通过，写打开还须在外层检查不可变标志和迁移状态。
   Result<Void> checkPermission(const UserInfo &user, AccessType type) const;
 
   // 递归删除还检查不可变和粘滞位，owner 为真时强制非根用户为属主。
@@ -89,7 +89,7 @@ struct Acl {
   bool operator==(const Acl &o) const { return serde::equals(*this, o); }
 };
 
-// 声明布局寻址接口引用的完整文件节点类型。
+// 布局寻址只借用节点引用，完整定义在各节点类型之后。
 struct Inode;
 // 描述字节如何分块、块号如何选槽及槽位对应哪张表的哪条链。
 struct Layout {
@@ -166,7 +166,7 @@ struct Layout {
 
   // 显式保存槽位顺序，既能表示表内索引，也能直接保存链号。
   struct ChainList {
-    // 向量下标是零基槽位，元素含义由外层表号和表版本决定。
+    // 下标是零基槽位，查表时路由层将元素减一后按表长取模，直接链号则原样使用。
     SERDE_STRUCT_FIELD(chainIndexes, std::vector<uint32_t>());  // start from 1 because ChainRef use 1 based index
 
    public:
@@ -281,7 +281,7 @@ struct Layout {
     return stripeQuotaChunks == kDisableProgressiveStripe && stripeGrowthFactor == kDisableProgressiveStripe;
   }
   // Call only when materializing a data layout, not when copying directory templates.
-  // 具体化文件布局时消除仅对模板有意义的禁用标记。
+  // 新建文件先判断是否继承默认策略，再清除禁用标记，提前清零会把显式禁用误当成继承。
   void resolveProgressiveStripeDisable() {
     // 已明确禁用时落为普通映射，其他已解析策略保持原值。
     if (progressiveStripeDisabled()) stripeQuotaChunks = stripeGrowthFactor = 0;
@@ -295,7 +295,7 @@ struct Layout {
   // 把需求限制在总宽度内，渐进模式向上对齐到增长阶段。
   uint32_t roundStripe(uint64_t required) const;
   // Exclusive authorized chunk bound; zero/full-width grants cover every offset.
-  // 返回授权块号的排他上界，零宽度标记和全宽均放开限制。
+  // 部分授权按槽数乘每槽配额换算，查询发现块号达到此上界时返回 kBusy。
   uint64_t authorizedChunks(uint32_t stripe) const;
   // 由实际持有的链表示推导布局类型，避免额外维护类型字段。
   Type type() const {
@@ -365,7 +365,7 @@ class ChunkId {
 
   // 按固定长度复制整个二进制键，保留其中的零字节。
   std::string pack() const { return std::string((char *)this, sizeof(ChunkId)); }
-  // 从存储返回的字节视图恢复普通文件块键，先检查长度再检查前缀。
+  // 只验证键长和普通文件前缀，是否属于请求的文件或区间由查询方核对。
   static Result<ChunkId> unpack(std::string_view data) {
     // 长度必须恰好覆盖完整键，不能只取较长键的前缀。
     if (data.size() != sizeof(ChunkId)) {
@@ -427,7 +427,7 @@ struct VersionedLength {
   SERDE_STRUCT_FIELD(truncateVer, uint64_t(0));
 
  public:
-  // 合并多个写入末端提示，供 FUSE 汇总尚待同步的长度信息。
+  // FUSE 合并待同步写入和 Meta 合并同批长度提示时都沿用此规则。
   static std::optional<VersionedLength> mergeHint(std::optional<VersionedLength> h1,
                                                   std::optional<VersionedLength> h2) {
     // 任一写入没有可靠提示时，另一条提示不足以覆盖全部写入。
@@ -455,9 +455,9 @@ struct VersionedLength {
 enum class SecondaryLayoutStatus {
   // 没有生效的副布局，移除旧布局后恢复此状态。
   INVALID = 0,
-  // 正在向副布局迁移，主布局仍指向原数据。
+  // 主布局仍指向原数据，OpenOp 拒绝非只读打开，复制端按副布局写入目标块。
   MIGRATING = 1,
-  // 主副布局已交换，副布局现在指向待清理的旧数据。
+  // 主副布局已交换，旧数据留在副布局，尾块点查仍须等状态恢复为 INVALID。
   STALE = 2,
 };
 
@@ -492,7 +492,7 @@ struct File {
   SERDE_STRUCT_FIELD(layout, Layout());
   // 持久化空洞与延迟末端等内部状态，默认均关闭。
   SERDE_STRUCT_FIELD(flags, Flags(0));
-  // 动态授权的槽位前缀宽度，零表示不限制到某个前缀。
+  // 零表示使用全宽，写打开未声明支持动态条带时，OpenOp 会把不足全宽的非零授权清零。
   SERDE_STRUCT_FIELD(dynStripe, uint32_t(0));  // dynStripe = 0 means dynamic stripe size is not enabled for this file
   // 迁移期间保存目标布局，切换后保存待清理的旧布局。
   SERDE_STRUCT_FIELD(secondaryLayout, std::optional<Layout>());
@@ -504,7 +504,7 @@ struct File {
   // writable open finding no write session (for now only with O_TRUNC); any later
   // writable open or session close revokes it. Each grant is a fresh UUID, so no
   // request of an earlier grant can match a later one.
-  // 独占写凭据随同步请求核验，后续写打开或会话关闭可使旧凭据失效。
+  // 截断同步使用签发的凭据时，Meta 在本批删除会话前还要确认唯一写会话属于请求客户端。
   SERDE_STRUCT_FIELD(exclusiveWriteToken, std::optional<Uuid>());
 
  public:
@@ -527,7 +527,7 @@ struct File {
     RETURN_ON_ERROR(layout.valid(false));
     // 副布局存在时同样检查其自身的宽度、链表示和策略。
     if (secondaryLayout) RETURN_ON_ERROR(secondaryLayout->valid(false));
-    // 所有携带的布局通过结构校验，此处没有请求路由服务。
+    // 这里只校验已有布局的结构，不核对副布局状态与可选值是否一致，也不查路由。
     return Void{};
   }
   // 只读取已保存的空洞标记，不在访问器内扫描块。
@@ -700,7 +700,7 @@ struct InodeData {
   SERDE_STRUCT_FIELD(type, (std::variant<File, Directory, Symlink, Special>()));
   // 所有节点共用属主、访问模式和不可变标志等信息。
   SERDE_STRUCT_FIELD(acl, Acl());
-  // 硬链接计数默认一，降到零后 GC 还要考虑未关闭的会话。
+  // 普通文件的最后一个名字被删除后，零链接 inode 仍可留给已有会话和后续回收流程。
   SERDE_STRUCT_FIELD(nlink, uint16_t(1));
   // 2023/6/1 as default inode timestamps
   // 访问时间，后台合并读取记录时按最小间隔决定是否更新。
@@ -865,7 +865,7 @@ enum class GcTaskKind : uint8_t {
 // for a session to close. Transfer removes its inode and persists the chunk-removal description.
 // 等待回收的文件仍能按节点号读取完整元数据。
 struct GcPendingFile {
-  // 转入执行队列时据此加载节点，仍被占用则保留节点并延迟重试。
+  // GcQueues::reclaim 若按配置检查到写会话，就保留 inode 并把该文件单独送入重试队列。
   SERDE_STRUCT_FIELD(inode, InodeId());
 
  public:
@@ -881,7 +881,7 @@ struct GcFile {
   SERDE_STRUCT_FIELD(id, InodeId());
   // 保存删除前的属主，供文件回收日志关联用户。
   SERDE_STRUCT_FIELD(owner, flat::Uid(0));
-  // 记录入队时的文件长度，实际清理按布局版本覆盖整段块键。
+  // 回收时按 inode 中的长度分档，延迟解析模式下它可能只是锚点，删块范围不以它为上界。
   SERDE_STRUCT_FIELD(length, uint64_t(0));
   // 主布局提供块版本、链表及放置顺序。
   SERDE_STRUCT_FIELD(layout, Layout());
@@ -894,7 +894,7 @@ struct GcFile {
  public:
   // 回收事务从已检查的普通文件提取执行删块所需的独立副本。
   static GcFile fromInode(const Inode &inode) {
-    // 调用方已排除非文件并核对有效副布局的存在性。
+    // 调用方须保证是普通文件，副布局状态有效却缺少布局的情况由 reclaim 拒绝。
     const auto &source = inode.asFile();
     // 默认不携带副布局，按原文件的迁移状态选择性补入。
     GcFile result;
@@ -994,7 +994,7 @@ struct GcDirectory {
 // interrupted one restarts the full wait instead of trusting a partial result.
 // Blob 清扫任务用目录墓碑找回索引及历史数据布局。
 struct GcBlob {
-  // 清扫期间保留该 inode，确认空扫后才与任务一起移除。
+  // 一轮仍删到对象就保留墓碑并重新等待，完整清扫删除数为零才在同一事务移除墓碑和任务。
   SERDE_STRUCT_FIELD(dir, InodeId());
   // 清扫前持久化尝试标记，恢复时若仍置位则清标记并重新等待完整窗口。
   SERDE_STRUCT_FIELD(sweepStarted, false);
@@ -1010,9 +1010,9 @@ struct DirEntryData {
   SERDE_STRUCT_FIELD(id, InodeId());
   // 缓存目标种类，列目录时可省去一次 inode 加载。
   SERDE_STRUCT_FIELD(type, InodeType::File);
-  // 仅目录项中的目录分支携带 ACL，便于路径遍历时检查权限。
+  // 只有指向目录的持久化目录项携带 ACL，路径下探时可直接用它检查搜索权限。
   SERDE_STRUCT_FIELD(dirAcl, std::optional<Acl>());
-  // 保存操作请求 UUID，创建重放时用非零匹配识别同一请求。
+  // 普通文件的非零 UUID 与创建请求相同时按重放处理，不重复登记写会话或要求截断。
   SERDE_STRUCT_FIELD(uuid, Uuid::zero());
   // Who removed a directory and from where. Legacy `GC-Node-*` entries still carry it and the
   // migration passes it to the GC task payload; new GC tasks never live in the directory tree.
@@ -1020,7 +1020,7 @@ struct DirEntryData {
   SERDE_STRUCT_FIELD(gcInfo, std::optional<GcInfo>());
   // The kind of a Special entry, so a plain listing can report DT_FIFO / DT_SOCK without loading
   // the inode. Set exactly for type Special; rename and hardlink carry it over.
-  // 特殊节点的细分种类使普通目录枚举也能区分管道和套接字。
+  // FUSE 枚举特殊节点时据此区分管道和套接字，缺少该字段时按未知类型返回。
   SERDE_STRUCT_FIELD(specialKind, std::optional<Special::Kind>());
 
  public:

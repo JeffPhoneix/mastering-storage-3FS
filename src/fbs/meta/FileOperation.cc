@@ -26,7 +26,7 @@
     recorder_->get().name.addSample(count); \
   }
 
-// 将失败码转换为标签，便于区分路由之外的各类操作失败。
+// 按调用点传入的状态码区分存储单项失败和动态条带越界。
 #define ADD_FAILED(name, code)                                          \
   if (recorder_.has_value()) {                                          \
     auto tag = folly::to<std::string>(code);                            \
@@ -74,7 +74,7 @@ CoTryTask<FileOperation::QueryResult> FileOperation::queryChunks(bool queryTotal
       result.lastChunk = cresult.lastChunk;
       result.lastChunkLen = cresult.lastChunkLen;
     }
-    // 即使该链不含文件末块，它的已扫描字节和块数也参与空洞检查。
+    // 每条命中链都贡献扫描统计，FileHelper 只在请求全量统计时用它们判断空洞。
     result.totalChunkLen += cresult.totalChunkLen;
     result.totalNumChunks += cresult.totalNumChunks;
   }
@@ -103,7 +103,7 @@ CoTryTask<std::optional<uint64_t>> FileOperation::queryTailChunkLength() {
   const auto &file = inode_.asFile();
   // A layout change can change the chunk size, invalidating the anchor's interpretation.
   // Do not combine a partially copied or stale secondary layout with the primary tail.
-  // 迁移中或仍保留旧布局时，单次探测无法判断应采用哪份尾部。
+  // 迁移中和切换后尚未清理旧布局时都拒绝探测，即使传入的长度为零。
   if (file.secondaryLayoutStatus != SecondaryLayoutStatus::INVALID) {
     // 明确报告不支持，避免将迁移状态解释成尾块缺失。
     co_return makeError(StatusCode::kNotSupported, "tail length probing does not support migration");
@@ -142,7 +142,7 @@ CoTryTask<std::optional<uint64_t>> FileOperation::queryTailChunkLength() {
     const auto &error = result.hasError() ? result.error() : read.result.lengthInfo.error();
     // 只有明确的缺块错误可以转成成功但无值。
     if (error.code() == StorageClientCode::kChunkNotFound) {
-      // 客户端可按块起点回落，服务端可放弃本次锚点推断。
+      // MetaClientImpl 将缺块按块内零字节计算，FileHelper 则返回空值让同步流程保留锚点。
       co_return std::nullopt;
     }
     // 其余错误保留原状态，避免将读失败当成零长度。
@@ -156,7 +156,7 @@ CoTryTask<std::optional<uint64_t>> FileOperation::queryTailChunkLength() {
     // 回包违背长度约束时拒绝用它更新文件末端。
     co_return makeError(StatusCode::kDataCorruption, "invalid zero-length tail read result");
   }
-  // 保留有值的零，调用方仍可区分空块和缺块。
+  // 空块返回有值的零，FileHelper 还会排除推算末端短于锚点的结果。
   co_return std::optional<uint64_t>(chunkLength);
 }
 
@@ -193,7 +193,7 @@ CoTryTask<std::map<flat::ChainId, FileOperation::QueryResult>> FileOperation::qu
   auto chainIndexList = layout.getChainIndexList();
   // 每个获准访问的槽位生成一个范围查询。
   for (size_t stripe = 0; stripe < maxStripe; stripe++) {
-    // 槽位从零开始，对应的表内链索引从一开始。
+    // 槽位从零开始，取出的值是从一编号的表内索引，或显式列表中的直接链号。
     auto chainIndex = chainIndexList[stripe];
     // 将索引和它所属的链表版本绑定后再解析。
     auto ref = flat::ChainRef{layout.tableId, layout.tableVersion, chainIndex};
@@ -206,7 +206,7 @@ CoTryTask<std::map<flat::ChainId, FileOperation::QueryResult>> FileOperation::qu
       co_return makeError(MgmtdClientCode::kRoutingInfoNotReady, fmt::format("Failed to get ChainId by {}", ref));
     }
 
-    // 仅查末块时每链取一个，全量模式把扫描上限放宽到协议最大值。
+    // 普通文件键在存储端按降序扫描，限取一项即可命中最大块号，全量统计则用协议上限。
     auto query = storage_.createQueryOp(storage::ChainId(*cid),
                                         storage::ChunkId(begin),
                                         storage::ChunkId(end),
@@ -233,10 +233,10 @@ CoTryTask<std::map<flat::ChainId, FileOperation::QueryResult>> FileOperation::qu
       }
     }
   });
-  // StorageClientImpl 重试后把失败留在各项状态中，等待批次结束再逐项判定。
+  // StorageClientImpl 在内部重试并回填各项状态，这里只检查单项结果，不读取批次返回值。
   auto queryResult = co_await storage_.queryLastChunk(queries, userInfo_);
 
-  // 同一实际链只保留一份结果，避免汇总时重复计数。
+  // 多个槽位可映射到同一条链，后一个有效结果覆盖前一个，避免重复累计同一区间。
   std::map<flat::ChainId, FileOperation::QueryResult> chunks;
   // 按请求逐项检查状态、块键归属和动态授权范围。
   for (auto &query : queries) {
@@ -277,7 +277,7 @@ CoTryTask<std::map<flat::ChainId, FileOperation::QueryResult>> FileOperation::qu
       // 将非法存储回包归为数据损坏。
       co_return makeError(StatusCode::kDataCorruption, "Failed to unpack chunkId queried from storage");
     }
-    // 即使能解码，也必须确认末块属于正在查询的文件。
+    // 显式核对文件号，布局版本由请求的半开区间限定，此处不再比较 track。
     if (chunkId->inode() != inode_.id) {
       XLOGF(CRITICAL,
             "InodeId of chunk {} queried from storage not match, {} != {}",
@@ -295,7 +295,7 @@ CoTryTask<std::map<flat::ChainId, FileOperation::QueryResult>> FileOperation::qu
       ADD_FAILED(queryChunksFailed, MetaCode::kBusy);
       auto msg = fmt::format("inode {}, dynStripe {}, found chunk {}, retry", inode_, maxStripe, chunkId);
       XLOG(WARN, msg);
-      // 让调用者有机会刷新状态重试，不在本轮返回不完整长度。
+      // 本轮直接返回忙，是否刷新 inode 后重试由上层决定。
       co_return makeError(MetaCode::kBusy, std::move(msg));
     }
     // 由返回块号反推预期链，复核存储结果的放置位置。
@@ -384,11 +384,11 @@ CoTryTask<std::pair<uint32_t, bool>> FileOperation::removeChunks(
   // 为本批操作预留槽位，组装完整后才提交。
   removeOps.reserve(maxStripe);
 
-  // 目标长度向上取整为保留块数，未满的尾块留给单块截断。
+  // 按块容量向上取整得到保留块数，传给 range 时会缩窄为 32 位，此处未检查越界。
   size_t chunksLeft = folly::divCeil(targetLength, layout.chunkSize.u64());
   // 从首个不保留的块开始，仅删除指定布局版本内的后缀。
   auto chunkRange = ChunkId::range(id, layout.version, chunksLeft);
-  // 无法编码范围时在任何存储副作用之前退出。
+  // 文件号为 UINT64_MAX 时无法构造范围，尚未向存储发出本批删除。
   CO_RETURN_AND_LOG_ON_ERROR(chunkRange);
   // 每条链都使用相同的起点和排他上界。
   auto [begin, end] = *chunkRange;
@@ -408,7 +408,7 @@ CoTryTask<std::pair<uint32_t, bool>> FileOperation::removeChunks(
       // 将路由未就绪通知调用者，不能当作已经删空。
       co_return makeError(MgmtdClientCode::kRoutingInfoNotReady, fmt::format("Failed to get ChainId by {}", ref));
     }
-    // 设置该链的删除区间及本轮最多处理的块数。
+    // 上限按槽位对应的请求分别计算，若多个槽位指向同一条链，这里不会合并请求。
     auto removeOp = storage.createRemoveOp(storage::ChainId(*cid),
                                            storage::ChunkId(begin),
                                            storage::ChunkId(end),
@@ -434,7 +434,7 @@ CoTryTask<std::pair<uint32_t, bool>> FileOperation::removeChunks(
   bool more = false;
   // 用宽计数器累计多条链实际删掉的块数。
   uint64_t totalRemovedChunks = 0;
-  // 第一遍汇总成功项，使部分失败时已发生的删除仍能被统计。
+  // 先统计成功项，失败的范围也可能已删掉部分块，这些删除不计入本轮样本。
   for (const auto &op : removeOps) {
     // 失败项的计数和剩余标志不参与汇总。
     if (auto &status = op.result.statusCode; !status.hasError()) {
@@ -445,7 +445,7 @@ CoTryTask<std::pair<uint32_t, bool>> FileOperation::removeChunks(
       XLOGF(DBG, "Remove {} chunks in range {} - {} at chain {}, more {}", removed, begin, end, chain, more);
       // 累加成功链已完成的工作，后续错误不会撤销这些删除。
       totalRemovedChunks += removed;
-      // 任一链还有块，调用方就需要对该范围再发一轮。
+      // 存储扫描多看一项来判断是否还有块，任一范围置位就需要再查同一区间。
       more |= op.result.moreChunksInRange;
     }
   }
@@ -478,7 +478,7 @@ CoTryTask<std::pair<uint32_t, bool>> FileOperation::removeChunks(
     }
   }
 
-  // 全部成功才返回本批删除数和是否还有剩余块。
+  // 全部成功才返回结果，接口将合计数收窄为 32 位，继续标志独立于计数。
   co_return std::make_pair(totalRemovedChunks, more);
 }
 
@@ -521,7 +521,7 @@ CoTryTask<void> FileOperation::truncateChunk(size_t targetLength) {
     co_return makeError(MgmtdClientCode::kRoutingInfoNotReady,
                         fmt::format("Failed to get ChainId by {}", lastChunkChainRef));
   }
-  // 分别传入新的块内长度和布局规定的块容量。
+  // 传入目标块长和布局容量，存储端可缩短、扩展已有块，也可创建缺失的尾块。
   auto truncateOp = storage_.createTruncateOp(storage::ChainId(*lastChunkChainId),
                                               storage::ChunkId(lastChunkId),
                                               lastChunkLen,
@@ -530,7 +530,7 @@ CoTryTask<void> FileOperation::truncateChunk(size_t targetLength) {
   // 用只含尾块的数组视图提交请求，协程保留操作对象直到批次完成并检查批次错误。
   CO_RETURN_ON_ERROR(
       co_await storage_.truncateChunks(std::span<storage::client::TruncateChunkOp>(&truncateOp, 1), userInfo_));
-  // 批次成功后还需检查尾块自身的长度结果。
+  // 批次成功后只检查单项是否报错，此处不比较返回块长与目标块长。
   if (auto &status = truncateOp.result.lengthInfo; status.hasError()) {
     XLOGF(ERR,
           "Failed to truncate chunk {} to {}, {}, err {}",

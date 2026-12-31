@@ -22,7 +22,7 @@
 
 namespace hf3fs::meta {
 
-// 按请求者与 inode 的关系选择一组权限位，再一次核对所有访问要求。
+// 路径查找传入目录搜索权限，打开已有文件时则按访问模式核对文件权限位。
 Result<Void> Acl::checkPermission(const UserInfo &user, AccessType type) const {
   // 将请求的读写执行组合转换为与文件模式同位置的掩码。
   uint32_t permNeeded = 0;
@@ -133,7 +133,7 @@ Result<ChainId> File::getChainId(const Inode &inode,
     // 交由上层处理路由未就绪，避免发送到猜测的目标。
     return makeError(MgmtdClientCode::kRoutingInfoNotReady, msg);
   }
-  // 返回实际链号，后续目标选择由存储客户端完成。
+  // 链号只确定副本链，具体读写目标由存储客户端按当轮路由选择。
   return *cid;
 }
 
@@ -220,9 +220,9 @@ Result<Void> Layout::valid(bool allowEmpty) const {
   };
   // 显式列表既承载表内索引也承载直接链号。
   auto checkChainList = [&](const ChainList &list) -> Result<Void> {
-    // 这里连续比较表号、零值和版本，等号与不等号同级并从左向右结合。
+    // 比较从左向右结合，实际在版本号等于布尔值 (tableId == 0) 时拒绝列表。
     if (tableId == 0 != tableVersion == 0)
-      // 比较命中时同时报告表号和版本，便于核对列表的解释方式。
+      // 例如表号为零时拒绝版本 1，却不会在这里拒绝版本 2。
       return INVALID_LAYOUT(
           fmt::format("invalid chain table {} version {}", tableId.toUnderType(), tableVersion.toUnderType()));
     // 每个槽位必须恰好有一个对应元素。
@@ -245,7 +245,7 @@ Result<Void> Layout::valid(bool allowEmpty) const {
 
 // 首次按给定宽度展开链区间，后续访问借用同一份索引序列。
 std::span<const uint32_t> Layout::ChainRange::getChainIndexList(size_t stripe) const {
-  // 通过延迟初始化发布完整向量，已有缓存时直接复用。
+  // 同一区间的并发读取通过 DelayedInit 共用展开结果，缓存不按传入宽度区分。
   const auto &list = chains.try_emplace_with([&]() -> std::vector<uint32_t> {
     // 按布局总宽度创建临时序列，不能只展开动态授权前缀。
     std::vector<uint32_t> chains(stripe);
@@ -277,7 +277,7 @@ std::span<const uint32_t> Layout::ChainRange::getChainIndexList(size_t stripe) c
   });
   // 同一区间的缓存只能对应一个宽度，宽度变化会破坏槽位映射。
   XLOGF_IF(FATAL, stripe != list.size(), "stripe {} != list {}", stripe, list.size());
-  // 返回只读视图，区间对象必须在视图使用期间保持存活。
+  // 视图借用缓存中的向量，使用期间不能销毁区间或通过赋值重建它。
   return std::span<const uint32_t>(list);
 }
 
@@ -315,13 +315,13 @@ uint32_t Layout::chainSlot(uint64_t chunkIndex) const {
   checkStripeMapping(*this);
   // 普通布局从第一块开始就在全部槽位间轮转。
   if (!progressiveStripe()) return chunkIndex % stripeSize;
-  // 把每条链初期分得的块数提升到宽整数后再相乘。
+  // 初始配额按槽位计，先提升到 64 位再乘总宽度。
   const uint64_t quota = stripeQuotaChunks;
   // 全部槽位各分到一份配额后，初始分配阶段结束。
   const uint64_t full = quota * stripeSize;
   // 超过初始总配额的块从槽零起在全宽范围轮转。
   if (chunkIndex >= full) return (chunkIndex - full) % stripeSize;
-  // 从只启用第一条链开始，前一阶段尚未覆盖任何槽。
+  // 例如配额为 2、增长倍数为 3、总宽度为 5 时，前两块用槽 0，随后四块轮用槽 1、2。
   uint64_t previous = 0, width = 1;
   // 块号达到当前阶段排他上界时继续扩大累计宽度。
   while (chunkIndex >= quota * width) {
@@ -356,7 +356,7 @@ uint32_t Layout::stripeForEndOffset(uint64_t endOffset) const {
   checkStripeMapping(*this);
   // 块容量为零会使后续的字节配额除法无效。
   XLOGF_IF(FATAL, !chunkSize, "Invalid stripe mapping: chunkSize is zero");
-  // 普通布局每槽按一块计，渐进布局每槽按初始配额计。
+  // 普通布局每槽按一块计，渐进布局每槽按初始配额计，换算后 quantum 的单位为字节。
   const uint64_t quantum = chunkSize.u64() * (progressiveStripe() ? stripeQuotaChunks : 1);
   // 商加非零余数标志实现向上取整，恰好落在边界时不多开一档。
   return roundStripe(endOffset / quantum + (endOffset % quantum != 0));
