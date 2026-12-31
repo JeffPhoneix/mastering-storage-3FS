@@ -30,7 +30,7 @@ struct hf3fs_iov {
   char mount_point[256];
   // 可用映射的字节数，准备请求时检查整个数据区间是否落在其中。
   size_t size;
-  // 按此字节数分段注册内存，零表示整段注册，单次数据请求不能跨段。
+  // 从 base 起按此字节数分段，零表示整段注册，单次请求的首尾字节须在同一段内。
   size_t block_size;
   // 记录指定的 NUMA 节点，创建或包装时负值跳过内存绑定。
   int numa;
@@ -58,17 +58,17 @@ struct hf3fs_ior {
   // which may process prepared ios before they're submitted so long as it discovers them
   //  < 0 means to process ios ASAP but not more than -io_depth ios each time
   // in case there are too many ios to finish in a reasonable time
-  // 普通环正值要求凑齐整批，零按可用容量领取，负值的绝对值限制单批条数。
+  // 普通环正值要求凑齐整批，submit 也不能强制领取尾批，零允许动态组批，负值的绝对值限制单批条数。
   int io_depth;
   // 仅为兼容旧接口保留，当前不同优先级共用提交唤醒机制。
   int priority;  // no longer used, see hf3fs_iorcreate2()
-  // 普通环深度为负时等待凑批的毫秒数，零允许立即领取不足一批的请求。
+  // 普通环深度为负时，从守护端首次发现可领取数不足一批起计时，单位为毫秒，零表示不等。
   int timeout;
   // 同时影响客户端发布批次的方式和守护进程处理读取的策略。
   uint64_t flags;
 };
 
-// 一条完成记录对应一次成功准备的请求，批次之间可能乱序完成。
+// 每条完成记录对应一个已发布的请求，批次之间可能乱序完成。
 struct hf3fs_cqe {
   // 与准备时返回的参数槽号对应，取走完成项后该槽可再次分配。
   int32_t index;
@@ -88,7 +88,7 @@ bool hf3fs_is_hf3fs(int fd);
 // return -1 if it is not a valid path on an hf3fs instance
 // if the returned size is larger than the size in args,
 // the passed-in hf3fs_mount_pooint buffer is not long enough
-// 按路径分量匹配挂载根，容量不足只返回含终止符的所需字节数，未匹配返回负一。
+// path 须能解析为实际路径，解析异常不会转成 -1，匹配后若容量不足只返回含终止符的所需字节数。
 int hf3fs_extract_mount_point(char *hf3fs_mount_point, int size, const char *path);
 
 // 0 for success, -errno for error
@@ -99,9 +99,9 @@ int hf3fs_extract_mount_point(char *hf3fs_mount_point, int size, const char *pat
 // mount's daemon takes that (3fs-virt/iovs/features lists "fd-reg"), and a file in
 // /dev/shm otherwise; HF3FS_USRBIO_FD_REG=0 always uses /dev/shm. io rings follow
 // the same choice.
-// 为调用方提供的结构创建并登记数据区，size 和 block_size 均按字节计。
+// 要求 size 大于零且 block_size 不超过 size，均按字节计，成功时守护端仍可能在后台逐块注册内存。
 int hf3fs_iovcreate(struct hf3fs_iov *iov, const char *hf3fs_mount_point, size_t size, size_t block_size, int numa);
-// 非空 shm_path 指定创建文件的目录，传空指针时沿用默认协议选择。
+// 传空指针时沿用默认协议，指定目录时调用方和守护端须能通过同一路径打开文件。
 int hf3fs_iovcreate2(struct hf3fs_iov *iov,
                      const char *hf3fs_mount_point,
                      size_t size,
@@ -122,7 +122,7 @@ int hf3fs_iovopen(struct hf3fs_iov *iov,
 // 尝试移除创建者的共享内存名称，已有映射仍可用，按路径重新打开会受影响。
 void hf3fs_iovunlink(struct hf3fs_iov *iov);
 // iov ptr itself will not be freed
-// 在请求和借用方都用完后撤销普通注册并释放本地映射，外层结构仍归调用方。
+// 所有使用方停用后再销毁，iovopen 得到的句柄也会尝试删除原登记，即使删除失败仍会释放本地映射。
 void hf3fs_iovdestroy(struct hf3fs_iov *iov);
 
 // the iovalloc is actually creating a shm and symlink into a virtual dir in hf3fs
@@ -202,7 +202,7 @@ int hf3fs_iovshare(struct hf3fs_iov *iov, const struct hf3fs_iov *src, const cha
 // shared there, already unshared, or an unrelated iov; in that case the handle
 // is left untouched.
 // returns 0 for success, -errno for error
-// 按目标挂载及 UUID、块大小删除共享登记，失败保留句柄，成功只清空借用视图。
+// 先收完目标环上引用该数据区的请求，若用源句柄撤销共享，原借用视图不会自动清空，须停止使用。
 int hf3fs_iovunshare(struct hf3fs_iov *iov, const char *hf3fs_mount_point);
 
 // calculate required memory size with wanted entries
@@ -241,7 +241,7 @@ int hf3fs_iorcreate3(struct hf3fs_ior *ior,
 
 // 允许守护进程在存储读选项中开启读取未提交数据。
 #define HF3FS_IOR_ALLOW_READ_UNCOMMITTED 1
-// 禁用读洞补零，调用方直接观察底层读结果。
+// 禁用普通文件读路径的空洞补零，仍须按完成项判断短读或失败。
 #define HF3FS_IOR_FORBID_READ_HOLES 2
 // 由提交动作标出批尾并一次发布整批，同一批的准备和提交须由一个线程完成。
 #define HF3FS_IOR_STRICT_BATCH 4
@@ -280,7 +280,7 @@ void hf3fs_iordestroy(struct hf3fs_ior *ior);
 // hf3fs_prep_io(). the duplicate is owned by the library: it takes a slot in the fd table and
 // keeps the file open after the caller closes fd. new code should not use it.
 // HF3FS_REG_FD_NO_DUPFD wins when both are set, as it does in libraries without this flag
-// 请求库保留副本，成功时可将返回的负句柄直接传给准备接口。
+// 请求库保留副本，返回负值时可直接用作准备句柄，若副本恰为 fd 0，返回值仍为零。
 #define HF3FS_REG_FD_DUPFD 2
 
 // 0 for success (-dupfd with HF3FS_REG_FD_DUPFD), errno for error
@@ -307,7 +307,8 @@ int hf3fs_io_entries(const struct hf3fs_ior *ior);
 // thread in both modes.
 // Libraries older than this comment do not serialize hf3fs_prep_io(); a caller that may load
 // one of them still has to. Processes sharing one ioring always have to.
-// 用已注册的 fd 对文件字节偏移 off 发起长度 len 的读写，ptr 指向数据区，userdata 随完成项返回。
+// 从文件字节偏移 off 准备 len 字节的读写，ptr 是读目标或写来源，对应区间须保留到该项完成。
+// 返回槽号只表示准备成功，跨注册块等错误可能在完成项中返回，准备失败的请求不会产生完成项。
 int hf3fs_prep_io(struct hf3fs_ior *ior,
                   const struct hf3fs_iov *iov,
                   bool read,
@@ -317,7 +318,7 @@ int hf3fs_prep_io(struct hf3fs_ior *ior,
                   uint64_t len,
                   void *userdata);
 // 0 for success, -errno for error
-// 严格环发布本批，普通环只提醒守护进程检查队列，成功仍须回收逐项结果。
+// 严格环发布本批，普通环在准备时已发布，两者都尝试唤醒守护端，返回零不确认唤醒或读写成功。
 int hf3fs_submit_ios(const struct hf3fs_ior *ior);
 // Return an IOR-owned poll/epoll completion fd, or -errno (requires a supporting FUSE daemon
 // and a shared-ring UUID in ior->iov.id, normally established by hf3fs_iorcreate*()).
@@ -328,16 +329,17 @@ int hf3fs_submit_ios(const struct hf3fs_ior *ior);
 int hf3fs_ior_get_fd(const struct hf3fs_ior *ior);
 
 // >= 0 for result count, -errno for error, may return fewer than ready, call again to make sure
-// 最多回收 cqec 项，最少项数为零时不阻塞，达到实时时钟绝对期限可返回部分结果且不取消余项。
+// 最多回收 cqec 项，min_results 按容量封顶，零表示只取现有结果，返回条数包含失败项。
+// 仅在队列为空且条数不足时检查 CLOCK_REALTIME 绝对期限，传空指针不限时，超时后可继续回收余项。
 int hf3fs_wait_for_ios(const struct hf3fs_ior *ior,
                        struct hf3fs_cqe *cqes,
                        int cqec,
                        int min_results,
                        const struct timespec *abs_timeout);
 
-// 通过目标文件的 ioctl 在 link_name 指定的父目录创建硬链接，失败返回正 errno。
+// link_name 须带可查询的父目录，末级名称含终止符不得超过 NAME_MAX 字节，失败返回正 errno。
 int hf3fs_hardlink(const char *target, const char *link_name);
-// 提交至多一千个按文件块对齐的左闭右开字节区间，分批移除失败可能已有部分区间生效。
+// 调用方须保证 0 ≤ n ≤ 1000，两端按文件的 chunkSize 对齐，区间左闭右开，失败返回正 errno 且可能已移除部分块。
 int hf3fs_punchhole(int fd, int n, const size_t *start, const size_t *end, size_t flags);
 #ifdef __cplusplus
 }

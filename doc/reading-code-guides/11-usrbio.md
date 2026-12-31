@@ -34,7 +34,7 @@ args.fileIid = regfd->iid.u64();
 args.fileOff = off;
 // 保存请求字节数，最高位另用于标识严格批次的末项。
 args.ioLen = len;
-// 记录调用方上下文，发布队列项时还会携带同一个值。
+// 这里保存一份上下文，完成项实际取自下方写入的 SQE，守护端无需解引用该指针。
 args.userdata = userdata;
 // 清除复用槽上可能遗留的批尾位，只有显式提交才设置新批尾。
 args.setSubmit(false);
@@ -55,7 +55,7 @@ auto res = strictBatch ? ring.addSqeOnly(*idx, userdata, iorh.submitted) : ring.
 // 参数槽与提交队列分别检查容量，后者满时本次请求未发布。
 if (!res) {
   // Out-of-order completions can free args before the oldest job retires SQEs.
-  // 归还刚分配的参数槽，防止反复重试耗尽容量。
+  // 只归还本次参数槽，严格环此前准备的条目和待提交计数都保留。
   ring.slots.dealloc(*idx);
   // 返回暂时无空间，调用方仍须自行重试这笔请求。
   return -EAGAIN;
@@ -166,7 +166,7 @@ sem_post(cqeSem.get());
 cqes[filled].index = cqe.index;
 // 保留实际传输长度或守护进程换算后的负错误码。
 cqes[filled].result = cqe.result;
-// 带回提交时的上下文，高层封装用它定位结果数组中的原位置。
+// 高层线程池把任务下标编码在这里，按它回填结果，短读时只拷回实际读到的字节。
 cqes[filled].userdata = cqe.userdata;
 
 // then we inc the tail, to make sure we're the only one taking it as output

@@ -36,7 +36,7 @@ bool tryInitHf3fs() {
     // 初始化正常返回后记录完成，后续环境变化不会重新配置。
     return true;
   }();
-  // 向调用处返回首次初始化留下的标记。
+  // 各入口只借此触发初始化，不按返回值分支。
   return inited;
 }
 }  // namespace
@@ -68,9 +68,9 @@ static int rememberIovDir(const char *mount) {
   std::lock_guard lock(alive.mtx);
   // 按路径原文查找，别名路径可能分别打开目录。
   auto it = alive.mountFds.find(mount);
-  // 已经持有目录时，新的注册无需再触发一次 opendir。
+  // fork 后子进程若命中继承的缓存，就不会为自己再触发一次 opendir。
   if (it != alive.mountFds.end()) {
-    // 复用现有进程跟踪关系即可继续。
+    // 此处只确认路径已缓存，未核对守护端记录的进程号和启动时间。
     return 0;
   }
   // 只接受目录并设置执行时关闭，避免替换进程映像后继续占用句柄。
@@ -563,7 +563,7 @@ int hf3fs_iovcreate_general(struct hf3fs_iov *iov,
       // 原样返回成功或不可回退的错误，避免重复登记。
       return res;
     }
-    // 记住此挂载拒绝描述符，当前调用继续走下面的路径创建流程。
+    // 本机缺少 memfd_create 或挂载端拒绝登记都可走到这里，本次及后续默认创建改走路径。
     fallBackToShmPath(hf3fs_mount_point, is_io_ring ? "an io ring" : "an iov");
   }
 
@@ -583,7 +583,7 @@ int hf3fs_iovcreate_general(struct hf3fs_iov *iov,
   // 先由本函数管理映射对象，登记成功后才交给外层句柄。
   hf3fs::lib::ShmBuf *shm;
   try {
-    // 创建带所有者身份的共享文件并映射，按 block_size 分段，负节点跳过绑定。
+    // 创建并映射共享文件，按块数预分配槽位，实际的存储缓冲区注册由守护端执行。
     shm = new hf3fs::lib::ShmBuf(p,
                                  size,
                                  block_size,
@@ -594,7 +594,7 @@ int hf3fs_iovcreate_general(struct hf3fs_iov *iov,
                                  getppid(),
                                  // 选择共享内存接口或普通文件接口创建底层对象。
                                  use_shm_open);
-  // 将创建或映射阶段抛出的运行时错误转换为 C 接口错误。
+  // 这里只转换 runtime_error，块长超过总长时构造函数抛出的 invalid_argument 不在捕获范围内。
   } catch (const std::runtime_error &e) {
     XLOGF(ERR, "failed to create/map shm for iov {}", e.what());
     // 此时没有可供调用方销毁的句柄。
@@ -679,7 +679,7 @@ int hf3fs_iovcreate_general(struct hf3fs_iov *iov,
   // 尝试建立退出清扫所需的目录引用，失败不改变本次创建结果。
   rememberIovDir(hf3fs_mount_point);
 
-  // 只有本地映射和远端虚拟登记都已建立才走到这里。
+  // 数据区登记成功只表示守护端已受理，首笔访问仍可能等待对应块的注册句柄。
   return 0;
 }
 
@@ -724,14 +724,14 @@ void hf3fs_iovdestroy_general(struct hf3fs_iov *iov,
                           is_io_ring ? fmt::format(".t{}", timeout) : std::string(),
                           // 非零选项必须沿用创建时的二进制表示。
                           is_io_ring && flags != 0 ? fmt::format(".f{:b}", flags) : std::string());
-  // 尝试从守护进程移除登记，即使失败也继续本地释放。
+  // iovopen 也沿用创建者的登记名，删除成功会使原 UUID 失去查找入口，失败仍继续本地释放。
   unlink(link.c_str());
 
   // 取回创建或打开阶段留下的映射对象。
   auto *shm = static_cast<hf3fs::lib::ShmBuf *>(iov->iovh);
   // 路径环已在创建后尝试删除文件名，普通数据区到销毁阶段才处理。
   if (!is_io_ring) {
-    // 只有拥有底层文件的对象会尝试删除文件名，打开者和匿名映射会跳过。
+    // 具名创建者才尝试删文件，iovopen 的映射和 memfd 映射均跳过这一步。
     shm->maybeUnlinkShm();
   }
   // 析构时释放映射并关闭为跨挂载共享保留的 memfd。
@@ -757,7 +757,7 @@ int hf3fs_iovcreate2(struct hf3fs_iov *iov,
                      const char *shm_path) {
   tryInitHf3fs();
 
-  // 原样传递目录选择，非空路径会绕过描述符协议。
+  // 只要传入非空指针就绕过描述符协议，空字符串也会参与拼接文件名。
   return hf3fs_iovcreate_general(iov, hf3fs_mount_point, size, block_size, numa, false, true, 0, 0, 0, shm_path);
 }
 
@@ -774,7 +774,7 @@ int hf3fs_iovopen(struct hf3fs_iov *iov,
   // 还原创建方给出的十六字节标识以重建目录项名。
   memcpy(uuid.data, id, sizeof(uuid.data));
 
-  // 查找原始数据区登记，不能借此打开环或带共享后缀的条目。
+  // 只查普通登记名，环和跨挂载共享项的后缀都不在查找键中。
   auto link = fmt::format("{}/3fs-virt/iovs/{}{}",
                           hf3fs_mount_point,
                           uuid.toHexString(),
@@ -862,7 +862,7 @@ void hf3fs_iovunlink(struct hf3fs_iov *iov) {
 
   // 由内部对象判断本地句柄是否拥有共享文件。
   auto *shm = static_cast<hf3fs::lib::ShmBuf *>(iov->iovh);
-  // 只尝试删除文件名，不释放映射，也不向调用方报告删除结果。
+  // 具名创建者的 useShmOpen 固定为真，自定义目录也会尝试 shm_unlink，此处不报告删除结果。
   shm->maybeUnlinkShm();
 }
 
@@ -1054,7 +1054,7 @@ int hf3fs_iovshare(struct hf3fs_iov *iov, const struct hf3fs_iov *src, const cha
   }
   // 选择源 memfd 编号或已有共享文件路径，避免复制数据页。
   auto shmPath = byFd ? hf3fs::Path(fmt::format("fd:{}", shm->memfd))
-                      // 按内部打开方式还原路径，自定义目录创建的源不在共享契约内。
+                      // 具名创建者的 useShmOpen 固定为真，自定义目录也走 /dev/shm 分支，这里未显式拒绝。
                       : (shm->useShmOpen ? (hf3fs::Path("/dev/shm") / shm->path) : shm->path);
   // 目标只增加带共享后缀的登记，不改变源挂载上的名称。
   auto link = fmt::format("{}/3fs-virt/iovs/{}", hf3fs_mount_point, iovLinkName(uuid, src->block_size, true));
@@ -1164,7 +1164,7 @@ int hf3fs_iovunshare(struct hf3fs_iov *iov, const char *hf3fs_mount_point) {
   memcpy(uuid.data, iov->id, sizeof(uuid.data));
   // 强制使用共享后缀，防止撤销同标识的普通登记。
   auto link = fmt::format("{}/3fs-virt/iovs/{}", hf3fs_mount_point, iovLinkName(uuid, iov->block_size, true));
-  // 先让目标守护进程移除登记，成功后才能清空借用字段。
+  // 只按显式目标删除，不核对句柄中的挂载路径，传借用句柄时应指向它对应的目标。
   if (unlink(link.c_str()) < 0) {
     // 保留删除失败的具体错误，供调用方决定是否重试。
     auto err = errno;
@@ -1186,7 +1186,7 @@ int hf3fs_iovunshare(struct hf3fs_iov *iov, const char *hf3fs_mount_point) {
   // nullptr, e.g. the source iov was passed instead of the shared one) must be
   // left intact: the caller keeps using it and destroys it with
   // hf3fs_iovdestroy().
-  // 只有无内部映射对象的借用视图需要失效，源句柄应继续可用。
+  // 仅清空传入的借用视图，若传源句柄，调用方仍须自行停用此前取得的目标视图。
   if (!iov->iovh) {
     // 清除借用地址，后续准备请求会因缺少基址被拒绝。
     iov->base = nullptr;
@@ -1241,7 +1241,7 @@ static inline void ringDoorbell(Hf3fsIorHandle &iorh) {
 static int cqeSem(sem_t *&sem, const char *hf3fs_mount_point) {
   tryInitHf3fs();
 
-  // 访问所有普通优先级共用的提交入口。
+  // 所有路径注册的环都从同一个虚拟入口取得提交信号量名，旧优先级不参与选择。
   auto link = fmt::format("{}/3fs-virt/iovs/submit-ios", hf3fs_mount_point);
   // 预留零初始化的尾部空间，供后续按路径解析链接目标。
   std::vector<char> target(256);
@@ -1397,7 +1397,7 @@ int hf3fs_iorwrap(struct hf3fs_ior *ior,
                   uint64_t flags) {
   tryInitHf3fs();
   // the caller registered the ring itself, by path: it posts the submit semaphore
-  // 传负写端强制走命名信号量，包装过程不会为外部映射生成 UUID。
+  // 包装只写内嵌 iov 的 size，借用方应预先置空 iovh，需轮询时还须填入已登记的环 UUID。
   return iorwrapImpl(ior, buf, hf3fs_mount_point, size, for_read, io_depth, priority, timeout, flags, -1);
 }
 
@@ -1453,7 +1453,7 @@ static int iorcreateImpl(struct hf3fs_ior *ior,
                     doorbell);
   // 即使客户端包装失败，守护进程也可能已经登记这个环。
   if (res < 0) {
-    // 用完整原始属性撤销登记并释放本地映射。
+    // 按原属性尝试撤销登记，unlink 失败也会释放本地映射，返回值仍取包装错误。
     hf3fs_iovdestroy_general(&ior->iov, true, for_read, io_depth, timeout, flags);
     XLOGF(ERR, "ioring create failed: hf3fs_iorwrap failed {}", res);
     // 返回触发清理的包装错误。
@@ -1565,7 +1565,7 @@ void hf3fs_iordestroy(struct hf3fs_ior *ior) {
 
   // 只在本地环句柄仍存在时执行析构。
   if (ior->iorh) {
-    // 释放队列视图和已缓存的轮询文件，挂载级管道仍由进程持有。
+    // 析构关闭轮询文件，挂载级管道留在进程缓存中，路径环的 submitSem 在这里没有配对的 sem_close。
     delete (Hf3fsIorHandle *)ior->iorh;
     // 清除已释放的指针，让后续准备和等待接口能拒绝失效的环。
     ior->iorh = nullptr;
@@ -1771,7 +1771,7 @@ int hf3fs_prep_io(struct hf3fs_ior *ior,
   auto p = (uint8_t *)ptr;
   // 兼容注册返回的负副本句柄，按非负文件号索引进程表。
   auto afd = abs(fd);
-  // 要求有效环、方向一致、非空数据区和正长度，并检查整个地址范围及文件号上界。
+  // 方向须与环一致且长度须为正，地址只校验映射总范围，跨块请求可在入队后被 ShmBufForIO::memh 拒绝。
   if (!ior || !ior->iorh || read != ior->for_read || !iov || len <= 0 || !iov->base || p < iov->base ||
       p + len > iov->base + iov->size || afd >= (int)regfds.size()) {
     // 基本校验失败时没有占用参数槽，调用方须修正输入。
@@ -1811,7 +1811,7 @@ int hf3fs_prep_io(struct hf3fs_ior *ior,
 
   // 用分配到的槽号定位参数，提交队列只需携带该索引及用户上下文。
   auto &args = ring.ringSection[*idx];
-  // 写入数据区标识，守护进程以此查找自己的映射和注册内存。
+  // 环所在的守护进程按 UUID 查表，此处不比较挂载路径，跨挂载使用前须先在目标端登记。
   memcpy(args.bufId, iov->id, sizeof(iov->id));
   // 传递相对偏移，使守护进程可以从不同虚拟基址定位同一段数据。
   args.bufOff = p - iov->base;
@@ -1821,7 +1821,7 @@ int hf3fs_prep_io(struct hf3fs_ior *ior,
   args.fileOff = off;
   // 保存请求字节数，最高位另用于标识严格批次的末项。
   args.ioLen = len;
-  // 记录调用方上下文，发布队列项时还会携带同一个值。
+  // 这里保存一份上下文，完成项实际取自下方写入的 SQE，守护端无需解引用该指针。
   args.userdata = userdata;
   // 清除复用槽上可能遗留的批尾位，只有显式提交才设置新批尾。
   args.setSubmit(false);
@@ -1836,7 +1836,7 @@ int hf3fs_prep_io(struct hf3fs_ior *ior,
     // 参数槽与提交队列分别检查容量，后者满时本次请求未发布。
     if (!res) {
       // Out-of-order completions can free args before the oldest job retires SQEs.
-      // 归还刚分配的参数槽，防止反复重试耗尽容量。
+      // 只归还本次参数槽，严格环此前准备的条目和待提交计数都保留。
       ring.slots.dealloc(*idx);
       // 返回暂时无空间，调用方仍须自行重试这笔请求。
       return -EAGAIN;
@@ -1863,7 +1863,7 @@ int hf3fs_prep_io(struct hf3fs_ior *ior,
     XLOGF(DBG, "sqe #{} {}", i, ring.sqeSection[i].index);
   }
 
-  // 返回可与完成项配对的参数索引，普通环此时可能已被守护进程领取。
+  // 返回参数槽号，普通环在推进队头时就已发布，守护端可在本函数返回前领取该项。
   return *idx;
 }
 
@@ -1985,11 +1985,11 @@ int hf3fs_wait_for_ios(const struct hf3fs_ior *ior,
         XLOGF(DBG, "filled {} t {} idx {} res {}", filled, t, cqe.index, cqe.result);
 
         // first record the info in curr cqe tail, if we inc first, the info may be overwritten
-        // 先复制准备阶段的参数索引，供上层定位原请求。
+        // Python 绑定按此槽号取回 prepare 时保留的 IOV 引用。
         cqes[filled].index = cqe.index;
         // 保留实际传输长度或守护进程换算后的负错误码。
         cqes[filled].result = cqe.result;
-        // 带回提交时的上下文，高层封装用它定位结果数组中的原位置。
+        // 高层线程池把任务下标编码在这里，按它回填结果，短读时只拷回实际读到的字节。
         cqes[filled].userdata = cqe.userdata;
 
         // then we inc the tail, to make sure we're the only one taking it as output
@@ -2041,7 +2041,7 @@ int hf3fs_wait_for_ios(const struct hf3fs_ior *ior,
       return filled;
     }
 
-    // 每次最多等待一毫秒，即使没有新通知也会重新检查完成队列。
+    // 把本轮等待期限设在采样时刻后一毫秒，即使没有新通知也会重新检查队列。
     auto nsec = ts.tv_nsec + 1000000;  // 1 ms
     // 将纳秒部分归一到一秒之内。
     ts.tv_nsec = nsec % 1000000000;
@@ -2138,7 +2138,7 @@ int hf3fs_punchhole(int fd, int n, const size_t *start, const size_t *end, size_
   auto res = ioctl(fd, hf3fs::lib::fuse::HF3FS_IOC_PUNCH_HOLE, &arg);
   // 某一轮失败会停止后续移除，先前已完成的轮次不会回滚。
   if (res != 0) {
-    // 将失败作为正 errno 返回，调用方可对同一区间重试幂等移除。
+    // 只返回正 errno，不报告已移除的块数，重试整个区间前须考虑期间是否有新写入。
     return errno;
   }
   // 守护进程已成功处理本次命令涉及的移除批次。
