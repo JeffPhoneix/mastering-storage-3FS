@@ -206,7 +206,7 @@ IBConnectConfig IBSocket::Config::toIBConnectConfig(bool roce) const {
       .buf_size = buf_size(),
       // 按数据槽数计算发送环和对端接收队列容量。
       .send_buf_cnt = send_buf_cnt(),
-      // 对端按此固定数量解释每次 ACK 归还的槽数。
+      // 接收方每读尽并补投这么多个槽，就把该数量编码进 ACK 立即数。
       .buf_ack_batch = buf_ack_batch(),
       // 本地发送完成可合并多次 SEND 的计数。
       .buf_signal_batch = buf_signal_batch(),
@@ -343,7 +343,7 @@ std::pair<size_t, folly::ByteRange &> IBSocket::RecvBuffers::front() {
   return {f.first, f.second};
 }
 
-// 从完成队列取下一槽，替换已经消费完的头部。
+// 从轮询端填入的软件队列取下一槽，读任务无需直接访问硬件 CQ。
 bool IBSocket::RecvBuffers::pop() {
   // 暂存轮询端发布的槽号和本次实际字节数。
   std::pair<uint32_t, uint32_t> next;
@@ -362,7 +362,7 @@ bool IBSocket::RecvBuffers::pop() {
 }
 
 /** IBSocket::RDMAReqBatch */
-// 单段追加先校验远端访问权限和长度，再把本地句柄移入批次。
+// 单段追加先检查对端设备是否有对应的 rkey 及长度是否合规，实际访问结果由完成项报告。
 Result<Void> IBSocket::RDMAReqBatch::add(const RDMARemoteBuf &remoteBuf, RDMABuf localBuf) {
   // 本条请求从调用方指定的远端区间起点开始。
   auto raddr = remoteBuf.addr();
@@ -398,7 +398,7 @@ Result<Void> IBSocket::RDMAReqBatch::add(RDMARemoteBuf remoteBuf, std::span<RDMA
   auto rkey = remoteBuf.getRkey(socket_->peerInfo_.dev);
   // 找不到匹配设备的键时整次追加都无法进行。
   if (UNLIKELY(!rkey.has_value())) {
-    // 在保存任何本地句柄前拒绝无授权的远端访问。
+    // 在保存任何本地句柄前返回，调用方可直接放弃本次组批。
     return makeError(StatusCode::kInvalidArg, "cannot get rkey");
   }
   // 每轮从剩余视图取一组，直到所有本地段都有对应请求。
@@ -584,7 +584,7 @@ Result<IBSocket::Events> IBSocket::pollWith(const CQOperations &ops, uint32_t ep
   }
   // 只有已就绪连接检测通知停滞，其他状态传零重置观察。
   auto requiredPolls = state_.load() == State::READY ? config_.cq_notification_stall_polls() : 0;
-  // 连续达到配置轮数才判异常，收到事件或定时空轮会打断累积。
+  // 检测开启时，收到通知或定时补查为空会清零，非定时回调未读到通知时保留已有轮数。
   if (cqNotificationWatchdog_.observe(requiredPolls, receivedEvent, epollEvents == 0, beforeRearm != 0)) {
     // 供 IOWorker 识别本地通知故障，避免把责任记到远端网卡。
     cqNotificationStalled_ = true;
@@ -608,7 +608,7 @@ Result<IBSocket::Events> IBSocket::pollWith(const CQOperations &ops, uint32_t ep
   }
 
   // check send buffer available
-  // 取本地完成和远端确认的较小值，两边都满足的槽才可重新写入。
+  // 本地完成后才能覆盖发送内存，对端补投并确认后才有接收容量，按两者较小值回收槽。
   auto sendAvailable = std::min(sendAcked_, sendSignaled_);
   // 任一方尚未提供额度时保留另一方的累计量。
   if (sendAvailable) {
@@ -625,7 +625,7 @@ Result<IBSocket::Events> IBSocket::pollWith(const CQOperations &ops, uint32_t ep
   // check QP error.
   // 完成已处理完毕，连接错误优先于本轮收集到的就绪信号。
   if (auto state = state_.load(std::memory_order_seq_cst); UNLIKELY(state == State::ERROR)) {
-    // Transport 将错误转成读写两侧的清理通知。
+    // Transport::handleEvents 先轮询再检查失效位，已失效的连接仍能在这里处理单边完成。
     return makeError(RPCCode::kSocketError);
   }
 
@@ -879,10 +879,10 @@ int IBSocket::onSended(const ibv_wc &wc, Events &events) {
   if (UNLIKELY(state == State::CONNECTING && state_.compare_exchange_strong(state, State::READY))) {
     // turn QP to READY when first msg sended
     XLOGF(INFO, "IBSocket {} turn to READY from CONNECTING.", describe());
-    // 由 Transport 在可写事件上通知候选连接等待者并启动写入。
+    // Transport 复查 READY 后通知候选等待者，写任务还须有待发消息才能启动。
     events |= kEventWritableFlag;
   }
-  // 本地完成只是回收条件之一，首包强制通知时该计数也可能为零。
+  // 首包强制通知可先完成握手，若未凑满 buf_signal_batch，其槽数留到首批凑齐时再计入。
   sendSignaled_ += wr.sendSignalCount();
   return 0;
 }
@@ -1018,14 +1018,14 @@ Result<size_t> IBSocket::send(struct iovec *iov, uint32_t cnt) {
   for (size_t i = 0; i < cnt; i++) {
     // 将当前段包装成只读视图交给连续发送路径。
     auto result = send(folly::ByteRange((uint8_t *)iov[i].iov_base, iov[i].iov_len));
-    // 任一段失败即返回错误，先前投递的槽不会撤回。
+    // 任一段失败都不返回前缀长度，Transport 不推进本轮写链，清理时仅筛出尚有预算的请求重发。
     RETURN_ON_ERROR(result);
 
     // 累加实际复制量，不能假设整个向量都已写入。
     total += result.value();
     // 当前段有未消费后缀时后续段必须一同保留。
     if ((size_t)result.value() < iov[i].iov_len) {
-      // 结束本轮，等待写任务获得可用槽后继续。
+      // Transport 保留未写后缀，连接仍有效时按有无新可写通知决定重试或挂起。
       break;
     }
   }
@@ -1113,7 +1113,7 @@ Result<Void> IBSocket::flush() {
     sendBufs_.pop();
     // 仅发送有效前缀，未写尾部不进入消息。
     if (UNLIKELY(postSend(sendBufIdx, size))) {
-      // 提交失败时返回发送错误，已消耗的槽不会自动重试。
+      // 此槽已从发送环取走，Transport::doWrite 未检查 flush 的返回值，不会据此重发尾槽。
       return makeError(RPCCode::kSendFailed, "IBSocket failed to post send.");
     }
   }
@@ -1163,7 +1163,7 @@ Result<size_t> IBSocket::recv(folly::MutableByteRange buf) {
       if (ackNow || recvNotAcked_ == kMaxRecvPending) {
         // 把所有已消费的待投槽串成一条接收请求链。
         auto ret = postRecvBatch(recvPending_.data(), recvNotAcked_);
-        // 任一投递失败都不能确认整批，避免对端继续发往缺少接收槽的 QP。
+        // 前缀可能已投递，失败时既不重投整链也不发 ACK，由 Transport::doRead 清理连接。
         if (UNLIKELY(ret)) {
           // The socket is broken; drop the pending buffers so that the pending count stays within its array.
           // 重置数组写入位置，避免错误后继续访问越界位置。
@@ -1280,7 +1280,7 @@ int IBSocket::forceQpError() {
 
 // Listener 在接入等待结束后复查是否仍缺少客户端首包。
 bool IBSocket::checkConnectFinished() const {
-  // 只有仍停在被动握手状态才按接入超时处理。
+  // 等待时长由 Listener::checkRDMA 控制，这里只查状态，另一路 check 才比较 acceptTimeout_。
   if (UNLIKELY(state_ == State::ACCEPTED)) {
     XLOGF(CRITICAL, "IBSocket {} accept timeout, port {}", describe(), port_);
     acceptTimeout.addSample(1);
@@ -1326,7 +1326,7 @@ Result<Void> IBSocket::check() {
 
   // 原子占用唯一探测位置，防止重复检查堆积空写。
   if (checkMsgSended_.exchange(true)) {
-    // 已有在途探测时复用其后续完成结果。
+    // 已有探测就直接返回，不在这里等待或转交该次探测的结果。
     return Void{};
   }
 
@@ -1368,7 +1368,7 @@ Result<Void> IBSocket::check() {
 bool IBSocket::closeGracefully(PostSend postSend) {
   // 即使不能通知对端也要先让建连路径看到关闭意图。
   closed_ = true;
-  // 原子抢占关闭尝试，防止两条路径各投递一次。
+  // 先占用唯一一次尝试，即使下面状态不符或提交失败，析构移交时也不会再投。
   if (closeMsgSended_.exchange(true)) {
     // close message already sended
     // 已有尝试时本调用不再等待新的关闭完成。
@@ -1459,7 +1459,7 @@ int IBSocket::postSend(uint32_t idx, size_t len, uint32_t flags) {
   }
   // 一条 SEND 独立提交，载荷取自已消费的发送槽。
   ibv_send_wr wr{
-      // 轮询时按该标识区分首包阶段和可累计的发送数量。
+      // 标识只携带本批完成槽数，onSended 另查 CONNECTING 状态识别握手。
       .wr_id = WRId::send(signal),
       .next = nullptr,
       // 指向上面构造的单个本地段。
@@ -1627,7 +1627,7 @@ CoTryTask<void> IBSocket::rdmaBatch(ibv_wr_opcode opcode,
 
   // The deadline also covers the wait on rdmaSem_, matching the previous behavior where the
   // caller armed a timer before awaiting post().
-  // 非零预算从批次开始时计算，零值用空时间点关闭登记。
+  // 各链共用批次截止点，零值跳过登记，调用方此前等待设备级信号量的时间不计入。
   auto deadline = postTimeout != Duration::zero() ? SteadyTime(begin + postTimeout) : SteadyTime{};
 
   /* setup post info and wait on semaphore */
@@ -1695,7 +1695,7 @@ CoTryTask<void> IBSocket::rdmaBatch(ibv_wr_opcode opcode,
 
   // 从批次开始到最早提交包含额度等待和准备时间。
   waitLatency = transferBegin - begin;
-  // 用首尾时间差覆盖并发传输，避免累加重叠时段。
+  // 首次提交到最后完成之间还可能有后续链等待额度的时间，不能视作纯网卡传输耗时。
   transferLatency = transferEnd - transferBegin;
 
   // 字节统计按本地开关决定是否细分对端。
@@ -1730,7 +1730,7 @@ CoTryTask<void> IBSocket::rdmaPost(RDMAPostCtx &ctx, PostSend postSend) {
 
   // 空时间点表示本次不参与超时扫描。
   const bool timed = ctx.deadline != SteadyTime{};
-  // 带期限时必须在等待信号量之前登记。
+  // rdmaBatch 已尝试取得额度，未取得时节点已入队，在挂起等许可前登记期限。
   if (timed) {
     // 让周期扫描能发现尚未取得发送额度的请求。
     registerTimedPost(&ctx);
@@ -1751,7 +1751,7 @@ CoTryTask<void> IBSocket::rdmaPost(RDMAPostCtx &ctx, PostSend postSend) {
   }
   // 从取得许可起，无论复查失败还是正常完成都归还整条链的额度。
   auto guard = folly::makeGuard([&]() { rdmaSem_.signal(ctx.reqs.size()); });
-  // 等待期间可能超时或断开，重新确认状态后才能提交。
+  // 复查的是连接状态，若已过期但扫描尚未置错，仍可能提交。
   CO_RETURN_ON_ERROR(checkState());
 
   // 先假设没有在途工作，再由提交过程告知是否必须等待。
@@ -1779,7 +1779,7 @@ CoTryTask<void> IBSocket::rdmaPost(RDMAPostCtx &ctx, PostSend postSend) {
     co_return makeError(RPCCode::kRDMAError, std::move(msg));
   }
 
-  // 终结项已消费且整条链未记录错误，允许调用方继续使用数据。
+  // 本链完成且未记录错误，多链批次还须等其他链收尾才能向调用方返回。
   co_return Void{};
 }
 
@@ -1924,7 +1924,7 @@ int IBSocket::rdmaPostWR(RDMAPostCtx &ctx, bool &completionPending, PostSend pos
     // unsignaled WRs that succeeded before ERR and will not produce flush WCs.
     // At least one original WR was rejected, so this consumes an already reserved
     // SQ/CQ slot. The original RDMA_LAST was not submitted.
-    // 用被拒绝请求预留的一个位置追加零长度写，建立新的排空边界。
+    // 已成功的无信号前缀可能没有完成项，借被拒绝项的额度补一条空写作为排空边界。
     ibv_send_wr drain{
         // 沿用原上下文并标为末项，让错误完成路径也能结束等待。
         .wr_id = WRId::rdma(&ctx, true),
@@ -1973,7 +1973,7 @@ void IBSocket::registerTimedPost(RDMAPostCtx *ctx) {
   if (registerSocket) {
     // NOTE: never touch the manager's registry while holding timedPosts_: the sweep takes
     // the two locks in the opposite order (manager registry -> socket timedPosts_).
-    // 管理器可用时才登记，缺失时本次不会建立周期扫描。
+    // 若此时没有管理器，首次登记标志仍为真，后续提交也不会为这条连接补登记。
     if (auto manager = IBManager::socketManager()) {
       // 此时未持有连接锁，避免与扫描的全局锁到连接锁顺序相反。
       manager->registerTimedPostSocket(this);
@@ -2007,7 +2007,7 @@ void IBSocket::checkTimedPosts(SteadyTime now) {
       }
     }
   }
-  // 已释放本地锁，恰好等于截止时刻时差值为零，本轮不触发。
+  // 恰好到期时差值为零，严格超期才置错，解锁后即使该提交已摘除也不会复查。
   if (maxOverdue != Duration::zero()) {
     XLOGF(ERR, "IBSocket {} RDMA post deadline exceeded {} ago, forcing QP to ERROR", describe(), maxOverdue);
     // forceQpError logs hardware-transition failures. Keep admission closed and
@@ -2040,7 +2040,7 @@ IBSocket::Drainer::Ptr IBSocket::Drainer::create(IBSocket::Ptr socket, std::weak
     return {};
   }
 
-  // 将唯一所有权转给排空对象，管理器只通过弱引用回访。
+  // 排空对象独占套接字并弱引用管理器，接纳后管理器的活动集合持有排空对象的强引用。
   return std::make_shared<Drainer>(std::move(socket), manager);
 }
 
@@ -2061,7 +2061,7 @@ IBSocket::Drainer::~Drainer() { draining.addSample(-1); }
 void IBSocket::Drainer::handleEvents(uint32_t /* epollEvents */) {
   // 只执行关闭阶段的轮询，不再向 Transport 分发普通数据。
   auto finished = socket_->drain();
-  // 尚无关闭结果时保持事件注册，等待下一次回调或超时。
+  // 观察到任一方向的关闭或遇到错误就撤销监听，暂时读空 CQ 则继续等待。
   if (finished) {
     // 临时取得负责该通道的事件循环。
     auto eventloop = eventLoop_.lock();

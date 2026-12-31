@@ -125,7 +125,7 @@ struct IBSocketRuntime {
     // 统一转为 TCP 地址组后再混入槽号，区分同一服务器的并行连接。
     return folly::hash::hash_combine(std::hash<AddressList>{}(endpoint.tcp()), slot);
   }
-  // 记住该槽本次选择的远端网卡，后续修复可据此探测原路径。
+  // 记录槽位的目标网卡，单路径建连在协商前就写入，不能据此判断握手成功。
   void setSlotNic(const AddressList &endpoint, uint32_t slot, uint64_t nic) {
     // 写入与修复查询采用相同的组合键。
     auto key = slotKey(endpoint, slot);
@@ -204,7 +204,7 @@ struct IBSocketRuntime {
   }
 
   // Reset the failure state of this path after a successful connect. [thread-safe]
-  // 路径连通后去掉此前失败造成的降权。
+  // 连接入池或探测到远端重新公布该网卡时解除降权，后者仍须重新握手。
   void markPathSuccess(const AddressList &endpoint, uint64_t nic) {
     // 只恢复建连成功的远端网卡。
     auto key = pathKey(endpoint, nic);
@@ -226,7 +226,7 @@ struct IBSocketRuntime {
     return pathHealth.withLock(
         [&](PathHealthMap &map) {
           auto it = map.find(key);
-          // 没有记录或已到冷却边界即恢复候选资格，无需等条目删除。
+          // 冷却期内仍可作为备选，到期即解除降权，无需等条目删除。
           return it != map.end() && RelativeTime::now() < it->second + cooldown;
         },
         key);
@@ -298,9 +298,9 @@ class IBSocket : public Socket, folly::MoveOnly {
     CONFIG_HOT_UPDATED_ITEM(send_buf_cnt, 32u, ConfigCheckers::checkPositive);
     // 每完整消费这么多数据槽，向对端归还一批发送额度。
     CONFIG_HOT_UPDATED_ITEM(buf_ack_batch, 8u, ConfigCheckers::checkPositive);
-    // 每累计这么多 SEND 请求一次本地完成通知。
+    // 每累计这么多数据 SEND 就在末条回报整批槽数，零字节首包也计入。
     CONFIG_HOT_UPDATED_ITEM(buf_signal_batch, 8u, ConfigCheckers::checkPositive);
-    // 每累计这么多通道事件向 verbs 确认一次，余数在析构时结清。
+    // 读完通道后若累计事件数达到此阈值就一次确认全部，未满时留到下轮或析构。
     CONFIG_HOT_UPDATED_ITEM(event_ack_batch, 128u, ConfigCheckers::checkPositive);
 
     // Consecutive productive periodic polls without a CQ event before retiring the
@@ -308,9 +308,9 @@ class IBSocket : public Socket, folly::MoveOnly {
     // 连续多轮定时轮询有完成却无通知才淘汰连接，零关闭检测。
     CONFIG_HOT_UPDATED_ITEM(cq_notification_stall_polls, 3u, [](uint32_t value) { return value == 0 || value >= 2; });
 
-    // 后台等待关闭通知的最长配置时长，由管理器按周期检查。
+    // 后台排空按此时长设置截止点，管理器周期检查，超出容量时可提前淘汰。
     CONFIG_HOT_UPDATED_ITEM(drain_timeout, 5_s);
-    // IOWorker 在该值变化时触发断开连接，数值本身不是断开数量。
+    // 此值增减都会触发 IOWorker 清空出站连接池，入站连接不受此回调影响。
     CONFIG_HOT_UPDATED_ITEM(drop_connections, 0u);
     // 设备查询结果超过此时长后需重新通过 TCP 查询。
     CONFIG_HOT_UPDATED_ITEM(query_cache_ttl, 30_s);
@@ -454,13 +454,13 @@ class IBSocket : public Socket, folly::MoveOnly {
   // 汇总读写就绪位，事件掩码为零时走定时轮询判定。
   Result<Events> poll(uint32_t events) override;
 
-  // 将连续字节复制进发送环，返回本次接收的前缀长度。
+  // 返回已复制进发送环的前缀字节数，其中未满的尾槽可能尚未提交。
   Result<size_t> send(folly::ByteRange buf);
   // 按顺序消费 cnt 个向量，短写后由 Transport 保留未写后缀。
   Result<size_t> send(struct iovec *iov, uint32_t cnt) override;
   // 把尚未填满的发送槽提交给 QP，不等待对端确认。
   Result<Void> flush() override;
-  // 从已完成的接收槽复制到调用方，连接就绪但无数据时返回零。
+  // 补投和确认未出错时优先返回已复制的字节数，仅在零字节时检查连接状态。
   Result<size_t> recv(folly::MutableByteRange buf) override;
 
   // Transport 等待读写任务退出后调用，给关闭消息有限的完成时间。
@@ -470,7 +470,7 @@ class IBSocket : public Socket, folly::MoveOnly {
   // close handshake. Existing posts retain their buffers until polling consumes their
   // terminal completions. Returns the ibv_modify_qp result (zero when there is no QP).
   // Used by the timed-post sweep and by tests to simulate a remote crash.
-  // 先拒绝后续操作再尝试把 QP 置错，返回硬件切换结果。
+  // 先让后续状态检查失败，再尝试把 QP 置错，已通过检查的提交仍可能并发执行。
   int forceQpError();
 
   // IOWorker 据此识别本地通知异常，避免误记远端网卡故障。
@@ -588,9 +588,9 @@ class IBSocket : public Socket, folly::MoveOnly {
     // WRs are still awaited until their terminal completions are consumed, keeping
     // their buffers alive. Permanent device/CQ failures can therefore prevent completion;
     // a successful WC racing the timeout may still produce a successful result.
-    // 返回借用批次存储的协程，等待期间不得清空或扩容批次。
+    // 从取得任务到等待结束须保留套接字和批次，期间不能追加、清空或移动批次。
     CoTryTask<void> post(Duration timeout = Duration::zero()) {
-      // 传入两个数组的视图和耗时输出，非零超时也覆盖等待额度的时间。
+      // 非零超时包含等待 WR 额度的时间，扫描发现超期会尝试将整个 QP 置错，批次仍可能成功。
       return socket_->rdmaBatch(opcode_,
                                 {reqs_.data(), reqs_.size()},
                                 {localBufs_.data(), localBufs_.size()},
@@ -670,7 +670,7 @@ class IBSocket : public Socket, folly::MoveOnly {
     // 组装散布表时累计本次提交涉及的字节数。
     size_t bytes = 0;
 
-    // 由末条 WR 的成功或错误完成唤醒，与额度等待信号分开。
+    // 原链尾或补投的排空 WR 完成时唤醒，额度等待另用 waiter 的信号。
     folly::coro::Baton baton;
     // 保存轮询端看到的首个失败，避免后续冲刷错误覆盖原因。
     ibv_wc_status status = IBV_WC_SUCCESS;
@@ -727,7 +727,7 @@ class IBSocket : public Socket, folly::MoveOnly {
     static uint64_t send(uint32_t signalCount) { return WRId::pack(signalCount, WRType::SEND); }
     // 接收完成靠槽号找到网卡实际写入的缓冲区。
     static uint64_t recv(uint32_t bufIndex) { return WRId::pack(bufIndex, WRType::RECV); }
-    // 本地 ACK 完成只需归还一个控制请求额度。
+    // 本地 ACK 完成释放一个控制额度，有积欠时用于补发下一批 ACK。
     static uint64_t ack() { return WRId::pack(nullptr, WRType::ACK); }
     // 同一链共享上下文，只有末项允许结束等待。
     static uint64_t rdma(RDMAPostCtx *ptr, bool last) {
@@ -797,7 +797,7 @@ class IBSocket : public Socket, folly::MoveOnly {
       return fmt::format("[INVALID 0x{:016x}]", raw);
     }
 
-    // 同时比较标签和负载，区分同类型的不同工作请求。
+    // 只比较编码值，同一链的中间项共用上下文和类型，彼此相等。
     bool operator==(const WRId &other) const { return raw == other.raw; }
   };
 
@@ -1030,7 +1030,7 @@ class IBSocket : public Socket, folly::MoveOnly {
   // 判断 QP 是否曾成功进入 RTS，避免协商期间提前排入关闭消息。
   bool qpSendReady() const { return qpSendReady_.load(std::memory_order_acquire); }
 
-  // 数据通路只接受 READY，并区分正常关闭和其他不可用状态。
+  // send、非空单边批次和未读到字节的 recv 在此区分 READY、正常关闭与其他状态。
   Result<Void> checkState();
 
   // 封装完成通道和队列操作，供同一轮询流程调用。
@@ -1072,7 +1072,7 @@ class IBSocket : public Socket, folly::MoveOnly {
   int initBufs();
   // 提交指定发送槽的有效前缀，首包可额外要求完成通知。
   int postSend(uint32_t idx, size_t len, uint32_t flags = 0);
-  // 为初始接收或刚处理完的控制消息重新挂一个槽。
+  // 预投接收槽，也用于控制消息处理完毕或数据批次只需补投一个槽时。
   int postRecv(uint32_t idx);
   // Posts the buffers as one chained work request list (one QP lock and doorbell).
   // 一次提交 cnt 个已消费槽，成功后才能向对端确认。
@@ -1209,7 +1209,7 @@ class IBSocket : public Socket, folly::MoveOnly {
   // socket send
   // 写任务使用的发送环，轮询端只补充可用额度。
   SendBuffers sendBufs_;
-  // 已累计但尚未计入批量完成标识的 SEND 数。
+  // 尚未计入批量完成标识的数据 SEND 数，首包即使已单独完成也可能仍在其中。
   size_t sendNotSignaled_ = 0;
   // 本地已完成、尚未与对端确认配对的槽数。
   size_t sendSignaled_ = 0;
@@ -1230,7 +1230,7 @@ class IBSocket : public Socket, folly::MoveOnly {
   uint32_t ackPendingReposted_ = 0;  // consumed, already reposted but not yet ACKed (buf_ack_batch > 32 only)
   // 只记录槽下标，重新投递时从注册区恢复地址。
   std::array<uint32_t, kMaxRecvPending> recvPending_{};
-  // 正值为可提交的 ACK 数，负值的绝对值为积欠的确认批数。
+  // 正值为可立即投递的 ACK 条数，零表示额度用尽，负值的绝对值为待补发批数。
   std::atomic<int32_t> ackBufAvailable_ = 0;
 
   // RDMA
