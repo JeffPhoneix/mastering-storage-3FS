@@ -7,17 +7,22 @@
 // libfuse requires the API version to be picked before its headers are read;
 // keep the value in lockstep with FuseClients.h (redefining to the same value
 // is fine when both are included)
+// 在引入低层接口前选择与客户端一致的 libfuse API 版本。
 #define FUSE_USE_VERSION 312
 #include "fuse_lowlevel.h"
 
 namespace hf3fs::fuse {
 // kernel inode number <-> InodeId. the kernel fixes the root nodeid
 // (FUSE_ROOT_ID), so the tree roots swap places with their raw values
+// 把内核请求中的挂载根和垃圾回收树根编号还原为元数据标识。
 meta::InodeId real_ino(fuse_ino_t ino);
+// 把元数据标识转成内核回包和缓存通知使用的节点号。
 fuse_ino_t linux_ino(meta::InodeId ino);
 
 // ask the kernel to drop a cached inode / dentry. shared by the fuse
 // handlers and the virtual nodes (the one fuse-adjacent thing a node may do)
+// 请求内核刷新该节点的属性，调用方不接收发送状态。
 void notify_inval_inode(meta::InodeId inodeId);
+// 按父目录和单个名称定位目录项，是否只标记过期取决于挂载能力与配置。
 void notify_inval_entry(meta::InodeId parent, std::string name);
 }  // namespace hf3fs::fuse
