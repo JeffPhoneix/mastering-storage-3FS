@@ -1,18 +1,24 @@
 #pragma once
 
+// MgmtdOperator 展开服务方法清单时按方法名构造对应的操作对象，这里集中提供完整类型。
 #include "mgmtd/ops/AddCrEcMappingOperation.h"
 #include "mgmtd/ops/DisableTargetOperation.h"
 #include "mgmtd/ops/EnableDisableNodeOperation.h"
 #include "mgmtd/ops/ExtendClientSessionOperation.h"
 #include "mgmtd/ops/GetClientSessionOperation.h"
+// 配置正文与版本摘要分别对应单类型查询和跨类型汇总。
 #include "mgmtd/ops/GetConfigOperation.h"
 #include "mgmtd/ops/GetConfigVersionsOperation.h"
+// 客户端可先向任一副本探测主节点，再请求路由。
 #include "mgmtd/ops/GetPrimaryMgmtdOperation.h"
+// 此头同时声明普通路由查询和从节点向主节点确认快照的专用操作。
 #include "mgmtd/ops/GetRoutingInfoOperation.h"
+// 按完整标识取标签的入口与下方的前缀列举共用通用标签表。
 #include "mgmtd/ops/GetUniversalTagsOperation.h"
 #include "mgmtd/ops/HeartbeatOperation.h"
 #include "mgmtd/ops/ListClientSessionsOperation.h"
 #include "mgmtd/ops/ListOrphanTargetsOperation.h"
+// 列举请求返回标识与标签的配对，供管理端批量查看。
 #include "mgmtd/ops/ListUniversalTagsOperation.h"
 #include "mgmtd/ops/RegisterNodeOperation.h"
 #include "mgmtd/ops/RemoveChainOperation.h"
@@ -21,11 +27,14 @@
 #include "mgmtd/ops/RotateLastSrvOperation.h"
 #include "mgmtd/ops/SetChainTableOperation.h"
 #include "mgmtd/ops/SetChainsOperation.h"
+// 配置写入按节点类型分配新版本，与上方读取操作共享配置历史。
 #include "mgmtd/ops/SetConfigOperation.h"
 #include "mgmtd/ops/SetNodeTagsOperation.h"
 #include "mgmtd/ops/SetPreferredTargetOrderOperation.h"
+// 通用标识的标签写入与按节点号修改路由标签分开分发。
 #include "mgmtd/ops/SetUniversalTagsOperation.h"
 #include "mgmtd/ops/UnregisterNodeOperation.h"
 #include "mgmtd/ops/UpdateChainOperation.h"
 #include "mgmtd/ops/UpdateCrEcMappingOperation.h"
+// 除令牌校验 RPC 外，还向管理服务本地的热更新入口提供授权函数。
 #include "mgmtd/ops/ValidateStorageAdminOperation.h"
