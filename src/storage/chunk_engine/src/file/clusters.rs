@@ -1,52 +1,84 @@
+// 复用引擎中的簇文件、组号、槽位位置和跨语言描述符结构。
 use super::super::*;
+// 恢复路径通过扩展方法按文件区间查询映射并读取底层设备。
 use blkreader::{BlkReader, Options};
+// 文件表持有目录路径，对外只借出描述符编号，调试输出单独实现。
 use std::{fmt::Debug, os::fd::AsRawFd, path::PathBuf};
 
+// 分配器按槽位容量构造一份打开参数，默认构造时不允许创建缺失文件。
 #[derive(Debug, Default)]
 pub struct ClustersConfig {
+    // 上层在存储根目录下按容量命名子目录，这里接收已拼好的子目录路径。
     pub path: PathBuf,
+    // 指定本套文件中每个槽位的字节容量，供加载分配器和统计空间使用。
     pub chunk_size: Size,
+    // 为真时允许补建目录和簇文件，为假时要求已有文件可读写。
     pub create: bool,
 }
 
+// 一个分配器持有一套固定编号的簇文件，块通过共享分配器维持句柄生命周期。
 pub struct Clusters {
+    // 保留该容量对应的目录，创建分配器时用它标识打开的是哪套文件。
     pub path: PathBuf,
+    // 分配器用这个容量加载组状态，实际读写偏移由传入的位置编码计算。
     pub chunk_size: Size,
+    // 下标就是八位簇号，构造后通过共享引用访问，整表释放时关闭各文件句柄。
     files: Vec<Cluster>,
 }
 
+// 按组号或槽位位置选择文件，将空间管理、读写和恢复请求转交给对应簇。
 impl Clusters {
+    // 簇号占八位，完整文件表覆盖从 00 到 FF 的全部取值。
     const COUNT: u32 = 256;
 
+    // 为指定容量打开完整文件表，全部成功后才交给分配器加载组状态。
     pub fn open(config: &ClustersConfig) -> Result<Self> {
+        // 先在局部容器收集已打开的簇，途中返回错误会自动关闭此前取得的句柄。
         let mut files: Vec<Cluster> = vec![];
 
+        // 只有允许创建时才补齐目录层级，恢复已有目录时不主动创建。
         if config.create {
+            // 先准备目录，使接下来的文件系统探测能针对实际存放路径进行。
             std::fs::create_dir_all(&config.path)
+                // 目录创建失败就携带路径返回，不再尝试打开簇文件。
                 .map_err(|e| Error::IoError(format!("create dir {:?} fail: {e:?}", config.path)))?;
         }
 
+        // 同目录的所有簇复用一次探测结果，统一决定第二个句柄的打开标志。
         let support_direct_io = FsType::check(&config.path).support_direct_io();
+        // 按簇号递增打开每个文件，保证追加顺序与位置编码中的下标一致。
         for cluster_id in 0..Self::COUNT {
+            // 使用两位大写十六进制文件名，低编号也保留前导零。
             let file_path = config.path.join(format!("{cluster_id:02X}"));
+            // 每个簇的两个句柄都打开后才入表，失败时已创建的磁盘文件仍会保留。
             files.push(Cluster::open(&file_path, config.create, support_direct_io)?);
         }
 
+        // 只发布完整文件表，后续八位簇号可直接作为下标。
         Ok(Clusters {
+            // 复制目录路径，使文件表的生命周期独立于临时配置。
             path: config.path.clone(),
+            // 保存本套文件的槽位容量，供上层建立对应的空间计数器。
             chunk_size: config.chunk_size,
+            // 把已打开的全部簇移入返回值，后续请求无需按次打开文件。
             files,
         })
     }
 
+    // 按组预留连续空间，前台按需扩容和后台补充空闲组都经过这里。
     pub fn allocate(&self, group_id: GroupId) -> Result<()> {
+        // 前台扩容时先标记正在分配再释放互斥锁，让其他请求能检查空槽，缺槽时等待通知。
+        // 预留结束后调用方重新加锁登记成败并唤醒等待者，成功时在解锁前取走自己的槽位。
         self.files[group_id.cluster() as usize].fallocate(group_id, false)
     }
 
+    // 后台回收先移除组元数据，再请求释放对应簇中的文件区间。
     pub fn deallocate(&self, group_id: GroupId) -> Result<()> {
+        // 传入真值执行打洞，失败时上层把组放回已分配集合，此处不恢复元数据。
         self.files[group_id.cluster() as usize].fallocate(group_id, true)
     }
 
+    // 读取单个物理块内的一段数据，内部重写可用它取回需要保留的旧字节。
     pub fn pread(
         &self,
         pos: Position,
@@ -54,9 +86,11 @@ impl Clusters {
         offset: u32,
         use_normal_fd: bool,
     ) -> Result<()> {
+        // 按位置中的簇号选文件，保留槽内偏移和强制普通读标志，由底层循环读满。
         self.files[pos.cluster() as usize].pread(pos, buf, offset, use_normal_fd)
     }
 
+    // 把上层按物理块边界切好的连续数据写入对应槽位。
     pub fn pwrite(
         &self,
         pos: Position,
@@ -64,9 +98,11 @@ impl Clusters {
         offset: u32,
         use_normal_fd: bool,
     ) -> Result<()> {
+        // 偏移仍相对槽位起点，单文件层再加基址并按需切换普通写句柄。
         self.files[pos.cluster() as usize].pwrite(pos, buf, offset, use_normal_fd)
     }
 
+    // 接收属于同一物理块的多段借用数据，跨块切分已由 Chunk 完成。
     pub(crate) fn pwritev(
         &self,
         pos: Position,
@@ -74,23 +110,34 @@ impl Clusters {
         offset: u32,
         use_normal_fd: bool,
     ) -> Result<()> {
+        // 下传可变描述符切片供原地整理和推进，写入失败会阻止调用方继续下一块。
         self.files[pos.cluster() as usize].pwritev(pos, bufs, offset, use_normal_fd)
     }
 
+    // 向异步读路径提供槽位的两个描述符编号和基址，返回值本身不延长文件寿命。
     pub fn fd_and_offset(&self, pos: Position) -> FdAndOffset {
+        // 通过槽位中的簇号借用文件，异步读任务靠持有块及其分配器维持句柄有效。
+        // 服务端等各读段都完成才结算该任务，最后一个任务通知整批完成后批对象即可释放。
         let cluster = &self.files[pos.cluster() as usize];
+        // 上层为每个物理块补上容量并导出读区间，供服务端拆分请求。
         FdAndOffset {
+            // 缓冲读选用这个编号，取原始值不会复制或转移文件所有权。
             normal_fd: cluster.normal_fd.as_raw_fd(),
+            // 非缓冲读选用第二个编号，实际打开标志仍取决于文件系统探测结果。
             direct_fd: cluster.direct_fd.as_raw_fd(),
+            // 导出槽位在文件中的字节基址，服务端再加本次读段相对槽位的偏移。
             offset: pos.offset().into(),
         }
     }
 
+    // 同一文件系统内只需选一个簇发起同步，覆盖本套文件及同挂载点的其他容量目录。
     /// Call syncfs to sync all filesystem metadata (all files share same filesystem).
     pub fn syncfs(&self) -> Result<()> {
+        // 完整打开保证零号簇存在，同步失败沿分配器返回并阻止本轮清理脏标记。
         self.files[0].syncfs()
     }
 
+    // 校验恢复时从槽位起点探测或读取底层区间，把读取方式交给上层判断。
     /// Read data from raw block device using extent physical offsets.
     ///
     /// Recovers data from unwritten extents where data exists on block device
@@ -107,18 +154,29 @@ impl Clusters {
         buf: &mut [u8],
         dry_run: bool,
     ) -> Result<blkreader::State> {
+        // 位置决定要查询映射的簇文件，逻辑块标识只用于错误定位。
         let cluster = &self.files[pos.cluster() as usize];
 
+        // 为当前物理块单独构造读取选项，探测和实读取用同一套区间策略。
         let options = Options::new()
+            // 允许复用全局块设备缓存，减少逐块恢复时重复打开设备的开销。
             .with_cache(true) // Enable global block device cache
+            // 允许回退到常规文件读取，上层检查返回状态以区分实际采用的路径。
             .with_allow_fallback(true) // Allow fallback to normal read if direct fails
+            // 遇到标为未写入的区间也尝试取设备数据，以便按元数据校验和判断能否恢复。
             .with_zero_unwritten(false) // Don't zero unwritten extents - read raw data
+            // 实际读取要求填满传入的分段缓冲区，避免用残缺数据做整块校验。
             .with_read_exact(true) // Ensure full buffer is read
+            // 首轮将 dry_run 设为真以探测区间，需要恢复或强制校验时再设为假读取内容。
             .with_dry_run(dry_run); // Dry run mode if specified
 
+        // 上层逐块汇总未走回退路径的状态，校验通过且探测到未写入区间时才回写。
         cluster
+            // 借用第二个文件句柄作为查询文件映射的入口，底层块设备由读取库解析。
             .direct_fd
+            // 从槽位基址开始处理本段长度，返回的状态保留是否回退的信息。
             .blk_read_at_opt(buf, pos.offset().into(), &options)
+            // 将读取库错误连同逻辑块标识封装，终止本轮校验恢复。
             .map_err(|e| Error::chunk_io_error(chunk_id, "blkreader error", e))
     }
 }
