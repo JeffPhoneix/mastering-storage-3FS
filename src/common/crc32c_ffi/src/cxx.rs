@@ -7,11 +7,10 @@ fn checksum(data: &[u8]) -> u32 {
     crc_fast::crc32_iscsi(data)
 }
 
-// 把 data 接在已校验的前缀之后，initial 是前缀对外返回的校验值。
+// 从前缀的校验值 initial 续算后缀 data，每次调用只在本地维护摘要状态。
 fn extend(initial: u32, data: &[u8]) -> u32 {
-    // 没有新增字节时无需重建摘要。
+    // C++ 包装层已跳过空后缀，直接调用 Rust 入口也保留传入的初值。
     if data.is_empty() {
-        // 保留前缀结果，包括非零的初值。
         return initial;
     }
     // 初值为零时，起算状态与从空前缀开始相同。
@@ -35,7 +34,7 @@ fn extend(initial: u32, data: &[u8]) -> u32 {
 mod ffi {
     // 两个函数都由 Rust 实现，调用期间数据仍归 C++ 调用方所有。
     extern "Rust" {
-        // 接收只读字节范围，返回可直接与 BlobKV 记录比较的值。
+        // 返回完整的 32 位校验值，参与计算的字节范围由调用方选定。
         fn checksum(data: &[u8]) -> u32;
         // 续算入口额外接收已完成末次异或的前缀值。
         fn extend(initial: u32, data: &[u8]) -> u32;

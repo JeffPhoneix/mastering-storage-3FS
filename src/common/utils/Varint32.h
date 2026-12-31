@@ -5,9 +5,9 @@
 
 namespace hf3fs {
 
-// 用独立类型让 SerdeMethod 按每字节七个有效位编码，BlobKV 用它保存块索引和键索引。
+// BlobKV 的块索引和键索引用此类型选择变长编码，SerdeMethod 从低位起每七位分一组。
 struct Varint32 {
-  // 保存解码后的整数，解码器先清零再逐组累加，未读到终止字节时不能使用部分结果。
+  // 输入耗尽或读满五字节仍未终止时返回 kSerdeInsufficientLength，已读字节不会退回，此时不能使用 value。
   uint32_t value;
 
   // 普通默认初始化不赋初值，需要零值的字段可用 Varint32{}。
@@ -19,7 +19,7 @@ struct Varint32 {
 
   // 可变对象允许通过整数引用直接更新底层值。
   operator uint32_t &() { return value; }
-  // 只读对象按值取出整数，供编码器判断需要写出几组有效位。
+  // 编码器按值读取，例如 127 用一个字节，128 需要两个字节。
   operator uint32_t() const { return value; }
 };
 

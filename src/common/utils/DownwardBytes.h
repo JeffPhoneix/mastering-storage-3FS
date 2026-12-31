@@ -76,7 +76,7 @@ class DownwardBytes {
   auto capacity() const { return capacity_; }
   // 跳过空闲前缀，定位到最近一次前插的内容。
   auto data() { return data_ + offset_; }
-  // 常量对象也按有效起点取址，返回类型仍由成员指针推导。
+  // const 只限制缓冲对象本身，返回的 uint8_t 指针仍可写入有效区。
   auto data() const { return data_ + offset_; }
   // 下标从有效区首字节算起，调用方负责保证 idx 小于 size()。
   auto &operator[](size_t idx) { return data()[idx]; }
@@ -101,7 +101,7 @@ class DownwardBytes {
     reserve(this->size() + 1);
     // 向低地址移动一字节，保留原有后缀。
     offset_ -= 1;
-    // 写入新首字节，原有数据不必搬移。
+    // reserve 已把原有后缀安置在块尾，这里只写新首字节。
     *data() = value;
   }
 
@@ -116,7 +116,7 @@ class DownwardBytes {
     offset_ = 0;
   }
 
-  // size 指所需总容量，调用方可把消息头和 SerdeBuffer 自身也算进去。
+  // size 是所需总字节数，SerdeBuffer::create 在大对象模式下把管理区、帧头和正文一起预留。
   void reserve(size_t size) {
     // 总空间足够时保留原分配和有效起点。
     if (UNLIKELY(size > capacity_)) {
@@ -146,7 +146,7 @@ class DownwardBytes {
     }
   }
 
-  // 把整块分配移交给调用方，SerdeBuffer::create 用两个输出参数还原头部空间和释放尺寸。
+  // SerdeBuffer::create 前插帧头后接管整块内存，用 offset 定位帧头，用 capacity 选择回收路径。
   uint8_t *release(size_t &offset, size_t &capacity) {
     // 输出有效区距基址的字节数，接手方可在前部放置管理信息。
     offset = std::exchange(offset_, 0);
@@ -168,7 +168,7 @@ class DownwardBytes {
   std::uint8_t *data_ = Allocator::allocate(Allocator::kDefaultSize);
 };
 
-// serializeLength 走相同的序列化流程，仅统计字节数以便第二遍精确分配。
+// serializeLength 只计字节数，既可用于预留动态缓冲区，也可确定外部缓冲区的精确长度。
 template <>
 class DownwardBytes<void> {
  public:
@@ -189,7 +189,7 @@ class DownwardBytes<void> {
 // 用标记类型选择借用调用方内存的实现，标记本身不分配空间。
 struct UserBufferAllocator {};
 
-// serializeToUserBuffer 直接写入外部固定区域，调用方负责其生命周期和容量。
+// serializeToUserBuffer 不返回起始偏移，要从基址读取结果，传入的容量就必须恰好等于编码长度。
 template <>
 class DownwardBytes<UserBufferAllocator> {
  public:
@@ -210,7 +210,7 @@ class DownwardBytes<UserBufferAllocator> {
   auto capacity() const { return capacity_; }
   // 由外部基址加剩余空间定位首字节，恰好写满时才等于基址。
   auto data() { return data_ + offset_; }
-  // 常量重载也按当前偏移定位，不复制外部数据。
+  // 即使包装对象为 const，返回的指针仍可改写调用方的内存。
   auto data() const { return data_ + offset_; }
   // 以已写区域为下标原点，不允许借此访问预留前缀。
   auto &operator[](size_t idx) { return data()[idx]; }
@@ -219,7 +219,7 @@ class DownwardBytes<UserBufferAllocator> {
   // 只暴露已经写入的后缀，视图不会延长外部内存的寿命。
   operator std::string_view() const { return std::string_view{reinterpret_cast<const char *>(data()), size()}; }
 
-  // 向固定空间前插一段数据，两遍序列化之间必须保持对象编码长度稳定。
+  // 按首遍计长结果绑定空间后，第二遍若写得更短，基址与正文之间就会留下未写入的前缀。
   void append(auto *data, size_t size) {
     // 可用空间是当前偏移，若不足则不能再向低地址移动。
     if (offset_ < size) {

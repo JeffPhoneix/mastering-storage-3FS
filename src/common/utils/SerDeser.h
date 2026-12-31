@@ -12,7 +12,7 @@
 namespace hf3fs {
 
 namespace detail {
-// 按字段各自的对象大小估算原始键长度，字段之间不会额外插入对齐字节。
+// 按各字段的 sizeof 求出总字节数，保留字段内部的填充，字段之间不另加对齐字节。
 template <typename T, typename... Ts>
 constexpr inline size_t totalSize(const T &, const Ts &...others) {
   // 首项只取类型宽度，字段值不影响这个定长布局。
@@ -33,7 +33,7 @@ struct Serializer {
   explicit Serializer(String &s)
       : s_(s) {}
 
-  // 将一组定长字段拼成独立字符串，例如文件会话键的前缀、索引节点键和会话标识。
+  // SessionByInode 用相同的前缀和文件编号构造扫描前缀，点查时再传入会话编号。
   template <typename... Args>
   static String serRawArgs(Args &&...args) {
     // 本次编码使用新字符串，不与输入字段共享存储。
@@ -68,7 +68,7 @@ struct Serializer {
   // for strings whose length is less than 128.
   // 管理服务的配置键用此格式保存节点类型名，约定长度小于 128 字节。
   Serializer &putShortString(std::string_view s) {
-    // 先写单字节长度，解码端据此定位后面的版本字段。
+    // 类型名连同长度构成按节点类型扫描的前缀，完整配置键在其后再接八字节倒序版本。
     putIntAsChar(s.size());
     // 只复制正文，不附加终止符，也不把内嵌零当作结尾。
     s_.append(s.data(), s.size());
@@ -125,9 +125,9 @@ struct Deserializer {
   static Result<Void> deserRawArgs(std::string_view s, Args &...args) {
     // 从输入首字节开始，局部游标只服务本次解析。
     Deserializer des(s);
-    // 当前字段不完整就返回错误，先前已成功赋值的输出保持原状。
+    // 字段截断时返回 kDataCorruption，之前读出的字段已经写入调用方变量，不会回滚。
     RETURN_ON_ERROR(des.get(args...));
-    // 字段都读完却还有剩余字节，说明输入与预期布局不符。
+    // 尾部多一个字节也会报错，此时所有输出都已赋值，不能据此判断整键解析成功。
     if (!des.reachEnd()) {
       // 把停止位置和未消费长度随数据损坏状态交给调用方。
       return makeError(StatusCode::kDataCorruption,
@@ -139,7 +139,7 @@ struct Deserializer {
     return Void();
   }
 
-// 在访问前检查当前位置加所需字节数是否越界，长度不足时返回数据损坏且不推进游标。
+// 调用方需保证 pos_ 与请求长度相加不回绕，算出的结束位置超出视图时返回 kDataCorruption 且不移动游标。
 #define CHECK_BUFFER_LENGTH(n)                                                                       \
   do {                                                                                               \
     auto nn = (n);                                                                                   \
@@ -165,7 +165,7 @@ struct Deserializer {
   Result<T> getIntFromChar() noexcept {
     // 只有读到字符才执行转换，否则沿用 getChar 的错误。
     return getChar().then([](char c) {
-      // 断言启用时检查目标范围，包括负字符不能转作无符号长度的条件。
+      // 若 char 有符号，负值转 size_t 只靠断言拦截，关闭断言后这里不会返回格式错误。
       assert(isSafeConvertTo<T>(c));
       // 按目标类型返回数值，此时长度字节已被消费。
       return static_cast<T>(c);
@@ -174,7 +174,7 @@ struct Deserializer {
 
   // 从单字节长度和紧随其后的正文恢复借用视图。
   Result<std::string_view> getShortString() noexcept {
-    // 长度读取成功才尝试取正文，正文不足时游标停在已消费的长度字节之后。
+    // 合法长度字节已被消费后，正文截断会把游标留在正文起点，重读整个字段需恢复原位置。
     return getIntFromChar<size_t>().then([this](size_t size) { return getRaw(size); });
   }
 
@@ -241,7 +241,7 @@ struct Deserializer {
   // 判断是否已无可读字节，整键解码据此排除意外尾部。
   bool reachEnd() const noexcept { return pos_ >= s_.size(); }
 
-  // 保存完整输入视图，读取时仅移动游标，便于报告绝对偏移。
+  // 借用完整输入，错误消息中的位置从该视图首字节算起。
   std::string_view s_;
   // 下一次读取的字节下标，相对于 s_ 的起点计数。
   size_t pos_ = 0;
