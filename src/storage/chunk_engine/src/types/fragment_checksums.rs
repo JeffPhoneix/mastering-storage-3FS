@@ -8,37 +8,55 @@ use thin_vec::ThinVec;
 /// same space as one, without allocating to construct, clone, or decode from a
 /// byte slice. Larger lists use ThinVec to retain amortized append growth.
 /// The wire format remains identical to Vec<u32>: count + little-endian values.
+// 按逻辑分片顺序保存校验值，前三项可直接容纳在对象内，超过三项后用可增长的堆向量。
 pub type FragmentChecksums = InlineVec<u32, 3, ThinVec<u32>>;
 
 /// An owning FragmentChecksums iterator that transfers storage without allocating.
+// 消费列表时接管原存储，按顺序交出每个分片的校验值。
 pub type FragmentChecksumsIntoIter = InlineVecIntoIter<u32, 3, thin_vec::IntoIter<u32>>;
 
+// 维持原有整数向量的磁盘格式，隐藏内联与堆存储的差别。
 impl Serialize for FragmentChecksums {
+    // 编码时只写元素个数和各项校验值。
     fn serialize_to<S: Serializer>(&self, serializer: &mut S) -> derse::Result<()> {
         // derse writes backwards. Derived enum/struct framing would change
         // persisted metadata, so write exactly the original Vec<u32> encoding.
+        // 序列化器向前写入，倒序遍历才能让第零片在磁盘上排在最前。
         for value in self.iter().rev() {
+            // 每项按小端整数写入，任一项失败便停止编码。
             value.serialize_to(serializer)?;
         }
+        // 前插的是分片个数，读取端还需换算成字节数。
         VarInt64(self.len() as u64).serialize_to(serializer)
     }
 }
 
+// 从连续字节恢复校验列表，输入地址无需按整数对齐。
 impl<'a> Deserialize<'a> for FragmentChecksums {
+    // 在分配列表之前验证计数、字节长度和剩余输入。
     fn deserialize_from<D: Deserializer<'a>>(buf: &mut D) -> derse::Result<Self> {
+        // 把变长计数转换为平台索引，禁止直接截掉高位。
         let len = usize::try_from(VarInt64::deserialize_from(buf)?.0)
+            // 计数无法用本机索引表示时返回非法值错误。
             .map_err(|_| derse::Error::InvalidValue("checksum count exceeds usize".into()))?;
+        // 按每项四字节计算要从元数据中取出的总长度。
         let byte_len = len
+            // 乘法单独检查溢出，即使计数本身可表示也可能超出地址范围。
             .checked_mul(std::mem::size_of::<u32>())
+            // 拒绝回绕的长度，避免把残余校验值误作后续字段。
             .ok_or_else(|| derse::Error::InvalidValue("checksum byte length overflows".into()))?;
         // Check the full payload before reserving space for an untrusted count.
         // Decode explicit little-endian values; persisted bytes may be unaligned.
+        // 先确认整段存在，截短的记录在按计数分配存储之前就会失败。
         let bytes = buf.pop(byte_len)?;
         Ok(bytes
+            // 按四字节切成定长数组，前面的精确乘法保证没有余数。
             .as_chunks::<{ std::mem::size_of::<u32>() }>()
             .0
             .iter()
+            // 逐项从小端字节还原整数，不把可能未对齐的输入强转成整数指针。
             .map(|value| u32::from_le_bytes(*value))
+            // 按原顺序收集，分片下标与写入时一致。
             .collect())
     }
 }
