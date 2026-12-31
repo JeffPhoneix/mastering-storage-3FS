@@ -22,7 +22,7 @@ struct PendingLoopConfig : ConfigBase<PendingLoopConfig> {
   CONFIG_HOT_UPDATED_ITEM(concurrency, 64u, ConfigCheckers::checkPositive);
   // An unclosed Allocation waits this long, then entries of its chunks no KeyRecord references are retired. Without
   // a storage fence, the age is what keeps a late write from landing after the check.
-  // 未关闭分配达到年龄门槛后才考虑退役无引用条目，压缩还会取客户端超时作下限。
+  // 结算未关闭分配和压缩日志表时，退役无引用条目至少要等 pending_timeout_s 秒，设零也不例外。
   CONFIG_HOT_UPDATED_ITEM(settle_unclosed_after, 30_min, [](Duration t) { return t >= 0_s; });
 };
 
@@ -60,7 +60,7 @@ struct CompactionLoopConfig : ConfigBase<CompactionLoopConfig> {
 // creation; a table without statistics scans at once.
 // 统计调度按是否已有日志分别决定重新计数和校准时机。
 struct StatsLoopConfig : ConfigBase<StatsLoopConfig> {
-  // 无日志表的常规重扫间隔，零值连在途分段也暂停。
+  // 无日志表的常规重扫间隔，设零后停止派发后续分段，已派发的步骤继续使用原配置。
   CONFIG_HOT_UPDATED_ITEM(interval, 1_h, [](Duration t) { return t >= 0_s; });
   // 上次扫描耗时严格超过该值才归入慢扫描。
   CONFIG_HOT_UPDATED_ITEM(slow_scan_threshold, 5_min, [](Duration t) { return t > 0_s; });
@@ -132,9 +132,9 @@ class ServiceConfig : public ConfigBase<ServiceConfig> {
   CONFIG_ITEM(threads, 32u, ConfigCheckers::checkPositive);
   // 每次列举最多返回的记录数必须在一至 4096 之间。
   CONFIG_HOT_UPDATED_ITEM(page_size, 256u, [](uint32_t n) { return n && n <= kMaxTableScanPageSize; });
-  // 通用步骤每条链的页数上限，候选扫描另用自己的配置。
+  // 每个选中范围的单步页数上限，候选检查和回收扫描另用自己的配置。
   CONFIG_HOT_UPDATED_ITEM(pages_per_chain, 8u, ConfigCheckers::checkPositive);
-  // 每步预算最多五分钟，构造扫描参数时还受客户端最大超时限制。
+  // 单次扫描预算最多五分钟且受客户端最大超时限制，保存统计等目录请求另计时。
   CONFIG_HOT_UPDATED_ITEM(batch_timeout, 5_min, [](Duration t) { return t > 0_s && t <= 5_min; });
   // 决定是否允许在线回收和收集时删除未发布块，已开始的步骤沿用原快照。
   CONFIG_HOT_UPDATED_ITEM(reclaim, true);  // A step under way finishes under its original setting.

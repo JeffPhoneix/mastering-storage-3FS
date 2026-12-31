@@ -36,7 +36,6 @@ class StatsJournalBuffer {
   void add(const TableRecord &table, const TableStatsDelta &delta) {
     // 没有计数变化时无需争用写锁。
     if (delta.empty()) {
-      // 不为零增量建立待合并条目。
       return;
     }
     // 持写锁把定位表、合并特性和累加计数放在一起，避免与取批或丢弃交错。
@@ -51,7 +50,7 @@ class StatsJournalBuffer {
 
   // A scan of this process replaced the table's counts. They already include what the held changes add, which
   // happened before the scan completed: merging them as well would count them twice.
-  // 扫描更新成功后在锁内删除仍待发的增量，已取走的在途批次不受影响。
+  // 只删除持锁时仍待发的增量，已取走的批次若稍后失败，仍会回填到同一 UUID。
   void discard(Uuid table) { pending_.wlock()->erase(table); }
 
   // Merges every table's changes, kCatalogConcurrency tables at a time, and returns how many tables failed. A failed
@@ -68,9 +67,8 @@ class StatsJournalBuffer {
       // 清空后立即离开锁作用域，远端写入期间新变化可进入下一批。
       pending->clear();
     }
-    // 空批次不创建协程，也不再获取回填锁。
+    // 空批次无需再取回填锁，失败表数为零。
     if (taken.empty()) {
-      // 返回的是失败表数，空批次自然为零。
       co_return 0;
     }
     // 每张表独立提交，单表写冲突不要求重做其他表。
@@ -91,7 +89,7 @@ class StatsJournalBuffer {
     auto pending = pending_.wlock();
     // 按输入顺序逐项检查协程和业务结果。
     for (size_t i = 0; i < taken.size(); ++i) {
-      // 只有协程正常返回且内部合并成功才算完成。
+      // 协程抛出异常或返回业务错误都要回填，目录因缺记录或无日志而跳过则算成功。
       if (merged[i].hasValue() && merged[i].value()) {
         // 成功项不回填，避免下轮再次累加。
         continue;
@@ -161,7 +159,7 @@ inline StatsJournalBuffer::Merge catalogStatsMerge(internal::Runtime &runtime) {
   return [&runtime](Uuid table, const TableFeatures &features, const TableStatsDelta &delta) -> CoTryTask<void> {
     // 通过 KeyStore 访问按 UUID 寻址的统计记录。
     TableCatalog catalog(runtime.client().keyStore());
-    // 用独立期限读改写统计，写冲突最多尝试三次，无日志或缺记录时直接成功。
+    // 仅单项写冲突会在原期限内重读，含首次最多尝试三次，批次错误直接交给外层回填。
     auto merged = co_await catalog.mergeStats(table, features, delta, Client::makeUserInfo(), catalogDeadline());
     // 最终失败先按表记录问题，再交给缓冲决定回填。
     if (!merged) {

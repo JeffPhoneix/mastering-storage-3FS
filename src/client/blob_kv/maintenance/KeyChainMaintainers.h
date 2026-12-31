@@ -73,7 +73,7 @@ class KeyChainRound {
   // idle (skipIdleTable; only between rounds: a started round finishes).
   // 供候选和压缩任务在各自特有判断之后检查通用空闲条件。
   bool shouldRunStep(const ServiceConfig &config, const TableActivity &activity, Uuid table) const {
-    // 已经启动的轮次必须继续处理剩余键链。
+    // 一旦本轮开始，即使热更新延长了空表跳过时间，也不再用上轮结果拦截续扫。
     const bool idle =
         // 比较本表最近活动和空轮起点，最长跳过时间从完成时刻算起。
         !startedAt_ && skipIdleTable(config, lastEmpty_, activity.lastActivity(table), SteadyClock::now());
@@ -120,7 +120,7 @@ class KeyChainMaintainer : public TableMaintainer {
     CO_RETURN_ON_ERROR(listed);
     // 成功步骤的计数先入账，确保最后一步也参与收尾判断。
     round_.addListed(*listed);
-    // 尚有链未结束就让出本次机会，下次从已有游标继续。
+    // 分片中单链失败可随成功结果返回，该链退避十秒，其他就绪链下次轮转仍可推进。
     if (!round_.complete()) co_return RoundProgress::kInProgress;
     // 在起点和累计数仍可读时让具体任务汇报或保存跳过依据。
     finishRound(table, config);
@@ -152,7 +152,7 @@ class KeyChainMaintainer : public TableMaintainer {
     return CandidatePassOptions{.mode = mode,
                                 // 保留本步的链并发、页数和共同超时。
                                 .scan = scan,
-                                // 分配记录至少等待客户端指定的秒数，带明确引用的退役提示可提前合并。
+                                // 分配记录至少等待客户端指定的秒数，带精确范围的 RemoveRef 可提前合并。
                                 .pendingMinAge = 1_s * client.pending_timeout_s(),
                                 // 已完成的正引用观察按此间隔判定是否需要复查。
                                 .checkInterval = 1_s * client.gc_scan_interval_s(),
@@ -160,7 +160,7 @@ class KeyChainMaintainer : public TableMaintainer {
                                 .compactUtilizationThreshold = config.compact_utilization_percent() / 100.0,
                                 // 关闭在线回收时保留全未发布块的 Pending，留待以后处理。
                                 .removeUnpublished = config.reclaim(),
-                                // 未关闭分配还需达到结算年龄，底层同时检查记录时间与存储时间。
+                                // 未关闭分配从创建和存储两个时刻分别算龄，两者都须满足最小年龄和结算等待时间。
                                 .settleUnclosedAfter = config.pending().settle_unclosed_after()};
   }
 
@@ -203,7 +203,7 @@ class PendingCollector final : public KeyChainMaintainer {
     if (result->scanned) deps_.activity.notePending(table.record.id);
     // 按可处理、未关闭和年龄不足分类累计积压，失败页重扫时可能重复计入。
     backlog_ += result->pendingBacklog;
-    // 将列举数交给基类判空，区别于已处理完成的 Pending 数。
+    // 判空用列举数，只有按 ETag 实际删掉 Pending 的一方才从该记录产生统计增量。
     co_return result->scanned;
   }
 
@@ -300,16 +300,15 @@ class CandidateMaintainer final : public KeyChainMaintainer {
   CandidatePassOptions passOptions(const MaintainedTable &table,
                                    const ServiceConfig &config,
                                    const TableScanOptions &scan) const {
-    // 使用候选参数类型中的模式和筛选枚举。
     using Options = CandidatePassOptions;
     // 复制通用预算，避免候选专用页数影响其他工作。
     TableScanOptions candidateScan = scan;
-    // 缩短每条键链的单步列举量，让其他表更快获得机会。
+    // 检查和回收均用候选专属页数覆盖通用值，两者不取最小值。
     candidateScan.pagesPerChain = config.candidate().pages_per_chain();
     // 日志表仅按全退役位图回收，独立回收扫描只处理其职责内的记录。
     if (table.mode == TableMode::kJournaled || loop_ == MaintenanceLoop::kReclaim) {
       // Journaled tables only reclaim full bitmaps; kReclaim sweeps use the same options as FastReclaim.
-      // 与快速点查共用筛选条件和读者宽限期。
+      // 日志表可为满位图补记零引用起点，普通表的独立回收只接手已有起点的记录。
       return reclaimPassOptions(table.mode, candidateScan);
     }
     // 普通表先按只检查全部候选配置，关闭回收时保持此模式。
@@ -517,11 +516,11 @@ class Compactor final : public KeyChainMaintainer {
           // 取分配最小年龄和未关闭分配结算时间的较大者。
           std::max(1_s * deps_.runtime.config().pending_timeout_s(), config.pending().settle_unclosed_after());
     }
-    // 等待本步处理旧尾部和可用链，最后一条链完成时尝试收齐窗口。
+    // 工作者先领取旧尾部再领取就绪链，若有工作者报错，本步跳过合并窗口的发布。
     auto result = co_await runPass(table, layout, options, round_.cursors());
     // 整步失败时不替换旧尾部，调度器按失败间隔重试。
     CO_RETURN_ON_ERROR(result);
-    // 成功返回后只保留仍需重读的源编号，旧数据和版本不跨步复用。
+    // 分片发布失败也可返回源候选键，若游标已全部结束，这些键等到下一轮才重读。
     tail_ = std::move(result->tailSources);
     // 迁键、删除或退役都算推进，有局部错误也不能认定表已无工作。
     if (result->keysMoved > 0 || result->blobsRemoved > 0 || result->entriesRetired > 0 || result->errors > 0) {
@@ -585,7 +584,7 @@ class Compactor final : public KeyChainMaintainer {
 
   // 未完成窗口的候选编号跨步保留，轮末刷新失败时也可带入下一轮。
   std::vector<ChunkId> tail_;  // Sources of the unfinished packing window, re-read by the next step or round.
-  // 真实变更、局部错误或规则漂移都会阻止本轮被判为空闲。
+  // 迁键、删块、退役、局部错误或规则变化会置位，单有冲突或候选更新不会置位。
   bool roundMadeProgress_ = false;
   // 本轮首步设置，直到所有键链结束才清空。
   std::optional<CompactionRule> roundRule_;

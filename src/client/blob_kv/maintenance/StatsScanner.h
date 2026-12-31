@@ -34,7 +34,7 @@ class StatsScanner final : public TableMaintainer {
     // A zero interval for this kind of table stops scans, an unfinished one included: it resumes when re-enabled.
     // 本类间隔为零时保留已有范围，重新启用后可接着扫。
     if ((journaled ? config.stats().calibrate_interval() : config.stats().interval()) == 0_s) return false;
-    // 已经分配范围就继续本轮，具体可重试的链由客户端筛选。
+    // 已建范围就允许续扫，若剩余范围全在退避，客户端本步不读页，仍返回未完成。
     if (!scan_.ranges.empty()) return true;
     // Pendings seen since the last scan started: the scan is no snapshot, so changes consumed while it ran may be
     // missing from it. Without a Pending loop nothing is watched: every table counts as changed.
@@ -60,7 +60,7 @@ class StatsScanner final : public TableMaintainer {
     auto result = co_await scanStep(table, config, scan);
     // 布局、扫描、停止或保存失败都记到该表的统计任务。
     if (!result) recordMaintenanceIssue(table.record.id, "stats", result.error());
-    // 错误触发整表退避，未完成的成功步骤可以继续轮转。
+    // 错误只让本表的统计循环退避，不阻塞同表的收集或压缩。
     co_return result;
   }
 
@@ -84,7 +84,7 @@ class StatsScanner final : public TableMaintainer {
       // 步长只作用于 SSD 键链，客户端仍枚举各版本的 HDD 链。
       scan_.sampleEvery = large ? config.stats().sample_every() : 1;
     }
-    // 客户端按页累计成功范围，失败的分段范围可延后重试，所有范围结束才汇总。
+    // 客户端逐页提交计数和游标，分段读失败只让该范围退避十秒，已完成的页无需重读。
     auto stats = co_await deps_.runtime.client().scanTableStats(record.id, *layout, scan, deps_.stop, scan_);
     // 整步失败不清空进度，也不提交部分统计。
     CO_RETURN_ON_ERROR(stats);
@@ -92,7 +92,7 @@ class StatsScanner final : public TableMaintainer {
     if (!stats->has_value()) co_return RoundProgress::kInProgress;
     // 使用实际开扫时间参与目录的新旧比较，保存重试时不会变成新一轮。
     TableStatsRecord snapshot{.startedAtUs = scan_.startedAtUs,
-                              // 记录最后范围完成的时刻，后续调度从这里计时。
+                              // 首次汇总成功时固定完成时间，目录写入重试不会推迟下轮计时起点。
                               .completedAtUs = scan_.completedAtUs,
                               // 取出完整汇总值，抽样时客户端已按选中链数放大 SSD 统计。
                               .stats = std::move(**stats),
@@ -104,7 +104,7 @@ class StatsScanner final : public TableMaintainer {
     TableCatalog catalog(deps_.runtime.client().keyStore());
     // 按版本条件更新，已有同样或更晚开始的扫描时也返回成功，失败则保留范围重试。
     CO_RETURN_ON_ERROR(co_await catalog.updateStats(record.id, snapshot, Client::makeUserInfo(), catalogDeadline()));
-    // 更新成功才清掉本进程仍在缓冲中的该表增量，避免与扫描结果重复计数。
+    // 即使目录保留了另一轮结果也执行清理，只丢弃此刻仍在缓冲中的该表增量。
     deps_.journal.discard(record.id);                  // The scan's counts already include the held changes.
     // 本地沿用已知日志信息，目录写入时则以实际读到的已有日志为准。
     if (stored_) snapshot.journal = stored_->journal;  // Kept by updateStats.
@@ -131,7 +131,7 @@ class StatsScanner final : public TableMaintainer {
   }
 
   // The stored statistics, as last read by the directory or written by this loop: the newer scan wins.
-  // 最近已知的统计基线，缺失时允许立即开始首次扫描。
+  // 调度用的本地基线，更新返回成功后未回读，可能暂时落后于目录中的并发扫描。
   std::optional<TableStatsRecord> stored_;
   // 保存各范围游标和计数，目录写入失败时可直接重新汇总。
   TableStatsScan scan_;  // The scan in progress; empty between scans.

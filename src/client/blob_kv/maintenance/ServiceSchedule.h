@@ -13,7 +13,7 @@
 
 namespace hf3fs::blob_kv::maintenance {
 
-// 每次目录请求单独分配三千万微秒的超时预算。
+// 每次调用 catalogDeadline 都从当前时刻起算 30 秒，常量以微秒计。
 inline constexpr uint64_t kCatalogTimeoutUs = 30'000'000;
 // 目录读统计和批量合并统计都以此限制同时执行的表数。
 inline constexpr uint32_t kCatalogConcurrency = 64;
@@ -22,7 +22,7 @@ inline constexpr auto kCatalogRefreshInterval = std::chrono::minutes(5);
 // Together with batch_timeout <= 5min, steps on a table deleted later finish well within kMinDeleteRetention (1h).
 // 目录从发现开始计龄，三十分钟上限加单步预算仍短于最短删除保留期。
 inline constexpr auto kMaxCatalogSnapshotAge = std::chrono::minutes(30);
-// 整步失败的表和目录发现失败都等待十秒再试。
+// 整步失败推迟该循环对本表的重试，目录发现失败则推迟同一名单的重试。
 inline constexpr auto kRetryInterval = std::chrono::seconds(10);
 // 暂无工作时每秒复查停止标志、配置和可执行条件。
 inline constexpr auto kScheduleInterval = std::chrono::seconds(1);
@@ -75,7 +75,7 @@ inline LoopSchedule loopSchedule(const ServiceConfig &config, MaintenanceLoop lo
     // 收集用常规间隔作开关，空轮延长等待由收集器决定。
     case MaintenanceLoop::kPending:
       return {"Pending", "pending", config.pending().interval(), config.pending().concurrency()};
-    // 检查循环只拿分配给观察引用的槽。
+    // 单槽且开启回收时，检查循环在同一次扫描中兼做回收。
     case MaintenanceLoop::kCandidate:
       return {"Candidate", "candidate", config.candidate().interval(), config.candidateCheckConcurrency()};
     // 回收扫描的频率取决于是否另有快速路径处理到期提示。
@@ -150,7 +150,7 @@ inline Duration statsScanInterval(const StatsLoopConfig &stats, bool journaled, 
   if (journaled) return stats.calibrate_interval();
   // 取无日志表的常规间隔，保留零值的停用含义。
   const Duration base = stats.interval();
-  // 以记录中的完成和开始微秒差判定上轮是否超时长门槛。
+  // 按整轮起止时间差判慢，分段间等待也计入耗时。
   const bool slow = stored.completedAtUs - stored.startedAtUs > stats.slow_scan_threshold().asUs().count();
   // 慢扫描只延长已启用的间隔，不能借此开启被关闭的扫描。
   return base > 0_s && slow ? std::max(base, stats.slow_scan_interval()) : base;
@@ -172,11 +172,11 @@ inline bool shouldScanStats(const StatsLoopConfig &stats,
   if (!stored) return true;  // Count a new table, or one an older SDK created, at once.
   // 用 UTC 微秒计算距上次完成的时间，能与别的进程写入的记录比较。
   const Duration since{std::chrono::microseconds(now.toMicroseconds() - stored->completedAtUs)};
-  // 创建时的初始日志记录单独等待首次校准，不依赖近期活动。
+  // 起止时间都等于建表时间就按首次校准调度，期间合并过增量也不改变这两个时间。
   if (journaled && isCreationRecord(*stored, createdAtUs)) return since >= stats.first_scan_after();
   // 按表模式及上次耗时取得普通到期间隔。
   const Duration interval = statsScanInterval(stats, journaled, *stored);
-  // 已变化的表按常规间隔扫，无活动的表也受最长等待限制。
+  // 变化过的表满足常规间隔即可重扫，达到最长间隔则无论有无活动都重扫。
   return (changed && since >= interval) || since >= stats.max_interval();
 }
 

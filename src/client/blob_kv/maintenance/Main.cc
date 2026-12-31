@@ -26,7 +26,7 @@ DEFINE_string(action,
               "stats, collect-pending, check-candidates, reclaim-candidates, compact, "
               "increase-max-value-size, set-max-inline-meta-chunk-size, increase-max-key-len, or a table lifecycle "
               "action: archive-table, unarchive-table, delete-table, undelete-table");
-// 修改目录记录必须绑定预期 UUID，防止误改同名重建的表。
+// 表属性和生命周期变更须绑定预期 UUID，统计扫描则使用打开表时读到的 UUID。
 DEFINE_string(expected_table_uuid,
               "",
               "Required table UUID for increase-max-value-size, set-max-inline-meta-chunk-size, increase-max-key-len, "
@@ -391,7 +391,7 @@ Result<Void> runTableAction(internal::Runtime &runtime) {
     // 目录允许活动表或归档表进入删除状态，按已校验的时长计算到期微秒。
     return applyAndPrint(catalog.deleteTable(FLAGS_table, id, *Duration::from(FLAGS_retention), user, deadline()));
   }
-  // 恢复以记录仍处于已删除状态为条件，已标记清理的表不能恢复。
+  // 保留期到点后仍可尝试恢复，只有目录仍为 kDeleted 且条件写成功才会恢复为活动表。
   if (FLAGS_action == "undelete-table") {
     // 目录条件写防止恢复与标记清理同时覆盖对方。
     return applyAndPrint(catalog.undelete(FLAGS_table, id, user, deadline()));
@@ -473,7 +473,7 @@ Result<Void> runPass(internal::Runtime &runtime, const TableScanOptions &options
       pass.mode = FLAGS_action == "collect-pending"    ? CandidatePassOptions::Mode::kCollect
                   : FLAGS_action == "check-candidates" ? CandidatePassOptions::Mode::kCheck
                                                        : CandidatePassOptions::Mode::kReclaim;
-      // 命令行不设每链页数上限，一次调用遍历完整范围。
+      // 每链页数为零时使用全扫模式，链级失败结束本次调用，周期运行下轮从头再扫。
       pass.scan = options;
       // 分配最小年龄来自 SDK，避免过早处理尚在发布中的分配。
       pass.pendingMinAge = 1_s * runtime.config().pending_timeout_s();
@@ -483,7 +483,7 @@ Result<Void> runPass(internal::Runtime &runtime, const TableScanOptions &options
       pass.reclaimGrace = 1_s * FLAGS_reclaim_grace_seconds;
       // 收集时按与压缩一致的稀疏标准登记已发布块。
       pass.compactUtilizationThreshold = FLAGS_compact_utilization_percent / 100.0;
-      // 手工收集明确允许清除已关闭且整块从未发布的分配。
+      // 手工收集允许逐块删除全未发布的 Blob，部分发布的块只登记未发布条目的退役位。
       pass.removeUnpublished = true;  // Running collect-pending by hand is the opt-in.
       // 未关闭分配达到结算年龄后再核查无引用条目。
       pass.settleUnclosedAfter = 1_s * FLAGS_settle_unclosed_after_seconds;
@@ -547,7 +547,7 @@ Result<Void> runPass(internal::Runtime &runtime, const TableScanOptions &options
           runtime.run(catalog.readStats(table.id, Client::makeUserInfo(), Deadline::fromTimeout(kCatalogTimeoutUs)));
       // 回读失败时无法确认日志是否已开启。
       RETURN_ON_ERROR(saved);
-      // 若更晚开始的扫描已占先且仍无日志，要求重新执行完整扫描。
+      // 同时或更晚开始的扫描可能已占先，回读仍无日志就返回错误，交由外层决定是否重扫。
       if (!saved->journal) return makeError(StatusCode::kInvalidArg, "A newer scan was saved; rerun --start_journal");
       // 显示实际保存的日志开始时间，已有日志可能早于本次扫描。
       fmt::print("table={} journal_started_at_us={}\n", table.name, saved->journal->startedAtUs);
@@ -584,7 +584,7 @@ Result<Void> runPass(internal::Runtime &runtime, const TableScanOptions &options
   }
   // 批量模式记住普通失败，继续给其他活动表执行机会。
   bool failed = false;
-  // 分页遍历目录，列举失败和回调返回的中断会直接结束整轮。
+  // 枚举器报告并跳过不可解码的目录项，整页列举失败或回调返回中断才提前结束遍历。
   RETURN_ON_ERROR(cli::forEachTable(runtime, options.chainConcurrency, [&](const TableRecord &table) -> Result<Void> {
     // 批量扫描静默略过归档及删除状态的记录。
     if (!isActive(table)) return Void{};  // Archived and deleted tables are not maintained.
@@ -736,7 +736,7 @@ int main(int argc, char **argv) {
     // 参数归属不明时在启动扫描前退出。
     return EXIT_FAILURE;
   }
-  // 命令行保留每链页数默认零值，客户端一次调用扫到范围末尾。
+  // 每链页数默认零，不向下一轮移交游标，压缩仍可因达到源块数上限而提前结束。
   TableScanOptions options{
       // 单页记录上限传给各存储范围的列举操作。
       .pageSize = FLAGS_page_size,

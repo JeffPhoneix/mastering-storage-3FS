@@ -46,7 +46,7 @@ int main(int argc, char **argv) {
   TableDirectory directory(stopRequested, activity);
   // 把按表积累的增量交给使用同一运行时的 Catalog 合并回调。
   StatsJournalBuffer journal(catalogStatsMerge(runtime));
-  // 有界队列只保存回收提示，进程退出后未消费的条目由全表扫描补查。
+  // 退出时不排空或持久化提示，重启后仍可由启用的回收扫描重新发现候选。
   ReclaimQueue reclaimQueue(kDefaultReclaimQueueCapacity);
   // 依赖集合只借用主线程对象，复制到各表维护器也不会转移所有权。
   const MaintainerDeps deps{.runtime = runtime,
@@ -66,7 +66,7 @@ int main(int argc, char **argv) {
   // Pending, Candidate, Reclaim and Compaction keep a cursor per key chain for each table.
   // 按固定的键链列表分配游标，不能用随版本变化的 HDD 链数代替。
   const size_t keyChains = runtime.client().keyStore().chains().size();
-  // 为每类工作启动一个长驻协程，表进入目录时才调用工厂。
+  // 每类工作只向运行器登记一次，协程内部持续轮询，停用后也能响应重新启用。
   const auto start = [&](MaintenanceLoop loop, MaintainerFactory newMaintainer) {
     // 调度名称供运行器标识任务，是否启用由循环持续检查。
     runner.startOnce(std::string(loopSchedule(config, loop).name),
@@ -100,7 +100,7 @@ int main(int argc, char **argv) {
   // 请求取消并等运行器的在途计数归零，此后各循环不再追加增量。
   folly::coro::blockingWait(runner.stopAll());
   // The loops have stopped adding changes: merge what they left once more.
-  // 在仍存活的线程池上做最后一次合并，失败只告警，随后释放运行时。
+  // 在线程池销毁前再取一批，包含周期合并失败后回填的增量，本次失败不再重试。
   folly::coro::blockingWait(journal.mergeAtExit().scheduleOn(&executor));
   // 退出码表示服务完成收尾，未承诺所有表的增量都已写入。
   return EXIT_SUCCESS;

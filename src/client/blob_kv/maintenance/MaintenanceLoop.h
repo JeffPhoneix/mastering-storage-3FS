@@ -89,7 +89,7 @@ class TableMaintainer {
                                          std::span<ChainScanCursor> cursors) {
     // 复制调用方选项，只在本步调整是否收集快速回收提示。
     CandidatePassOptions passOptions = options;
-    // 读取当前有效点查预算，没有消费者时省去构造提示。
+    // 提示开关另读实时配置，检查与删除仍按调用者传入的本步选项执行。
     passOptions.collectReclaimHints = fastReclaimConcurrency(deps_.runtime.maintenanceConfig()) > 0;
     // 用独立输出参数接收部分成功的计数，即使结果为错误也能取得。
     TableStatsDelta journalDelta;
@@ -176,9 +176,9 @@ class TableMaintainer {
   // - `!result`: whole pass aborted (e.g. timeout/stop) after earlier chunks may have persisted Candidate updates;
   // - `skipped > 0`: in sliced multi-chain scans, a chain failing on a later page records `++skipped` and drops its
   //   earlier pages' `updated` count; a chunk failing after persisting an observation also records `skipped`.
-  // 候选步骤只要无法排除已写入，就要撤销基于旧记录的等待。
+  // 更新活动时间只影响空闲和全延后判断，不会清除调度器的轮间等待或失败退避。
   static bool mayHaveWrittenCandidates(const Result<CandidatePassResult> &result) {
-    // 整步错误、明确更新和跳过部分工作都可能伴随持久化变化。
+    // 分片会汇总失败链已有的计数，单项写入后再出错也可能只体现为跳过。
     return !result || result->updated > 0 || result->skipped > 0;
   }
 
@@ -206,7 +206,7 @@ inline TableScanOptions stepScanOptions(const internal::Runtime &runtime,
       .chainConcurrency = concurrency,
       // 换算为微秒后取服务预算与客户端最大超时中的较小值。
       .timeoutUs = std::min(uint64_t(config.batch_timeout().asUs().count()), runtime.config().max_timeout_us()),
-      // 限制每条链单步可读页数，候选维护器稍后可覆盖。
+      // 按游标限制单步页数，同一 SSD 链上的不同统计范围各有额度，候选维护另行覆盖。
       .pagesPerChain = config.pages_per_chain(),
   };
 }
@@ -260,7 +260,7 @@ inline CoTask<void> runMaintenanceLoop(const MaintainerDeps &deps,
   };
   // 每次准备新一轮表遍历前检查停止请求。
   while (!stop.load(std::memory_order_relaxed)) {
-    // 固定本次遍历开始时的表名列表，后面逐步检查它是否变化。
+    // 以遍历开始时的配置核对目录名单，每张表派发前再取一次配置。
     const auto config = runtime.maintenanceConfig().clone();
     // 根据循环类型取得开关、间隔和本次并发份额。
     const LoopSchedule schedule = loopSchedule(config, loop);
@@ -297,7 +297,6 @@ inline CoTask<void> runMaintenanceLoop(const MaintainerDeps &deps,
         present.insert(table.record.id);
         // 已存在时原地保留等待和未完成的扫描进度。
         auto [it, inserted] = scheduled.try_emplace(table.record.id);
-        // 后续同时更新新建和复用的调度条目。
         auto &scheduledTable = it->second;
         // 只有首次见到该 UUID 时才分配维护器。
         if (inserted) scheduledTable.maintainer = newMaintainer();
@@ -310,11 +309,9 @@ inline CoTask<void> runMaintenanceLoop(const MaintainerDeps &deps,
       for (auto it = scheduled.begin(); it != scheduled.end();) {
         // 不在新快照内的条目不能再使用原来的表指针。
         if (!present.contains(it->first))
-          // 删除时释放该表进度，并接住下一个有效迭代位置。
+          // 释放本循环的内存进度，同名新表会按新 UUID 另建维护器。
           it = scheduled.erase(it);
-        // 表仍存在时保留刚刚刷新过的维护器。
         else
-          // 只有未删除的分支需要显式前进。
           ++it;
       }
     }
@@ -336,7 +333,6 @@ inline CoTask<void> runMaintenanceLoop(const MaintainerDeps &deps,
       // Rediscover before scheduling another table after an allowlist change.
       // 名单变化或循环停用时停止遍历，下一轮重新匹配目录。
       if (stepConfig.tables() != config.tables() || !stepSchedule.enabled()) {
-        // 标明尚未遍历全部调度条目。
         cycleComplete = false;
         // 退出当前遍历，保留已有表的进度。
         break;
@@ -354,7 +350,7 @@ inline CoTask<void> runMaintenanceLoop(const MaintainerDeps &deps,
         // 返回外层重新等待可用目录。
         break;
       }
-      // 新目录仅用于复查成员资格，仍在列的表本步沿用已持有的记录。
+      // 新快照只用于复查 UUID，仍在列的表本步沿用旧布局和模式，下次外层轮转才刷新。
       if (current != discovered && !maintains(*current, id)) continue;
       // 消费已到期的等待条件，进行中的轮次不再受旧轮间隔影响。
       table.waits.startStep();
@@ -370,7 +366,7 @@ inline CoTask<void> runMaintenanceLoop(const MaintainerDeps &deps,
       maintenance_step_latency.addSample(SteadyClock::now() - stepStartedAt, metricTags);
       // 失败也实际占用了轮转时间，计入已执行步数。
       ++steps;
-      // 整步错误只推迟本表，不销毁维护器已有的游标。
+      // 只有返回错误才触发本循环对该表的退避，成功结果中的局部失败由各维护器处理。
       if (!result) {
         // 将错误码附到当前循环的失败计数，区分中断和存储错误。
         maintenance_step_failures.addSample(
