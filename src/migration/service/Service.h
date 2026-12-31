@@ -5,13 +5,18 @@
 
 namespace hf3fs::migration::server {
 
+// 包装器把协议中的服务号 0xF1 和方法表绑定到本类，供网络层按编号分派请求。
 class MigrationService : public serde::ServiceWrapper<MigrationService, MigrationSerde> {
  public:
+  // 服务注册时可直接构造，当前接口不接收作业存储或执行器。
   MigrationService();
 
+// 方法借用本次调用的上下文和已解码请求，协程将响应或错误交回分派层。
 #define DECLARE_SERVICE_METHOD(METHOD, REQ, RESP) CoTryTask<RESP> METHOD(serde::CallContext &, const REQ &req)
 
+  // 方法 1 接收启动或停止命令，当前均返回未实现错误，调用方拿不到作业编号。
   DECLARE_SERVICE_METHOD(enqueue, JobReq, JobRsp);
+  // 方法 2 接收作业筛选条件，当前返回未实现错误，调用方不能据此判定没有匹配项。
   DECLARE_SERVICE_METHOD(list, ListJobsReq, ListJobsRsp);
 
 #undef DECLARE_SERVICE_METHOD
