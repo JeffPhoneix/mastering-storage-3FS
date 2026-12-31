@@ -95,7 +95,7 @@ RPC 把 OpenReq 交给 MetaOperator，再经 runOp 进入 MetaStore。网络身�
 ```cpp
 if (!req_.path.path.has_value()) {
   // open by inodeId
-  // 按请求用户解析并检查链接数，避免按编号重新打开已脱链对象。
+  // 按编号直接读快照，不遍历目录或展开链接，链接数为零时返回 kNotFound。
   auto inode =
       co_await this->resolve(txn, req_.user)
           .inode(req_.path, AtFlags(AT_SYMLINK_FOLLOW) /* open/create follow symlink*/, true /* checkRefCnt */);
@@ -117,9 +117,9 @@ if (!req_.path.path.has_value()) {
 if (!rdonly) {
   // 有会话时将写者登记与可能的凭证更新放在同一事务中。
   if (req_.session.has_value()) {
-    // 验证驱动会提交本次会话写入。
+    // 确认操作未被归为只读，实际提交要等本轮打开成功。
     BEGIN_WRITE();
-    // 登记结果表示 inode 凭证是否变化，不能据此判断会话键是否写入。
+    // 登记成功时会话键已暂存，返回 false 只表示 inode 上的凭证未变。
     auto session = co_await createSession(rwTxn, inode, req_.flags);
     // 会话写入失败时停止构造成功响应。
     CO_RETURN_ON_ERROR(session);

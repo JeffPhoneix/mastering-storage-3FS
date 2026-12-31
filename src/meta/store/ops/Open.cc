@@ -61,7 +61,7 @@ class OpenOp : public Operation<Rsp> {
     // 未给路径时，PathAt 的父编号字段直接表示目标 inode。
     if (!req_.path.path.has_value()) {
       // open by inodeId
-      // 按请求用户解析并检查链接数，避免按编号重新打开已脱链对象。
+      // 按编号直接读快照，不遍历目录或展开链接，链接数为零时返回 kNotFound。
       auto inode =
           co_await this->resolve(txn, req_.user)
               .inode(req_.path, AtFlags(AT_SYMLINK_FOLLOW) /* open/create follow symlink*/, true /* checkRefCnt */);
@@ -89,14 +89,14 @@ class OpenOp : public Operation<Rsp> {
           // 保留原路径的文件名并填入父编号，供 MetaOperator 按父目录分发批量创建。
           req_.path = PathAt(resolveResult->getParentId(), req_.path.path->filename());
         }
-        // 创建调用方结合改写后的路径判断是否继续，普通打开直接得到不存在错误。
+        // MetaOperator::create 仅在路径已缩为单名且重新校验通过时继续分发，单凭 kNotFound 不会创建。
         co_return makeError(MetaCode::kNotFound);
       }
       // 末尾链接已被跟随，后面的类型分派不接受符号链接。
       assert(!entry->isSymlink());
       // 从同一事务快照加载目录项指向的对象，若稍后写回再补读冲突。
       auto inode = co_await entry->snapshotLoadInode(txn);
-      // 目录项存在但目标加载失败时不能当作可创建的空位。
+      // 目标加载失败时路径未改写，创建探测也会把错误直接交回调用方。
       CO_RETURN_ON_ERROR(inode);
       // Only the request's own entry labels it; a followed symlink led elsewhere.
       // 只有父编号和完整输入名都吻合，才能给请求所指的目录项复用读版本。
@@ -134,7 +134,7 @@ class OpenOp : public Operation<Rsp> {
     XLOGF(DBG, "inode {}", inode);
     // 路径打开时核对目录项与加载对象的编号，按编号打开允许目录项为空。
     assert(!entry.has_value() || inode.id == entry->id);
-    // 普通打开没有创建标识，默认按一次新打开处理。
+    // 普通打开即使复用同一写会话，也要重新执行本次打开检查。
     bool replay = false;
     // 仅创建请求携带用于识别同一逻辑创建的 UUID。
     if constexpr (std::is_same_v<Req, CreateReq>) {
@@ -246,10 +246,10 @@ class OpenOp : public Operation<Rsp> {
     // check hole
     // 只读与否由访问模式决定，截断标志另行处理。
     auto rdonly = req_.flags.accessType() == AccessType::READ;
-    // 启用空洞检查时仅拒绝含空洞文件的只读打开。
+    // 启用检查时只读打开依据 inode 的空洞标志拒绝访问，这里不扫描数据块。
     if (rdonly && inode.asFile().hasHole() && checkHole) {
       XLOGF(WARN, "Inode {} contains hole, don't allow O_RDONLY", inode.id);
-      // 将空洞作为明确的文件状态错误返回，不伪造读到的数据。
+      // 客户端将 kFileHasHole 归为不可重试错误，不会反复发起同一只读打开。
       co_return makeError(MetaCode::kFileHasHole);
     }
 
@@ -259,13 +259,13 @@ class OpenOp : public Operation<Rsp> {
       if (replay) {
         // 写重放仅在原会话仍是唯一写者时保留现有凭证，无会话写重放会撤销凭证。
         auto changed = co_await prepareCreateReplay(txn, inode, req_);
-        // 无法确认唯一写者时传播错误，不能猜测凭证仍有效。
+        // 读冲突登记或会话查询失败才走错误出口，查到零个或多个写者会撤销现有凭证。
         CO_RETURN_ON_ERROR(changed);
         // 仅当重放实际撤销凭证时才需要保存 inode。
         if (*changed) {
           // 禁止把撤销后的状态标成旧快照中的值。
           inodeWritten_ = true;
-          // 重放准备阶段已为写请求登记读冲突，这里提交给同一事务暂存。
+          // prepareCreateReplay 已为 inode 登记读冲突，撤销结果随本轮事务提交。
           CO_RETURN_ON_ERROR(co_await inode.store(txn));
         }
         // 即使原请求带截断标志，恢复创建结果也不再要求客户端清空文件。
@@ -277,16 +277,16 @@ class OpenOp : public Operation<Rsp> {
     // 记录客户端后续是否需要截断，此处不修改长度或删除数据块。
     bool otrunc = req_.flags.contains(O_TRUNC);
     XLOGF(DBG, "inode {}, otrunc {}", inode, otrunc);
-    // 数据写绕过元数据服务，写打开时就为非特权用户清除可提权的执行位。
+    // 数据写绕过元数据服务，非特权写打开在此清除 S_ISUID 和带组执行权限的 S_ISGID。
     if (!rdonly) dirty |= SetAttr::killPrivileges(inode, req_.user, this->now());
 
     // 只读打开不登记写者，也不改变动态条带状态。
     if (!rdonly) {
       // 有会话时将写者登记与可能的凭证更新放在同一事务中。
       if (req_.session.has_value()) {
-        // 验证驱动会提交本次会话写入。
+        // 确认操作未被归为只读，实际提交要等本轮打开成功。
         BEGIN_WRITE();
-        // 登记结果表示 inode 凭证是否变化，不能据此判断会话键是否写入。
+        // 登记成功时会话键已暂存，返回 false 只表示 inode 上的凭证未变。
         auto session = co_await createSession(rwTxn, inode, req_.flags);
         // 会话写入失败时停止构造成功响应。
         CO_RETURN_ON_ERROR(session);
@@ -297,7 +297,7 @@ class OpenOp : public Operation<Rsp> {
         // that write. An otherwise read-only open can be ordered before a concurrent grant.
         // 配置禁止无会话写时返回不支持，不继续撤销其他写者的凭证。
         CO_RETURN_ON_ERROR(checkSessionlessWrite(this->config()));
-        // 将快照读补入冲突集，使有写入的事务能检测并发授予的新凭证。
+        // 补上 inode 读冲突以检测并发授权，若整笔事务无写入则本次打开可排在授权之前。
         CO_RETURN_ON_ERROR(co_await inode.addIntoReadConflict(txn));
         // 清空独占凭证，只有原来存在凭证时才因此要求写回。
         dirty |= std::exchange(inode.asFile().exclusiveWriteToken, std::nullopt).has_value();
@@ -330,9 +330,9 @@ class OpenOp : public Operation<Rsp> {
 
     XLOGF(DBG, "inode {}, otrunc {}", inode, otrunc);
 
-    // 仅截断响应携带可选独占写凭证，供后续完成提示使用。
+    // 仅截断时把 inode 上的可选凭证另填入响应，供客户端清零后随同步请求回传。
     auto token = otrunc ? inode.asFile().exclusiveWriteToken : std::nullopt;
-    // 客户端接管文件属性，若需截断，异步挂载端会在文件的独占 I/O 锁内完成后才应答。
+    // openCreate 可直接执行截断，也可将 needTruncate 和凭证交给 openV2 的调用方。
     co_return Rsp(std::move(inode), otrunc, token);
   }
 
@@ -353,9 +353,9 @@ class OpenOp : public Operation<Rsp> {
     // Only an O_TRUNC open is granted the writer credential for now.
     // 只有启用完成提示的截断打开才尝试申请独占凭证。
     const bool grant = oflags.contains(O_TRUNC) && this->config().otrunc_completion_hint();
-    // 下层检查已有会话，仅在允许授予且此前无写会话时生成新凭证，否则清空旧值。
+    // 申请凭证时用非快照读查首条写会话，连同一会话的重开也会使凭证失效。
     auto updated = co_await session.storeForOpen(txn, inode, grant);
-    // 读取写者列表或保存会话失败时不记录成功经过该阶段的事件。
+    // 登记失败时不计写打开次数，也不追加审计事件。
     CO_RETURN_ON_ERROR(updated);
     // 此计数发生在外层提交之前，不能据此判断事务已提交。
     openWrite.addSample(1);

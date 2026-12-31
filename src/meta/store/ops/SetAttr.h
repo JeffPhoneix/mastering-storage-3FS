@@ -28,7 +28,7 @@ namespace hf3fs::meta::server {
 // 单次事务和按编号批处理共用属性规则，校验、修改内存副本与实际写回分开执行。
 class SetAttr {
  public:
-  // 按修改前的 inode 判断整组属性能否一起应用，任一检查失败都不改动对象。
+  // 按本项修改前的 inode 校验整组属性，合批时其中已包含前面通过校验的修改。
   static Result<Void> check(const Inode &inode, const SetAttrReq &req, const Config &config, bool protectedDirectory) {
     // 先检查时间、目录布局和标志位范围，拒绝不受支持的属性值。
     RETURN_ON_ERROR(req.valid());
@@ -52,7 +52,7 @@ class SetAttr {
     }
     // 仅在标志位实际变化时检查开关与修改者身份。
     if (req.iflags.has_value() && *req.iflags != inode.acl.iflags) {
-      // 区分从未启用到启用链分配的变化，清除该位不受此开关限制。
+      // 只检查链分配位从零变一的请求，清除该位仍须通过下面的身份检查。
       auto setChainAllocation = !(inode.acl.iflags & FS_CHAIN_ALLOCATION_FL) && (*req.iflags & FS_CHAIN_ALLOCATION_FL);
       // 未开放链分配时，任何调用者都不能新设该位。
       if (setChainAllocation && !config.iflags_chain_allocation()) {
@@ -89,7 +89,7 @@ class SetAttr {
                          "chown-transfer only to a registered user without root, admin or chown-transfer");
       }
       // The new owner must not gain privileges from the transferring user: no set-ID bits, see permAfterSetPermission.
-      // 禁止在转让的同一请求中显式授予设置用户或组身份的执行位。
+      // 转让时显式指定任一 set-ID 位都会被拒绝，即使没有组执行权限。
       if (req.perm && (*req.perm & (S_ISUID | S_ISGID))) {
         return makeError(MetaCode::kNoPermission, "chown-transfer can't set set-ID bits");
       }
@@ -167,7 +167,7 @@ class SetAttr {
       RETURN_ON_ERROR(inode.acl.checkPermission(req.user, AccessType::WRITE));
     }
 
-    // 非零动态条带请求需要普通文件，确保应用阶段可以读取文件布局。
+    // 非零 dynStripe 指定所需的条带槽位数，单独扩展只在这里检查文件类型，不另查写权限。
     if (!inode.isFile() && req.dynStripe) {
       return makeError(MetaCode::kNotFile, "extend dynStripe but not file");
     }
@@ -200,7 +200,7 @@ class SetAttr {
     dirty |= update(inode.acl.uid, req.uid);
     // 独立应用属组变化，避免只改属主时连带替换属组。
     dirty |= update(inode.acl.gid, req.gid);
-    // 仅首次受限转让记录来源，再转让时保留最初的属主。
+    // 首次受限转让记录当时的属主，后续转让保留这份来源。
     if (transfer && !inode.originalOwner) {
       // 记录发起转让的用户，此时 ACL 中可能已经是接收者。
       inode.originalOwner = req.user.uid;
@@ -220,7 +220,7 @@ class SetAttr {
     dirty |= setTime(inode.mtime, req.mtime, now, resolution);
     // utimens is an event even for unchanged values: it may absorb pending writes. Permission
     // checks already cover every supplied time; unchanged chmod/chown retain their existing policy.
-    // 显式设时即使数值相同也触发状态变更，后面的单纯条带扩展不计入此判断。
+    // 只要指定 atime 或 mtime 就推进 ctime，即使取整后值相同，单独扩展条带则不推进。
     auto ctimeEvent = dirty || req.atime.has_value() || req.mtime.has_value();
 
     // extend
@@ -267,7 +267,7 @@ class SetAttr {
     if (ctimeEvent) {
       // 自动时间即使遇到时钟回退也不倒退。
       advanceAuto(inode.ctime, now);
-      // 将仅有状态时间变化的情况也纳入持久化。
+      // 即使 ctime 已到上限而无法再增加，设时事件仍要求写回。
       dirty = true;
     }
     // 由单次操作或批处理决定何时把变更写入事务。
@@ -373,7 +373,7 @@ class SetAttr {
     auto ownerOrRoot = req.user.isRoot() || req.user.uid == inode.acl.uid;
     // 缺少客户端时间或目标不合条件时使用服务端时间。
     return req.clientTime && inode.isFile() && ownerOrRoot
-               // 允许延迟到达的旧样本，超前超过配置上限则回退到服务端时间。
+               // 旧样本及恰好达到超前上限的样本保留微秒精度，超限才改用取整后的服务端时间。
                ? checkedClientTime(*req.clientTime, now, maxAhead, "utimes", resolution)
                // 本地样本按元数据服务配置的时间粒度取整。
                : now.castGranularity(resolution);
@@ -392,7 +392,7 @@ class SetAttr {
     if (t == v) {
       return false;
     }
-    // 显式设时允许向过去调整，与自动递增时间的规则不同。
+    // 这里直接采用选定值，延迟到达的 NOW 样本也可能把 atime 或 mtime 调早。
     v = t;
     return true;
   }
@@ -432,7 +432,7 @@ class SetAttr {
 
   // 在目录项变更所属的事务内按需保存父目录时间。
   static CoTryTask<void> touchParent(IReadWriteTransaction &txn, Inode &parent, UtcTime now, Duration granularity) {
-    // 节流命中时省去父目录冲突登记和写入。
+    // 只有本次推进父目录时间才为这次写回补读冲突，未到间隔就跳过两步。
     if (touchParent(parent, now, granularity)) {
       // 防止用快照中的父目录覆盖并发改动。
       CO_RETURN_ON_ERROR(co_await parent.addIntoReadConflict(txn));
@@ -455,18 +455,16 @@ class SetAttr {
     return true;
   }
 
-  // 可选字段用缺省值表达不修改，供多个属性共享写回判断。
+  // 可选字段缺省时保留原值，显式传零仍参与比较。
   template <typename T>
   static bool update(T &v, std::optional<T> nv) {
     // 时间类型必须使用专门规则，不能绕过精度和当前时间标记处理。
     static_assert(!std::is_same_v<T, UtcTime>);
     // 只有明确给出的不同值才修改目标。
     if (nv.has_value() && nv != v) {
-      // 解包后复制到目标，并向调用方报告变化。
       v = *nv;
       return true;
     } else {
-      // 缺省与重复赋值都不产生额外写回需求。
       return false;
     }
   }
@@ -476,11 +474,9 @@ class SetAttr {
   static bool update(T &v, T nv) {
     // 只有最终值不同才需要把变化合并到写回标志。
     if (nv != v) {
-      // 用计算后的完整值替换旧字段。
       v = nv;
       return true;
     } else {
-      // 重复应用同一值不会单独触发写回。
       return false;
     }
   }
@@ -496,7 +492,7 @@ class SetAttr {
                         .addField("host", req.client.hostname)
                         .addRequestIps(req)
                         .addField("perm", serde::toJsonString(inode.acl));
-      // 存在转让来源时附带最初属主，区别于当前操作用户。
+      // 已有转让记录时附带首次受限转让的发起者，即使本次只改模式也保留该字段。
       if (inode.originalOwner) event.addField("originalOwner", inode.originalOwner->toUnderType());
       // 追踪使用同一结果 ACL，并由操作对象补入请求来源信息。
       op.addTrace(MetaEventTrace{.eventType = Event::Type::SetPermission,

@@ -21,10 +21,10 @@
 
 namespace hf3fs::meta::server {
 
-// 路径属性修改在单个事务中维护 inode 和目录项中的权限副本，按编号请求通常由批处理接管。
+// MetaOperator::setAttr 将带路径的请求交给本操作，无路径请求按 inode 编号分发给 BatchedOp。
 class SetAttrOp : public Operation<SetAttrRsp> {
  public:
-  // 借用已由服务层认证并补齐转让信息的请求。
+  // 服务层已清除报文自带的转让凭据，只有启用认证时才可能从用户库补齐。
   SetAttrOp(MetaStore &meta, const SetAttrReq &req_)
       : Operation<SetAttrRsp>(meta),
         req_(req_) {}
@@ -47,21 +47,18 @@ class SetAttrOp : public Operation<SetAttrRsp> {
                                 .dirEntry(req_.path, req_.flags | AT_SYMLINK_FOLLOW /* folly symlink by default*/);
       // 路径或目录访问检查失败时不修改目标。
       CO_RETURN_ON_ERROR(dirEntryResult);
-      // 将解析出的目录项移出临时结果，供后续跨协程等待使用。
       entry = std::move(*dirEntryResult);
       // 从事务快照加载目标，确定要写回时再补充读冲突。
       auto inodeResult = co_await entry->snapshotLoadInode(txn);
       // 目标读取错误不能当作空对象继续应用属性。
       CO_RETURN_ON_ERROR(inodeResult);
-      // 接管目标副本，之后的校验和更新使用同一个对象。
       inode = std::move(*inodeResult);
     } else {
-      // 无路径时直接按编号解析，并要求目标仍有链接。
+      // 直接以无路径请求构造此操作时才走这里，按编号读取并拒绝零链接目标。
       auto statResult =
           co_await resolve(txn, req_.user).inode(req_.path, req_.flags | AT_SYMLINK_FOLLOW, true /* checkRefCnt */);
       // 已脱链或不存在时终止属性修改。
       CO_RETURN_ON_ERROR(statResult);
-      // 与路径分支汇合，后续不依赖临时查询结果的生命周期。
       inode = std::move(*statResult);
     }
 
@@ -101,7 +98,7 @@ class SetAttrOp : public Operation<SetAttrRsp> {
           dirty = true;
         }
       }
-      // 核对反查名称和目录自身名称，避免忽略两者不一致的异常。
+      // 名称不一致会触发 DFATAL 日志，这里没有向调用方返回名称错误的分支。
       XLOGF_IF(DFATAL, entry->name != inode.asDirectory().name, "{} != {}", entry->name, inode.asDirectory().name);
       // 将最终 ACL 复制到目录项，供后续路径权限检查使用。
       entry->dirAcl = inode.acl;
@@ -111,7 +108,7 @@ class SetAttrOp : public Operation<SetAttrRsp> {
       CO_RETURN_ON_ERROR(co_await entry->store(txn));
     }
 
-    // 没有属性变化且不要求刷新时间时跳过写回。
+    // 是否写回以 apply 的结果为准，显式设置相同的物理大小也会进入此分支。
     if (dirty) {
       // NOTE: add inode into read conlict set
       // 让并发修改同一 inode 的事务与本次快照更新发生冲突。
@@ -120,7 +117,7 @@ class SetAttrOp : public Operation<SetAttrRsp> {
       CO_RETURN_ON_ERROR(co_await inode.store(txn));
     }
 
-    // 响应携带本轮计算的属性，提交结果由操作驱动统一收尾。
+    // 先构造不带版本标签的属性响应，驱动提交失败时会用错误替换它。
     co_return SetAttrRsp(std::move(inode));
   }
 
@@ -132,7 +129,7 @@ class SetAttrOp : public Operation<SetAttrRsp> {
     if (!result.hasError()) {
       // 只要请求涉及权限字段就按目标编号失效，即使最终字段值相同。
       if (req_.uid || req_.gid || req_.perm || req_.iflags) aclCache().invalid(result->stat.id);
-      // 此调用在基类输出之后才追加权限事件，当前函数没有再次输出队列。
+      // 此处追加的权限事件和追踪已错过基类输出，驱动不会为同一操作再调用一次 finish。
       SetAttr::addEvent(*this, req_, result->stat);
     }
   }

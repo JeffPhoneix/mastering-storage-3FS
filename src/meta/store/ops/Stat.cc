@@ -58,7 +58,7 @@ class BatchStatResults {
 
   // 将一个加载结果移入响应并分类，返回错误时调用者须放弃本轮批查。
   Result<Void> append(Input result) {
-    // 编号读取错误一律中止，路径查询只允许将预期的业务错误留在单项中。
+    // 编号读取出错就中止整批，路径查询可逐项保留 kNotFound、kNoPermission 等预期错误。
     if (result.hasError() && (!ByPath || !ErrorHandling::success(result))) {
       XLOGF(INFO, "batch stat error {}", result.error());
       // 把无法作为单项返回的错误交给外层事务驱动处理。
@@ -104,11 +104,9 @@ class BatchStatResults {
     // 按最终对象类型计数，跟随链接时统计的是链接目标。
     switch (inode->getType()) {
       case InodeType::File:
-        // 普通文件计入文件分布。
         ++files;
         break;
       case InodeType::Directory:
-        // 目录单独累计，不混入普通文件。
         ++dirs;
         break;
       case InodeType::Symlink:
@@ -128,15 +126,11 @@ class BatchStatResults {
     auto &metrics = batchStatMetrics;
     // 总数包含缺失、预期错误和特殊文件。
     metrics.items.addSample(inodes.size());
-    // 仅在本批出现普通文件时提交该类样本。
+    // 各分类只上报非零计数，缺失和其他预期错误分开统计。
     if (files) metrics.files.addSample(files);
-    // 无目录的批次不写目录计数器。
     if (dirs) metrics.dirs.addSample(dirs);
-    // 只有返回链接本身的批次才提交链接样本。
     if (symlinks) metrics.symlinks.addSample(symlinks);
-    // 存在缺项时一次性汇报本轮缺失总量。
     if (missing) metrics.missing.addSample(missing);
-    // 只汇报可随响应返回的其他错误数量。
     if (errors) metrics.errors.addSample(errors);
     // 将有序结果的所有权转给响应，避免再复制整批属性。
     return std::move(inodes);
@@ -161,15 +155,12 @@ void recordStat(const meta::Inode &inode) {
   // 按最终返回类型选择指标，查询方式不影响分类。
   switch (inode.getType()) {
     case InodeType::File:
-      // 文件属性响应每次计一项。
       statFile.addSample(1);
       break;
     case InodeType::Directory:
-      // 目录属性响应使用独立计数器。
       statDir.addSample(1);
       break;
     case InodeType::Symlink:
-      // 查询链接自身时增加链接计数。
       statSymlink.addSample(1);
       break;
     case InodeType::Special:
@@ -223,13 +214,10 @@ std::string_view statName(StatShape shape) {
   // 区分按编号、按单名和完整路径查找的指标实例。
   switch (shape) {
     case StatShape::Getattr:
-      // 按编号查询归入获取属性指标。
       return "stat_getattr";
     case StatShape::Lookup:
-      // 单个普通名称归入目录项查找指标。
       return "stat_lookup";
     case StatShape::Path:
-      // 需要通用路径解析的请求归入路径指标。
       return "stat_path";
   }
   // 未识别的枚举值使用通用查询名称。
@@ -346,7 +334,7 @@ class CachedStatOp : public StatOp {
     auto rsp = co_await StatOp::run(txn);
     // 失败响应没有可供客户端保存的属性副本。
     CO_RETURN_ON_ERROR(rsp);
-    // 完整路径或跟随末尾链接可能涉及更多绑定，不能用单项目录标签证明。
+    // 一般路径或要求跟随末尾链接的请求都不发标签，即使最终没有遇到链接。
     if (shape_ == StatShape::Path || req_.flags.followLastSymlink()) co_return rsp;
     // 从已读取属性的事务获取快照版本。
     auto version = co_await txn.getReadVersion();
@@ -378,7 +366,7 @@ class CachedStatOp : public StatOp {
   static StatRsp notModified(uint64_t version, uint64_t entryVersion) {
     // 其余属性保持默认值，客户端依靠保留编号识别此响应。
     StatRsp rsp;
-    // 客户端看到该编号后须核对版本并解码本地副本。
+    // statUncoalesced 要求本地副本仍在且两个回显版本都匹配，否则返回 kDataCorruption。
     rsp.stat.id = InodeId::unchanged();
     // 原样回送已验证的 inode 版本。
     rsp.version = version;
@@ -420,7 +408,7 @@ class CachedStatOp : public StatOp {
       }
       // 未提供有效副本时从服务端缓存加载，必要时经事务读取底层值。
       auto inode = co_await cache_.inode(txn, at.parent, access());
-      // 用累积与记录命中，任一轮加载失败或未命中都不能被后续成功覆盖。
+      // 本轮加载失败或访问了底层存储，后续重试命中也仍按未命中计。
       cacheHit_ &= inode && inode->hit;
       // 读取错误直接返回，区别于成功读到空值。
       CO_RETURN_ON_ERROR(inode);
@@ -433,7 +421,7 @@ class CachedStatOp : public StatOp {
 
     // The caller may already have checked EXEC; this optional check is for
     // deployments whose callers do not.
-    // 是否校验父目录搜索权限由服务端配置决定。
+    // stat_check_parent 只控制这条单名缓存路径上的父目录搜索权限检查。
     const bool checkParent = config().stat_check_parent();
     // 启用时先确认搜索资格，再判断客户端保存的名称是否有效。
     if (checkParent) {
@@ -538,7 +526,7 @@ class CachedStatOp : public StatOp {
     // unlinked inode could be an answer that was never true. The slow path
     // reads both on one snapshot, and also diagnoses a type that disagrees
     // with the entry.
-    // 并发改名可能让旧目标消失而名称始终存在，须在同一快照重新查证。
+    // 改名覆盖可让旧目标脱链而名称始终存在，返回空结果让 slow 在同一快照重查名称和目标。
     if (!inode->value || inode->value->nlink == 0) co_return std::nullopt;
     // 重新加载的目录项与目标类型不一致时由常规解析诊断。
     if (entry && inode->value->getType() != entry->type) co_return std::nullopt;
@@ -598,7 +586,7 @@ class BatchStatOp : public ReadOnlyOperation<Rsp> {
 
   // 为按路径批查中的一项创建带用户权限的解析过程。
   CoTryTask<Inode> resolve(IReadOnlyTransaction &txn, const PathAt &path) {
-    // 使用基类解析器，避免递归调用当前单项辅助函数。
+    // 路径批查逐项应用零链接过滤策略，按编号批查直接读快照，不走此处。
     co_return co_await ReadOnlyOperation<Rsp>::resolve(txn, req_.user)
         // 全批共享链接标志和删除可见性策略。
         .inode(path, req_.flags, !this->config().allow_stat_deleted_inodes() /* checkRefCnt */);
@@ -607,7 +595,7 @@ class BatchStatOp : public ReadOnlyOperation<Rsp> {
   // 在同一个只读事务中分组加载输入，按原顺序收集每项结果。
   CoTryTask<Rsp> run(IReadOnlyTransaction &txn) override {
     XLOGF(DBG, "BatchStatOp::run, req {}", req_);
-    // 请求无效时在创建任何子任务前结束。
+    // 先执行请求类型的校验，编号批查允许重复编号和空列表。
     CHECK_REQUEST(req_);
 
     // 根据请求类型固定加载方式和响应表示。
@@ -640,7 +628,6 @@ class BatchStatOp : public ReadOnlyOperation<Rsp> {
       if (concurrent == 1 || std::next(iter) == vector().end()) {
         // 消费当前项并立即检查是否出现需要终止整批的错误。
         CO_RETURN_ON_ERROR(response.append(co_await load(*iter++)));
-        // 串行项已追加，下一轮从递增后的迭代器继续。
         continue;
       }
       // 当前分组独占任务容器，避免同时启动整批输入。
@@ -649,7 +636,6 @@ class BatchStatOp : public ReadOnlyOperation<Rsp> {
       tasks.reserve(std::min(concurrent, static_cast<size_t>(vector().end() - iter)));
       // 按输入顺序加入任务，组满或输入耗尽时停止。
       while (iter != vector().end() && tasks.size() < concurrent) {
-        // 创建一个加载任务并把迭代器推进到下一项。
         tasks.push_back(load(*iter++));
       }
       // 将任务移交并发收集器，等待整组完成并按提交顺序取得结果。
@@ -687,7 +673,7 @@ class CachedBatchStatOp : public ReadOnlyOperation<BatchStatRsp> {
   // 分开保存原始位置与实际加载位置，避免部分命中导致结果错位。
   CoTryTask<BatchStatRsp> run(IReadOnlyTransaction &txn) override {
     XLOGF(DBG, "CachedBatchStatOp::run, req {}", req_);
-    // 先执行批查请求自身的有效性检查。
+    // BatchStatReq::valid 不限制版本数组长度，下面单独判断能否使用这些提示。
     CHECK_REQUEST(req_);
 
     // Judge the client's copies first: one directory read and no local LRU
@@ -708,11 +694,9 @@ class CachedBatchStatOp : public ReadOnlyOperation<BatchStatRsp> {
       for (size_t index = 0; index < ids.size(); ++index) {
         // 零版本不能验证，保留默认的重新加载状态。
         if (!req_.cachedVersions[index]) continue;
-        // 用当前位置的编号编码校验键。
+        // 键、版本和原下标按同一顺序压紧，重复编号可携带不同版本。
         keys.push_back(Inode::packKey(ids[index]));
-        // 追加该键对应的非零版本。
         versions.push_back(req_.cachedVersions[index]);
-        // 保留原下标，即使同一编号重复出现也能分别回填。
         judged.push_back(index);
       }
       // 没有可验证的版本时省去校验服务访问。
@@ -769,7 +753,7 @@ class CachedBatchStatOp : public ReadOnlyOperation<BatchStatRsp> {
     for (size_t index = 0, position = 0; index < ids.size(); ++index) {
       // 已验证的客户端副本无需重复传输属性。
       if (current[index]) {
-        // 回送该位置原非零版本，客户端据此解码持有的副本。
+        // MetaClientImpl::batchStat 只在空槽回显该位置所发的非零版本时才解码原副本。
         rsp.versions[index] = req_.cachedVersions[index];
         // 复用项没有进入加载向量，不能推进紧凑游标。
         continue;

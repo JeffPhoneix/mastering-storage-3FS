@@ -10,7 +10,7 @@
 namespace hf3fs::meta::server {
 
 /** MetaStore::statFs */
-// 文件系统容量查询复用只读操作框架，数据来自后台汇总的存储空间快照。
+// FileHelper::updateStatFs 只汇总本轮成功回复中符合条件的磁盘，失败节点不沿用上轮容量。
 class StatFsOp : public ReadOnlyOperation<StatFsRsp> {
  public:
   // 绑定元数据服务并借用本次容量查询请求。
@@ -21,10 +21,10 @@ class StatFsOp : public ReadOnlyOperation<StatFsRsp> {
   // 用容量查询的 RPC 名和用户编号记录操作指标。
   OPERATION_TAGS(req_);
 
-  // 无需读取元数据事务，直接返回文件助手提供的容量、已用和空闲字节数。
+  // 直接返回总容量、已用和空闲字节数，异步 FUSE 再将总量和空闲量折算为 2 MiB 的整块数。
   CoTryTask<StatFsRsp> run(IReadOnlyTransaction &) override {
     XLOGF(DBG, "StatFsOp::run {}", req_);
-    // 下层在读锁内复制后台写锁发布的快照，实际按配置判过期，传入的三十秒未参与判断。
+    // 读锁内一并复制汇总值和发布时间，快照年龄严格超过 statfs_cache_time 才过期，传入的 30 秒未参与判断。
     co_return co_await fileHelper().statFs(req_.user, std::chrono::seconds(30));
   }
 
@@ -33,7 +33,7 @@ class StatFsOp : public ReadOnlyOperation<StatFsRsp> {
   const StatFsReq &req_;
 };
 
-// 创建只读查询操作，快照缺失或过期时由下层返回忙错误，后台未启动时报告内部错误。
+// 快照缺失或过期时不现场刷新，有后台任务则返回可重试的 kResourceBusy，否则返回 kFoundBug。
 MetaStore::OpPtr<StatFsRsp> MetaStore::statFs(const StatFsReq &req) { return std::make_unique<StatFsOp>(*this, req); }
 
 }  // namespace hf3fs::meta::server
