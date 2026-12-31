@@ -40,7 +40,7 @@ struct Components {
     CONFIG_OBJ(base, net::Server::Config, [](net::Server::Config &c) {
       // 默认分开承载存储数据请求与核心管理请求。
       c.set_groups_length(2);
-      // 第一组默认监听八千端口。
+      // 第一组默认在 8000 端口接收存储请求。
       c.groups(0).listener().set_listen_port(8000);
       // 数据组采用支持远程直接内存访问的传输。
       c.groups(0).set_network_type(net::Address::RDMA);
@@ -49,7 +49,7 @@ struct Components {
 
       // 核心管理组通过普通 TCP 接入。
       c.groups(1).set_network_type(net::Address::TCP);
-      // 管理接口使用独立的九千端口。
+      // 管理接口默认监听 9000 端口。
       c.groups(1).listener().set_listen_port(9000);
       // 管理组使用独立线程池，避免与数据组共用同一批执行线程。
       c.groups(1).set_use_independent_thread_pool(true);
@@ -118,12 +118,12 @@ struct Components {
     CONFIG_HOT_UPDATED_ITEM(speed_up_quit, true);
   };
 
-  // 构造阶段只接好组件依赖，配置对象须比这些引用活得更久。
+  // 子组件及其热更新回调借用配置，配置须存活到组件析构完成。
   Components(const Config &config);
 
   // 在网络组启动前依次建立本地资源、管理连接和路由监听。
   Result<Void> start(const flat::AppInfo &appInfo, net::ThreadPoolGroup &tpg);
-  // 启动管理客户端并等待管理端路由不再将本机目标列入三个活跃状态。
+  // 反复试装路由，直到启动快照中的目标都不处于 SERVING、SYNCING 或 WAITING。
   Result<Void> startMgmtdClient(const flat::AppInfo &appInfo, folly::CPUThreadPoolExecutor &executor);
   // 将管理端缓存应用到正式目标表，首轮成功后安装持续监听。
   Result<Void> waitRoutingInfo(const flat::AppInfo &appInfo);
@@ -144,7 +144,7 @@ struct Components {
   void triggerRoutingInfoRefresh(std::string_view reason);
   // A storage peer runs a newer version of a local chain. Install its routing if this node can
   // follow it, and schedule a refresh either way.
-  // 对已知链的较新版本触发全局刷新，并按配置尝试先应用单链信息。
+  // 仅当本机已知该链且版本落后时才请求异步刷新，并按配置尝试发布对端提供的单链路由。
   void followChainRouting(const ChainRouting &routing, std::string_view refreshReason);
 
   // 按存储协议方法号返回组件持有的协程池，调用方只借用该池。
@@ -225,7 +225,7 @@ struct Components {
   DynamicCoroutinesPool writePool;
   // 隔离大批量同步元数据工作与普通读写。
   DynamicCoroutinesPool syncPool;
-  // 为其他方法及无调度用户号的内部请求提供执行容量。
+  // 承接未单列的存储方法和首组其他协议，是否携带调度用户号不参与选池。
   DynamicCoroutinesPool defaultPool;
   // 网络服务借用此操作器执行目标定位和数据操作。
   StorageOperator storageOperator;
@@ -237,7 +237,7 @@ struct Components {
   RemoteChunkReader remoteReader;
   // 初值零表示暂无额外心跳，内容变化时累加，巡检时一次取走并清零。
   std::atomic<uint32_t> triggerHeartbeatFlag{};
-  // 累计可靠转发发现的路由滞后信号，非零时只需安排一次刷新。
+  // 转发重试路径遇到非准入类失败时累加，巡检每轮至多据此请求一次刷新。
   std::atomic<uint32_t> refreshRoutingInfoFlag{};
   // 串行化上次心跳向量的比较和替换，不覆盖网络心跳的发送过程。
   std::mutex lastHeartbeatPayloadMu_;

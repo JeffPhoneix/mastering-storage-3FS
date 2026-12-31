@@ -13,7 +13,7 @@
 // 在两阶段应用接管进程前安装存储专用的致命日志回调。
 int main(int argc, char *argv[]) {
   using namespace hf3fs;
-  // 让致命日志处理器把触发退出的消息转换成存储重要事件。
+  // 致命日志处理器在当前线程未抑制上报且未重入回调时，才尝试生成通用存储事件。
   logging::setFatalEventCallback([](const folly::LogMessage &message) {
     // 事件正文最多保留六十四 KiB，按字节截取可能停在多字节字符中间。
     constexpr size_t kMaxFatalMessageBytes = 64 * 1024;
@@ -23,7 +23,7 @@ int main(int argc, char *argv[]) {
         "fatal_log",
         // 在回调期间借用日志消息，写入事件时再复制需要保留的内容。
         [&](storage::ImportantEvent &event) {
-          // 直接引用完整正文，先取得截断前的字节数。
+          // reportNoexcept 同步调用此函数，原日志在复制正文前一直有效。
           const auto &fullMessage = message.getMessage();
           // 原长度用于区分恰好达到上限与实际发生截断。
           auto messageSize = fullMessage.size();
@@ -45,7 +45,7 @@ int main(int argc, char *argv[]) {
               .addField("message_truncated", messageSize > keptMessage.size());
         });
   });
-  // 离开入口作用域时撤销全局回调，覆盖应用正常返回和提前返回。
+  // run 返回后清空全局回调，已经取得共享引用的日志处理器仍可完成调用。
   SCOPE_EXIT { logging::clearFatalEventCallback(); };
   // 由启动器获取节点信息和配置，再启动存储服务并把运行结果作为进程退出码。
   return TwoPhaseApplication<storage::StorageServer>().run(argc, argv);

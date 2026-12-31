@@ -25,7 +25,7 @@ StorageServer::StorageServer(const Components::Config &config)
 
 // 析构时仍可调用派生类钩子，先停止网络服务再销毁组件。
 StorageServer::~StorageServer() {
-  // 基类以原子标志拦截重复停机，已显式停止时不会再清理一遍。
+  // 基类只让首次调用者执行清理，重复调用会直接返回，不等待另一调用者完成。
   stopAndJoin();
   XLOGF(INFO, "Destructor StorageServer");
 }
@@ -43,7 +43,7 @@ Result<Void> StorageServer::beforeStart() {
   if (appInfo().app) {
     // 组件持有共享引用，后续管理端监听器可据此建立弱引用。
     components_.coreService = std::make_shared<core::NewCoreService>(appInfo().app, validate);
-    // 网络组共享同一个核心服务对象，注册失败则不再启动组件。
+    // 首个匹配组与组件共享服务对象，未列出核心服务时回落到首组。
     RETURN_AND_LOG_ON_ERROR(addSerdeService(components_.coreService));
   } else {
     // 缺少应用对象时使用旧版核心服务，未指定核心服务组时允许注册到首组。
@@ -63,7 +63,7 @@ Result<Void> StorageServer::beforeStart() {
     group->setCoroutinesPoolGetter([this, primary](const serde::MessagePacket<> &packet) {
       // 先核对服务号，避免其他协议的同号方法被当作存储操作。
       if (packet.serviceId == StorageSerde<>::kServiceID) {
-        // 处理器用返回的池尝试入队，池满时可直接拒绝请求。
+        // 选中池后由池限制容量，拒收时处理器不会改投通用执行器。
         return &components_.getCoroutinesPool(packet.methodId);
       }
       // 首组的其他协议使用默认池，非首组返回空指针以沿用处理器自身调度。
@@ -97,15 +97,15 @@ Result<Void> StorageServer::afterStart() {
   return Void{};
 }
 
-// 在基类等待各网络组退出前通知调度队列和后台重试路径停止接收工作。
+// 先撤回按用户排队的请求并通知重试路径退出，随后基类才逐组停机。
 Result<Void> StorageServer::beforeStop() {
-  // 关闭读池按用户排队的准入，队列在锁内摘出待处理项，解锁后回调处理器拒绝这些请求。
+  // 启用 UID 调度时在锁内摘出等待项，解锁后回调拒绝，已获执行名额的请求自行收尾。
   components_.readPool.stopKeyedAdmission();
   // 客户端写入和副本更新共用同一处准入开关。
   components_.writePool.stopKeyedAdmission();
   // 阻止同步扫描等请求继续进入按键队列。
   components_.syncPool.stopKeyedAdmission();
-  // 对其余管理和查询请求关闭同类准入，实际停池留给后续清理。
+  // 默认池也只关闭按 UID 排队的入口，普通队列和无键请求仍可入队。
   components_.defaultPool.stopKeyedAdmission();
   // 让远程读入口及其取消检查观察到停机标志。
   components_.remoteReader.beforeStop();
@@ -117,7 +117,7 @@ Result<Void> StorageServer::beforeStop() {
   components_.targetMap.offlineTargets(Path{});
   // 启动可能在创建管理客户端前失败，只有取到共享引用才发送心跳。
   if (auto mgmtd = components_.mgmtdClient.load()) {
-    // 阻塞等待一次心跳尝试，未检查返回值，不能据此断言管理端已确认。
+    // 等待心跳调用返回但忽略结果，组件收尾时还会强制构造离线载荷再报一次。
     folly::coro::blockingWait(mgmtd->heartbeat());
   }
   XLOGF(INFO, "offline all targets because of stop");
@@ -133,7 +133,7 @@ Result<Void> StorageServer::afterStop() {
   return Void{};
 }
 
-// 在基类执行启动钩子之前注入调用者提供的两类客户端。
+// 需要复用外部客户端时才走此重载，常规两阶段启动直接调用基类的单参数入口。
 hf3fs::Result<Void> StorageServer::start(const flat::AppInfo &info,
                                          std::unique_ptr<::hf3fs::net::Client> client,
                                          std::shared_ptr<::hf3fs::client::IMgmtdClientForServer> mgmtdClient) {

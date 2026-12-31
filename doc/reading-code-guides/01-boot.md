@@ -40,7 +40,7 @@ const bool primary = group == groups().front();
 group->setCoroutinesPoolGetter([this, primary](const serde::MessagePacket<> &packet) {
   // 先核对服务号，避免其他协议的同号方法被当作存储操作。
   if (packet.serviceId == StorageSerde<>::kServiceID) {
-    // 处理器用返回的池尝试入队，池满时可直接拒绝请求。
+    // 选中池后由池限制容量，拒收时处理器不会改投通用执行器。
     return &components_.getCoroutinesPool(packet.methodId);
   }
   // 首组的其他协议使用默认池，非首组返回空指针以沿用处理器自身调度。
@@ -67,7 +67,7 @@ if (UNLIKELY(!refreshResult)) {
   // 下一轮重新发心跳并拉取路由。
   continue;
 }
-// 将客户端缓存应用到临时副本，关闭这次试算的路由日志。
+// 把缓存路由装进副本，第二个参数只关闭链首、链尾角色变化的告警。
 auto result = copy->updateRouting(mgmtdClient.load()->getRoutingInfo(), false);
 ```
 
@@ -81,12 +81,12 @@ auto result = copy->updateRouting(mgmtdClient.load()->getRoutingInfo(), false);
 
 ```cpp
 targetMap.setUpdateCallback([this](const TargetMap &map) { updateHeartbeatPayload(map); });
-// 首次应用路由失败直接中止启动，区别于前一阶段的轮询重试。
+// 重新读取管理客户端的当前缓存并正式发布，失败直接返回，不再回到试装循环。
 RETURN_AND_LOG_ON_ERROR(refreshRoutingInfo());
 // 尝试立即发送按真实本地状态构造的心跳，不以发送结果决定监听注册。
 folly::coro::blockingWait(mgmtdClient.load()->heartbeat());
 XLOGF(INFO, "Initial target map: {}", serde::toJsonString(targetMap.snapshot()->getTargets()));
-// 按固定名称登记路由变更通知，管理客户端拒绝覆盖已有同名项。
+// 同名监听器会使注册失败，注册成功也不会补发首次应用路由到注册之间的通知。
 bool succ = mgmtdClient.load()->addRoutingInfoListener(std::string{kRoutingInfoListenerName},
                                                        // 回调忽略通知参数，重新获取最新缓存，后续更新错误不从此回调返回。
                                                        [this](auto) { refreshRoutingInfo(); });

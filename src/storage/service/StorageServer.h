@@ -79,16 +79,16 @@ class StorageServer : public net::Server {
   Result<Void> afterStart() final;
 
   // before server stop.
-  // 网络组停止前先限制新请求进入并尝试上报目标离线。
+  // 各组停机前先关闭按 UID 排队的准入，通知在途操作收尾并尝试上报离线。
   Result<Void> beforeStop() final;
 
   // tear down storage server.
   // 各组停止后借助仍存活的处理线程池回收组件资源。
   Result<Void> afterStop() final;
 
-  // 保留基类仅凭应用信息启动的入口，组件可自行创建客户端。
+  // 存储启动器调用这个单参数入口，运行期客户端由组件另行创建。
   using net::Server::start;
-  // 允许调用者移交网络客户端并共享现有管理客户端，再走基类启动流程。
+  // 注入时网络客户端应已启动，管理客户端仍由组件调用 start 并在停机时停止。
   hf3fs::Result<Void> start(const flat::AppInfo &info,
                             std::unique_ptr<::hf3fs::net::Client> client,
                             std::shared_ptr<::hf3fs::client::IMgmtdClientForServer> mgmtdClient);

@@ -10,9 +10,9 @@ class StorageAdminAuthConfig : public ConfigBase<StorageAdminAuthConfig> {
   // Registered storage peer IPs are trusted; other callers require a valid admin token.
   // 默认沿用请求自报的用户身份，开启后先查存储节点登记，再验证其余调用者的令牌。
   CONFIG_HOT_UPDATED_ITEM(enabled, false);
-  // 远程鉴权默认最多五秒且必须为正，调用方剩余时间更短时以它为准。
+  // 远程鉴权预算必须为正，默认五秒，若请求剩余时间更短则取后者，迟到的成功应答也会被拒绝。
   CONFIG_HOT_UPDATED_ITEM(timeout, 5_s, [](Duration value) { return value > Duration::zero(); });
-  // 默认允许十六个并发鉴权，更新时在一到四千零九十六之间调整操作器的信号量额度。
+  // 每个操作器默认允许 16 次并发远程校验，可调范围为 1 到 4096，名额用尽时直接拒绝。
   CONFIG_HOT_UPDATED_ITEM(max_concurrency, 16u, [](uint32_t value) { return value > 0 && value <= 4096; });
 };
 

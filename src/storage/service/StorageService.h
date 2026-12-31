@@ -30,10 +30,10 @@ class StorageService : public serde::ServiceWrapper<StorageService, storage::Sto
   // 按查询范围返回末块、累计长度和是否还有更多块等信息。
   CoTryTask<QueryLastChunkRsp> queryLastChunk(serde::CallContext &ctx, const QueryLastChunkReq &req);
 
-  // 逐项截断请求中的块，保留各项结果供客户端分别判断。
+  // 按输入顺序返回各块的截断结果，调用成功仍需检查每项状态。
   CoTryTask<TruncateChunksRsp> truncateChunks(serde::CallContext &ctx, const TruncateChunksReq &req);
 
-  // 按范围查找并删除块，返回各范围的处理结果。
+  // 每个范围单独返回已删块数、状态及是否还有后续块，某一范围失败后仍会处理下一范围。
   CoTryTask<RemoveChunksRsp> removeChunks(serde::CallContext &ctx, const RemoveChunksReq &req);
 
   // 为前驱提供同步起始信息，元数据可通过拉取协议传送。
@@ -42,7 +42,7 @@ class StorageService : public serde::ServiceWrapper<StorageService, storage::Sto
   // 按给定边界和已提交块数量上限读取一页同步信息。
   CoTryTask<SyncChunkPage> syncScan(serde::CallContext &ctx, const SyncScanReq &req);
 
-  // 接收前驱的完成通知，按带版本链号更新接收端状态。
+  // 成功表示接收端已按链版本发布本地 UPTODATE 状态，公开状态仍由管理路由决定。
   CoTryTask<SyncDoneRsp> syncDone(serde::CallContext &ctx, const SyncDoneReq &req);
 
   // 返回各磁盘空间信息和所匹配的用户限流规则索引。
@@ -60,13 +60,13 @@ class StorageService : public serde::ServiceWrapper<StorageService, storage::Sto
   // 从单个快照返回目标列表，清除进程内的存储对象引用。
   CoTryTask<QueryTargetsRsp> queryTargets(serde::CallContext &ctx, const QueryTargetsReq &req);
 
-  // 授权后启用目标，可指定迁移到的链并等待状态满足要求。
+  // 先发布启用决定再等待目标就绪，可指定目的链，等待超时不会撤销已发布的决定。
   CoTryTask<EnableTargetRsp> enableTarget(serde::CallContext &ctx, const EnableTargetReq &req);
 
   // 按磁盘和块大小返回引擎空间与分组统计。
   CoTryTask<ChunkEngineUsageRsp> chunkEngineUsage(serde::CallContext &ctx, const ChunkEngineUsageReq &req);
 
-  // 查询链对应的目标信息，提供块号时还可返回该块元数据。
+  // 按链号查目标，指定块的元数据查询即使失败，响应仍可携带目标信息。
   CoTryTask<QueryChunkRsp> queryChunk(serde::CallContext &ctx, const QueryChunkReq &req);
 
   // 获取目标块元数据，页大小为零时走非分页路径。

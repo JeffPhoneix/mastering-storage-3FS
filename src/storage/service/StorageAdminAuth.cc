@@ -19,7 +19,7 @@ std::optional<flat::NodeId> StorageOperator::registeredStoragePeer(const serde::
   auto routing = mgmtd->getRoutingInfo();
   // 路由包装对象和底层快照都存在才能遍历节点。
   if (!routing || !routing->raw()) return std::nullopt;
-  // 按存储类型和已发布端点的 IP 匹配，不要求连接源端口相同，也不按节点状态筛选。
+  // 取首个节点号非零、登记端口非零且 IP 匹配的存储节点，不比较源端口或筛选节点状态。
   return core::findRegisteredStoragePeer(peerIP, *routing->raw());
 }
 
@@ -70,7 +70,7 @@ CoTryTask<StorageOperator::AdminIdentity> StorageOperator::validateAdmin(const f
   auto start = RelativeTime::now();
   // 先取本地配置允许的最长鉴权时间。
   auto budget = auth.timeout();
-  // 仅在请求带有截止时间时进一步限制远程等待。
+  // 仅当报文带时间戳且超时微秒数为正时，才从收包时刻扣除已消耗的时间。
   if (auto remaining = ctx.remainingTime()) {
     // 让管理端候选地址间的重试共用较短的时间预算。
     budget = std::min(budget, *remaining);
@@ -82,7 +82,7 @@ CoTryTask<StorageOperator::AdminIdentity> StorageOperator::validateAdmin(const f
   }
 
   // Do not queue unbounded authentication work or hold target/disk locks while awaiting mgmtd.
-  // 守卫跨越协程挂起点，成功取得的名额在任一返回路径离开作用域时归还。
+  // 名额覆盖远程校验和返回后的复查，离开鉴权协程即归还，后续目标变更不占用它。
   SemaphoreGuard slot(adminAuthSemaphore_);
   // 只尝试立即取一个名额，避免鉴权积压在目标变更之前。
   if (!slot.tryWait()) {
@@ -96,11 +96,11 @@ CoTryTask<StorageOperator::AdminIdentity> StorageOperator::validateAdmin(const f
     // 将客户端缺失作为连接失败交给上层审计。
     co_return makeError(RPCCode::kConnectFailed, "Mgmtd client is unavailable for storage admin authentication");
   }
-  // 在取得目标或磁盘锁之前等待管理端，客户端仅对可重试错误尝试其他候选地址。
+  // 管理客户端在同一预算内对连接失败等错误换址重试，令牌无效或权限不足时直接返回。
   auto result = co_await mgmtd->validateStorageAdmin(user, budget);
   // 等待期间的取消优先于管理端返回的成功或错误。
   if (cancellation.isCancellationRequested()) {
-    // 丢弃已经失去调用者授权上下文的结果。
+    // 管理客户端会等在途 RPC 收尾，即使期间收到了成功应答也不能据此放行。
     co_return makeError(StatusCode::kInterrupted, "Storage admin authentication canceled");
   }
   // A successful but late reply must never authorize a mutation after its request budget.
@@ -109,7 +109,7 @@ CoTryTask<StorageOperator::AdminIdentity> StorageOperator::validateAdmin(const f
     // 迟到的答复不能触发目标变更。
     co_return makeError(RPCCode::kRequestExpired, "Storage admin request expired during authentication");
   }
-  // 即使原请求仍有效，达到本次鉴权预算也必须拒绝。
+  // 客户端从调用时另行计时，这里从取名额前算起，连同协程恢复的耗时一起复查。
   if (RelativeTime::now() - start >= budget) {
     // 将鉴权阶段自身超限报告为超时。
     co_return makeError(RPCCode::kTimeout, "Storage admin authentication timed out");

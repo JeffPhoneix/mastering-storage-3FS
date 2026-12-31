@@ -24,7 +24,7 @@ monitor::ValueRecorder targetStateRecorder{"storage.target_state", std::nullopt,
 
 }  // namespace
 
-// 按成员依赖装配存储组件，构造完成后再由启动入口分配资源。
+// 构造各池的执行器并接好组件间的引用，启动阶段再装载目标和启动工作循环。
 Components::Components(const Config &config)
     // 保留外部配置引用，后续回调读取同一份热更新配置。
     : config(config),
@@ -65,7 +65,7 @@ Components::Components(const Config &config)
       // 为同步元数据请求建立单独的调度队列。
       syncPool(config.coroutines_pool_sync(), "SyncPool"),
       // Keep a slot for internal RPCs without a scheduling UID.
-      // 默认池使用一个执行器分片且不绑定 NUMA，为无调度键的请求预留一个名额。
+      // 默认池只有一个分片且不绑定 NUMA，启用 UID 调度且容量至少为二时才为无键请求预留一个名额。
       defaultPool(config.coroutines_pool_default(), "DefaultPool", 1, false, 1),
       // 操作器借用整个组件集合，供网络请求访问目标和执行器。
       storageOperator(config.storage(), *this),
@@ -77,7 +77,7 @@ Components::Components(const Config &config)
   targetMap.setOnStaleRoutingInfo([this] { triggerRoutingInfoRefresh("chain_version_stale"); });
 }
 
-// 按依赖顺序启动各组件，带错误检查的步骤失败即返回，已启动部分由停机流程收尾。
+// 逐项启动组件，受检步骤失败即返回错误，这里不回滚已启动的组件。
 Result<Void> Components::start(const flat::AppInfo &appInfo, net::ThreadPoolGroup &tpg) {
   // 保存基类补全后的节点信息，供后台任务和请求处理跨调用读取。
   this->appInfo = appInfo;
@@ -114,7 +114,7 @@ Result<Void> Components::start(const flat::AppInfo &appInfo, net::ThreadPoolGrou
   // 从后台池选执行器，等待管理路由解除本机目标旧的活跃状态。
   RETURN_ON_ERROR_LOG_WRAPPED(INFO, "Start mgmtdClient", startMgmtdClient(appInfo, tpg.bgThreadPool().randomPick()));
 
-  // 前一阶段完成后才启动依赖集群路由的副本重同步。
+  // 离线检查通过后就投递重同步循环，此时正式目标表还未装入首份管理路由。
   RETURN_ON_ERROR_LOG_WRAPPED(INFO, "Start resyncWorker", resyncWorker.start());
   // 启动本地与对端副本间的校验任务。
   RETURN_ON_ERROR_LOG_WRAPPED(INFO, "Start verifyWorker", verifyWorker.start());
@@ -186,7 +186,7 @@ Result<Void> Components::startMgmtdClient(const flat::AppInfo &appInfo, folly::C
       });
   // 让后续心跳携带基类准备好的节点身份和服务地址。
   mgmtdClient.load()->setAppInfoForHeartbeat(appInfo);
-  // 只有新版核心服务能同时提供配置更新和状态查询。
+  // 两阶段应用走新版核心服务分支，同时注册配置更新和状态查询回调。
   if (this->coreService) {
     // 使用弱引用避免管理回调延长核心服务的生命周期。
     std::weak_ptr<core::NewCoreService> weakCoreService = this->coreService;
@@ -223,7 +223,7 @@ Result<Void> Components::startMgmtdClient(const flat::AppInfo &appInfo, folly::C
   auto currentMap = targetMap.snapshot();
   // 先将心跳内容强制设为离线，避免重启节点过早以旧状态重新加入链。
   updateHeartbeatPayload(*currentMap, true);
-  // 等待管理客户端启动调用结束，此处没有按其返回值中断流程。
+  // 等待管理客户端登记后台任务，start 不返回业务状态，也不等待首份路由到达。
   folly::coro::blockingWait(mgmtdClient.load()->start(&executor));
   // 首轮立即检查，之后反复发送心跳和读取路由，循环没有固定重试次数。
   for (auto sleep = 0;; ++sleep) {
@@ -234,11 +234,11 @@ Result<Void> Components::startMgmtdClient(const flat::AppInfo &appInfo, folly::C
       std::this_thread::sleep_for(1000_ms);
     }
 
-    // 等待一次离线心跳尝试，是否继续启动取决于随后观察到的路由。
+    // 即使心跳返回错误也继续刷新路由，本轮能否放行取决于试装结果。
     folly::coro::blockingWait(mgmtdClient.load()->heartbeat());
     // 在副本上模拟应用路由，不把过渡状态发布给正式目标表。
     auto copy = currentMap->clone();
-    // 请求非强制刷新并等待调用结束，附带启动阶段的原因标识。
+    // 非强制刷新携带缓存版本，管理端未返回新数据时仍可用原缓存试装。
     auto refreshResult =
         folly::coro::blockingWait(mgmtdClient.load()->refreshRoutingInfo(false, "storage_server_startup"));
     // 刷新失败时无法判断旧状态是否已退出，保留原快照继续等待。
@@ -247,7 +247,7 @@ Result<Void> Components::startMgmtdClient(const flat::AppInfo &appInfo, folly::C
       // 下一轮重新发心跳并拉取路由。
       continue;
     }
-    // 将客户端缓存应用到临时副本，关闭这次试算的路由日志。
+    // 把缓存路由装进副本，第二个参数只关闭链首、链尾角色变化的告警。
     auto result = copy->updateRouting(mgmtdClient.load()->getRoutingInfo(), false);
     // 缓存无法解析或应用时也不能据此判定目标已离线。
     if (UNLIKELY(!result)) {
@@ -270,7 +270,7 @@ Result<Void> Components::startMgmtdClient(const flat::AppInfo &appInfo, folly::C
         break;
       }
     }
-    // 全部目标都不在上述三种状态时才结束轮询，空表也满足条件。
+    // 只排除上述三种公开状态，空表或仅有 LASTSRV 目标也能通过。
     if (!needWaiting) {
       // 退出外层循环后才能继续启动同步和巡检任务。
       break;
@@ -285,12 +285,12 @@ Result<Void> Components::waitRoutingInfo(const flat::AppInfo &appInfo) {
   // 3. set listener.
   // 在首次正式更新前装入回调，目标表发布快照后仍持有更新互斥锁并同步重建心跳内容。
   targetMap.setUpdateCallback([this](const TargetMap &map) { updateHeartbeatPayload(map); });
-  // 首次应用路由失败直接中止启动，区别于前一阶段的轮询重试。
+  // 重新读取管理客户端的当前缓存并正式发布，失败直接返回，不再回到试装循环。
   RETURN_AND_LOG_ON_ERROR(refreshRoutingInfo());
   // 尝试立即发送按真实本地状态构造的心跳，不以发送结果决定监听注册。
   folly::coro::blockingWait(mgmtdClient.load()->heartbeat());
   XLOGF(INFO, "Initial target map: {}", serde::toJsonString(targetMap.snapshot()->getTargets()));
-  // 按固定名称登记路由变更通知，管理客户端拒绝覆盖已有同名项。
+  // 同名监听器会使注册失败，注册成功也不会补发首次应用路由到注册之间的通知。
   bool succ = mgmtdClient.load()->addRoutingInfoListener(std::string{kRoutingInfoListenerName},
                                                          // 回调忽略通知参数，重新获取最新缓存，后续更新错误不从此回调返回。
                                                          [this](auto) { refreshRoutingInfo(); });
@@ -347,7 +347,7 @@ Result<Void> Components::stopAndJoin(CPUExecutorGroup &executor) {
   XLOGF(INFO, "Send offline state");
   // 只有管理客户端已装配时才能撤销监听和发送最后一次心跳。
   if (auto mgmtd = mgmtdClient.load()) {
-    // 按注册名称移除路由回调，未注册成功时也继续清理。
+    // 注销要等持读锁的路由通知结束，找不到同名监听器也继续清理。
     mgmtd->removeRoutingInfoListener(kRoutingInfoListenerName);
     // 基于最新快照重建离线载荷，不依赖先前那次停机心跳的发送结果。
     updateHeartbeatPayload(*targetMap.snapshot(), true);
@@ -424,7 +424,7 @@ Result<robin_hood::unordered_set<std::string>> Components::getActiveClientsList(
     // 直接移走响应中的标识字符串，后续无需保留会话内容。
     activeClients.emplace(std::move(client.clientId));
   }
-  // 将集合所有权交给巡检任务，成功的空集与查询失败有不同含义。
+  // 巡检把成功结果交给可靠更新层，空集合不能证明所有客户端都已失活，因此跳过清理。
   return Result<robin_hood::unordered_set<std::string>>(std::move(activeClients));
 }
 
@@ -432,12 +432,12 @@ Result<robin_hood::unordered_set<std::string>> Components::getActiveClientsList(
 void Components::triggerHeartbeatIfNeed() {
   // 原子取走累计心跳标志并清零，交换之后的新变化留到下次巡检。
   if (triggerHeartbeatFlag.exchange(0)) {
-    // 有变化才请求额外心跳，不在巡检线程等待发送完成。
+    // 只尝试入队，不等待应答，入队失败也不恢复已清零的标志。
     mgmtdClient.load()->triggerHeartbeat();
   }
   // 独立消费转发器累积的刷新标志，心跳触发与否不影响此判断。
   if (refreshRoutingInfoFlag.exchange(0)) {
-    // 把多次转发发现的旧路由合并成一次带原因的刷新请求。
+    // 把多次转发失败合并成一次刷新请求，失败本身不能证明路由已过期。
     triggerRoutingInfoRefresh("reliable_forward_stale");
   }
 }
@@ -446,7 +446,7 @@ void Components::triggerHeartbeatIfNeed() {
 void Components::triggerRoutingInfoRefresh(std::string_view reason) {
   // 原子取得客户端并在调用期间保活，尚未装配时直接跳过。
   if (auto client = mgmtdClient.load()) {
-    // 将触发原因传给管理端客户端，以区分查询、转发等来源。
+    // 管理客户端遇到调度锁忙或已有刷新在途时也返回成功，不会再排一个任务。
     auto result = client->triggerRoutingInfoRefresh(reason);
     // 调度失败仅记录告警，此处不循环重试也不回填标志。
     if (result.hasError()) {
@@ -465,7 +465,7 @@ void Components::followChainRouting(const ChainRouting &routing, std::string_vie
     return;
   }
   // Other chains have probably changed as well: only a snapshot catches up on those.
-  // 先安排完整路由刷新，即使稍后的单链安装被禁用或失败也能继续追赶。
+  // 无论是否允许跟随单链，都先尝试刷新全局路由，以便发现其他链的变化。
   triggerRoutingInfoRefresh(refreshReason);
   // 热更新开关决定是否允许直接采用对端携带的链信息。
   if (config.storage().follow_peer_chain_routing()) {
@@ -480,7 +480,7 @@ void Components::updateHeartbeatPayload(const TargetMap &targetMap, bool offline
   flat::StorageHeartbeatInfo heartbeat;
   // 按当前快照的遍历顺序为每个目标构造一条上报记录。
   for (auto &[targetId, target] : targetMap.getTargets()) {
-    // 以默认值开始，离线目标不填充用量与链版本。
+    // 离线记录的用量和链版本保留零值，仍会携带链号和禁用决定。
     flat::LocalTargetInfo targetInfo;
     // 以目标表的键标识这条状态所属的目标。
     targetInfo.targetId = targetId;
@@ -500,7 +500,7 @@ void Components::updateHeartbeatPayload(const TargetMap &targetMap, bool offline
     targetStateRecorder.set(uint32_t(target.localState), tag);
     // 仅非离线记录访问底层目标，避免解引用可能已经释放的存储对象。
     if (targetInfo.localState != flat::LocalTargetState::OFFLINE) {
-      // 向管理端报告当前目标使用量。
+      // 按目标前缀读取引擎已分配的块字节数，计数键缺失或查询失败也会得到零。
       targetInfo.usedSize = target.storageTarget->usedSize();
       // 报告本地实际采用的链版本，供管理端对照路由进度。
       targetInfo.chainVersion = target.vChainId.chainVer;

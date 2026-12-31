@@ -167,7 +167,7 @@ CoTryTask<Rsp> runAdminOperation(StorageOperator &storageOperator,
 void StorageService::reportReadQueueLatency(serde::CallContext &ctx) {
   // 时间戳可缺省，缺失时跳过样本以免人为添加零延迟。
   if (ctx.packet().timestamp) {
-    // 使用服务端唤醒与收包时间的微秒差，不计后续磁盘读取。
+    // 从收包计到进入 CallContext::call，微秒差包含按 UID 入队前的预解码，不含普通路径随后的解码。
     readQueueLatency.addSample(ctx.packet().timestamp->queueLatency());
   }
 }
@@ -253,7 +253,7 @@ CoTryTask<BatchReadRsp> StorageService::batchRead(serde::CallContext &ctx, const
 
   // 操作器定位目标并准备块引用，等整批读作业完成后再按需传输数据。
   auto result = co_await storageOperator_.batchRead(req, ctx);
-  // 只提取外层错误，响应中各项的长度错误仍由客户端逐项检查。
+  // 读指标只取外层状态，单项读取失败保留在各自的 lengthInfo 中。
   auto code = resultCode(result);
   // 所有非空批次都向总读指标提交一次结果。
   recordGuard.reportWithCode(code);
@@ -318,7 +318,7 @@ CoTryTask<WriteRsp> StorageService::write(serde::CallContext &ctx, const WriteRe
 CoTryTask<UpdateRsp> StorageService::update(serde::CallContext &ctx, const UpdateReq &req) {
   // 记录与客户端写共用的排队时间。
   reportUpdateQueueLatency(ctx);
-  // 重同步流量使用专用统计用户号，不改写请求中的真实身份。
+  // 重同步请求即使来自未填写用户号的旧节点，也归入专用用户号统计。
   const auto uid = req.options.fromResyncWorker ? kResyncWorkerUid : req.userInfo.uid;
   // 用区分后的用户号为本次副本更新计时。
   auto recordGuard = storageReqUpdateRecoder.record(monitor::instanceTagSet(std::to_string(uid)));
@@ -345,7 +345,7 @@ CoTryTask<UpdateRsp> StorageService::update(serde::CallContext &ctx, const Updat
         rsp.chainRouting = *routing;
         // 按输入链长度填充同一失败，前驱仍可逐项读取错误。
         rsp.result = list_make_error(req.payload, makeError(std::move(error)));
-        // 返回带错误项的响应，前驱核对链号后可跟进较新路由再重试。
+        // 前驱从结果链取出版本错误，只有附带路由属于当前链时才交给 followChainRouting。
         co_return rsp;
       }
     }
@@ -379,7 +379,7 @@ CoTryTask<QueryLastChunkRsp> StorageService::queryLastChunk(serde::CallContext &
   ServiceRequestContext requestCtx{"queryLastChunk", req.tag, req.retryCount, req.userInfo, req.debugFlags, &ctx};
   // 操作器按链分组扫描，再按原始范围下标填回末块与累计值。
   auto result = co_await storageOperator_.queryLastChunk(requestCtx, req);
-  // 记录外层失败，单个范围的参数错误可留在响应内。
+  // 目标定位失败会中断整批，范围参数错误或引擎查询失败则记在对应结果中。
   recordGuard.reportWithCode(resultCode(result));
   // 将各范围是否还有更多块的信息一并返回。
   co_return result;
@@ -449,13 +449,13 @@ CoTryTask<TargetSyncInfo> StorageService::syncStart(serde::CallContext &ctx, con
 CoTryTask<SyncChunkPage> StorageService::syncScan(serde::CallContext &ctx, const SyncScanReq &req) {
   // 同步扫描与同步启动共用默认排队指标。
   reportDefaultQueueLatency(ctx);
-  // 每次翻页单独计时，覆盖扫描前的并发等待。
+  // 每页单独计时，包含与 syncStart 和 getAllChunkMetadata 竞争扫描名额的时间。
   auto recordGuard = storageReqSyncScanRecorder.record();
-  // 操作器在采集前后检查目标身份及状态，防止沿用重载前的页面。
+  // 有请求时限时，取得名额后先检查过期，未过期但已耗时至少一半则返回资源忙。
   auto result = co_await storageOperator_.syncScan(ctx, req);
   // 将非法范围、超时或目标变化等错误归到本页请求。
   recordGuard.reportWithCode(resultCode(result));
-  // 将本页交给前驱继续比较副本差异。
+  // 扫描前后须为同一存储实例，前驱用成功页的 coveredEnd 推进扫描范围。
   co_return result;
 }
 
@@ -469,7 +469,7 @@ CoTryTask<SyncDoneRsp> StorageService::syncDone(serde::CallContext &ctx, const S
   auto result = co_await storageOperator_.syncDone(req, &ctx);
   // 根据目标定位和状态更新结果报告完成通知是否成功。
   recordGuard.reportWithCode(resultCode(result));
-  // 把本次状态变更的结果返回给同步发起方。
+  // 前驱还会检查响应内的 lengthInfo，零表示完成通知已处理。
   co_return result;
 }
 
@@ -511,7 +511,7 @@ CoTryTask<OfflineTargetRsp> StorageService::offlineTarget(serde::CallContext &ct
   auto recordGuard = storageReqOfflineTargetRecorder.record();
   // 将授权失败或实际离线结果统一交给管理入口记录。
   co_return co_await runAdminOperation(storageOperator_,
-                                       // 传入原调用上下文，非强制操作还会拒绝下线唯一在线副本。
+                                       // 非强制请求按查到的快照检查目标是否兼任链首尾，发布前另在写锁内复查期限。
                                        storageOperator_.offlineTarget(req, &ctx),
                                        "offlineTarget",
                                        req,
@@ -557,7 +557,7 @@ CoTryTask<EnableTargetRsp> StorageService::enableTarget(serde::CallContext &ctx,
   auto recordGuard = storageReqEnableTargetRecorder.record();
   // 由管理入口决定能否执行启用任务并记录最终身份和状态。
   co_return co_await runAdminOperation(storageOperator_,
-                                       // 操作器更新目标表后检查本地状态、禁用时间戳持久化进度和可选链号。
+                                       // 最多检查 1000 轮，每轮未就绪休眠 100 毫秒，已就绪但目的链不符则立即报错。
                                        storageOperator_.enableTarget(req),
                                        "enableTarget",
                                        req,
@@ -634,7 +634,7 @@ CoTryTask<MergeQueryChunksRsp> StorageService::mergeQueryChunks(serde::CallConte
   reportDefaultQueueLatency(ctx);
   // 多条链共享一次请求计时和最终状态。
   auto recordGuard = storageReqMergeQueryChunksRecorder.record();
-  // 按统一查询接口传递请求上下文，当前合并实现主要读取请求自身。
+  // 保留与其他查询相同的调用签名，当前操作器只读取 req，未使用这个上下文。
   ServiceRequestContext requestCtx{"mergeQueryChunks", req.tag, req.retryCount, req.userInfo, req.debugFlags, &ctx};
   // 下层校验范围、链号和引擎前缀的唯一性，再从多个来源合并查询。
   auto result = co_await storageOperator_.mergeQueryChunks(requestCtx, req);
