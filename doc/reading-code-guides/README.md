@@ -210,7 +210,7 @@
 
 | 编号 | 模块职责或目录 | 文件数 | 代表性源码 |
 |---|---|---:|---|
-| 094 | fbs/macros | 6 | [Stub.h](../../src/fbs/macros/Stub.h#L41) |
+| 094 | fbs/macros | 6 | [Stub.h](../../src/fbs/macros/Stub.h#L38) |
 | 100 | common/net/ib · 套接字收发 | 2 | [IBSocket.cc](../../src/common/net/ib/IBSocket.cc#L1014) |
 | 101 | common/net · 远程拉取与带宽 | 9 | [RDMAPull.cc](../../src/common/net/RDMAPull.cc#L357) |
 | 102 | common/net · 连接池 | 2 | [TransportPool.cc](../../src/common/net/TransportPool.cc#L1636) |

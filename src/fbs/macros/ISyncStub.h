@@ -1,9 +1,8 @@
 // 同步调用返回 Result，失败时由调用方读取其中的 Status。
 #include "common/utils/Result.h"
 
-// 生成同步接口前检查是否已有同名的服务类头宏。
+// 同步与协程接口拼出的类名相同，在同一命名空间展开两者时须使用不同的服务名。
 #ifdef DEFINE_FBS_SERVICE
-// 去掉上一轮的类头定义，以便重新选择接口展开方式。
 #undef DEFINE_FBS_SERVICE
 #endif
 
@@ -16,7 +15,6 @@
                                                 \
     virtual ~I##name##ServiceStub() = default;
 
-// 前一轮若生成具体桩，类尾还会附带私有客户端。
 #ifdef FINISH_FBS_SERVICE
 #undef FINISH_FBS_SERVICE
 #endif
@@ -24,16 +22,14 @@
 // 接口只收束纯虚方法声明，不为各个实现规定成员布局。
 #define FINISH_FBS_SERVICE(name, fbsns) }
 
-// 方法宏可能仍声明返回任务的协程接口。
 #ifdef DEFINE_FBS_SERVICE_METHOD
 #undef DEFINE_FBS_SERVICE_METHOD
 #endif
 
-// svc 已由外层类确定，name 指定纯虚方法，flatns 限定借入的请求和成功时返回的完整响应。
+// 方法归属由外层类决定，签名只用 flatns 限定请求和响应类型，普通调用成功时返回完整响应。
 #define DEFINE_FBS_SERVICE_METHOD(svc, name, reqtype, rsptype, flatns) \
   virtual hf3fs::Result<flatns::rsptype> name(const flatns::reqtype &req) = 0
 
-// 同步接口需要单独定义无返回数据的方法，不能沿用普通响应签名。
 #ifdef DEFINE_FBS_SERVICE_METHOD_VOID
 #undef DEFINE_FBS_SERVICE_METHOD_VOID
 #endif
@@ -42,7 +38,6 @@
 #define DEFINE_FBS_SERVICE_METHOD_VOID(svc, name, reqtype, rsptype, flatns) \
   virtual hf3fs::Result<Void> name(const flatns::reqtype &req) = 0
 
-// 若上轮把 RETURNS 转给普通方法，先撤销该转发。
 #ifdef DEFINE_FBS_SERVICE_METHOD_RETURNS
 #undef DEFINE_FBS_SERVICE_METHOD_RETURNS
 #endif

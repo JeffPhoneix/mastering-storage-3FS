@@ -1,13 +1,13 @@
-// 每轮包含服务清单时保留调用方预定义的展开规则，让同一条目能分别生成反射信息、桩或服务实现。
+// 包含方先定义本轮规则，再引入服务清单；例如 MgmtdServiceBase 登记反射信息，MgmtdServiceStub.cc 生成发送方法。
 #ifndef DEFINE_SERDE_SERVICE_METHOD_FULL
-// 未提供六参数规则时显式条目展开为空，经下方简写转来的条目也不产生声明。
+// 未定义完整规则时，显式六参数条目和经默认简写转来的条目都展开为空。
 #define DEFINE_SERDE_SERVICE_METHOD_FULL(ServiceName, methodName, MethodName, MethodId, RequestType, ResponseType)
 #endif
 
-// 调用方可单独接管四参数条目，只有缺省时才按统一命名推导消息类型。
 #ifndef DEFINE_SERDE_SERVICE_METHOD
-// 保留服务名、方法名和编号，用大写开头的 MethodName 拼出请求与响应类型，交给本轮完整规则。
-// 例如 getRoutingInfo 的编号为 5，而编号 33 的转发方法用完整写法复用同一对消息类型。
+// 默认用清单给出的 MethodName 拼接 Req 和 Rsp，保留 methodName 和 MethodId 供客户端匹配和服务端分发。
+// Mgmtd 方法 5 由 GetRoutingInfo 拼出消息类型，方法 33 用完整写法复用这对类型，客户端 send 按方法名区分两者。
+// MgmtdServer::poolForMethod 将 5 交给路由查询池，33 则走普通处理路径，仍受处理器并发上限约束。
 #define DEFINE_SERDE_SERVICE_METHOD(ServiceName, methodName, MethodName, MethodId) \
   DEFINE_SERDE_SERVICE_METHOD_FULL(ServiceName, methodName, MethodName, MethodId, MethodName##Req, MethodName##Rsp)
 #endif

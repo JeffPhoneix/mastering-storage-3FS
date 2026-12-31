@@ -2,9 +2,8 @@
 #include "common/utils/Coroutine.h"
 #include "common/utils/Result.h"
 
-// 接口与实现共用服务清单时，类头宏可能还在生成抽象接口。
+// 展开具体桩前须已有对应的接口定义，重定义宏只影响随后展开的服务条目。
 #ifdef DEFINE_FBS_SERVICE
-// 撤销旧类头，接下来按上下文类型生成派生桩。
 #undef DEFINE_FBS_SERVICE
 #endif
 
@@ -20,7 +19,6 @@
     explicit name##ServiceStub(Ctx ctx)                   \
         : client_(std::move(ctx)) {}
 
-// 接口的结束宏只闭合类，具体桩还需要保存构造时初始化的客户端。
 #ifdef FINISH_FBS_SERVICE
 #undef FINISH_FBS_SERVICE
 #endif
@@ -31,17 +29,15 @@
   name##Client client_;                 \
   }
 
-// 切换到实现声明前检查同名宏是否仍在生成纯虚方法。
 #ifdef DEFINE_FBS_SERVICE_METHOD
 #undef DEFINE_FBS_SERVICE_METHOD
 #endif
 
 // 在当前桩内用 override 核对 name、只读请求引用和响应任务是否与接口匹配。
-// 此处只给出签名，任务何时访问 req、何时返回响应或错误取决于方法体。
+// 宏只生成签名，若协程恢复后还要通过 this 访问 client_，桩本身必须保持存活。
 #define DEFINE_FBS_SERVICE_METHOD(svc, name, reqtype, rsptype, flatns) \
   CoTryTask<flatns::rsptype> name(const flatns::reqtype &req) override
 
-// 同步桩的 VOID 规则会改变返回类型，不能直接用于协程覆写。
 #ifdef DEFINE_FBS_SERVICE_METHOD_VOID
 #undef DEFINE_FBS_SERVICE_METHOD_VOID
 #endif
@@ -50,7 +46,6 @@
 #define DEFINE_FBS_SERVICE_METHOD_VOID(svc, name, reqtype, rsptype, flatns) \
   DEFINE_FBS_SERVICE_METHOD(svc, name, reqtype, rsptype, flatns)
 
-// 清除可能按 rtype 返回同步结果的旧规则。
 #ifdef DEFINE_FBS_SERVICE_METHOD_RETURNS
 #undef DEFINE_FBS_SERVICE_METHOD_RETURNS
 #endif

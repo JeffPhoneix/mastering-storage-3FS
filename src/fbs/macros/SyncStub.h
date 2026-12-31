@@ -1,9 +1,8 @@
 // 三类同步覆写都通过 Result 保留失败状态，成功值类型由各自的声明决定。
 #include "common/utils/Result.h"
 
-// 重新展开服务清单时，类头可能仍指向接口定义。
+// 生成具体桩前须先展开对应的同步接口，后续三种 override 签名都要与它匹配。
 #ifdef DEFINE_FBS_SERVICE
-// 清除旧定义，避免重复声明同名接口。
 #undef DEFINE_FBS_SERVICE
 #endif
 
@@ -19,18 +18,16 @@
     explicit name##ServiceStub(Ctx ctx)                   \
         : client_(std::move(ctx)) {}
 
-// 生成具体类时需要替换接口使用的空类尾。
 #ifdef FINISH_FBS_SERVICE
 #undef FINISH_FBS_SERVICE
 #endif
 
-// 用类头的 name 对应的客户端类型声明私有值成员，构造后由该桩持有 client_。
+// 类尾沿用类头的服务名选取客户端别名，client_ 随桩一起销毁。
 #define FINISH_FBS_SERVICE(name, fbsns) \
  private:                               \
   name##Client client_;                 \
   }
 
-// 上轮方法宏若仍产生纯虚声明，本轮就无法声明对应的具体覆写。
 #ifdef DEFINE_FBS_SERVICE_METHOD
 #undef DEFINE_FBS_SERVICE_METHOD
 #endif
@@ -39,16 +36,14 @@
 #define DEFINE_FBS_SERVICE_METHOD(svc, name, reqtype, rsptype, flatns) \
   hf3fs::Result<flatns::rsptype> name(const flatns::reqtype &req) override
 
-// 无业务返回值的同步方法需要与 ISyncStub 的 Void 签名保持一致。
 #ifdef DEFINE_FBS_SERVICE_METHOD_VOID
 #undef DEFINE_FBS_SERVICE_METHOD_VOID
 #endif
 
-// 即使清单带有 rsptype，调用方也只能从 Result<Void> 判断成败并读取错误。
+// VOID 忽略清单中的 rsptype，成功时只返回 Void 占位值，失败时保留 Status。
 #define DEFINE_FBS_SERVICE_METHOD_VOID(svc, name, reqtype, rsptype, flatns) \
   hf3fs::Result<Void> name(const flatns::reqtype &req) override
 
-// 指定成功值类型的方法不能复用协程桩保留完整响应的规则。
 #ifdef DEFINE_FBS_SERVICE_METHOD_RETURNS
 #undef DEFINE_FBS_SERVICE_METHOD_RETURNS
 #endif

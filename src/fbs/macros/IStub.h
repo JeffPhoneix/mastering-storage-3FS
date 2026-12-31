@@ -1,9 +1,8 @@
-// 协程接口用 CoTryTask 把响应或错误交给等待任务的调用方。
+// 等待 CoTryTask 得到 Result，成功值由响应类型决定，业务错误由 Status 携带。
 #include "common/utils/Coroutine.h"
 
-// 同一翻译单元可以切换展开方式，先检查前一轮是否定义了服务开头。
+// 四套桩宏共用同一组名称，每次包含都要重定义类头、类尾和三种方法签名。
 #ifdef DEFINE_FBS_SERVICE
-// 移除旧类头，避免把具体桩的模板参数和客户端成员带入接口。
 #undef DEFINE_FBS_SERVICE
 #endif
 
@@ -16,18 +15,14 @@
                                                 \
     virtual ~I##name##ServiceStub() = default;
 
-// 服务结尾必须与本轮的接口类头配套。
 #ifdef FINISH_FBS_SERVICE
-// 清除可能在类尾声明 client_ 的具体桩展开规则。
 #undef FINISH_FBS_SERVICE
 #endif
 
-// 方法声明结束后只闭合接口类，类名已由开头确定。
+// 接口类到此结束，持有客户端的成员由具体桩声明。
 #define FINISH_FBS_SERVICE(name, fbsns) }
 
-// 同步接口和协程接口共用方法宏名，返回类型却不同。
 #ifdef DEFINE_FBS_SERVICE_METHOD
-// 撤销旧签名，使下方两种简写也采用协程契约。
 #undef DEFINE_FBS_SERVICE_METHOD
 #endif
 
@@ -36,16 +31,14 @@
 #define DEFINE_FBS_SERVICE_METHOD(svc, name, reqtype, rsptype, flatns) \
   virtual CoTryTask<flatns::rsptype> name(const flatns::reqtype &req) = 0
 
-// 检查是否还留有同步桩直接返回 Result<Void> 的规则。
 #ifdef DEFINE_FBS_SERVICE_METHOD_VOID
 #undef DEFINE_FBS_SERVICE_METHOD_VOID
 #endif
 
-// 即使方法标为 VOID，协程签名仍以清单中的 rsptype 实例化 CoTryTask。
+// VOID 仍沿用普通方法的 rsptype，CoTryTask 根据类型是否满足 is_void_v 决定是否改用 Void 占位。
 #define DEFINE_FBS_SERVICE_METHOD_VOID(svc, name, reqtype, rsptype, flatns) \
   DEFINE_FBS_SERVICE_METHOD(svc, name, reqtype, rsptype, flatns)
 
-// 切换到协程接口时也要替换指定返回类型的变体。
 #ifdef DEFINE_FBS_SERVICE_METHOD_RETURNS
 #undef DEFINE_FBS_SERVICE_METHOD_RETURNS
 #endif
