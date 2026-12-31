@@ -11,7 +11,7 @@ struct GetConfigOperation : ServiceOperationWithMetric<"CoreService", "GetConfig
   // configKey 为空时导出全部配置，非空时按点分路径查找配置项或分节。
   GetConfigReq req;
 
-  // 把入口复制的查询请求移入操作，供取配置时借用其中的键名。
+  // 操作保存请求副本，getConfigString 借用的键名视图指向这份副本。
   explicit GetConfigOperation(GetConfigReq r)
       : req(std::move(r)) {}
 
@@ -24,7 +24,7 @@ struct GetConfigOperation : ServiceOperationWithMetric<"CoreService", "GetConfig
     auto cfg = ApplicationBase::getConfigString(req.configKey);
     // 应用或配置缺失时返回 kNoApplication，路径查找失败时透传 kConfigKeyNotFound。
     CO_RETURN_ON_ERROR(cfg);
-    // 将锁内生成的独立文本交给响应的 config 字段，后续发送无需持有应用锁。
+    // 导出的叶项保留字段短名，未设值的可选项可能返回空表，查询子节则只返回节内内容。
     co_return GetConfigRsp::create(std::move(*cfg));
   }
 };

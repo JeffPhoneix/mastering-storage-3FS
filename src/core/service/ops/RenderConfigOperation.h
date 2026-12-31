@@ -20,15 +20,16 @@ struct RenderConfigOperation : ServiceOperationWithMetric<"CoreService", "Render
 
   // 外层结果表示能否生成预览响应，响应内的 updateStatus 单独报告试更新结果。
   CoTryTask<RenderConfigRsp> handle() {
-    // 应用层持有 appMutex 渲染模板，要求试更新时再克隆当前配置并按指定的冷热规则应用渲染文本。
+    // 应用层持有 appMutex 渲染模板，只有试更新才需要取得当前配置并克隆。
+    // 即使按冷更新规则试算，起点仍是当前配置的副本，模板未覆盖的字段沿用运行值。
     auto res = ApplicationBase::renderConfig(req.configTemplate, req.testUpdate, req.isHotUpdate);
     // 缺少应用、模板渲染失败或试更新时取不到配置都直接结束 RPC，不构造预览响应。
     CO_RETURN_ON_ERROR(res);
-    // 借用结果中的渲染文本和试更新结果，后者即使带错也不影响前者交给客户端。
+    // 服务入口按外层结果统计成功，调用方还要检查 updateStatus 才能发现副本更新失败。
     auto &[content, updateRes] = *res;
     // 跳过试更新时内层也返回成功，此时更新后的配置文本为空。
     if (updateRes) {
-      // 试更新通过时第三个字段保存副本的完整配置，客户端可选择导出它或仅导出渲染文本。
+      // 试更新通过时 configAfterUpdate 保存副本的完整配置，configAfterRender 仍只含模板展开结果。
       co_return RenderConfigRsp::create(std::move(content), Status(StatusCode::kOK), std::move(*updateRes));
     } else {
       // 将副本更新错误放入 updateStatus，保留 configAfterRender 并让 configAfterUpdate 取默认空串。

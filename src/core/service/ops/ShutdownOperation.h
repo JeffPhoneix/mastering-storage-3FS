@@ -21,7 +21,8 @@ struct ShutdownOperation : ServiceOperationWithMetric<"CoreService", "Shutdown",
 
   // 只检查向自身发送信号的结果，服务协程不等待主循环退出。
   CoTryTask<ShutdownRsp> handle() {
-    // 平滑关闭发送 SIGTERM 唤醒应用主循环，强制关闭发送 SIGKILL，系统调用失败则返回 kUnknown。
+    // 默认主循环安装的 SIGTERM 处理器置位 exitLoop 并通知等待者，主循环返回后才由 run 调用 stop。
+    // 强制关闭改发 SIGKILL，跳过应用清理；任一信号发送失败都返回 kUnknown。
     CO_RETURN_ON_ERROR(suicide(req_.graceful));
     // 信号发送成功才尝试返回空响应，进程终止可能早于客户端收到应答。
     co_return ShutdownRsp::create();

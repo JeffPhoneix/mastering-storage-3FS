@@ -10,7 +10,7 @@ struct EchoOperation : ServiceOperationWithMetric<"CoreService", "Echo", "op"> {
   // 请求和响应共用 EchoMessage，保存整条消息即可原样回传其中的 str。
   EchoMessage req;
 
-  // 服务入口传入请求副本，操作接管字符串直到回显协程返回。
+  // CoreService::echo 从只读请求复制消息，再将副本移入操作，原请求保持不变。
   explicit EchoOperation(EchoMessage r)
       : req(std::move(r)) {}
 

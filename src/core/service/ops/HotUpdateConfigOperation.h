@@ -9,7 +9,7 @@ namespace hf3fs::core {
 
 // CoreService 单独为热更新传入鉴权器和调用上下文，授权通过后才允许改动本进程配置。
 struct HotUpdateConfigOperation : ServiceOperationWithMetric<"CoreService", "HotUpdateConfig", "op"> {
-  // userInfo 供身份校验使用，update 和 render 决定随后应用的配置文本。
+  // userInfo 交给鉴权器，update 默认按原文解析，render 为真时才先展开模板。
   HotUpdateConfigReq req;
 
   // 操作持有整份请求，鉴权协程挂起期间仍可引用其中的用户信息。
@@ -21,13 +21,15 @@ struct HotUpdateConfigOperation : ServiceOperationWithMetric<"CoreService", "Hot
 
   // 先异步校验调用方，再同步执行本地更新，等待鉴权期间不占用应用配置锁。
   CoTryTask<HotUpdateConfigRsp> handle(ConfigAdminAuth &auth, serde::CallContext &ctx) {
-    // 鉴权器从 ctx 取对端地址和剩余时间，名额耗尽、取消、超时或身份校验失败均在写配置前返回。
+    // 鉴权名额用尽立即拒绝，等待校验返回后再检查取消和时限，鉴权预算最多五秒，不涵盖后续写入。
     CO_RETURN_ON_ERROR(co_await auth.authorize(req, ctx));
-    // 应用层在 appMutex 下按 render 决定是否先渲染 update，再按热更新规则在副本上验证后写入当前配置。
+    // 鉴权期间其他更新可能先完成，应用层取得 appMutex 后才以当时的配置为基准，在副本上验证再写回。
+    // 此入口不检查推送开关 configPushable，仍按字段的热更新规则决定哪些值能改变。
     auto res = ApplicationBase::hotUpdateConfig(req.update, req.render);
-    // 应用或配置缺失、渲染失败或预校验失败时透传错误，应用层不会调用 onConfigUpdated。
+    // 应用或配置缺失、渲染失败或预校验失败时跳过 onConfigUpdated，直接返回错误，不在此重试。
     CO_RETURN_ON_ERROR(res);
-    // 返回空响应时本地状态已重算且更新回调已返回，响应不承诺配置已持久化或分发到其他节点。
+    // 本地更新和回调已返回，即使按原模板复查得到 DIRTY 或 FAILED，热更新仍返回成功。
+    // 两阶段应用的快照写入失败只记日志，空响应不能证明配置已落盘。
     co_return HotUpdateConfigRsp::create();
   }
 };
