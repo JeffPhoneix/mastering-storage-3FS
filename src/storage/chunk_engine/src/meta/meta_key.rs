@@ -12,7 +12,7 @@ impl MetaKey {
     pub const GROUP_BITS_KEY_PERFIX: u8 = 2;
     // 位置反查索引把物理槽位映射回原始块 ID。
     pub const POS_TO_CHUNK_KEY_PREFIX: u8 = 3;
-    // 同一命名空间的分配和释放都向此类键合并字节差额。
+    // 按命名空间累计已提交位置的容量，恢复时的临时占位不计入用量。
     pub const USED_SIZE_KEY_PREFIX: u8 = 4;
     // 此单字节键保存固定的命名空间长度，打开库时据此核对编码分界。
     pub const USED_SIZE_PREFIX_LEN_KEY: u8 = 5;
@@ -25,7 +25,7 @@ impl MetaKey {
     pub const WRITING_CHUNK_KEY_PREFIX: u8 = 9;
     // 分片校验和回填队列用键标识待处理块，值为空。
     pub const BACKFILL_KEY_PREFIX: u8 = 10;
-    // 旧脏标记紧跟原始块 ID，恢复和清理仍须识别。
+    // 旧脏键在类型字节后直接存原始块 ID，清理时不受轮次上限限制。
     pub const DIRTY_CHUNK_KEY_PREFIX: u8 = 11;
     // 访问时间与次数独立更新，键内块 ID 的顺序与主记录一致。
     pub const ACCESS_TIMESTAMP_KEY_PREFIX: u8 = 12;
@@ -35,16 +35,14 @@ impl MetaKey {
 
     // 构造只含类型标记的键，既可直接查单例，也可继续追加索引字段。
     fn prefix(mark: u8) -> Self {
-        // 每次构造使用独立缓冲区，后续扩展不会改变其他扫描起点。
         let mut vec = Bytes::new();
-        // 类型标记固定占一个字节，解析器从下标 1 开始读取载荷。
+        // 单例键到此结束，复合键的第一个字段从下标 1 开始。
         vec.push(mark);
         Self(vec)
     }
 
     // 扫描全部主记录时只限定类型，不限定命名空间。
     pub fn chunk_meta_key_prefix() -> Self {
-        // 后续点查和范围查都从同一个主记录标记开始拼键。
         Self::prefix(Self::CHUNK_META_KEY_PREFIX)
     }
 
@@ -58,7 +56,7 @@ impl MetaKey {
         chunk_id: &[u8],
         prefix_len: usize,
     ) -> impl Iterator<Item = u8> + '_ {
-        // 分界处存在高位为一的标记才启用升序模式，短前缀没有标记也能编码。
+        // 同步比较器已去掉命名空间，传 0 让首字节决定顺序，扫描前缀未越过分界时则没有标记。
         let ordered = chunk_id.get(prefix_len).is_some_and(|byte| *byte >= 0x80);
         // 惰性遍历原始 ID，逐字节输出等长编码，比较时无需先构造完整键。
         chunk_id.iter().enumerate().map(move |(index, byte)| {
@@ -81,7 +79,7 @@ impl MetaKey {
     pub fn chunk_meta_key(chunk_id: &[u8], prefix_len: usize) -> Self {
         // 先占用类型字节，使编码器的下标始终相对块 ID。
         let mut out = Self::chunk_meta_key_prefix();
-        // 将编码结果直接追加到键中，调用方可在原 ID 释放后继续持有该键。
+        // 点查和前缀扫描共用此编码，不能把原始命名空间直接拼到类型字节后。
         out.0.extend(Self::encoded_chunk_id(chunk_id, prefix_len));
         out
     }
@@ -95,18 +93,14 @@ impl MetaKey {
         encoded
             .iter()
             .enumerate()
-            // 逐字节按去掉类型标记后的下标判断所属字段。
             .map(|(index, byte)| {
                 // 旧模式的全部字节和升序模式的命名空间都需要再次取反。
                 if !ordered || index < prefix_len {
-                    // 两次取反恢复原值，短前缀也能按相同规则往返。
                     !byte
-                // 只有升序标记需要移回原始高半区。
                 } else if index == prefix_len {
-                    // 已判定编码标记小于 128，加回 128 后仍能放入一个字节。
+                    // 仅把标记移回高半区，后缀不参与这次加法。
                     byte + 0x80
                 } else {
-                    // 升序后缀写入时未变换，解码也要原样保留。
                     *byte
                 }
             })
@@ -128,9 +122,9 @@ impl MetaKey {
         out
     }
 
-    // 升级检查按 V3 规则还原旧键，避免将高位原始标记误判成新编码。
+    // 旧库中编码标记小于 0x80 意味着原标记高位为 1，升级检查按 V3 还原并拒绝升级。
     pub fn parse_v3_chunk_meta_key(key: &[u8]) -> Bytes {
-        // 将诊断所需的原始 ID 保存到独立缓冲区。
+        // 旧库升级登记回填任务时也要用还原后的原始 ID。
         let mut out = Bytes::new();
         // 跳过调用方已识别的类型字节，主记录和访问记录均可使用。
         for num in &key[1..] {
@@ -142,24 +136,21 @@ impl MetaKey {
 
     // 获取覆盖所有块规格的组位图扫描前缀。
     pub fn group_bits_key_prefix() -> Self {
-        // 只保留位图类型字节，避免把组号混入全局扫描条件。
         Self::prefix(Self::GROUP_BITS_KEY_PERFIX)
     }
 
     // 分配器加载某一块规格的组时，用高四字节限定扫描范围。
     pub fn group_bits_chunk_size_prefix(group_id: GroupId) -> Self {
-        // 先将扫描限定在组位图记录内。
         let mut out = Self::group_bits_key_prefix();
-        // GroupId 的高 32 位是块大小，大端排列使相同规格的各组相邻。
+        // GroupId 的前四字节是每槽容量（字节），分配器按组号、集群号的顺序找出缺失的组。
         out.0.extend_from_slice(&group_id.to_be_bytes()[..4]);
         out
     }
 
     // 为一个具体分配组构造读写占用位图的完整键。
     pub fn group_bits_key(group_id: GroupId) -> Self {
-        // 完整键与按块大小扫描的前缀共用位图标记。
         let mut out = Self::group_bits_key_prefix();
-        // 按大端追加块大小、组号和集群号，使不同集群的同号组各有位图。
+        // 大端 GroupId 依次占用 4 字节块大小、3 字节组号和 1 字节集群号。
         out.0.extend_from_slice(&group_id.to_be_bytes());
         out
     }
@@ -182,7 +173,6 @@ impl MetaKey {
 
     // 为反查物理位置所属块的索引提供公共前缀。
     pub fn pos_to_chunk_key_prefix() -> Self {
-        // 扫描位置映射时用首字节与组位图隔开。
         Self::prefix(Self::POS_TO_CHUNK_KEY_PREFIX)
     }
 
@@ -190,7 +180,7 @@ impl MetaKey {
     pub fn group_to_chunks_key_prefix(group_id: GroupId) -> Self {
         // 先选择位置索引，扫描结果的值才是块 ID。
         let mut out = Self::pos_to_chunk_key_prefix();
-        // 以零号槽构造 Position，把集群号移到位置布局规定的字段。
+        // Position 将集群号移入块大小的低字节，直接截短 GroupId 会丢掉集群号。
         out.0
             .extend_from_slice(&Position::new(group_id, 0).to_be_bytes());
         // 去掉大端位置末尾的槽号，保留块规格、集群号和组号。
@@ -198,9 +188,8 @@ impl MetaKey {
         out
     }
 
-    // 分配和释放同一位置时，用完整位置键成对建立和删除反查记录。
+    // 用完整位置定位所属块，恢复候选独占位置时若此键已指向其他块，便拒绝占位。
     pub fn pos_to_chunk_key(pos: Position) -> Self {
-        // 位置键继承按组扫描所用的类型标记。
         let mut out = Self::pos_to_chunk_key_prefix();
         // 保留大端位置的末字节，使同一组内的各槽位可单独寻址。
         out.0.extend_from_slice(&pos.to_be_bytes());
@@ -223,13 +212,11 @@ impl MetaKey {
 
     // 用量计数按类型聚集，合并回调通过首字节识别有符号字节增量。
     pub fn used_size_key_prefix() -> Self {
-        // 只生成计数类型标记，命名空间由具体用量键补入。
         Self::prefix(Self::USED_SIZE_KEY_PREFIX)
     }
 
     // 批量更新和查询用同一原始命名空间定位已分配字节数。
     pub fn used_size_key(prefix: &[u8]) -> Self {
-        // 为各命名空间的计数选定用量记录类型。
         let mut out = Self::used_size_key_prefix();
         // 直接追加前缀而不取反，零长度命名空间共用一个单字节计数键。
         out.0.extend_from_slice(prefix);
@@ -242,9 +229,8 @@ impl MetaKey {
         Self::prefix(Self::USED_SIZE_PREFIX_LEN_KEY)
     }
 
-    // 获取按块元数据时间排序的索引起点。
+    // 时间索引先按原始命名空间分段，每段内才按元数据时间排序。
     pub fn timestamp_key_prefix() -> Self {
-        // 以时间索引标记区分按块 ID 排序的访问时间记录。
         Self::prefix(Self::TIMESTAMP_KEY_PREFIX)
     }
 
@@ -259,7 +245,7 @@ impl MetaKey {
         out
     }
 
-    // 在已有命名空间和起始时间后拼接分页游标，跳过上一页末项。
+    // 续查时下界须用上一页末项的时间，否则会在另一个微秒内按该 ID 截断结果。
     pub fn timestamp_key_extend_last_chunk_id(
         &mut self,
         last_chunk_id: Option<&[u8]>,
@@ -267,9 +253,9 @@ impl MetaKey {
     ) {
         // 首次查询没有末项，保留原下界以包含起始时刻的所有块。
         if let Some(chunk_id) = last_chunk_id {
-            // 游标须属于同一命名空间且长度足够，只追加此前尚未写入的 ID 后缀。
+            // 调用方须传同一命名空间的完整 ID，这里不比对前缀，长度不足会越界。
             self.0.extend_from_slice(&chunk_id[prefix_len..]);
-            // 末尾追加零得到严格大于原键的最小扩展，包含式 seek 不会重复返回末项。
+            // 追加零后 seek 跳过末项，若另一个 ID 恰好多出一个零字节，仍能命中它。
             self.0.push(0);
         }
     }
@@ -287,7 +273,7 @@ impl MetaKey {
     pub fn parse_timestamp_key(key: &[u8], prefix_len: usize) -> Result<(u64, Bytes)> {
         // 固定开销为一个类型字节和八个时间字节，另需计入命名空间长度。
         const L: usize = std::mem::size_of::<u8>() + std::mem::size_of::<u64>();
-        // 严格大于才接受，因此即使构造时允许 ID 恰好等于前缀，空后缀也无法解析。
+        // check_chunk_id 允许 ID 恰等于命名空间，但这里要求时间之后至少还有一个 ID 字节。
         if key.len() > L + prefix_len {
             // 先复制类型字节之后的原始命名空间，作为返回 ID 的开头。
             let mut chunk_id = Bytes::from(&key[1..1 + prefix_len]);
@@ -295,10 +281,10 @@ impl MetaKey {
             let timestamp = BigEndian::read_u64(&key[1 + prefix_len..]);
             // 跳过插入的时间字段，将余下字节接回原始 ID。
             chunk_id.extend_from_slice(&key[L + prefix_len..]);
-            // 查询方用时间判断是否到达上界，并将 ID 与索引中的元数据配对。
+            // query_chunks_by_timestamp 只在时间小于 end 时读取索引值，不回查独立的访问记录。
             Ok((timestamp, chunk_id))
         } else {
-            // 键过短或没有后缀时返回元数据错误，范围查询通过问号向上传播。
+            // 解析失败会中断整页查询，调用方拿不到此前已收集的条目。
             Err(Error::MetaError(format!(
                 "parse timestamp key fail: {key:?}"
             )))
@@ -317,9 +303,8 @@ impl MetaKey {
         Self::prefix(Self::WRITING_CHUNK_KEY_PREFIX)
     }
 
-    // 按块 ID 定位暂存的元数据与删除标志，提交时据此删除日志。
+    // 按原始 ID 定位候选版本，move_chunk_mut 仅在提交时删日志，迁移已提交块的位置时保留它。
     pub fn writing_chunk_key(chunk_id: &[u8]) -> Self {
-        // 为写入日志选择恢复扫描所识别的类型。
         let mut out = Self::writing_chunk_key_prefix();
         // 原样保留块 ID，使日志前缀查找无需判断主键编码模式。
         out.0.extend_from_slice(chunk_id);
@@ -342,13 +327,11 @@ impl MetaKey {
 
     // 回填任务扫描和队列计数共用这一前缀。
     pub fn backfill_key_prefix() -> Self {
-        // 用单字节标记覆盖所有命名空间的回填项。
         Self::prefix(Self::BACKFILL_KEY_PREFIX)
     }
 
     // 以块 ID 作为回填任务身份，重复加入同一块会命中同一个键。
     pub fn backfill_key(chunk_id: &[u8]) -> Self {
-        // 选择回填队列，避免删除任务时误删块主记录。
         let mut out = Self::backfill_key_prefix();
         // 队列值为空，扫描方直接从首字节之后取得原始块 ID。
         out.0.extend_from_slice(chunk_id);
@@ -364,7 +347,6 @@ impl MetaKey {
 
     // 还原旧格式中每个块唯一的脏标记键。
     pub fn dirty_chunk_key(chunk_id: &[u8]) -> Self {
-        // 旧键始终使用旧类型，避免与带轮次的记录混用。
         let mut out = Self::dirty_chunk_key_prefix();
         // 完整保留任意二进制 ID，开头的字节也属于块标识。
         out.0.extend_from_slice(chunk_id);
@@ -387,17 +369,17 @@ impl MetaKey {
 
     // 扫描带轮次的脏标记时，从所有轮次共同的首字节开始。
     pub fn dirty_chunk_epoch_key_prefix() -> Self {
-        // 单独限定新格式，使扫描器可在遇到较新轮次时提前结束。
+        // 开库时 init_dirty_epoch 扫描这些键，从最大轮次的下一轮开始记脏。
         Self::prefix(Self::DIRTY_CHUNK_EPOCH_KEY_PREFIX)
     }
 
-    // 物理写完成后采样轮次并构造脏键，同一块跨轮次写入会留下不同记录。
+    // add_dirty_chunk_mut 在数据写完后读取轮次，同一块跨轮次写入会留下不同记录。
     /// Epoch comes first so a cleanup can stop before newer epochs.
     /// A separate prefix keeps arbitrary legacy chunk IDs unambiguous.
     pub fn dirty_chunk_epoch_key(epoch: u64, chunk_id: &[u8]) -> Self {
         // 使用新类型标记，使旧键无需迁移即可与新键共存。
         let mut out = Self::dirty_chunk_epoch_key_prefix();
-        // 大端轮次排在块 ID 前，清理扫描遇到超过截止轮次的键即可停止。
+        // 清理先推进轮次再同步，成功后按大端轮次扫描，遇到比推进前轮次更大的键就停止。
         out.0.extend_from_slice(&epoch.to_be_bytes());
         // 同一轮次内按原始 ID 区分块，同一块的重复标记共用一个键。
         out.0.extend_from_slice(chunk_id);
@@ -422,13 +404,12 @@ impl MetaKey {
     /// under ACCESS_TIMESTAMP_KEY_PREFIX share the same ordering as
     /// CHUNK_META_KEY_PREFIX, enabling efficient two-pointer traversal.
     pub fn access_timestamp_key_prefix() -> Self {
-        // 单独扫描访问记录时只需限定类型，无需指定块 ID。
         Self::prefix(Self::ACCESS_TIMESTAMP_KEY_PREFIX)
     }
 
-    // 访问时间和访问次数按块寻址，更新数值不改变键的排序。
+    // 访问记录的值由小端 u64 时间和 u32 次数组成，更新它无需改写主键或时间索引。
     pub fn access_timestamp_key(chunk_id: &[u8], prefix_len: usize) -> Self {
-        // 复用主键编码，保证两类记录在新旧标记区间的相对顺序完全相同。
+        // merge_access_timestamps 按主记录顺序向前查找，依赖两类键对任意两个 ID 排序一致。
         let mut out = Self::chunk_meta_key(chunk_id, prefix_len);
         // 主键至少含一个类型字节，只替换该字节即可保留全部编码载荷。
         out.0[0] = Self::ACCESS_TIMESTAMP_KEY_PREFIX;
@@ -440,7 +421,6 @@ impl MetaKey {
 impl AsRef<[u8]> for MetaKey {
     // 返回切片的生命周期受键约束，调用时无需另行复制键。
     fn as_ref(&self) -> &[u8] {
-        // 切片包含类型字节，前缀匹配和点查都使用完整的已构造内容。
         &self.0
     }
 }
