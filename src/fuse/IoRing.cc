@@ -90,7 +90,7 @@ CoTask<void> IoRing::process(
       // 普通构建也要按注册用户检查写限制，读取不受此分支影响。
       if (!forRead_ && userConfig.readonly(userInfo_)) {
     // Poll-backed rings still publish these error completions below.
-    // 逐项报告只读错误，避免等待信号量或轮询的客户端一直阻塞。
+    // 只读错误也占用原先预留的完成槽，文件和对象写都跳过准备阶段。
     res.assign(toProc, static_cast<ssize_t>(-StatusCode::kReadOnlyMode));
   } else {
     // 先用零填满结果向量，后续按项覆盖错误或累计块操作长度。
@@ -112,7 +112,7 @@ CoTask<void> IoRing::process(
     auto &bufs = state.bufs;
     // 给每个提交项预留一份映射查询结果。
     bufs.reserve(toProc);
-    // 回调在共享区表读锁内按标识查找映射，并附上各自的字节偏移。
+    // 回调在共享区表读锁内查找映射，命中上次缓存的标识时复用映射并套用本项偏移。
     lookupBufs(bufs, ringSection, sqes.data(), toProc);
 
     // 锁集合跨越存储等待和本地写收尾，直到文件分支主动释放。
@@ -149,7 +149,7 @@ CoTask<void> IoRing::process(
     }
     // Direct reads are replied up to the length sampled before storage (DirectReadState).
     // HF3FS_IOR_FORBID_READ_HOLES callers get the raw storage result instead.
-    // 仅在读环启用补零且调用方未禁止空洞时使用直接读长度边界。
+    // 此开关控制读尾补零和裁剪，块间空洞另由 finishIo 按环标志处理。
     const auto zerofill = forRead_ && config.read_hole_zerofill() && !(flags & HF3FS_IOR_FORBID_READ_HOLES);
     // 采样记录读前截断序号、写计数和可补零的长度上界。
     auto &readSamples = state.readSamples;
@@ -249,7 +249,7 @@ CoTask<void> IoRing::process(
             opened,
             bufs[i]->user(),
             config.usrbio_enforce_access() ? "" : " (not enforced)");
-        // 仅在开启强制检查时拒绝请求，否则记录告警后继续。
+        // 此处可配置为只告警，对象分支仍会独立检查控制文件打开记录和目录权限。
         if (config.usrbio_enforce_access()) {
           // 将权限不足写到本项结果，其他请求仍可执行。
           res[i] = -static_cast<ssize_t>(MetaCode::kNoPermission);
@@ -258,11 +258,11 @@ CoTask<void> IoRing::process(
         }
       }
 
-      // 按请求长度检查是否跨注册块，并等待偏移所在块的内存句柄。
+      // 已启动注册但尚无句柄时等待该块的通知，注册失败未发通知可能阻塞整批。
       auto memh = co_await bufs[i]->memh(args.getIoLen());
-      // 跨块等失败由内存接口以状态返回。
+      // 首尾字节分属不同注册块时，memh 在等待前就返回参数错误。
       if (!memh) {
-        // 传递原状态，便于客户端区分无效参数与映射不可用。
+        // 跨块的 kInvalidArg 留给完成路径转换，本层不拆成多个注册区间重试。
         res[i] = -static_cast<ssize_t>(memh.error().code());
         // 未取得句柄时不能将缓冲区交给存储客户端。
         continue;
@@ -418,7 +418,7 @@ CoTask<void> IoRing::process(
             }
           }
         } else {
-          // 按原下标合并各块结果，读到后续数据时按标志补齐或拒绝中间空洞。
+          // 同一读请求短读或缺块后又读到数据，若此前无错误就按环标志补零或记 kHoleInIoOutcome。
           ioExec.finishIo(!(flags & HF3FS_IOR_FORBID_READ_HOLES));
         }
 
@@ -437,7 +437,7 @@ CoTask<void> IoRing::process(
                 SteadyClock::now() - inodeWithTimes[piovArgs.idx]->inodeUpdateTime > *layoutTimeout) {
               // 用发起查询的时刻标记快照，防止较晚返回的旧查询覆盖新缓存。
               auto timestamp = SteadyClock::now();
-              // 向元数据服务查询原节点，确认缺块是否由布局变化造成。
+              // 查询当前布局与拆块快照比较，缺块本身不足以触发重读。
               auto statRes =
                   co_await AsyncFuse::getFuseClientsInstance().metaClient->stat(userInfo_,
                                                                                 inodeWithTimes[piovArgs.idx]->inode.id,
@@ -463,7 +463,7 @@ CoTask<void> IoRing::process(
             }
           }
         }
-        // 交换后循环只执行布局变化的子集，无需重试时列表为空。
+        // 下一轮只重读布局变化的项，列表为空即结束，这里没有固定重试次数上限。
         piovArgsVec.swap(piovArgsRetry);
       }
     };
@@ -488,7 +488,7 @@ CoTask<void> IoRing::process(
           auto off = (uint64_t)piovArgs.off;
           // 将已合并的返回字节数换算为存储数据结束位置。
           auto dataEnd = off + res[i];
-          // 本地写全程静止时可保留越过采样边界的数据，否则按读前边界裁剪。
+          // 读前写启动数等于完成数且读后启动数未变，才保留超出采样边界的实读数据。
           auto end = directReadEnd(off, piovArgs.len, dataEnd, readSamples[i], writesStartedAfter);
           // 只有可见范围延伸到存储数据之后时才需要补尾部空洞。
           if (dataEnd < end) {
@@ -526,7 +526,7 @@ CoTask<void> IoRing::process(
         if (!slowReads.empty()) {
           // 为受影响的文件单独建立锁集合。
           InodeIoGate::Gates gates;
-          // 遍历待重读项，未受截断影响的文件无需参与。
+          // 延迟首读和重读共用这组锁，未受截断影响的文件无需参与。
           for (const auto &piovArgs : slowReads) {
             // 由原任务下标找到参数槽，再取得用于排序的节点号。
             auto id = InodeId(ringSection[sqes[piovArgs.idx].index].fileIid);
@@ -624,7 +624,7 @@ CoTask<void> IoRing::process(
 
   // 统一发布成功和失败结果，归还在途配额后唤醒信号量等待者。
   completeSqes(sqes, res);
-  // 完成队列已经可读，再尝试通知注册的轮询等待者。
+  // 结果发布后再提示内核复查，其他消费者此时可能已取空完成队列。
   poll.publish();
 
   XLOGF(DBG, "io job {} notified caller", (void *)this);

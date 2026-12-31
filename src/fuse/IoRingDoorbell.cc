@@ -12,7 +12,7 @@
 namespace hf3fs::fuse {
 namespace {
 // epoll data of the wake eventfd; doorbells use ids from 1
-// 零号事件只用于唤醒监听线程，不计入客户端提交次数。
+// 零号事件留给停止回调，不能把 eventfd 的计数算作扫描轮次。
 constexpr uint64_t kWakeId = 0;
 }  // namespace
 
@@ -34,7 +34,7 @@ struct IoRingDoorbells::State {
   };
   // 串行更新两张表，并覆盖从查找描述符到读完管道的整个借用期。
   mutable std::mutex mutex;
-  // 从一开始分配事件编号，避开唤醒事件的保留值。
+  // 管道编号从 1 起递增，旧句柄失效后再挂接同一管道也分配新编号。
   uint64_t nextId = kWakeId + 1;
   // 监听线程按事件编号查表，忽略已经移除的旧事件。
   std::unordered_map<uint64_t, Entry> entries;
@@ -149,7 +149,7 @@ Result<std::shared_ptr<IoRingDoorbells::Doorbell>> IoRingDoorbells::attach(folly
   ev.data.u64 = id;
   // 取出读端数值供内核登记，所有权暂留在参数中。
   int fd = pipe.fd();
-  // 加入监听失败时两张表都未更新，调用方可撤销共享区注册。
+  // 加入监听失败时两张表都未更新，IovsNode 随后尝试撤销已注册的共享区。
   if (epoll_ctl(state_->epoll.fd(), EPOLL_CTL_ADD, fd, &ev) < 0) {
     // 报告此通知方式不可用，传入读端随返回关闭。
     return makeError(StatusCode::kNotSupported, fmt::format("cannot watch ior doorbell: {}", strerror(errno)));
@@ -210,7 +210,7 @@ size_t IoRingDoorbells::wait(int timeoutMs) {
       auto r = ::read(fd, buf, sizeof(buf));
       // 正数表示实际读出的通知数量。
       if (r > 0) {
-        // 按字节数累加，监听线程随后还会限制每次唤醒的扫描轮次。
+        // 每字节只提示一次扫描，watchDoorbells 每次醒来最多调用 1024 次 scanIoRings。
         rings += r;
         // 短读也继续尝试，避免遗漏随后到达的数据。
         continue;
@@ -227,9 +227,9 @@ size_t IoRingDoorbells::wait(int timeoutMs) {
       // 其他错误也结束本管道本轮读取。
       break;
     }
-    // 挂断或出错后停止监听，避免反复收到同一就绪事件。
+    // 仅收到 EPOLLHUP、EPOLLERR 或读到文件末尾时才尝试撤销监听。
     if (hangup) {
-      // 这里只摘除内核监听，登记项和读端仍随环句柄释放。
+      // 不检查撤销结果，登记项和读端仍保留到最后一个句柄引用释放。
       epoll_ctl(state_->epoll.fd(), EPOLL_CTL_DEL, fd, nullptr);
     }
   }

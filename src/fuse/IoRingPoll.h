@@ -17,10 +17,10 @@
 
 namespace hf3fs::fuse {
 // Failed sends retain their poll handle and retry with capped exponential backoff.
-// 每个挂载会话统一管理轮询通知的发送期限和失败重试。
+// 同一挂载的各个环共用重试线程，发送失败只重试轮询通知，不重新执行读写。
 class IoRingPollSession : public std::enable_shared_from_this<IoRingPollSession> {
  public:
-  // 回调返回零表示通知已处理，非零结果交给退避队列。
+  // 底层通知返回非零时安排退避，订阅对外返回零也可能表示会话已关闭。
   using Notify = std::function<int()>;
 
   // 最后一个会话引用消失时也执行关闭流程。
@@ -34,7 +34,7 @@ class IoRingPollSession : public std::enable_shared_from_this<IoRingPollSession>
     return [session = shared_from_this(), pending] { return session->notify(pending); };
   }
 
-  // 主循环退出时先阻断新发送，再等后台线程停止。
+  // 挂载清理时先阻断新发送并等待重试线程退出，调用方随后才能销毁 FUSE 会话。
   void close() {
     // 显式关闭和析构可能先后发生，只有一次负责回收线程。
     std::call_once(closed_, [&] {
@@ -103,11 +103,11 @@ class IoRingPollSession : public std::enable_shared_from_this<IoRingPollSession>
     // turn a failed notification back into an unbounded completion-rate retry.
     // 退避期间向环返回暂不可用，避免按完成速率反复调用内核。
     if (!retry && pending->queued) return -EAGAIN;
-    // 调用异步文件系统注册时封装的轮询通知函数。
+    // 通过 fuse_lowlevel_notify_poll 提示内核重新查询就绪状态。
     auto result = pending->send();
     // 发送成功后这一代订阅已完成使命。
     if (result == 0) {
-      // 解除对轮询句柄的持有，重复调用不会再发送。
+      // 定时重试成功也在此释放句柄，环上若还留有闭包，下次调用只会返回零。
       pending->send = {};
       // 标记不再等待定时重试。
       pending->queued = false;
@@ -154,7 +154,7 @@ class IoRingPollSession : public std::enable_shared_from_this<IoRingPollSession>
       auto next = retries_.begin()->first;
       // 尚未到期时允许新增任务或关闭请求提前唤醒。
       if (next > now) {
-        // 最迟等到当前队首期限，再次取得队列锁。
+        // 等待时释放队列锁，到期或被唤醒后重新竞争这把锁。
         retryCv_.wait_until(lock, next);
         // 醒来后原队首可能已变，重新选择到期时间。
         continue;
@@ -174,7 +174,7 @@ class IoRingPollSession : public std::enable_shared_from_this<IoRingPollSession>
       // 每份订阅独立判断是否仍有人持有。
       for (auto &weak : retries) {
         // Detach/re-registration cancels retries by releasing the subscription.
-        // 弱引用提升成功才按定时重试发送，已经释放的订阅直接跳过。
+        // 订阅已释放就跳过，提升成功后即使环同时解绑，本次发送仍可能执行。
         if (auto pending = weak.lock()) notify(pending, true);
       }
       // 重新持锁后再查看关闭标志和发送期间新增的任务。
@@ -204,7 +204,7 @@ class IoRingPollSession : public std::enable_shared_from_this<IoRingPollSession>
 // 每个环只接受一个轮询描述符，描述符的副本共用一次性通知状态。
 class IoRingPoll {
  public:
-  // 打开轮询文件时尝试占用本环唯一的注册位置。
+  // 轮询文件通过 ioctl 绑定环时才占用唯一名额，单独打开文件不会占用。
   bool attach() {
     // 把检查和占用放在同一临界区，避免两个打开者同时成功。
     std::lock_guard lock(mutex_);
@@ -292,7 +292,7 @@ class IoRingPoll {
     }
   }
 
-  // 环从表中移除前永久停止接收注册，并唤醒现有等待者。
+  // 摘表前永久停止接收注册，并尝试通知已有订阅，后续查询返回错误和挂断。
   void shutdown() {
     {
       // 在注册使用的同一把锁内设置停止状态。
@@ -317,7 +317,7 @@ class IoRingPoll {
   bool stopped_ = false;
   // 每次替换或解绑时递增，用于拒绝过期的发送结果。
   uint64_t generation_ = 0;
-  // 持有当前订阅，直到通知完成、被替换或描述符解绑。
+  // 直接发送成功会清除此闭包，后台重试成功只清空内部发送函数。
   std::function<int()> notify_;
 };
 }  // namespace hf3fs::fuse

@@ -39,10 +39,10 @@ struct IoArgs {
 
   // 已注册文件对应的节点号，也可指向特殊的对象控制文件。
   uint64_t fileIid;
-  // 本次访问在文件内的起始字节位置。
+  // 普通文件和对象读使用各自的字节偏移，对象写入或删除要求此值为零。
   size_t fileOff;
 
-  // 低六十三位记录请求字节数，最高位标记严格提交的批尾。
+  // 低 63 位是请求字节数（对象请求包含记录头和填充），最高位标记严格批尾。
   uint64_t ioLen;
 
   // 客户端准备参数时保存的用户指针，完成路径回传提交项中的副本。
@@ -52,10 +52,10 @@ struct IoArgs {
   void setSubmit(bool submit) {
     // 严格提交时只给本批最后一项置位。
     if (submit) {
-      // 最高位为一表示扫描到这里可以领取整批。
+      // 扫描到此处才能确定批长，完成队列还须容得下整批。
       ioLen |= (1ULL << 63);
     } else {
-      // 参数槽复用时清掉上一次提交留下的标记。
+      // 准备时已写入新长度，先清最高位，等提交时再标记末项。
       ioLen &= ~(1ULL << 63);
     }
   }
@@ -199,7 +199,7 @@ struct IoRingProcessState {
   std::vector<DirectReadSample> readSamples;
   // 留存首轮读列表，执行列表在布局重试中会被交换清空。
   std::vector<PiovArgs> readArgs;
-  // 收集遇到本挂载截断的请求，在共享锁内重新采样并读取。
+  // 读前已在截断的项延迟首读，读后截断序号变化的项重读，两者都在共享锁内执行。
   std::vector<PiovArgs> slowReads;
   // 本批出现过的文件节点号集合。
   folly::F14FastSet<uint64_t> distinctFiles;
@@ -357,7 +357,7 @@ class IoRing : public std::enable_shared_from_this<IoRing> {
         userInfo_(ui),
         // 同一环内所有请求使用注册时指定的读写方向。
         forRead_(read) {
-    // 按现有指针表达式检查尾部空间，越界时触发致命日志。
+    // 此处指针加法按 IoSqe 个数前移 sizeof(sem_t) 步，检查范围大于信号量实际字节数。
     XLOGF_IF(FATAL,
              (uintptr_t)(sqeSection + entries + sizeof(sem_t)) > (uintptr_t)(buf + size),
              "sem has a bad address {}, after whole shm starts at {} with {} bytes",
@@ -371,7 +371,7 @@ class IoRing : public std::enable_shared_from_this<IoRing> {
       // 初始化为进程间共享且初始无通知的信号量。
       sem_init(sem, 1, 0);
     }
-    // 两种视图都绑定该地址，指针删除器负责调用信号量销毁接口。
+    // owner 只控制初始化，两端的删除器都会对绑定的地址调用 sem_destroy。
     cqeSem.reset(sem);
   }
   // 按提交方标出的批尾领取完整任务，完成空间不足时保留整批。
@@ -387,7 +387,7 @@ class IoRing : public std::enable_shared_from_this<IoRing> {
   // up to maxIos IOs and maxBytes bytes in total (0 = no byte limit).
   // 工作协程在执行前调用一次，退出排队状态并尝试吸收相邻提交项。
   void startJob(IoRingJob &job, int maxIos, size_t maxBytes);
-  // 用环形距离计算已发布但尚未被客户端取走的完成项数。
+  // 分别读取两个游标估算未读项数，多个消费者仍须逐项竞争完成尾标。
   int cqeCount() const { return (cqeHead.load() + entries - cqeTail.load()) % entries; }
   // 头尾不等表示还有未领取项，是否能成批仍由领取策略决定。
   bool hasUnclaimedSqes() const { return sqeHead.load() != sqeTail.load(); }
@@ -404,7 +404,7 @@ class IoRing : public std::enable_shared_from_this<IoRing> {
       std::function<void(std::vector<Result<lib::ShmBufForIO>> &, const IoArgs *, const IoSqe *, int)> &&lookupBufs);
 
  public:
-  // 普通模式每次写入一个提交项并立即推进共享头标。
+  // 普通模式在 hf3fs_prep_io 内就发布单项，扫描线程可能在 hf3fs_submit_ios 通知前领取。
   bool addSqe(int idx, void *userdata) {
     // 串行同进程提交者的选槽与发布，守护进程通过原子游标观察结果。
     std::lock_guard lock(sqeMtx_);
@@ -491,9 +491,9 @@ class IoRing : public std::enable_shared_from_this<IoRing> {
   std::string mountName;
   // 每个共享数组的物理长度，可用容量比它少一。
   int entries;
-  // 正值要求固定批长，零按余量领取，负值指定可超时的目标批长。
+  // 非严格模式下，正值固定批长，零按余量领取，负值的绝对值是目标批长。
   int ioDepth;
-  // 负深度模式等待短批凑满的时长，零允许立即取短批。
+  // 注册时由毫秒换算，负深度下为零可立即取短批，非零只在后续领取时检查是否到期。
   Duration timeout;
   // 注册时提供的位标志，同时影响领取边界和读取语义。
   uint64_t flags;
@@ -515,7 +515,7 @@ class IoRing : public std::enable_shared_from_this<IoRing> {
   std::atomic_ref<int32_t> sqeHead;
   // 任务复制完描述符后推进，允许提交槽立即复用。
   std::atomic_ref<int32_t> sqeTail;
-  // 每写完一条完成记录后推进，供轮询和等待接口检查。
+  // 每写完一条就推进，即使是严格批次，客户端也可能先取走前几条结果。
   std::atomic_ref<int32_t> cqeHead;
   // 客户端以比较交换领取结果，成功后才计入输出。
   std::atomic_ref<int32_t> cqeTail;
@@ -536,7 +536,7 @@ class IoRing : public std::enable_shared_from_this<IoRing> {
   // a ring registered by fd keeps its client's doorbell pipe attached
   // 持有按描述符注册的管道句柄，路径注册时可为空。
   std::shared_ptr<void> doorbell;
-  // 打开轮询文件时核对映射身份，避免表下标复用后误绑新环。
+  // 通过 ioctl 将已打开的轮询文件绑定到环时核对映射身份，防止表下标复用后误绑。
   bool usesShm(const std::shared_ptr<lib::ShmBuf> &shm) const { return shm_ == shm; }
 
  private:
@@ -630,7 +630,7 @@ struct IoRingTable {
     auto idxRes = ioRings->alloc();
     // 表容量耗尽时不能发布新环。
     if (!idxRes) {
-      // 返回打开数量超限错误，注册方据此撤销已登记的共享区。
+      // 返回打开数量超限错误，虚拟目录随后尝试撤销已登记的共享区。
       return makeError(ClientAgentCode::kTooManyOpenFiles, "too many io rings");
     }
 

@@ -121,7 +121,7 @@ auto execRes =
 
 ```cpp
 completeSqes(sqes, res);
-// 完成队列已经可读，再尝试通知注册的轮询等待者。
+// 结果发布后再提示内核复查，其他消费者此时可能已取空完成队列。
 poll.publish();
 ```
 
@@ -145,7 +145,7 @@ poll.publish();
       XLOGF(FATAL, "failed to add cqe");
     }
   }
-  // 所有结果已计入完成队列，撤销对应的在途预留。
+  // 整批已逐项发布，客户端可能已消费部分结果，此时一次扣回整批预留。
   processing_ -= toProc;
   // 归还一个任务名额，后续扫描可继续领取。
   --outstandingJobs_;

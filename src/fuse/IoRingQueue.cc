@@ -107,7 +107,7 @@ std::vector<IoRingJob> IoRing::jobsToProc(int maxJobs, int maxOutstanding, int m
 
   XLOGF(DBG, "got {} sqes to proc", sqes);
 
-  // 自动批量模式下若已有任务等候出队，可把新提交留给它扩批。
+  // 全局任务队列积压达到合并阈值且本环还有未启动任务时，暂缓自动领取。
   if (ioDepth == 0 && holdIfQueued && queuedJobs_.load() > 0) {
     // 保留共享尾标，让工作协程决定实际追加数量。
     return jobs;
@@ -131,7 +131,7 @@ std::vector<IoRingJob> IoRing::jobsToProc(int maxJobs, int maxOutstanding, int m
         return jobs;
       }
     }
-    // 忙碌时提交量未达门槛就先积累，完成路径可传零绕过此门槛。
+    // 工作协程完成后尝试续领时把两项门槛都传零，但仍受前面的排队合并条件限制。
     if (minClaimIos > 0 && sqes < minClaimIos) {
       // don't claim tiny fragments while workers are busy; wait for a decent batch to form,
       // the worker completion path drains the ring unconditionally so nothing starves
@@ -167,13 +167,13 @@ std::vector<IoRingJob> IoRing::jobsToProc(int maxJobs, int maxOutstanding, int m
         if (toProc > iod) {
           // 当前任务只截取目标批长。
           toProc = iod;
-        // 未凑满且配置了等待时间才进入短批计时。
+        // 完成槽不足也会使可领数低于目标，配置了等待时间就按短批计时。
         } else if (toProc < iod && timeout.count()) {
           // 使用单调时钟判断等待窗口，避免系统时间调整影响。
           auto now = SteadyClock::now();
           // 首次发现短批时只记起点，不立即领取。
           if (!lastCheck_) {  // first time to find the (not enough) ios, wait till timeout
-            // 把起点保存在环上，供下一次扫描复查。
+            // 这里只记时，不安排定时唤醒，须等下一次调用 jobsToProc 才能复查。
             lastCheck_ = now;
             XLOGF(DBG, "io job {} to proc {} sqes {} available cqes {}", (void *)this, toProc, sqes, cqeAvail);
             // 退出本轮领取，等待新提交或后续扫描。
@@ -186,7 +186,7 @@ std::vector<IoRingJob> IoRing::jobsToProc(int maxJobs, int maxOutstanding, int m
           }
         }
 
-        // 凑满、无需等待或已经到期后结束本次计时。
+        // 满批、无需等待或超时都清除起点，若此时无完成槽，下次遇到短批仍须从头计时。
         lastCheck_ = std::nullopt;
       }
     }
@@ -250,7 +250,7 @@ void IoRing::startJob(IoRingJob &job, int maxIos, size_t maxBytes) {
   auto cqeAvail = entries - 1 - processing_ - cqeCount();
   // 追加量不能超过未领项数、完成空间或任务剩余名额。
   auto ext = std::min({sqeCount(), cqeAvail, maxIos - toProc});
-  // 字节上限为零时只使用项数限制。
+  // 字节上限只约束追加，设为零时仍受项数和完成容量限制。
   if (maxBytes) {
     // 从原批次开始累计请求字节，超限时也不会拆散原批次。
     size_t bytes = 0;
@@ -288,7 +288,7 @@ void IoRing::startJob(IoRingJob &job, int maxIos, size_t maxBytes) {
   XLOGF(DBG, "extended io job {} spt {} to proc {} by {}", (void *)this, job.sqeProcTail, toProc, ext);
 }
 
-// 按任务内顺序发布逐项结果，任务之间可按实际完成顺序返回。
+// 同环任务按取得完成锁的顺序发布，较晚领取的任务也可能先返回。
 void IoRing::completeSqes(const IoRingJob::Sqes &sqes, const std::vector<ssize_t> &res) {
   // 用最终批长结算预留，包含出队时追加的请求。
   auto toProc = static_cast<int>(sqes.size());
@@ -307,7 +307,7 @@ void IoRing::completeSqes(const IoRingJob::Sqes &sqes, const std::vector<ssize_t
         XLOGF(FATAL, "failed to add cqe");
       }
     }
-    // 所有结果已计入完成队列，撤销对应的在途预留。
+    // 整批已逐项发布，客户端可能已消费部分结果，此时一次扣回整批预留。
     processing_ -= toProc;
     // 归还一个任务名额，后续扫描可继续领取。
     --outstandingJobs_;
