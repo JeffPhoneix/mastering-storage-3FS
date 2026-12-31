@@ -203,7 +203,7 @@
 |---|---|---:|---|
 | 011 | storage/aio | 6 | [BatchReadJob.cc](../../src/storage/aio/BatchReadJob.cc#L345) |
 | 017 | storage/service · 数据缓存与缓冲 | 4 | [BufferPool.cc](../../src/storage/service/BufferPool.cc#L241) |
-| 034 | client/storage/blob · 数据缓冲区 | 2 | [DmaPoolAllocator.cc](../../src/client/storage/blob/DmaPoolAllocator.cc#L390) |
+| 034 | client/storage/blob · 数据缓冲区 | 2 | [DmaPoolAllocator.cc](../../src/client/storage/blob/DmaPoolAllocator.cc#L386) |
 | 046 | fuse · 内核通知与请求观测 | 15 | [FuseOps.cc](../../src/fuse/FuseOps.cc#L626) |
 
 ### [10 网络完成](10-network.md)

@@ -68,13 +68,11 @@
   FRIEND_TEST(TestDmaPoolAllocator, ConcurrentFuzzWithCoalesce)
 
 namespace hf3fs::storage::client {
-// 前置声明存储客户端的缓冲区类型，具体封装留到实现文件。
 class IOBuffer;
 }
 
 namespace hf3fs::storage::client::blob {
 
-// 允许下方的区间描述符指定负责填充它的池类型。
 class DmaPoolAllocator;
 
 // Internal: one allocated extent within a chunk. Used by the pool to track
@@ -117,12 +115,11 @@ struct DmaAllocResult {
   std::vector<DmaBlock> freeHandle;  // internal; passed back to free() unchanged
 };
 
-// 下方的自动归还对象只需持有池的非拥有指针。
 class DmaPoolAllocator;
 
 // RAII wrapper around DmaAllocResult: calls pool->free() on destruction.
 // Move-only. An empty Allocation (default-constructed or moved-from) is a no-op.
-// 由 EC 读结果或编码协程持有，所有使用切片的操作结束后才能释放。
+// EC 读和编码用它保留整批区间，单独复制 RDMABuf 只能延长底层内存的寿命。
 class Allocation {
  public:
   // 空对象尚未接管任何区间。
@@ -139,7 +136,7 @@ class Allocation {
 
   // 以业务视图列表非空判断是否有可用结果。
   explicit operator bool() const { return !result_.bufs.empty(); }
-  // 供读路径按序取出数据区和额外分片缓冲区。
+  // readEC 缺少输出区时取首项作输出，其余项按读计划分给辅助分片。
   std::vector<net::RDMABuf> &bufs() { return result_.bufs; }
   // 只读访问整批视图，不转交归还责任。
   const std::vector<net::RDMABuf> &bufs() const { return result_.bufs; }
@@ -192,14 +189,14 @@ class DmaPoolAllocatorConfig : public ConfigBase<DmaPoolAllocatorConfig> {
   CONFIG_HOT_UPDATED_ITEM(decay_time, 15_s);  // empty-chunk return delay
   // 保留指定数量的空块供突发请求复用，设为零允许全部淘汰。
   CONFIG_HOT_UPDATED_ITEM(resident_empty_chunks, 1u);
-  // 后台每轮重新读取周期，返回零时运行器结束循环。
+  // 每轮结束后重读周期，换算为零微秒时结束循环，后续调大也不会自动重启。
   CONFIG_HOT_UPDATED_ITEM(tick_interval, 1_s);
 
   // --- allocation tuning ---
   // Coalesce consecutive small entries (≤ 2*coalesce_bytes) into groups of
   // ≥ coalesce_bytes, reducing extent-carving overhead when the caller passes
   // many tiny fragments (e.g. EC parity). 0 disables coalescing.
-  // 小项累计到该字节数后成组切分，零表示各项独立分配。
+  // 不超过两倍阈值的项可跨过大项合并，阈值为零时按输入顺序逐项分配。
   CONFIG_HOT_UPDATED_ITEM(coalesce_bytes, 256_KB, [](auto v) {
     // 限制阈值以便用两倍阈值区分大项。
     return v <= 1_MB;
@@ -259,7 +256,7 @@ class DmaPoolAllocator {
   // alloc() calls; any waiter still queued (a contract violation, DFATAL'ed) is
   // woken with an error. The allocator must not be destroyed while any
   // alloc()/free() call may still be running.
-  // 停止接收申请并等待后台退出，调用者须事先归还所有在用区间。
+  // 只等待后台任务退出，调用方须在停机前结束在途申请并归还全部区间。
   CoTask<void> stop();
 
   // Allocate one block per entry in `sizes` — all or nothing. The returned vector
@@ -286,7 +283,7 @@ class DmaPoolAllocator {
   // until the first suspension point.
   //
   // Implemented as startAlloc() + AllocHandle::wait().
-  // 一次申请全部切片，超时仅用于等候准入，成功结果须整批归还。
+  // 整批申请并按输入顺序返回切片，限时等待只覆盖队列授权，不含整块注册。
   CoTryTask<DmaAllocResult> alloc(std::span<const uint32_t> sizes, std::optional<Duration> timeout = std::nullopt);
 
   // Result of startAlloc(): either the allocation completed synchronously
@@ -304,7 +301,7 @@ class DmaPoolAllocator {
     AllocHandle &operator=(AllocHandle &&o) noexcept;
 
     // True when startAlloc completed the allocation without any suspension point.
-    // 初次分流时表示无需等待，消费后也可能为空，不能据此重复取值。
+    // 仅供首次选择 take 或 wait，排队后即使已获授权也须调用 wait。
     bool ready() const { return pending_ == nullptr; }
     // Valid iff ready(): moves the result out; the handle becomes inert.
     // 只对同步完成的句柄调用一次，取走结果后由调用者归还。
@@ -312,7 +309,7 @@ class DmaPoolAllocator {
     // Valid iff !ready(): runs the slow path (queue wait, chunk materialization).
     // Consumes the handle state — call at most once and co_await the returned
     // task (dropping it unawaited leaks a queued waiter). Same errors as alloc().
-    // 立即转移待完成状态，返回的任务必须被等待才能执行排队和预留清理。
+    // 调用即转交节点和预留，必须等待返回的任务，原句柄析构时已无法代为撤销。
     CoTryTask<DmaAllocResult> wait();
 
    private:
@@ -339,7 +336,7 @@ class DmaPoolAllocator {
   // here and the returned handle is ready(); callers driven by a batch
   // collector can then skip the Blocked/Resumed round-trip entirely. Otherwise
   // the handle is pending and wait() continues where startAlloc left off.
-  // 同步复制长度并尝试准入，返回成功句柄仍可能需要异步注册。
+  // 各项字节数须为正且总和不超过一块，成功句柄可能仍在排队或等待注册。
   Result<AllocHandle> startAlloc(std::span<const uint32_t> sizes, std::optional<Duration> timeout = std::nullopt);
 
   // Free an allocation returned by alloc(). The DmaAllocResult must be passed
@@ -368,7 +365,7 @@ class DmaPoolAllocator {
 
   // 保存内部切分顺序与调用方原始顺序之间的对应关系。
   struct CoalescedSizes {
-    // 按实际申请区间的顺序排列，独立大项排在小项组之前。
+    // 按切分顺序保存各组字节数，仅启用合并时才将独立大项排在小项组之前。
     std::vector<uint32_t> merged;   // sizes for tryAdmit (fewer than input if coalesced)
     // 以输入下标查组号，组号同时索引合并长度和预留位置。
     std::vector<uint32_t> groupOf;  // groupOf[i] = index into merged for original sizes[i]
@@ -529,7 +526,7 @@ class DmaPoolAllocator {
   // Admission quota: cap minus fragmentation headroom, but never below
   // one chunk so that a single block of up to chunk_bytes stays admissible.
   // Tick-latched snapshot; refreshed only in tick().
-  // 读取扣除碎片预留后的额度，比较的是本批申请量与已有实际占用之和。
+  // 准入按已有占用加本批申请量检查，吸收尾段后实际占用可能超过此额度。
   uint64_t admitCapBytes() const { return admitCapBytes_.load(std::memory_order_relaxed); }
 
   // All private methods below require mu_ held (no co_await inside them).
@@ -544,7 +541,7 @@ class DmaPoolAllocator {
   // 接管慢路径状态，在所有引用块注册成功后才交付切片。
   CoTryTask<DmaAllocResult> finishAlloc(std::unique_ptr<PendingState> st);
   // Roll back a pending allocation whose handle was dropped without wait().
-  // 未启动等待任务就丢弃句柄时，撤销排队或已经获得的预留。
+  // 在调用 wait 前丢弃句柄时，撤销排队或已经获得的预留。
   void cancelPending(std::unique_ptr<PendingState> st);
   // Build the caller-visible result from a fully-materialized reservation.
   // Lock-free: the reservation's live extents pin every referenced chunk, and

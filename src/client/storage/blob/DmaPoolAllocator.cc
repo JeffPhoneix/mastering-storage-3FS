@@ -39,7 +39,7 @@ monitor::CountRecorder dma_alloc_timeout{"blob_client.dma_pool.alloc_timeout", t
 monitor::CountRecorder dma_alloc_failed{"blob_client.dma_pool.alloc_failed", true};  // chunk materialization failed
 
 // Latency
-// 从合法请求进入分配流程计时，慢路径包含等待和注册耗时。
+// 从校验通过后计时，未调用 wait 就丢弃的慢路径句柄不产生耗时样本。
 monitor::LatencyRecorder dma_alloc_latency{"blob_client.dma_pool.alloc_latency"};
 // 每个对外切片采样一次实际字节数，含组尾吸收的余量。
 monitor::DistributionRecorder dma_alloc_size{"blob_client.dma_pool.alloc_size"};
@@ -83,7 +83,7 @@ CoTryTask<void> DmaPoolAllocator::start(folly::Executor::KeepAlive<> executor) {
                            "dma_pool: chunk_bytes {} must be positive and fit in uint32_t",
                            config_.chunk_bytes());
   }
-  // 未提供执行器时保留同步分配能力，容量快照不会周期刷新。
+  // 执行器只供后台维护使用，未提供时仍可排队和注册，但不会周期刷新容量或淘汰空块。
   if (executor) {
     // 让运行器持有执行器引用，供周期任务调度和停机等待。
     bgRunner_ = std::make_unique<BackgroundRunner>(executor);
@@ -149,11 +149,9 @@ DmaPoolAllocator::CoalescedSizes DmaPoolAllocator::coalesceSizes(std::span<const
     CoalescedSizes r;
     // 每个原始长度直接对应一次区间切分。
     r.merged.assign(sizes.begin(), sizes.end());
-    // 为每个输入下标保留一个组号位置。
     r.groupOf.resize(sizes.size());
     // 逐项建立恒等映射，后续无需区分是否启用了合并。
     for (size_t i = 0; i < r.groupOf.size(); ++i) r.groupOf[i] = static_cast<uint32_t>(i);
-    // 直接返回原顺序，避免进入小项收集流程。
     return r;
   }
   // 仅严格超过两倍阈值的项单独分配，等于边界的项仍可合并。
@@ -174,7 +172,6 @@ DmaPoolAllocator::CoalescedSizes DmaPoolAllocator::coalesceSizes(std::span<const
   std::vector<SmallEntry> smalls;
   // 遍历全部输入，第一轮只给大项确定最终组号。
   for (size_t i = 0; i < sizes.size(); ++i) {
-    // 取本项字节数与独立分配边界比较。
     uint32_t s = sizes[i];
     // 大项独占一区间，避免再把其他小项拼到其后。
     if (s > largeThreshold) {
@@ -209,9 +206,8 @@ DmaPoolAllocator::CoalescedSizes DmaPoolAllocator::coalesceSizes(std::span<const
         // 通过原始下标将不一定相邻的输入指向同一组。
         r.groupOf[smalls[k].origIdx] = groupIdx;
       }
-      // 清空本组累计量，下一项从零开始计数。
+      // 已登记的小项不再参与下一组的长度计算和下标回填。
       acc = 0;
-      // 下一组从尚未消费的首个小项开始。
       batchStart = j + 1;
     }
   }
@@ -270,7 +266,7 @@ struct DmaPoolAllocator::PendingState {
 // startAlloc (Phase 1): admission under one lock acquisition, no suspension.
 // mu_ is never held across anything slow; the fast path builds the result
 // lock-free like alloc() always did.
-// 同步完成校验、分组和准入，供批处理调用方判断是否需要挂起。
+// 同步尝试整批准入，allocateDma 只把未就绪的句柄交给事务上下文等待。
 Result<DmaPoolAllocator::AllocHandle> DmaPoolAllocator::startAlloc(std::span<const uint32_t> sizes,
                                                                    std::optional<Duration> timeout) {
   // 没有任何切片的请求无法形成有效分配结果。
@@ -295,7 +291,7 @@ Result<DmaPoolAllocator::AllocHandle> DmaPoolAllocator::startAlloc(std::span<con
   // chunk_bytes) guarantees an empty pool can always satisfy it in one fresh
   // chunk — both on quota and placement. So there is no "never satisfiable"
   // outcome to reject up front, and the wait-queue head always converges.
-  // 即使池可登记多个大块，单批需求仍限定在一块容量以内。
+  // 上限约束整批申请的字节总和，各组仍可分布在不同大块上。
   if (total > chunkBytes_) {
     XLOGF(ERR, "dma_pool: requested total {} bytes exceeds chunk_bytes {}", total, chunkBytes_);
     // 返回参数错误，避免超大请求进入队首阻塞后续请求。
@@ -308,7 +304,7 @@ Result<DmaPoolAllocator::AllocHandle> DmaPoolAllocator::startAlloc(std::span<con
   auto st = std::make_unique<PendingState>();
   // 从此处开始记录分组、争锁和后续完成耗时。
   st->allocBegin = SteadyClock::now();
-  // 保存相对时长，真正排队等待时才启动超时机制。
+  // 排队超时从 waitForGrant 启动定时器算起，入队到等待任务开始执行之间的时间不计入。
   st->timeout = timeout;
   // 复制输入以便同步返回后仍能按原长度切片。
   st->sizes.assign(sizes.begin(), sizes.end());
@@ -395,7 +391,7 @@ CoTryTask<DmaAllocResult> DmaPoolAllocator::finishAlloc(std::unique_ptr<PendingS
   if (st->waiter) {
     // 借用待完成状态中的节点，整个等待期间其地址不变。
     auto &waiter = *st->waiter;
-    // 不持池锁挂起，让归还路径和取消回调都能操作队列。
+    // 锁外等候授权，未设时限时取消可直接向上传播，跳过下方未授权分支。
     co_await waitForGrant(waiter, st->timeout);
     // 唤醒也可能来自停机或取消，不能仅凭收到通知就使用预留。
     if (!waiter.granted.load()) {
@@ -495,7 +491,7 @@ CoTryTask<DmaAllocResult> DmaPoolAllocator::finishAlloc(std::unique_ptr<PendingS
       rollbackAll(rsv);
       // 依赖者也按一次申请失败计数。
       dma_alloc_failed.addSample(1);
-      // 返回共享块注册错误，此处读取块号依赖回滚后对象仍然存活。
+      // 若本批退回了失败块的最后一段，回滚已删除该块，此处格式化错误仍会读取 c->id。
       co_return MAKE_ERROR_F(StorageClientCode::kMemoryError, "chunk {} materialization failed", c->id);
     }
   }
@@ -536,7 +532,7 @@ DmaAllocResult DmaPoolAllocator::buildResult(std::span<const uint32_t> sizes,
   // 归还记录只需按实际切分的组数保留空间。
   allocResult.freeHandle.reserve(nGroups);
 
-  // 按原请求顺序依次交付，确保 EC 读能按约定取首块作为数据区。
+  // 按原顺序还原切片，readEC 仅在缺少输出区时才把首项用作数据区。
   for (size_t i = 0; i < sizes.size(); ++i) {
     // 查出本项对应的合并区间。
     uint32_t g = groupOf[i];
@@ -559,7 +555,6 @@ DmaAllocResult DmaPoolAllocator::buildResult(std::span<const uint32_t> sizes,
   // Build freeHandle from placements: one block per merged group.
   // 逐组生成整段归还凭据，不为同组的各个子视图重复登记。
   for (auto &p : rsv.placements) {
-    // 每轮单独组装一条可定位到原块的记录。
     DmaBlock blk;
     // 保留覆盖组内全部成员及尾段的注册视图。
     blk.buf_ = p.chunk->buf.subrange(p.offset, p.bytes);
@@ -571,7 +566,6 @@ DmaAllocResult DmaPoolAllocator::buildResult(std::span<const uint32_t> sizes,
     blk.chunkId = p.chunk->id;
     // 记录整组起点，不能使用组内最后一个切片的偏移。
     blk.byteOff = p.offset;
-    // 将已填完的凭据移入本批归还列表。
     allocResult.freeHandle.push_back(std::move(blk));
   }
   // 两个列表长度可能不同，必须作为同一批结果管理。
@@ -582,7 +576,7 @@ DmaAllocResult DmaPoolAllocator::buildResult(std::span<const uint32_t> sizes,
 // without awaiting wait(). Mirrors the timeout cleanup in finishAlloc: unlink
 // the waiter if still queued, otherwise return the (possibly just-granted)
 // reservation.
-// 句柄在启动等待任务前被丢弃时，撤销仍归它负责的申请。
+// 仅在句柄尚未调用 wait 时撤销申请，调用后即使任务还没运行也已接管清理责任。
 void DmaPoolAllocator::cancelPending(std::unique_ptr<PendingState> st) {
   // 与并发授权互斥，避免在判断节点状态后又被转入预留。
   std::lock_guard g(mu_);
@@ -599,7 +593,7 @@ void DmaPoolAllocator::cancelPending(std::unique_ptr<PendingState> st) {
       rollbackAll(st->waiter->rsv);
     }
   } else {
-    // 直接准入后还未注册的请求，其预留保存在请求自身。
+    // 直接获准的申请即使只在等待其他请求注册共享块，也要退还已计费的区间。
     rollbackAll(st->rsv);
   }
   // 移除队首或释放区间后立即尝试推进后继请求。
@@ -607,7 +601,7 @@ void DmaPoolAllocator::cancelPending(std::unique_ptr<PendingState> st) {
 }
 
 // alloc: allocate one block per entry in `sizes`, all or nothing.
-// 为不需要同步分流的调用者封装一次完整的整批申请。
+// 提供一次等待即可取得结果的接口，Blob 客户端的 allocateDma 直接调用 startAlloc 分流。
 CoTryTask<DmaAllocResult> DmaPoolAllocator::alloc(std::span<const uint32_t> sizes, std::optional<Duration> timeout) {
   // 先同步检查入参并尝试占用整批空间。
   auto handle = startAlloc(sizes, timeout);
@@ -666,7 +660,7 @@ bool DmaPoolAllocator::tryAdmit(std::span<const uint32_t> sizes, Reservation &rs
       // 记录创建责任，供完成阶段注册或失败时清理。
       rsv.spawned.push_back(c);
     }
-    // 从最适合的空闲段头部切出本组，同时得到含尾段的实际长度。
+    // 每组独立吸收短尾，后续组即使计入了总需求也可能因此放不下。
     auto [off, actual] = c->alloc(bytes, minExt);
     // 按合并组顺序保存切分结果，方便切片和精确回滚。
     rsv.placements.push_back({c, off, actual});
@@ -685,7 +679,7 @@ bool DmaPoolAllocator::tryAdmit(std::span<const uint32_t> sizes, Reservation &rs
 void DmaPoolAllocator::undoReservation(Reservation &rsv) {
   // 遍历本轮已成功切出的部分区间。
   for (auto &p : rsv.placements) {
-    // 按实际长度退回，必要时把重新空出的活动块转回空闲状态。
+    // 按实际长度退回，若本轮启用的空块再次变空，markEmpty 会重置其空闲起点。
     releaseExtent(p.chunk, p.offset, p.bytes);
   }
   // 清除已失效的位置，队首下次重试从空预留开始。
@@ -770,9 +764,7 @@ DmaPoolAllocator::Chunk *DmaPoolAllocator::pickChunk(uint32_t bytes) {
     if (c->largestRun < bytes) continue;
     // 首个合格块直接作为后续比较的基准。
     if (!best) {
-      // 暂借表中对象，不改变它的所有权或状态。
       best = c.get();
-      // 跳过与自身的优先级比较。
       continue;
     }
     // 取现有候选状态，与当前块按同一规则排序。
@@ -786,7 +778,6 @@ DmaPoolAllocator::Chunk *DmaPoolAllocator::pickChunk(uint32_t bytes) {
     int pBest = prio(bestState), pCur = prio(s);
     // 更高优先级覆盖旧候选，不受剩余空间多少影响。
     if (pCur < pBest) {
-      // 保存当前块供下一轮继续比较。
       best = c.get();
     // 同一状态下再决定怎样集中占用或保留空块。
     } else if (pCur == pBest) {
@@ -1100,7 +1091,7 @@ CoTryTask<DmaAllocResult> DmaPoolAllocator::AllocHandle::wait() {
   XLOGF_IF(FATAL, pending_ == nullptr, "AllocHandle::wait called on a ready or consumed handle");
   // Not a coroutine: the returned task owns the pending state, so the handle
   // may be destroyed before the task is awaited.
-  // 返回任务拥有排队节点，调用者必须等待它执行完清理或交付。
+  // 已直接获准的请求没有排队节点，任务仍须完成自建块注册或等待共享块就绪。
   return pool_->finishAlloc(std::move(pending_));
 }
 
@@ -1185,14 +1176,14 @@ void DmaPoolAllocator::drain() {
     auto &w = waitQ_.front();
     // 使用当前可用额度和连续空间重试，失败时本轮部分切分已撤销。
     if (!tryAdmit(w.sizes, w.rsv)) {
-      // 没有任何已用字节仍无法准入时，后续归还无法解除阻塞。
+      // 空池也可能因前一组吸收短尾且无法再开一块而放不下后续组。
       if (allocBytes_ == 0) {
         DMA_DFATAL("drain: pool is completely free but can't admit head waiter ({} blocks, {} bytes) — bug?",
                    w.sizes.size(),
                    totalBytes(w.sizes));
         // 异常诊断后若继续执行，摘除无法满足的队首。
         waitQ_.pop_front();
-        // 不设置授权标志，等待者恢复后走未获准分支。
+        // 保持未授权，若恢复时池未停机，finishAlloc 会按 kTimeout 返回。
         w.baton.post();
         // 让后续请求仍有机会获得资源。
         continue;
@@ -1236,7 +1227,7 @@ CoTask<void> DmaPoolAllocator::waitForGrant(Waiter &w, std::optional<Duration> t
                                          // 记录本次唤醒由取消引起，供等待恢复后传播。
                                          cancelled = true;
                                        }
-                                       // 解除池锁再通知，让恢复后的清理路径能够重新加锁。
+                                       // 解锁后只唤醒本请求，回调本身不调用 drain 重试新队首。
                                        w.baton.post();
                                      }};
       // 等待授权、停机或取消中的一方发出通知。
@@ -1244,19 +1235,17 @@ CoTask<void> DmaPoolAllocator::waitForGrant(Waiter &w, std::optional<Duration> t
     }
     // 回调已退出作用域，只有取消成功摘链时才走取消传播路径。
     if (cancelled) {
-      // 向包裹等待过程的协程报告取消，让外层决定如何接收。
+      // 限时路径用 co_awaitTry 接收取消，无时限路径则沿 co_await 向上传播。
       co_yield folly::coro::co_cancelled;
     }
   };
 
   // 未指定时长则直接等待，不额外包裹定时器或捕获取消异常。
   if (!timeout) {
-    // 仍使用当前任务的取消令牌，未设置时限也可以被取消。
     co_await waitImpl();
-    // 结束无限期等待分支，跳过下方超时处理。
     co_return;
   }
-  // 将相对时长转换为微秒，零时长也通过定时器路径处理。
+  // 零时长也走限时等待，若 drain 已先授予预留，完成协程仍可继续注册。
   auto timeoutDur = std::chrono::duration_cast<std::chrono::microseconds>(*timeout);
   // co_awaitTry captures any exception from timeoutNoDiscard. After this,
   // w.granted tells us: true = granted by drain(), false = timeout/cancel.
@@ -1264,7 +1253,6 @@ CoTask<void> DmaPoolAllocator::waitForGrant(Waiter &w, std::optional<Duration> t
   auto result = co_await folly::coro::co_awaitTry(folly::coro::timeoutNoDiscard(waitImpl(), timeoutDur));
   // 仅等待任务报告异常时才需要辨别异常来源。
   if (result.hasException()) {
-    // 取出异常信息以区分正常超时、取消和意外失败。
     auto &exc = result.exception();
     // 超时和操作取消属于预期结束方式，其他异常需要额外诊断。
     if (!exc.is_compatible_with<folly::FutureTimeout>() && !exc.is_compatible_with<folly::OperationCancelled>()) {
