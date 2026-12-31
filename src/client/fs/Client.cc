@@ -81,7 +81,7 @@ class StatCache {
       // 重新持锁，把代数复查与写入合在一起，防止清空插在两者之间。
       std::lock_guard lock(mutex_);
       // A reply issued before a local mutation must not repopulate the cache.
-      // 等待期间发生过失效就放弃回填，避免旧属性再次对新请求可见。
+      // 失效前发出的查询不能回填，同一代内对同一键的并发查询仍以后回填的结果为准。
       if (generation == generation_) entries_.set(key, Entry{*result, issued});
     }
     // 即使代数变化也将本次查询的实际回复交给原调用者。
@@ -154,7 +154,7 @@ Result<Void> planBatch(const meta::Inode &inode,
                        uint64_t &offset,
                        uint64_t end,
                        MakeIO &&makeIO) {
-  // 单次字节上限为零会使偏移无法前移，直接拒绝规划。
+  // 存储层也用批字节上限校验单项，零上限会让下面的循环无法前进。
   if (!maxIoBytes) return makeError(StorageClientCode::kInvalidArg, "max_batch_bytes = 0");
   // 整个批次依据句柄快照中的文件布局定位数据。
   const auto &file = inode.asFile();
@@ -164,7 +164,7 @@ Result<Void> planBatch(const meta::Inode &inode,
   for (uint64_t bufferOffset = 0; offset < end && bufferOffset < buffer.size();) {
     // 先由文件偏移计算条带引用，再通过本次路由快照取得物理链号。
     auto chainId = file.getChainId(inode, offset, routing);
-    // 布局非法或链表不可用时整批放弃，已经规划的片段尚未发送。
+    // 块长或条带宽度为零、链引用无法解析时放弃本批，已规划的片段尚未发送。
     RETURN_ON_ERROR(chainId);
     // 由节点号、布局版本和块序号构造存储键。
     auto chunkId = file.getChunkId(inode.id, offset);
@@ -172,7 +172,7 @@ Result<Void> planBatch(const meta::Inode &inode,
     RETURN_ON_ERROR(chunkId);
     // 从绝对字节偏移换算出本次操作在块内的起点。
     const uint64_t chunkOffset = offset % chunkSize;
-    // 同时受块尾、请求终点、缓冲区余量和单次传输上限约束。
+    // 先看块尾、请求终点和缓冲余量，单项字节上限还可能把同一块内的区间再切成多片。
     const uint64_t length = std::min({chunkSize - chunkOffset, end - offset, buffer.size() - bufferOffset, maxIoBytes});
     // 将连续缓冲区切片交给回调创建操作，此处尚未提交数据。
     makeIO(*chainId, storage::ChunkId(*chunkId), chunkOffset, length, buffer.ptr() + bufferOffset);
@@ -347,7 +347,7 @@ CoTryTask<meta::Inode> checkBlobDirectory(std::shared_ptr<Inner> inner,
     // 布局变化后旧链上的结果不再可靠，要求调用者重新取得目录信息。
     co_return makeError(MetaCode::kInvalidFileLayout, "blob directory layout changed");
   }
-  // 在拿到响应后核算整次查询耗时，避免旧存活证明跨越回收保护窗口。
+  // 从发起查询算到格式和布局检查结束，恰好达到上限的回复仍可用于权限判断。
   if (BootClock::now() - requestedAt > inner->config->blob_dir_stat_max_age()) {
     // 超龄回复按超时处理，即使其中的权限仍允许访问。
     co_return makeError(MetaCode::kOperationTimeout, "blob directory stat exceeded blob_dir_stat_max_age");
@@ -432,7 +432,7 @@ CoTryTask<BlobScan> scanBlobs(std::shared_ptr<Inner> inner, flat::UserInfo user,
   auto directory = co_await checkBlobDirectory(inner, user, inode, meta::AccessType::READ, std::nullopt);
   // 初次验证失败就不解析链，也不交付半初始化游标。
   CO_RETURN_ON_ERROR(directory);
-  // 复制目录索引布局，避免依赖临时节点或后续路由切换。
+  // 保留首次查到的索引布局供逐页比较，链上目标仍由存储层按当轮路由选择。
   auto layout = directory->asDirectory().layout;
   // 闭包按值保留原环境和检查条件，之后各页使用相同身份。
   BlobScan::Check check = [inner, user, inode, layout] {
@@ -618,7 +618,7 @@ CoTryTask<uint64_t> File::read(std::string &data, uint64_t offset, bool fillZero
     CO_RETURN_AND_LOG_ON_ERROR(planned);
     // 等待存储层批读和重试完成，批级成功后还要查看各片段长度。
     CO_RETURN_AND_LOG_ON_ERROR(co_await inner_->storage->batchRead(batch, user_, readOptions));
-    // 只有准备把缺块解释为空洞时才额外核对当前布局。
+    // 补零模式下只要本批有缺块就复查一次布局，单纯短读不会触发查询。
     if (std::any_of(batch.begin(), batch.end(), isHole)) {
       // Migration removes the chunks of an old layout; they must not read as holes.
       // 直接按节点号查元数据，避免缓存旧布局把迁移后的缺块误判为空洞。
@@ -671,7 +671,7 @@ CoTryTask<uint64_t> File::read(std::string &data, uint64_t offset, bool fillZero
     // 先完成前缀复制再结束短读，保留最后一段实际读到的字节。
     if (shortRead) break;
   }
-  // 正常读完或短读后暂存访问时间，留待同步或关闭发布。
+  // 正常读完或短读后暂存访问时间，只读句柄须显式同步或关闭才会上报。
   readTime_ = UtcClock::now();
   // 返回有效字节数，调用者不应使用缓冲区中其余旧内容。
   co_return readLength;
@@ -699,7 +699,7 @@ CoTryTask<Void> File::write(std::string_view data,
   const auto routing = inner_->mgmtd->getRoutingInfo()->raw();
   // 取写侧字节上限，读配置不参与本次拆分。
   const uint64_t maxIoBytes = inner_->config->storage().traffic_control().write().max_batch_bytes();
-  // 等待一个池缓冲，直到上批写完成才会覆盖其中的数据。
+  // 空写也会先申请缓冲，非空写在批次之间复用它。
   auto rdmabuf = co_await inner_->rdmabufPool->allocate();
   // 没有可用内存时返回分配错误，本次尚未标记写入。
   if (!rdmabuf) co_return makeError(StorageClientCode::kMemoryError, "failed to allocate write buffer");
@@ -739,7 +739,7 @@ CoTryTask<Void> File::write(std::string_view data,
     // Mark it before awaiting: retry backoff can throw OperationCancelled.
     // 在可能取消的等待之前留下写时间，使后续发布能校准部分生效的写入。
     writeTime_ = UtcClock::now();
-    // 按打开者身份和调用者选项等待批写，期间不可复用缓冲区。
+    // 链式复制客户端可按目标再组批并重试失败项，整个等待期间都要保留本批源数据。
     auto result = co_await inner_->storage->batchWrite(batch, user_, options);
     // 批级失败保留写时间，不能据此推断存储完全未变。
     CO_RETURN_AND_LOG_ON_ERROR(result);
@@ -779,15 +779,15 @@ CoTryTask<Void> File::publish(bool close) {
   };
   // A failed batch may have extended storage beyond localLength_. Omit the
   // length hint so meta queries storage, including after cancellation.
-  // 关闭请求带上会话号，元数据客户端可为可重试的会话关闭错误排队补偿。
+  // 带会话的关闭若经前台重试仍返回可重试错误，元数据客户端会将原请求排入后台队列。
   auto result = co_await (close ? inner_->meta->close(user_, inode_.id, sessionId_, written, readTime_, writeTime_)
                                 // 同步不传本地长度提示，写过时由元数据端核实长度，避免漏掉部分写入。
                                 : inner_->meta->sync(user_, inode_.id, written, readTime_, writeTime_, std::nullopt));
-  // 请求失败保留句柄上的时间和会话号，不能将其当作确认成功。
+  // 前台失败保留时间和会话号，后台关闭即使随后成功也不会回写此句柄。
   CO_RETURN_AND_LOG_ON_ERROR(result);
   // 发布成功后整体替换节点，使后续分块采用返回的布局。
   inode_ = std::move(*result);
-  // 以回复中的长度重建本地视图，允许反映其他操作造成的缩短。
+  // 直接采用回复长度，普通同步会补查延迟确定的文件尾，关闭路径不做这一步。
   localLength_ = inode_.asFile().length;
   // 清除本次已提交的访问时间，避免下次重复发布。
   readTime_.reset();
@@ -809,7 +809,7 @@ Result<Void> Client::start() {
   RETURN_AND_LOG_ON_ERROR(net::IBManager::start(config.ib_devices()));
   // 将默认身份复制给管理会话和后续管理请求。
   inner->userInfo = userInfo_;
-  // 建立最多容纳六十四个缓冲的池，每个缓冲的容量为六十四兆字节。
+  // 缓冲池初始可同时借出 64 块，每块 64 MiB，借用时按需分配和注册。
   inner->rdmabufPool = net::RDMABufPool::create(64_MB, 64);
 
   // 查询物理主机名，用于生成客户端标识并标注会话所属主机。
@@ -877,7 +877,7 @@ Result<Void> Client::start() {
     // 向启动方返回错误，由局部环境负责停止此前建立的管理连接。
     return makeError(StatusCode::kIOError, "failed to start filesystem storage client");
   }
-  // 仅原始链式复制客户端及其对象包装实现能直接访问目录索引。
+  // 链式复制客户端及其事务子类可直接列索引，Blob 后端则通过内部事务客户端访问索引。
   if (dynamic_cast<storage::client::StorageClientImpl *>(inner->storage.get()) ||
       dynamic_cast<storage::client::blob::StorageClientBlobImpl *>(inner->storage.get())) {
     // 目录协议复用存储客户端和暂存池，供上传会话与直接目录操作使用。
@@ -901,7 +901,7 @@ Result<Void> Client::start() {
   return Void{};
 }
 
-// 显式停止当前环境，持有它的旧句柄仍能识别停机状态。
+// 停机标志供析构和对象目录检查使用，普通文件读写不检查它，调用者须先结束请求并关闭文件。
 void Client::stop() {
   // 未启动时无需清理，重复停止由环境内部的原子标志过滤。
   if (inner_) inner_->stop();
@@ -1049,7 +1049,7 @@ CoTryTask<meta::Inode> Client::rename(const Path &src, const Path &dst, uint8_t 
 CoTryTask<meta::Inode> Client::rename(const flat::UserInfo &user, const Path &src, const Path &dst, uint8_t flags) {
   // 同时清除源、目标及其子树的旧缓存，避免只清理一个路径。
   SCOPE_EXIT { inner_->statCache.invalidate(); };
-  // 两侧均从根解析，关闭移入回收站选项，旧服务未返回节点时由客户端补查目标。
+  // 两侧均从根解析且不走回收站，旧服务未返回节点时另查目标，期间同名项可能已被替换。
   co_return co_await inner_->meta->rename(user, meta::InodeId::root(), src, meta::InodeId::root(), dst, false, flags);
 }
 

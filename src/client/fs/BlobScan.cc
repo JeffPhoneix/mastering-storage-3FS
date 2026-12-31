@@ -28,9 +28,9 @@ Result<BlobScan> BlobScan::create(std::shared_ptr<storage::client::StorageClient
   if (!storage) return makeError(StatusCode::kInvalidArg, "blob scan requires storage");
   // Like BlobDirectory, list the index namespace through the raw CR client: a Blob
   // backend cannot address it, and other backends are rejected rather than listed.
-  // 直接使用链式复制后端时无需换入口。
+  // 事务客户端继承链式复制实现，可直接沿用它的列块接口。
   auto index = storage;
-  // 对象数据后端包装了原始客户端，索引块须绕开对象数据寻址。
+  // Blob 后端须改用内部事务客户端，绕开对象数据的寻址规则。
   if (auto *blob = dynamic_cast<storage::client::blob::StorageClientBlobImpl *>(storage.get())) {
     // 别名指针访问内部客户端，同时继续持有外层对象的控制块。
     index = std::shared_ptr<storage::client::StorageClient>(storage, &blob->getRawClient());
@@ -59,9 +59,9 @@ Result<BlobScan> BlobScan::create(std::shared_ptr<storage::client::StorageClient
   chains.reserve(stripes->size());
   // 逐个解析布局指定的索引，不能忽略某条链而返回不完整的目录。
   for (auto stripe : *stripes) {
-    // 用布局固定的表号和版本解释条带值，避免套用最新链表。
+    // 保留布局给出的表号和版本，非零表号配零版本时取这份快照中的最新版。
     const flat::ChainRef ref(layout.tableId, layout.tableVersion, stripe);
-    // 由路由层区分直接链号与需要查表的引用。
+    // 表号和版本都为零时直接取链号，解析成功并不表示链上已有可用目标。
     auto chain = routing->raw()->getChainId(ref);
     // 任一引用无法解析时，已收集的部分链也不能用于扫描。
     if (!chain) {
@@ -91,7 +91,7 @@ BlobScan::BlobScan(std::shared_ptr<storage::client::StorageClient> storage,
   begin_ = std::move(begin);
   // 排序使同一链的多个条带相邻，便于一次去重。
   std::sort(chains.begin(), chains.end());
-  // 每条物理链只查一次范围，防止重复返回同一索引。
+  // 同一物理链只建一个游标，否则多个槽会重复枚举同一批名称。
   chains.erase(std::unique(chains.begin(), chains.end()), chains.end());
   // 为各链分别复制右端点，后续进度互不影响。
   for (auto chain : chains) pending_.push_back(Cursor{chain, end});
@@ -118,7 +118,7 @@ CoTryTask<std::vector<BlobDirectory::BlobEntry>> BlobScan::next(size_t limit) {
   SCOPE_EXIT { busy_.clear(std::memory_order_release); };
   // 禁止零额度，确保空结果只能表示遍历结束。
   if (!limit) co_return makeError(StatusCode::kInvalidArg, "blob scan limit must be positive");
-  // 即使队列已空也先复核目录，避免删除或撤权被结束页掩盖。
+  // 文件系统入口每次取页只复查一次目录，即使队列已空也可能返回鉴权错误。
   if (check_) CO_RETURN_ON_ERROR(co_await check_());
   // 通过入口检查后才开始统计实际扫描操作。
   auto guard = blobdir::detail::recordOp("scan");
@@ -138,7 +138,7 @@ CoTryTask<std::vector<BlobDirectory::BlobEntry>> BlobScan::nextImpl(size_t limit
   constexpr size_t kMaxBatchSize = 1024;
   // 取调用者上限和内部上限中较小者作为所有链共享的额度。
   const size_t budget = std::min(limit, kMaxBatchSize);
-  // 若本轮只扫到空链，继续探查队列中尚未访问的链。
+  // 整轮为空就移除已耗尽的链并继续，后续轮次失败也不会重新加入这些链。
   while (!pending_.empty()) {
     // Share a single batch budget across chains rather than fetching limit items
     // from every chain. Rotate unfinished chains so small limits remain fair.
@@ -172,7 +172,7 @@ CoTryTask<std::vector<BlobDirectory::BlobEntry>> BlobScan::nextImpl(size_t limit
     for (size_t i = 0; i < count; ++i) {
       // 取出存储层写回该操作的独立结果。
       const auto &listed = ops[i].result;
-      // 批量接口可能正常返回但单链重试耗尽，此时保留整轮原游标。
+      // 单链报错时本轮游标都不推进，调用者用相同额度重试会重新查询本轮所有链。
       CO_RETURN_ON_ERROR(listed.statusCode);
       // 列块元数据已包含索引内容，无需再读对象数据块。
       const auto &metas = listed.chunkMetaVec;
@@ -208,7 +208,7 @@ CoTryTask<std::vector<BlobDirectory::BlobEntry>> BlobScan::nextImpl(size_t limit
           // 名称损坏时返回数据错误，避免把截断名称交给调用者。
           co_return makeError(StatusCode::kDataCorruption, "invalid blob index name length");
         }
-        // 从内联记录和版本标签恢复长度、代次及布局，时间可回退到块时间戳。
+        // 从内联记录和标签恢复长度、数据代、修订号及布局，未记录修改时间时沿用块时间戳。
         auto attr = blobdir::detail::decodeBlobAttr(meta.inlineData, meta.etag, meta.chunkId, meta.timestamp);
         // 缺失或损坏的索引不能静默略过，修复后仍可从原边界读取。
         CO_RETURN_ON_ERROR(attr);

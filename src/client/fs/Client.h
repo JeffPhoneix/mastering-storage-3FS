@@ -57,7 +57,7 @@ class File {
   File(const File &) = delete;
   // 转移运行环境后，源句柄析构时不会再次关闭会话。
   File(File &&) = default;
-  // 仍持有活动写会话时同步等待关闭，失败只能记日志。
+  // 若运行环境仍在且写会话尚未关闭，析构会阻塞等待关闭，失败只能记日志。
   ~File();
 
   // Operations on one File must be externally serialized.
@@ -73,7 +73,8 @@ class File {
   // a short chunk ends the read. fillZero reads holes as zeros, but returns kInvalidFileLayout if the
   // layout changed since open/sync. length() is a snapshot: after another client truncates the file,
   // fillZero reads zeros up to the old length. sync() or reopen to refresh it.
-  // 从指定字节偏移填入已有字符串空间，返回有效字节数，按需对缺块和短读补零。
+  // 从指定字节偏移读入已有字符串，返回实际复制字节数，出错时先前批次的内容仍留在字符串中。
+  // 开启补零后，缺块须先复查布局，单纯的成功短读直接补齐该片尾部。
   CoTryTask<uint64_t> read(std::string &data, uint64_t offset, bool fillZero = false) const;
 
   // A failed write may have partially reached storage; sync() before relying on length().
@@ -82,10 +83,10 @@ class File {
 
   // Publish this handle's writes and timestamps, then refresh the metadata snapshot.
   // Check the result before reporting an upload as complete.
-  // 提交待更新时间并刷新布局和长度，保留写会话供后续请求使用。
+  // 即使没有待提交的时间也会刷新属性，可写句柄继续保留会话。
   CoTryTask<Void> sync();
 
-  // 请求元数据端关闭会话，只有成功响应才清除本地会话号。
+  // 只读句柄也可显式关闭以上报访问时间，可写句柄收到成功回复后才清除会话号。
   CoTryTask<Void> close();
 
  private:
@@ -132,7 +133,8 @@ class BlobPut {
   // 提交结果为已被替代时，不能把本次上传的代次当成已发布对象交给读者。
   Session &session() { return session_; }
   // 写前和提交入口由调用者执行检查，提交时还须把它传给原生会话。
-  // 数据阶段结束后若复查失败，会话会清理本代数据，此时尚未尝试写索引。
+  // 数据阶段后、首次写索引前执行一次回调，索引重试时不再复查。
+  // 回调返回错误时会话终止并尝试清理本代数据，清理失败不覆盖原错误。
   const Session::PreIndexCheck &check() const { return check_; }
 
  private:
@@ -216,7 +218,7 @@ class Client {
     // Maximum age of a successful blob-directory stat, measured from request
     // start on CLOCK_BOOTTIME. Meta's blob_dir_gc_delay must stay >= 5x this
     // bound; the upload lifetime above does not protect against stale stat replies.
-    // 限制单次目录复查耗时，避免用过旧的存活证明继续访问索引。
+    // 目录属性返回后才检查耗时，超过此值就拒用回复，等待中的请求不会由此配置中断。
     CONFIG_ITEM(blob_dir_stat_max_age, 1_min, [](Duration value) { return value > 0_s && value <= 1_min; });
 
    public:
@@ -301,7 +303,7 @@ class Client {
   // list/open and IO consistency checks always query metadata.
   // 默认查询末级链接的目标，传入假值可查询链接本身。
   CoTryTask<meta::Inode> stat(const Path &path, bool followLastSymlink = true);
-  // 显式身份、原始路径及末级链接策略共同决定能否复用属性。
+  // 用户号、主组、附加组顺序、令牌、原始路径和末级链接策略都相同才可复用属性。
   CoTryTask<meta::Inode> stat(const flat::UserInfo &user, const Path &path, bool followLastSymlink = true);
 
   // The existing blob protocol client, retained with this runtime. It does not

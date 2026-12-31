@@ -18,7 +18,7 @@ namespace hf3fs::client::fs {
 // 按物理链独立续扫目录索引，链间轮转不提供全局排序或并发修改的快照。
 class BlobScan {
  public:
-  // 每次取页前等待此回调，失败时保留所有待扫范围。
+  // 回调在参数检查通过后、列块前执行，失败不改变任何游标。
   using Check = std::function<CoTryTask<void>()>;
 
   // 禁止复制同一份进度，需要独立遍历时另建扫描器。
@@ -44,7 +44,7 @@ class BlobScan {
   // Unlike BlobDirectory::listBlobs(), missing inline data fails rather than
   // logging DFATAL and skipping that entry. Replies must have strictly descending
   // chunk ids per chain; invalid order fails without advancing any cursor.
-  // 返回至多一批名称和属性，只有成功的空列表表示所有链都已扫完。
+  // 各链合计最多返回 min(limit, 1024) 项，非空短页仍须继续取，成功的空页才表示结束。
   CoTryTask<std::vector<blobdir::BlobDirectory::BlobEntry>> next(size_t limit = 1024);
 
  private:
@@ -58,7 +58,7 @@ class BlobScan {
            std::vector<flat::ChainId> chains,
            Check check = {});
 
-  // 在外层取得独占权后分配各链额度，跳过整轮无记录的范围。
+  // 调用方持有独占权，一次取页可跨过多轮空结果，遇到首个非空批次即返回。
   CoTryTask<std::vector<blobdir::BlobDirectory::BlobEntry>> nextImpl(size_t limit);
 
   // 每条尚未扫完的链只保留一个反向查询边界。
