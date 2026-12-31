@@ -131,7 +131,7 @@ createNumaThreadFactories(std::string_view name, size_t shards, std::shared_ptr<
   std::vector<std::shared_ptr<folly::ThreadFactory>> factories;
   // 每个分片生成一个入口，即使绑定不可用也不减少工厂数。
   for (size_t shard = 0; shard < shards; ++shard) {
-    // 多分片时附加编号用于日志和默认命名工厂。
+    // CPUExecutorGroup 已传入工厂，分片名只用于日志，DynamicCoroutinesPool 还用它创建命名工厂。
     auto threadName = shards == 1 ? std::string(name) : fmt::format("{}-{}", name, shard);
     // 优先保留调用方提供的线程创建行为，缺省时再按分片命名。
     auto factory = baseFactory ? baseFactory : std::make_shared<folly::NamedThreadFactory>(threadName);

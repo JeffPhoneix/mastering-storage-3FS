@@ -23,13 +23,13 @@ class BackgroundRunner {
 
   // 每轮重新创建一个可等待的任务，上一轮返回后才会调用下一次。
   using TaskGetter = std::function<CoTask<void>()>;
-  // 在任务完成后读取本轮起点到下轮起点的间隔，允许配置动态变化。
+  // 每轮正常完成后读取目标周期，截为整微秒后为零就结束本次登记。
   using IntervalGetter = std::function<Duration()>;
   // 以名称标识日志并登记周期任务，返回成功只表示已启动调度。
   bool start(String taskName, TaskGetter taskGetter, IntervalGetter intervalGetter);
-  // 至多执行一次回调，进入停止状态后拒绝登记。
+  // 至多调用一次任务工厂，返回的协程可自行循环，停机后登记返回 false。
   bool startOnce(String taskName, TaskGetter taskGetter);
-  // 关闭启动入口并请求协作取消，等待已登记任务释放回调。
+  // 关闭入口并请求协作取消，只跟踪登记的协程，回调另行投递的工作由接收方收尾。
   CoTask<void> stopAll();
 
  private:
@@ -46,7 +46,7 @@ class BackgroundRunner {
   CancellationSource cancel_;
   // 统计尚未收尾的运行循环，计数粒度为登记项而非执行轮数。
   CountDownLatch<> latch_;
-  // 串行化登记和停机入口，避免停止方漏等刚被接受的任务。
+  // 串行化登记与停机请求，运行协程退出时不持这把锁。
   std::mutex mutex_;
 };
 }  // namespace hf3fs

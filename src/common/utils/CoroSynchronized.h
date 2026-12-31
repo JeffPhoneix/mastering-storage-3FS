@@ -74,13 +74,13 @@ class MonitoredCoLockGuard {
     other.recordFn_ = nullptr;
   }
 
-  // 移动赋值路径先结算原记录，再尝试接管另一份守卫。
+  // 移动赋值先结算原持锁区间，再尝试接管源守卫的锁和计时起点。
   MonitoredCoLockGuard &operator=(MonitoredCoLockGuard &&other) noexcept {
     // 自赋值时保留当前锁和计时状态。
     if (this != &other) {
       // 在覆盖旧回调及时间戳前记录原有持锁区间。
       report();
-      // 这里要求内层守卫支持移动赋值。
+      // 当前 CoLockGuard 含引用成员，隐式移动赋值被删除，实例化此重载会在这里失败。
       inner_ = std::move(other.inner_);
       // 后续耗时应计入新接管的方法。
       recordFn_ = other.recordFn_;
@@ -162,9 +162,9 @@ class CoroSynchronized {
   }
 
   // Non-blocking, for code that cannot suspend; empty while a writer holds or awaits the lock.
-  // 为不能挂起的路径尝试读锁，FUSE 快速刷新会在失败时放弃快速应答。
+  // FUSE 快速刷新持有 syncMtx 时只试一次属性读锁，失败就退回异步刷新。
   std::optional<SharedLockPtr> trySharedLock() {
-    // 仅尝试一次，构造结束后仍需检查是否持有共享锁。
+    // 写者持锁或排队时，构造出的守卫可能没有取得读锁。
     folly::coro::SharedLock<folly::coro::SharedMutex> lock(sharedMu_, std::try_to_lock);
     // 没有读权限时返回空值，禁止调用方据此读取对象。
     if (!lock.owns_lock()) return std::nullopt;

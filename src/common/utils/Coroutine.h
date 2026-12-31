@@ -19,11 +19,11 @@ using CoTryTask = CoTask<std::conditional_t<std::is_void_v<T>, hf3fs::Result<Voi
 template <typename T>
 struct IsCoTask : std::false_type {};
 
-// 仅匹配直接的任务类型，带 Result 的任务也走异步分支。
+// 直接匹配 CoTask，CoTryTask 展开后也命中，带引用或顶层 const 的类型不会命中。
 template <typename T>
 struct IsCoTask<CoTask<T>> : std::true_type {};
 
-// 供 EcWorkerOperatorImpl 等在编译期选择是否需要等待回调。
+// EcWorkerOperatorImpl::withMutableData 据此选择重载，异步分支等回调返回后才发布链快照。
 template <typename T>
 inline constexpr bool IsCoTaskV = IsCoTask<T>::value;
 

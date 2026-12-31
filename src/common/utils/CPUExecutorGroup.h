@@ -55,7 +55,7 @@ class CPUExecutorGroup {
     CONFIG_ITEM(spinMax, std::optional<Duration>{}, [](const auto &value) { return !value || value->count() >= 0; });
   };
 
-  // 根据线程总数、命名和策略建池，可指定工厂、分片数、NUMA 绑定与节流参数。
+  // 按完整线程组切分预算，分片校验失败或任一可选时长为负时抛出 StatusException。
   CPUExecutorGroup(uint32_t threadCount,
                    std::string name,
                    ExecutorStrategy executorStrategy = ExecutorStrategy::SHARED_QUEUE,
@@ -102,7 +102,7 @@ class CPUExecutorGroup {
     return get(pos % size());
   }
 
-  // 从轮转起点最多检查四个池，返回观测到的最短队列所在池。
+  // 从非空组中最多采样四个池，返回队列最短的池，等长时保留先遇到的池。
   folly::CPUThreadPoolExecutor &pickNextFree() const;
 
   // 返回池的个数，共享队列时通常小于线程总数。

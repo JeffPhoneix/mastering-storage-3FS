@@ -31,11 +31,11 @@ struct StealType {
 
 }  // namespace detail
 
-// 序列化字段宏在成员函数返回类型中实例化配对模板，此处可从 this 推导所属类。
+// Serde.h 的字段宏在成员函数尾置返回类型中用 *this 推导所属类，声明即可登记，无需调用该函数。
 template <typename Tag, typename Store>
 using steal = decltype(detail::StealType<Tag, Store>{});
 
-// 通过标签找回所属类，供 FieldInfo 形成成员指针，整个查询发生在编译期。
+// 在编译期找回所属类，类字段宏取带下划线的存储成员地址，结构体字段宏直接取公开成员地址。
 template <typename Tag>
 using retrieve = typename decltype(ADL(detail::Bridge<Tag>{}))::type;
 

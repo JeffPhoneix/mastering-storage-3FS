@@ -29,7 +29,7 @@ class EndValueHolder {
       }
       // 写完并解锁后发布可读标志，让消费者先做无锁检查。
       isEnd_.store(true, std::memory_order_release);
-      // 已接管退出任务，外层应跳过普通队列及其信号量。
+      // 退出任务不触发普通队列的信号量，正在等待的线程要等本轮取件返回后才能再检查。
       return true;
     }
     // 普通任务未被移动，继续交给调度策略。
@@ -169,7 +169,7 @@ class WorkStealingQueueStrategy {
   folly::Optional<T> tryTake(std::chrono::milliseconds time, EndValueHolder &endValue) {
     // 每个调用线程独立累计尝试次数，外层重试也算一次。
     static thread_local size_t called = 0;
-    // 每五次有四次先看本地，第五次直接尝试邻居。
+    // 每第五次跳过本地等待和退出检查，单线程分片此轮会直接返回空值。
     if (LIKELY(called++ % 5 != 4)) {
       // 在本轮给定的等待时长内优先接收本地普通任务。
       if (auto item = self_->try_take_for(time); item) {
@@ -270,7 +270,7 @@ class RoundRobinQueueStrategy {
           return std::move(item);
         }
 
-        // 仅在刚探测的本地队列没有任务且退出值已发布时取退出任务。
+        // 只在本地探测落空时检查退出槽，若先命中邻居，本次调用就不会看到退出信号。
         if (UNLIKELY(pos == 0 && endValue.hasValue())) {
           // 从本池专属槽移出退出指令，邻居无法通过共享队列取走它。
           return endValue.forceTake();
@@ -319,7 +319,7 @@ class BlockingQueueBase : public folly::BlockingQueue<typename Strategy::ItemTyp
       // 普通任务通过策略入队，底层信号量负责通知等待线程。
       strategy_.add(std::move(item));
     }
-    // 两条路径均固定返回真，此处没有等待任务执行完成。
+    // 返回值固定为真，连不触发信号量的退出任务也一样，不能据此判断是否唤醒了线程。
     return true;
   }
 
@@ -343,7 +343,7 @@ class BlockingQueueBase : public folly::BlockingQueue<typename Strategy::ItemTyp
     auto start = std::chrono::steady_clock::now();
     // 先用原始毫秒数计算截止点，避免单轮上限截短总预算。
     auto deadline = start + time;
-    // 单轮最多等待一毫秒，后续轮次不会按剩余时间重新缩短。
+    // 每轮传给策略的等待参数最多一毫秒，临近截止点也不再按剩余预算缩短。
     time = std::min(time, timeout_);
     // 即使预算为零也先尝试取一次，再判断是否到期。
     for (;;) {
@@ -366,7 +366,7 @@ class BlockingQueueBase : public folly::BlockingQueue<typename Strategy::ItemTyp
   size_t size() override { return strategy_.queueSize(); }
 
  private:
-  // 一毫秒限制单次等待，使未进入普通队列的退出信号有机会被复查。
+  // 一毫秒只限制本地等待参数，策略可能跳过退出检查，无法据此推算停机时限。
   static constexpr auto timeout_ = std::chrono::milliseconds(1);
 
   // 保存当前消费者的队列引用及访问规则。

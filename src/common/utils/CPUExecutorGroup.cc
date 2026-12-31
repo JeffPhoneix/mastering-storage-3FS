@@ -298,9 +298,9 @@ folly::CPUThreadPoolExecutor &CPUExecutorGroup::pickNextFree() const {
     // 直接返回唯一目标，无需更新轮转序号。
     return get(0);
   }
-  // 各次探测从不同序号开始，与普通轮选共用起点计数。
+  // 与 pickNext 共用序号，每次选池只推进一位，与本轮实际探测数无关。
   auto start = next_.fetch_add(1, std::memory_order_acq_rel);
-  // 一次最多读取四条队列的长度，小组内池数不足时只遍历一圈。
+  // 在全组扁平列表中最多探测四个池，可跨分片，池数不足四个时只走一圈。
   auto probeSize = std::min(size(), 4UL);
   // 初始化为范围外的位置，依赖非空组中的有效探测更新。
   auto minPos = size() + 1;

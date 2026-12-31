@@ -29,7 +29,7 @@ bool BackgroundRunner::start(String taskName, TaskGetter taskGetter, IntervalGet
   }
   // 先登记再提交，返回的旧计数为零表示开始新一批任务。
   if (auto n = latch_.increase(); n == 0) {
-    // 清除上一批归零时留下的 Baton 信号，避免新等待直接通过。
+    // 清除已发布的旧信号，上一批从计数归零到投递 Baton 之间不受入口锁保护。
     latch_.reset();
   }
   // 将回调移入运行协程并绑定整批任务共用的取消令牌。
@@ -98,12 +98,12 @@ CoTask<void> BackgroundRunner::stopAll() {
   {
     // 与两个启动入口共用互斥锁，确保看到它们登记的计数。
     auto lock = std::unique_lock(mutex_);
-    // 先让循环边界能观察到停止，阻止下一轮继续发起工作。
+    // 循环只在轮首检查停止标志，已通过检查的回调仍可能在此后启动。
     stopping_ = true;
     // 通知支持取消的等待点，正在执行的回调仍需自行返回。
     cancel_.requestCancellation();
   }
-  // 释放入口锁后等计数归零，没有在途任务时直接通过。
+  // 解锁后检查计数，非零时等待 Baton 通知，恢复后不再复查计数。
   co_await latch_.wait();
   XLOGF(DBG, "BackgroundRunner: finish to execute stopAll");
 }
@@ -126,7 +126,7 @@ CoTask<void> BackgroundRunner::run(String taskName, TaskGetter taskGetter, Inter
     XLOGF(DBG, "BackgroundRunner: {} round {} start", taskName, i);
     // 使用单调时钟记录轮次起点，把任务自身耗时计入周期。
     auto start = SteadyClock::now();
-    // 等待本轮任务完成，将等待期间的异常封装到结果中供下方检查。
+    // 先调用工厂再交给 co_awaitTry，工厂同步抛出的异常不经过下方分流。
     auto res = co_await co_awaitTry(taskGetter());
     // 若本轮因取消结束，跳过间隔回调并统一释放资源。
     HANDLE_CO_TRY_EXCEPTION();
@@ -137,9 +137,9 @@ CoTask<void> BackgroundRunner::run(String taskName, TaskGetter taskGetter, Inter
       break;
     }
 
-    // 每轮重新取得间隔并换算到微秒精度。
+    // 即使任务执行期间收到停机请求，只要任务正常返回，仍会调用间隔函数。
     auto interval = intervalGetter().asUs();
-    // 换算后为零表示停止重复执行。
+    // 纳秒数向零截断，不足一微秒的正间隔也会结束循环。
     if (interval == 0_us) {
       // 本次登记就此结束，不会等待配置再次变为非零。
       break;
@@ -147,9 +147,9 @@ CoTask<void> BackgroundRunner::run(String taskName, TaskGetter taskGetter, Inter
 
     // 在任务和间隔回调结束后重新采样时钟。
     auto now = SteadyClock::now();
-    // 仅在下轮起点尚未到达时挂起，超期则回到循环头复查停止状态。
+    // 任务已耗尽周期或换算后间隔为负时不睡眠，直接回到轮首复查停止标志。
     if (now < start + interval) {
-      // 只睡到本轮的目标截止时刻，舍去不足一微秒的余量。
+      // 按采样时的剩余整微秒请求相对睡眠，实际恢复时间还受调度影响。
       auto sleepTime = std::chrono::duration_cast<std::chrono::microseconds>(start + interval - now);
       XLOGF(DBG, "BackgroundRunner: {} wait {}us for next round", taskName, sleepTime.count());
       // 协程睡眠期间让出执行线程，并允许取消令牌中断等待。
