@@ -53,11 +53,11 @@ class StorageOperator {
     CONFIG_OBJ(write_worker, UpdateWorker::Config);
     // 指定逐操作追踪记录的输出配置。
     CONFIG_OBJ(event_trace_log, analytics::StructuredTraceLog<StorageEventTrace>::Config);
-    // 控制范围处理器每次向目标索取的最大结果数。
+    // 范围删除每页最多查询的块数，须大于零，满页时要用末键推进游标。
     CONFIG_HOT_UPDATED_ITEM(max_num_results_per_query, uint32_t{100});
-    // 按读项数拆分异步读队列任务。
+    // 按原请求下标切分入队区间，步长为读项数，须大于零。
     CONFIG_HOT_UPDATED_ITEM(batch_read_job_split_size, uint32_t{1024});
-    // 按目标组数拆分并行元数据准备任务。
+    // 每个元数据准备任务最多处理的目标组数，用作除数，须大于零。
     CONFIG_HOT_UPDATED_ITEM(batch_read_prepare_batch_size, uint32_t{4096});
     // 保留按字节配置的缓冲参数，本执行器当前未读取该值。
     CONFIG_HOT_UPDATED_ITEM(post_buffer_per_bytes, 64_KB);
@@ -87,7 +87,7 @@ class StorageOperator {
     CONFIG_HOT_UPDATED_ITEM(reject_non_blob_client, false);
     // 控制启用目标时是否还要等待公开状态符合条件。
     CONFIG_HOT_UPDATED_ITEM(wait_for_public_state_in_enable_target, false);
-    // 普通读也可要求验证全部分片，重试会主动启用。
+    // 走分片校验时也重算读区间内完整覆盖的分片，重试会自动提出相同要求。
     CONFIG_HOT_UPDATED_ITEM(verify_all_fragments, false);
     // 控制读作业是否检查分片校验值。
     CONFIG_HOT_UPDATED_ITEM(check_fragment_checksums, true);
@@ -110,7 +110,7 @@ class StorageOperator {
     // and the client retries. Reads that do not transmit over RDMA (BYPASS_RDMAXMIT) are
     // never limited. A value of 0 disables the limit; for example, 0.8 caps each NIC
     // at 80% of its line rate.
-    // 以网卡线速比例限制读响应流量，零关闭，超额返回带宽限流错误。
+    // 以线速比例限制写回和拉取的有效字节，比例为零或线速未知时放行，超额返回 kBandwidthThrottled。
     CONFIG_HOT_UPDATED_ITEM(max_rdma_read_bandwidth_ratio, 0.0);
     // Burst tolerance (seconds) for the NIC read bandwidth limiter: bucket capacity =
     // (line_rate x ratio) x burst_seconds. Smaller values smooth the traffic.
@@ -183,7 +183,7 @@ class StorageOperator {
   // 撤销平均读采样、等待更新线程退出并关闭追踪日志。
   Result<Void> stopAndJoin();
 
-  // 表示管理操作的审计身份，可来自用户校验或已登记存储节点。
+  // 记录管理操作的审计身份，关闭鉴权时直接沿用请求自报的用户号。
   struct AdminIdentity {
     // 普通鉴权保存用户标识，节点身份路径将其置为默认值。
     flat::Uid uid{};
@@ -197,13 +197,13 @@ class StorageOperator {
     }
   };
 
-  // 按配置核实管理身份，鉴权取消、超时或名额不足都不会授权目标变更。
+  // 启用鉴权时先匹配已登记的存储对端，未命中才占用名额向管理服务校验用户令牌。
   CoTryTask<AdminIdentity> validateAdmin(const flat::UserInfo &user, serde::CallContext &ctx);
 
   // 返回与输入等长的读结果，选路和准入失败可直接结束整批。
   CoTryTask<BatchReadRsp> batchRead(const BatchReadReq &req, serde::CallContext &ctx);
 
-  // 从客户端写入链头，准入拒绝与逐项执行错误分层返回。
+  // 首次选路或写准入失败直接返回错误，取得 WriteRsp 后仍须检查结果链中各项的 lengthInfo。
   CoTryTask<WriteRsp> write(ServiceRequestContext &requestCtx, const WriteReq &req, const net::TransportPtr &tr);
 
   // 接收同版本链内更新，批内实际错误会提升为请求失败。
@@ -242,7 +242,7 @@ class StorageOperator {
   // 返回目标图快照的副本，去除本地存储实例引用。
   CoTryTask<QueryTargetsRsp> queryTargets(const QueryTargetsReq &req);
 
-  // 启用目标后等待本地及持久化状态符合要求，按配置核对公开状态。
+  // 发起启用后最多轮询千次，检查本地状态、禁用时间戳是否已持久化及可选的公开状态和迁链结果。
   CoTryTask<EnableTargetRsp> enableTarget(const EnableTargetReq &req);
 
   // 按盘和块规格列出分配、预留和分组使用量。
@@ -310,7 +310,7 @@ class StorageOperator {
                                    UserQosLimiter::DiskRatesSnapshot diskRates,
                                    const serde::CallContext *callContext);
 
-  // 消费待调度账单并归还可移动许可，持有期间占用公平队列额度。
+  // 按盘申请在途名额后再扣等级共享额度，成功时将归还名额的责任移交给调用方。
   CoTryTask<UserQosFairQueue::Permit> dispatchUserQos(UserQosLimiter::Op op,
                                                       const flat::UserInfo &userInfo,
                                                       PendingFairDispatch &pending,
@@ -318,7 +318,7 @@ class StorageOperator {
 
   // Returns a chained batch response with same length if the chained batch request succeeds;
   // otherwise returns an error result with length 1.
-  // 在整批块锁内执行复制和提交，载荷与目标引用可被锁后复查更新。
+  // 持有整批块锁直至更新结束，失败也按载荷逐项返回，调用方用 findBatchError 查找具体原因。
   CoTask<IOResult> handleUpdate(ServiceRequestContext &requestCtx,
                                 UpdateReq &req,
                                 const net::TransportPtr &tr,
@@ -338,7 +338,7 @@ class StorageOperator {
                             std::span<const SourceChunk> sourceChunks,
                             bool rdmaDataReady = false);
 
-  // 持久化待写状态，保留提交上下文对块的所有权。
+  // 暂存时引擎只借用写块，成功后提交上下文仍须持有它们供转发、提交或丢弃。
   CoTask<IOResult> doPersist(ServiceRequestContext &requestCtx,
                              CommitContext &commitCtx,
                              const UpdateOptions &updateOptions,
@@ -416,7 +416,7 @@ class StorageOperator {
   std::map<uint8_t, hf3fs::Semaphore> concurrentRdmaWriteSemaphore_;
   // 以网卡编号索引从发送端取回写数据的并发额度。
   std::map<uint8_t, hf3fs::Semaphore> concurrentRdmaReadSemaphore_;
-  // 限制进入可靠更新的客户端写请求数，满额不排队。
+  // 仅 write 入口占用，通道去重前尝试获取，满额即拒绝，命中缓存也要归还。
   hf3fs::Semaphore writeSemaphore_;
   // 控制同步清单、同步分页和元数据导出共同占用的扫描资源。
   hf3fs::Semaphore syncStartSemaphore_;

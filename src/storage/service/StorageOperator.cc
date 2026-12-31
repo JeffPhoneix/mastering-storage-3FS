@@ -373,7 +373,7 @@ class QosWait {
       // 各盘从当前起等待，取最大值避免串行累加。
       delay = std::max(delay, *wait);
     }
-    // 已有足够令牌时直接结束。
+    // 仅在至少一盘需要等待时检查休眠预算，零延迟直接放行。
     if (delay > Duration::zero()) {
       // 内部调用允许没有外层请求截止时间。
       const auto remaining = ctx_ ? ctx_->remainingTime() : std::nullopt;
@@ -540,7 +540,7 @@ Result<TargetPtr> StorageOperator::getHeadForWrite(VersionedChainId requested, c
   // 允许客户端落后，本机落后时仍会返回版本错误。
   auto result = map->getByChainId(requested, TargetMap::VersionCheck::AllowOlderRequest, &needsRefresh);
   // Schedule once per RPC, including a mismatch first observed after taking the chunk locks.
-  // 首次查找或准入时版本一致才发刷新信号，避免对已知旧请求重复触发。
+  // 首次发现版本偏差就通知刷新，锁前已报过偏差的请求在锁后不重复通知。
   if (needsRefresh && (!admitted || admitted->vChainId == requested)) {
     components_.triggerRoutingInfoRefresh("chain_version_stale");
   }
@@ -681,7 +681,7 @@ CoTryTask<void> StorageOperator::userQosAdmission(UserQosLimiter::Op op,
   };
   // 内部调用、关闭公平队列或非低优先级请求直接完成速率准入。
   if (!pending || qosConfig.low_fair_queue_depth() == 0 || priority != UserQosLimiter::Priority::kLow) {
-    // 同步完成这一阶段时可直接借用入参账单。
+    // 本次调用会等到速率预约结束，等待对象可直接借用入参账单。
     QosWait wait(op, priority, userInfo.uid, charges, callContext);
     // 各盘同时考虑优先级和用户额度，按最慢一盘等待。
     auto result = co_await wait.reserveRates(budget.maxWait, [&](const QosDiskCharge &charge) {
@@ -785,7 +785,7 @@ CoTryTask<UserQosFairQueue::Permit> StorageOperator::dispatchUserQos(UserQosLimi
   if (callContext && callContext->isExpired()) {
     co_return makeError(RPCCode::kRequestExpired, "request expired during user QoS fair admission");
   }
-  // 无许可表示队列容量或等待上限不允许继续。
+  // 请求尚未过期时，队列拒绝、等待超时或取消都在此转为带宽限流错误。
   if (!permit) {
     co_return wait.throttled("fair queue full or wait bound exceeded");
   }
@@ -868,11 +868,11 @@ CoTryTask<BatchReadRsp> StorageOperator::batchRead(const BatchReadReq &req, serd
   // 每个作业借用同一下标的请求与响应槽。
   BatchReadJob batch(req.payloads, rsp.results, req.checksumType);
 
-  // 强制校验要求重新计算数据校验值。
+  // 强制复核时，分片路径会重算完整片，非分片路径仅在读到整块时核对整块校验值。
   if (BITFLAGS_CONTAIN(req.featureFlags, FeatureFlags::FORCE_VERIFY_CHECKSUM)) {
     batch.setRecalculateChecksum();
   }
-  // 重试或全量验证配置会扩大分片验证范围。
+  // 重试也要求复核本次读到的完整分片，不为此扩大读取区间。
   if (req.retryCount > 0 || config_.verify_all_fragments()) {
     batch.setVerifyAllFragments();
   }
@@ -919,7 +919,7 @@ CoTryTask<BatchReadRsp> StorageOperator::batchRead(const BatchReadReq &req, serd
       co_return makeError(std::move(targetResult.error()));
     }
     auto target = std::move(*targetResult);
-    // 除非显式忽略状态，否则拒绝从尚未追平的副本读取。
+    // 忽略状态只跳过本地 UPTODATE 检查，前面的查表仍会拒绝离线或未加载的目标。
     if (!target->upToDate() && !BITFLAGS_CONTAIN(featureFlags, FeatureFlags::IGNORE_TARGET_STATE)) {
       auto msg = fmt::format("read target is not upToDate, req {}, target {}", it->readIO(), *target);
       XLOG(ERR, msg);
@@ -1029,7 +1029,7 @@ CoTryTask<BatchReadRsp> StorageOperator::batchRead(const BatchReadReq &req, serd
     const double admissionReadRatio = hotChunkCache.config().admission_read_ratio();
     // 未采用覆盖率时改用近期访问次数门槛。
     const uint64_t admissionReadCount = hotChunkCache.config().admission_read_count();
-    // 整块扩读还受六十四兆字节的单块上限约束。
+    // 整块扩读同时受缓存配置和 64 MiB 硬上限约束。
     const uint64_t maxCachedChunkSize = std::min<uint64_t>(hotChunkCache.config().max_chunk_size(), 64_MB);
     // 依次判断每个作业能否复用缓存或发起整块回填。
     for (AioReadJobIterator it(&batch); it; it++) {
@@ -1264,14 +1264,14 @@ CoTryTask<BatchReadRsp> StorageOperator::batchRead(const BatchReadReq &req, serd
   if (serveCacheHitsOnReadPool) {
     // 扫描原批次以保留命中项的响应位置。
     for (AioReadJobIterator it(&batch); it; it++) {
-      // 无缓存引用的作业由工作线程负责完成。
+      // 命中项已从入队区间滤掉，这里必须各完成一次，避免整批少计或重复计数。
       if (it->state().cacheEntry) {
         // 必要时复制到本地缓冲并通过统一结果路径完成该项。
         it->setCachedResult();
       }
     }
   }
-  // 最后一个完成的作业发出通知，之后才可统一读取结果。
+  // BatchReadJob::finish 只按次数计数，达到批大小时唤醒这里，此后才能统一读取结果。
   co_await batch.complete();
   // 本地读结束即归还公平名额，网络回传不再占用。
   dispatchPermit = {};
@@ -1441,7 +1441,7 @@ CoTryTask<BatchReadRsp> StorageOperator::batchRead(const BatchReadReq &req, serd
         rdmaPullBytesRecorder.addSample(pullBytes);
         waitPostRecordGuard.succ();
       } else {
-        // 拉取失败记录两个阶段的错误并作为整批错误返回。
+        // 拉取失败直接返回外层错误，客户端不会收到已经填好的逐项结果。
         waitPostRecordGuard.reportWithCode(pullResult.error().code());
         waitAioAndPostRecordGuard.reportWithCode(pullResult.error().code());
         co_return makeError(std::move(pullResult.error()));
@@ -1528,7 +1528,7 @@ CoTryTask<BatchReadRsp> StorageOperator::batchRead(const BatchReadReq &req, serd
     if (UNLIKELY(!postResult)) {
       waitPostRecordGuard.reportWithCode(postResult.error().code());
       waitAioAndPostRecordGuard.reportWithCode(postResult.error().code());
-      // 将同一传输错误覆盖到整批结果，包括先前已有结果的项。
+      // 写批 post 失败仍返回响应，所有项的 lengthInfo 都改为传输错误，包括无需写回的项。
       for (AioReadJobIterator it(&batch); it; it++) {
         it->result().lengthInfo = makeError(postResult.error());
       }
@@ -1673,9 +1673,9 @@ CoTryTask<WriteRsp> StorageOperator::write(ServiceRequestContext &requestCtx,
 
   // 即使账单为空也传入客户端调度指针，用于区分副本写。
   WriteAdmissionContext writeAdmission{.clientDispatch = &pendingDispatch};
-  // 可靠更新层先尝试取得通道锁，匹配已成功请求可复用结果，否则进入块更新。
+  // 启用去重时先试取通道锁，同序号、同代次且请求号匹配的成功记录还要核对项数才能复用。
   rsp.result = co_await components_.reliableUpdate.update(requestCtx, updateReq, tr, target, {}, &writeAdmission);
-  // 修改前被拒绝时把准入错误提升到请求层，允许同一请求重试。
+  // 延后调度被拒时尚未修改块，去重层保留旧记录，这里将拒绝作为请求级错误返回。
   if (writeAdmission.rejected) {
     co_return makeError(std::move(rsp.result.lengthInfo.error()));
   }
@@ -1752,7 +1752,7 @@ CoTryTask<UpdateRsp> StorageOperator::update(ServiceRequestContext &requestCtx,
   }
 
   UpdateRsp rsp;
-  // 回复沿用本次转发的标签。
+  // 成功响应回显转发标签，版本冲突附带的较新路由由 StorageService::update 另行封装。
   rsp.tag = req.tag;
 
   // get target for update from predecessor server.
@@ -1771,12 +1771,12 @@ CoTryTask<UpdateRsp> StorageOperator::update(ServiceRequestContext &requestCtx,
 
   // 未设置客户端调度指针，执行层据此识别副本准入。
   WriteAdmissionContext writeAdmission;
-  // 零通道删除没有可用的去重序号，直接执行。
+  // 以首项判断零号通道删除，命中时整批绕过通道检查，仍须取得块锁。
   if (req.payload.updateType == UpdateType::REMOVE && req.tag.channel.id == ChannelId{0}) {
     // 仍传入准入上下文，保留副本侧处理规则。
     rsp.result = co_await handleUpdate(requestCtx, req, tr, target, {}, &writeAdmission);
   } else {
-    // 其余请求由可靠更新层核对通道序号并复用已执行结果。
+    // 其余请求交给可靠更新层，跳过去重时直接执行，启用去重也只复用成功记录。
     rsp.result = co_await components_.reliableUpdate.update(requestCtx, req, tr, target, {}, &writeAdmission);
   }
 
@@ -1957,7 +1957,7 @@ CoTask<IOResult> StorageOperator::handleUpdate(ServiceRequestContext &requestCtx
   // their shared_ptr deleters synchronously append to the trace log.
   // 由头部共享引用维持按请求顺序连接的追踪记录。
   std::shared_ptr<StorageEventTrace> headTrace;
-  // 退出时单独计量追踪链释放开销。
+  // 先登记追踪清理，退出时后登记的块锁守卫先释放，避免持锁同步写追踪日志。
   SCOPE_EXIT { recordUpdateCleanup(headTrace, traceReleaseTag); };
   // 尾指针只负责追加，节点由共享引用持有。
   StorageEventTrace *traceTail = nullptr;
@@ -1973,9 +1973,9 @@ CoTask<IOResult> StorageOperator::handleUpdate(ServiceRequestContext &requestCtx
   lockRecordGuard.report(true);
 
   // A client write may follow the current version while the same local head owns the locked chunks.
-  // 记住加锁前的请求版本，避免等待期间路由变化被忽略。
+  // 块锁只保护本地块，等锁期间路由仍可换版，须用原请求版本重新查表。
   const auto requested = req.payload.key.vChainId;
-  // 客户端重查同一链头，其他路径要求当前目标仍匹配原链版本。
+  // 仅 write 传入 clientDispatch，允许原实例仍为链头时跟随新版本，其他入口严格匹配原版本。
   auto targetResult =
       clientDispatch ? getHeadForWrite(requested, target.get()) : components_.targetMap.getByChainId(requested);
   // 等锁期间目标下线或版本失效就释放锁并返回。
@@ -2262,7 +2262,7 @@ CoTask<IOResult> StorageOperator::handleUpdate(ServiceRequestContext &requestCtx
     // from overtaking us even if our sender subsequently times out.
     // For RDMA writes, all Reads must finish before this check. The peer may reuse its buffers
     // after replying: the bytes we already read remain valid.
-    // 在持锁且远程取数结束后核实原请求，防止已超时的旧写覆盖后来的写。
+    // 持锁取完数据再查原 RPC，发送方答复后即使复用缓冲，本批也无需再读它。
     net::UserRequestOptions options;
     // 将收窄后的时间预算传给反向查询。
     options.timeout = timeout;
@@ -2297,7 +2297,7 @@ CoTask<IOResult> StorageOperator::handleUpdate(ServiceRequestContext &requestCtx
   // 在任何引擎写入前逐一验证受共享锁保护的读条件。
   for (auto &ctx : opCtxs) {
     const auto &payload = *ctx.payload;
-    // 非读锁及没有标签和内容条件的读锁无需查元数据。
+    // 仅带条件的读锁需要查块，转发时已清除源端核过的条件，后继仍持共享锁。
     if (!payload.isReadLock() || (payload.expectedTag.empty() && payload.inlinebuf.data.empty())) {
       continue;
     }
@@ -2423,11 +2423,11 @@ CoTask<IOResult> StorageOperator::handleUpdate(ServiceRequestContext &requestCtx
   //                              the chunk was already deleted by the previous successful execution.
   // If every op in the batch falls into one of these three categories, the batch was fully committed
   // in a prior attempt and we can return success immediately without re-running persist/forward/commit.
-  // 已提交版本是判断重放成功的直接证据。
+  // 统计引擎按版本判为已提交的项，与通道按请求号命中缓存分属两条路径。
   auto committedUpdateCount = 0u;
   // 空占位删除也可能是首次删除不存在的块。
   auto committedDeleteSuccCount = 0u;
-  // 转发的条件删除发现块已消失时计为幂等完成。
+  // 非客户端的带标签删除遇到缺块时按已删处理，单凭缺块无法确定由哪次请求删除。
   auto committedDeleteFailCount = 0u;
   // 只检查条件的读锁不产生待提交块。
   auto readLockCount = 0u;
@@ -2500,14 +2500,14 @@ CoTask<IOResult> StorageOperator::handleUpdate(ServiceRequestContext &requestCtx
       // 2. missing update.
       XLOGF(DFATAL, "write missing update and block, req {}, result {}", currentPayload, updateResult);
       batchHasError = true;
-    // 已提交版本按重放成功处理，无需再次修改该块。
+    // 非同步更新指定的非零版本不高于本地已提交版本时，引擎返回此码且不生成写块。
     } else if (code == StorageCode::kChunkCommittedUpdate) {
       // 3. committed update, considered as a successful write.
       // 记录明确的已提交证据供批次级判断。
       ++committedUpdateCount;
       // 以请求长度恢复原成功结果。
       updateResult.lengthInfo = payload->length;
-      // 让更新和提交版本都指向已经完成的请求版本。
+      // 应答的两个版本都取请求值，即使本地已提交版本更高。
       updateResult.updateVer = payload->updateVer;
       updateResult.commitVer = payload->updateVer;
       XLOGF(WARN, "write committed update, req {}, result {}", currentPayload, updateResult);
@@ -2516,7 +2516,7 @@ CoTask<IOResult> StorageOperator::handleUpdate(ServiceRequestContext &requestCtx
       // 4. etag mismatch.
       XLOGF(WARN, "write etag mismatch, req {}, result {}", currentPayload, updateResult);
       batchHasError = true;
-    // 区分已执行的条件删除和真正的缺块错误。
+    // 预期标签非空而块不存在时，引擎适配层会把标签冲突转成缺块错误。
     } else if (code == StorageCode::kChunkMetadataNotFound) {
       // 5. chunk not found.
       XLOGF(DBG1, "update to nonexistent chunk, req {}, result {}", currentPayload, updateResult);
@@ -2542,7 +2542,7 @@ CoTask<IOResult> StorageOperator::handleUpdate(ServiceRequestContext &requestCtx
       // update, so it must not be reported as a server fault.
       XLOGF(WARN, "write chunk already exists, req {}, result {}", currentPayload, updateResult);
       batchHasError = true;
-    // 访问时间条件不满足时保留冲突，防止误删已访问的块。
+    // 非同步更新设置了非零上界时，主次访问时间任一超过对应上界就会中止整批。
     } else if (code == StorageCode::kChunkAccessTimestampMismatch) {
       // 7. access timestamp condition not met: a retryable CAS miss on maxAccessTimestamp.
       XLOGF(WARN, "write access timestamp mismatch, req {}, result {}", currentPayload, updateResult);
@@ -2574,12 +2574,12 @@ CoTask<IOResult> StorageOperator::handleUpdate(ServiceRequestContext &requestCtx
   // committedDeleteFailCount is included in the trigger condition because it is the only counter
   // that indicates a prior committed execution (committedDeleteSuccCount alone is ambiguous: a
   // remove on a non-existent chunk also produces a dummy deletion on the first attempt).
-  // 需要明确重放证据才尝试跳过持久化、转发和提交。
+  // 已提交更新或转发的带标签删除遇到缺块可触发重放判定，单靠占位删除和读锁不能跳过复制。
   if (committedUpdateCount + committedDeleteFailCount > 0) {
     // 已提交、幂等删除与读锁必须覆盖所有块才能整体复用结果。
     if (committedUpdateCount + committedDeleteSuccCount + committedDeleteFailCount + readLockCount == chunkIds.size()) {
       recordGuard.succ();
-      // 直接返回已补齐的版本和长度，退出守卫负责释放锁与缓冲。
+      // 直接交回本地结果链，跳过暂存、转发和提交，退出守卫照常释放块锁和缓冲。
       co_return updateResultHead;
     } else {
       XLOGF(DFATAL,
@@ -2601,7 +2601,7 @@ CoTask<IOResult> StorageOperator::handleUpdate(ServiceRequestContext &requestCtx
   if (UNLIKELY(batchHasError)) {
     // 保留具体错误，将其他项标为受同批失败牵连。
     auto aborted = abortByBatch(std::move(updateResult));
-    // 记录真正的失败原因，避免误报首项的中止码。
+    // 优先取首个具体错误，若全是连带中止则退回首项的 kAbortedByBatch。
     recordGuard.reportWithCode(findBatchError(aborted)->code());
     co_return aborted;
   }
@@ -2626,7 +2626,7 @@ CoTask<IOResult> StorageOperator::handleUpdate(ServiceRequestContext &requestCtx
   dispatchPermit = {};
 
   // 4. forward to successor.
-  // 持锁转发时可刷新后继并重试，但本地存储实例必须不变，成功后回填提交版本。
+  // 每轮转发可按新路由改选后继，重试沿用已暂存的写块和块锁，本地存储实例一旦更换就退出。
   auto forwardResult = co_await components_.reliableForwarding.forwardWithRetry(requestCtx, req, target, commitCtx);
   // 检查转发返回是否符合整批同成同败的约定。
   XLOGF_IF(DFATAL,
@@ -2733,7 +2733,7 @@ CoTask<IOResult> StorageOperator::handleUpdate(ServiceRequestContext &requestCtx
     auto aborted = abortByBatch(std::move(forwardResult));
     // 提取导致中止的错误码选择清理策略。
     const auto code = findBatchError(aborted)->code();
-    // 访问时间冲突或空间不足才显式丢弃本地待写块。
+    // 仅访问时间冲突或空间不足触发显式丢弃，转发超时本身不会在这里撤销暂存。
     if (ReliableForwarding::shouldDiscardWrites(code)) {
       // 丢弃作业借用原提交链，由引擎接收其中的待写块。
       UpdateJob discard(requestCtx, commitCtx, req.options, target->storageTarget, UpdateJob::MetadataOp::Discard);
@@ -3014,7 +3014,7 @@ CoTask<IOResult> StorageOperator::doPersist(ServiceRequestContext &requestCtx,
   } else {
     // 向元数据队列提交借用待写块的作业。
     co_await updateWorker_.enqueue(&job);
-    // 等引擎写入待提交日志后由目标唤醒，是否同步写入取决于存储配置。
+    // 同盘写库批次填好各作业的结果链后逐个唤醒，成功和失败都会通知，写库是否同步取决于配置。
     co_await job.complete();
   }
   // 按批内一致的结果检查首项是否成功。
@@ -3061,7 +3061,7 @@ CoTask<IOResult> StorageOperator::doCommit(ServiceRequestContext &requestCtx,
   } else {
     // 提交作业进入元数据批处理队列，入队并不表示提交完成。
     co_await updateWorker_.enqueue(&job);
-    // 引擎接管待写块并处理元数据批次后，目标逐作业唤醒等待者。
+    // 提交会把写块移交给引擎，唤醒后即使提交失败也不能再拿原写块重试。
     co_await job.complete();
   }
   // 首项状态用于记录整批提交是否成功。
@@ -3178,7 +3178,7 @@ CoTryTask<uint32_t> StorageOperator::processQueryResults(ServiceRequestContext &
                                                          const ChunkIdRange &chunkIdRange,
                                                          ChunkMetadataProcessor processor,
                                                          bool &moreChunksInRange) {
-  // 零上限视为尽可能多处理，预留一个计数值避免探测时溢出。
+  // 范围删除将零上限视为最多处理 UINT32_MAX 减一项，余下一项留给续页探测。
   const uint32_t numChunksToProcess = chunkIdRange.maxNumChunkIdsToProcess
                                           ? std::min(chunkIdRange.maxNumChunkIdsToProcess, UINT32_MAX - 1)
                                           : (UINT32_MAX - 1);
@@ -3358,7 +3358,7 @@ CoTask<IOResult> StorageOperator::doRemove(ServiceRequestContext &requestCtx,
   updateIO.flags = op.flags;
   // 让引擎在实际删除时核对预期标签。
   updateIO.expectedTag = op.expectedTag;
-  // 携带访问时间上界，避免删除扫描后又被访问的块。
+  // 沿用调用方给出的访问时间上界，零表示不检查，扫描到的元数据不会自动成为删除条件。
   updateIO.maxAccessTimestamp = op.maxAccessTimestamp;
   // 复制当前通道序号，下一块会使用递增后的序号。
   UpdateReq updateReq{updateIO, {}, op.tag, op.retryCount, userInfo, featureFlags};
@@ -3443,7 +3443,7 @@ CoTryTask<QueryLastChunkRsp> StorageOperator::queryLastChunk(ServiceRequestConte
     auto &pair = chunkIdRangesMap[payload.vChainId];
     // 复制范围以保留原请求计数上限。
     auto chunkIdRange = payload.chunkIdRange;
-    // 计数尚未到最大值时才可安全多请求一项。
+    // 原上限为零时只探测是否存在块，达到 UINT32_MAX 时不能再加一。
     if (chunkIdRange.maxNumChunkIdsToProcess < UINT32_MAX) {
       // 额外一项用于识别是否还有块，不纳入长度汇总。
       ++chunkIdRange.maxNumChunkIdsToProcess;
@@ -3536,7 +3536,7 @@ CoTryTask<TruncateChunksRsp> StorageOperator::truncateChunks(ServiceRequestConte
   co_return rsp;
 }
 
-// 分范围分页选择待删块，为每次单块删除维护独立通道序号。
+// 各范围从自己的起始序号开始，逐块删除后推进同一通道的序号。
 CoTryTask<RemoveChunksRsp> StorageOperator::removeChunks(ServiceRequestContext &requestCtx,
                                                          const RemoveChunksReq &req) {
   auto recordGuard = storageReqRemoveChunksRecoder.record();
@@ -3565,9 +3565,9 @@ CoTryTask<RemoveChunksRsp> StorageOperator::removeChunks(ServiceRequestContext &
       // 重新走带条件的更新流程，扫描结果本身不锁定待删块。
       auto result = co_await doRemove(requestCtx, removeOp, req.userInfo, req.featureFlags);
 
-      // 区分并发删除造成的缺失和真正需要停止的错误。
+      // 仅缺块错误允许继续扫描，其他错误由分页器返回给当前范围。
       if (result.lengthInfo.hasError()) {
-        // 扫描后块已被其他请求删除时视为可继续，不计入本次删除数。
+        // 缺块可能源于并发删除，本项不增加删除数，仍占用一次范围处理额度。
         if (result.lengthInfo.error().code() == StorageCode::kChunkMetadataNotFound) {
           XLOGF(WARN,
                 "Chunk {} on {} is already removed by another concurrent remove request",
@@ -3578,7 +3578,7 @@ CoTryTask<RemoveChunksRsp> StorageOperator::removeChunks(ServiceRequestContext &
           co_return makeError(result.lengthInfo.error());
         }
       } else {
-        // 仅本次单块操作返回成功才增加删除计数。
+        // 计数依据是删除操作返回成功，包含未实际移除旧数据的占位删除。
         removeRes.numChunksRemoved++;
       }
 
@@ -3700,7 +3700,7 @@ CoTryTask<TargetSyncInfo> StorageOperator::syncStart(serde::CallContext &ctx, co
   }
 
   // re-check current chain version.
-  // 扫描后重新按原链版本查找，发现期间的路由变化。
+  // 扫描后复查链版本和目标可用性，单独的目标号、实例及同步状态复核只在 syncScan 中执行。
   targetResult = components_.targetMap.getByChainId(req.vChainId);
   // 当前路由不再接受该版本时放弃已有清单。
   if (UNLIKELY(!targetResult)) {
@@ -3870,7 +3870,7 @@ CoTryTask<SyncChunkPage> StorageOperator::syncScan(serde::CallContext &ctx, cons
   }
   // 持有存储实例用于扫描后识别同编号目标的重载。
   const auto storageTarget = (*target)->storageTarget;
-  // 让引擎按已提交块数限制扫描，并给出实际覆盖的结束边界。
+  // maxCommitted 仅限制已提交块数，写入中的记录不占此额度，续扫位置由覆盖终点决定。
   auto page = storageTarget->querySyncChunkPage(req.begin, req.upperBound, req.maxCommitted);
   // 引擎失败不返回可能不完整的页。
   if (UNLIKELY(!page)) {
@@ -3895,7 +3895,7 @@ CoTryTask<SyncChunkPage> StorageOperator::syncScan(serde::CallContext &ctx, cons
     recordGuard.reportWithCode(StorageCode::kSyncStartFailed);
     co_return makeError(StorageCode::kSyncStartFailed, "sync scan target was reloaded during metadata collection");
   }
-  // 验证覆盖边界能推进、结束标志一致且页内键严格递增并落在范围内。
+  // 非空区间即使返回空页也须推进覆盖终点，页内键须严格递增且落在左闭右开的覆盖区间。
   auto validated = validateSyncChunkPage(*page, req.begin, req.upperBound);
   // 不合法的页不能交给重同步方推进游标。
   if (UNLIKELY(!validated)) {
@@ -3915,7 +3915,7 @@ CoTryTask<SyncDoneRsp> StorageOperator::syncDone(const SyncDoneReq &req, const s
     recordGuard.reportWithCode(target.error().code());
     co_return makeError(std::move(target.error()));
   }
-  // 目标图更新时复查过期状态和版本，再将本地状态改为已追平。
+  // 在目标图写锁内复查期限和版本，只发布本地 UPTODATE，公开状态仍由管理面决定。
   auto result = components_.targetMap.syncReceiveDone(req.vChainId, ctx);
   // 状态发布失败时不向发送方确认同步完成。
   if (UNLIKELY(!result)) {
@@ -4175,7 +4175,7 @@ CoTryTask<ListChunksRsp> StorageOperator::listChunks(ServiceRequestContext &requ
         CHECK_RESULT(target, components_.targetMap.getByChainId(payload.vChainId));
         // 时间索引复用键范围中的最大返回数。
         auto maxCount = payload.chunkIdRange.maxNumChunkIdsToProcess;
-        // 按时间范围及其中的续查键读取元数据。
+        // 续查键非空时跳过起始时间下已返回的键，否则从起始时间的第一条记录读起。
         CHECK_RESULT(metas, target->storageTarget->queryChunksByTimestamp(payload.timestampRange.value(), maxCount));
         // 满页即提示可能还有数据，此处没有额外探测。
         listResult.moreChunksInRange = metas.size() == maxCount;
@@ -4387,11 +4387,11 @@ CoTask<IOResult> StorageOperator::doCopy(ServiceRequestContext &requestCtx,
 
   // 目标写长度用三十二位无符号字节数累计。
   uint32_t length = 0;
-  // 逐段累加源长度，复制顺序与源列表一致。
+  // 逐段按字节累加，下面的容量检查只看累加后的值，未单独检测加法回绕。
   for (auto &chunk : copyIO.sourceChunks) {
     length += chunk.length;
   }
-  // 拒绝合计为零或超过目标块容量的复制。
+  // 长度为零或超过目标容量时，在查找目标和读取源块之前拒绝。
   if (!length || length > copyIO.chunkSize) {
     recordGuard.reportWithCode(StorageClientCode::kInvalidArg);
     co_return IOResult(makeError(StorageClientCode::kInvalidArg));
@@ -4426,7 +4426,7 @@ CoTask<IOResult> StorageOperator::doCopy(ServiceRequestContext &requestCtx,
   // 由目标链头决定本次复制是否复用历史成功结果。
   applyHeadDeduplicationPolicy(updateReq, *target);
 
-  // 可靠更新借用源列表，实际执行时持目标块锁读取并校验源版本。
+  // 实际复制时持目标块锁逐段核对源版本，缺块按版本零比对，匹配后才可补零。
   auto result =
       co_await components_.reliableUpdate.update(requestCtx,
                                                  updateReq,
