@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="490" viewBox="0 0 1120 490" role="img" aria-labelledby="name"><title id="name">已经授予的额度最终交给谁</title>
+<style>text{font-family:"Noto Sans CJK SC","Microsoft YaHei","PingFang SC",sans-serif}</style>
+<defs><marker id="d" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#006d69"/></marker></defs>
+<defs><marker id="c" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#2458a3"/></marker></defs>
+<defs><marker id="r" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#a74e12"/></marker></defs>
+<rect x="0" y="0" width="1120" height="490" rx="0" fill="#f3f7fa"/>
+<text x="32" y="46" font-size="25" fill="#102e43" text-anchor="start" font-weight="700">已经授予的额度最终交给谁</text>
+<path d="M762 37 L801 37" stroke="#006d69" stroke-width="3" marker-end="url(#d)"/>
+<text x="810" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">数据</text>
+<path d="M876 37 L915 37" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
+<text x="924" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">控制</text>
+<path d="M990 37 L1029 37" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
+<text x="1038" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">结果</text>
+<rect x="28" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
+<text x="114" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">接入与会话</text>
+<rect x="206" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
+<text x="292" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">路由与元数据</text>
+<rect x="384" y="72" width="172" height="40" rx="6" fill="#102e43"/>
+<text x="470" y="99" font-size="17" fill="#ffffff" text-anchor="middle" font-weight="500">客户端与传输</text>
+<rect x="562" y="72" width="172" height="40" rx="6" fill="#102e43"/>
+<text x="648" y="99" font-size="17" fill="#ffffff" text-anchor="middle" font-weight="500">存储与副本</text>
+<rect x="740" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
+<text x="826" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">块引擎</text>
+<rect x="918" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
+<text x="1004" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">后台与恢复</text>
+<text x="352" y="159" font-size="19" fill="#102e43" text-anchor="middle" font-weight="700">拿锁时的状态</text>
+<text x="637" y="159" font-size="19" fill="#102e43" text-anchor="middle" font-weight="700">调用方得到什么</text>
+<text x="922" y="159" font-size="19" fill="#102e43" text-anchor="middle" font-weight="700">谁归还用量</text>
+<rect x="28" y="178" width="170" height="60" rx="8" fill="#dfe9f1"/>
+<text x="113" y="215" font-size="17" fill="#102e43" text-anchor="middle" font-weight="700">尚未授予</text>
+<rect x="230" y="178" width="244" height="60" rx="8" fill="#d7eeea"/>
+<text x="352" y="215" font-size="19" fill="#006d69" text-anchor="middle" font-weight="600">仍挂在队列</text>
+<path d="M478 208 L510 208" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
+<rect x="515" y="178" width="244" height="60" rx="8" fill="#e0ebfb"/>
+<text x="637" y="215" font-size="19" fill="#2458a3" text-anchor="middle" font-weight="600">空结果</text>
+<path d="M763 208 L795 208" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
+<rect x="800" y="178" width="244" height="60" rx="8" fill="#fbe6d4"/>
+<text x="922" y="215" font-size="19" fill="#a74e12" text-anchor="middle" font-weight="600">没有取得额度</text>
+<rect x="28" y="255" width="170" height="60" rx="8" fill="#dfe9f1"/>
+<text x="113" y="292" font-size="17" fill="#102e43" text-anchor="middle" font-weight="700">正常授予</text>
+<rect x="230" y="255" width="244" height="60" rx="8" fill="#d7eeea"/>
+<text x="352" y="292" font-size="19" fill="#006d69" text-anchor="middle" font-weight="600">已记用量</text>
+<path d="M478 285 L510 285" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
+<rect x="515" y="255" width="244" height="60" rx="8" fill="#e0ebfb"/>
+<text x="637" y="292" font-size="19" fill="#2458a3" text-anchor="middle" font-weight="600">有效许可</text>
+<path d="M763 285 L795 285" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
+<rect x="800" y="255" width="244" height="60" rx="8" fill="#fbe6d4"/>
+<text x="922" y="292" font-size="19" fill="#a74e12" text-anchor="middle" font-weight="600">调用方的许可</text>
+<rect x="28" y="332" width="170" height="60" rx="8" fill="#dfe9f1"/>
+<text x="113" y="369" font-size="17" fill="#102e43" text-anchor="middle" font-weight="700">授予后发现取消</text>
+<rect x="230" y="332" width="244" height="60" rx="8" fill="#d7eeea"/>
+<text x="352" y="369" font-size="19" fill="#006d69" text-anchor="middle" font-weight="600">已记用量</text>
+<path d="M478 362 L510 362" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
+<rect x="515" y="332" width="244" height="60" rx="8" fill="#e0ebfb"/>
+<text x="637" y="369" font-size="19" fill="#2458a3" text-anchor="middle" font-weight="600">空结果</text>
+<path d="M763 362 L795 362" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
+<rect x="800" y="332" width="244" height="60" rx="8" fill="#fbe6d4"/>
+<text x="922" y="369" font-size="19" fill="#a74e12" text-anchor="middle" font-weight="600">函数内的局部许可</text>
+<rect x="28" y="412" width="1064" height="56" rx="8" fill="#102e43"/>
+<text x="52" y="448" font-size="18" fill="white" text-anchor="start" font-weight="500">横向读一条路径。返回值都为空时，只有最后一行发生过归还。</text>
+</svg>

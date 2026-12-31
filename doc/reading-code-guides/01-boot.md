@@ -28,7 +28,7 @@ RETURN_ON_ERROR_LOG_WRAPPED(INFO, "Server::afterStart", afterStart());
 
 </a>
 
-从存储服务的 [start](../../src/storage/service/StorageServer.cc#L137) 进入公共 Server。服务组循环位于两个钩子之间，任一步返回错误都会中断这条成功路径。排查时先确认失败发生在装配阶段还是某个 group 启动阶段，后者可能已经有更早的 group 成功。这里看不到跨组原子回滚保证。
+常规启动由 [ServerLauncher](../../src/core/app/ServerLauncher.h#L91) 选择入口。未提供自定义启动器时，[StorageServer 继承的单参数 start](../../src/storage/service/StorageServer.h#L90) 进入[公共 Server](../../src/common/net/Server.cc#L48)。[注入客户端的多参数重载](../../src/storage/service/StorageServer.cc#L137) 另行接收客户端实例。服务组循环位于两个钩子之间，任一步返回错误都会中断这条成功路径。排查时先确认失败发生在装配阶段还是某个 group 启动阶段，后者可能已经有更早的 group 成功。这里看不到跨组原子回滚保证。
 
 **[服务组选择执行池 · StorageServer.cc L61–71](../../src/storage/service/StorageServer.cc#L61)**
 
@@ -159,6 +159,58 @@ LOG_COMMAND(INFO, "Stop messenger", messenger.stopAndJoin());
 </a>
 
 先看哪些后台任务仍会发起传输，再看谁停止处理请求，最后才到 AIO、消息通道和 [执行池回收](../../src/storage/service/Components.cc#L361)。过早关掉下游可能让上游永远等不到完成。配置热更新走另外的控制入口，检查 [配置管理器](../../src/common/app/ConfigManager.cc#L31) 时不要把运行中更新与重新启动混为一谈。
+
+## 重启演算　为什么第一次心跳要说自己离线？
+
+同一台机器重新拉起，磁盘上的目标还在，管理服务可能也仍把它列为可服务。新进程还没有完成装配。沿这两个问题读启动循环，先看它向外报告什么，再看它要求外界已经忘掉什么。
+
+**[起步时强制报告离线 · Components.cc L223–229](../../src/storage/service/Components.cc#L223)**
+
+<a href="../../src/storage/service/Components.cc#L223">
+
+```cpp
+auto currentMap = targetMap.snapshot();
+// 先将心跳内容强制设为离线，避免重启节点过早以旧状态重新加入链。
+updateHeartbeatPayload(*currentMap, true);
+// 等待管理客户端登记后台任务，start 不返回业务状态，也不等待首份路由到达。
+folly::coro::blockingWait(mgmtdClient.load()->start(&executor));
+// 首轮立即检查，之后反复发送心跳和读取路由，循环没有固定重试次数。
+for (auto sleep = 0;; ++sleep) {
+```
+
+</a>
+
+这里的 true 对应 [心跳的 offline 参数](../../src/storage/service/Components.cc#L478)。它覆盖发出的 localState，不会顺手把快照里的真实状态改掉。启动循环每次发送心跳、克隆最初取得的图，再拉取路由。下面是能让循环继续等待的精确条件。
+
+**[逐个检查候选图的公开状态 · Components.cc L259–271](../../src/storage/service/Components.cc#L259)**
+
+<a href="../../src/storage/service/Components.cc#L259">
+
+```cpp
+bool needWaiting = false;
+// 遍历临时表中本机各目标，检查管理端公布的状态。
+for (auto &[targetId, target] : copy->getTargets()) {
+  // 服务中、同步中或等待中的任一状态都会阻止本轮启动放行。
+  if (target.publicState == flat::PublicTargetState::SERVING ||
+      target.publicState == flat::PublicTargetState::SYNCING ||
+      target.publicState == flat::PublicTargetState::WAITING) {
+    XLOGF(WARNING, "waiting for chain {} target {}", targetId, serde::toJsonString(target));
+    // 记下需要重新轮询，避免跳出内层循环后误判完成。
+    needWaiting = true;
+    // 已找到阻塞目标，无需继续检查本轮其余目标。
+    break;
+  }
+```
+
+</a>
+
+| 这一轮看到了什么 | 下一步 |
+|---|---|
+| 拉取失败，或候选图无法解析 | 继续下一轮，第二轮起会先等待一秒 |
+| 目标 X 已离线，目标 Y 仍在 WAITING | Y 单独就能阻止退出 |
+| 所有目标都避开这三种状态 | 从 [退出判断](../../src/storage/service/Components.cc#L274) 离开，继续装配后台任务和操作器 |
+
+注意两个名字相近的函数。上面的循环位于 startMgmtdClient。后面的 [waitRoutingInfo](../../src/storage/service/Components.cc#L284) 才在正式目标图上设置回调、刷新并再发心跳。候选图通过检查只允许启动继续，具体目标何时可以服务还要沿[下一章的状态分组](02-routing.md)判断。
 
 ## 顺着源码复盘
 

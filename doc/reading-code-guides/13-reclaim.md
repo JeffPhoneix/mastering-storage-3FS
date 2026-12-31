@@ -6,7 +6,7 @@
 
 ![名字消失与空间回收之间](images/13-reclaim.svg)
 
-01–06 走需要后台清理的删除分支。后半章对照迁移的三个持久状态，不能把迁移当成先删再建。二者共同约束是禁止过早丢失定位旧数据的依据。
+01–05 走需要后台清理的删除分支。后半章对照迁移的三个持久状态，不能把迁移当成先删再建。二者共同约束是禁止过早丢失定位旧数据的依据。
 
 ## 01–02　为什么先把回收责任交给队列？
 
@@ -40,7 +40,7 @@ if (cursor < name) cursor = name;
 
 深目录不能假定一次事务就能扫完。各层有自己的 cursor。[遍历推进](../../src/meta/components/GcDirectoryTask.cc#L1286) 与 [拆分范围](../../src/meta/components/GcDirectoryTask.cc#L780) 一起看，当前页末尾并不等于子树已经清空。这里的游标描述任务内部进度，别把每次赋值都理解成一次持久化。
 
-## 03–06　删除部分成功如何收尾？
+## 03–05　删除部分成功如何收尾？
 
 **[携带文件信息删除块 · GcQueues.cc L1672–1675](../../src/meta/components/GcQueues.cc#L1672)**
 
@@ -79,7 +79,7 @@ CO_RETURN_ON_ERROR(co_await finish(entry, [&](IReadWriteTransaction &txn) -> CoT
 
 </a>
 
-批量执行后保留原始下标。成功项无需跟着坏项重复做，失败项进入另一个负载。finish 的事务回调组合本轮收尾和下轮登记。若在这两步中间独立提交，进程退出时就可能漏记失败文件。
+批量执行后保留原始下标。正常完成收尾事务后，后续只重试失败的子集。finish 的事务回调组合本轮收尾和下轮登记。若在这两步中间独立提交，进程退出时就可能漏记失败文件。
 
 ## 迁移对照　为什么要保留两套布局？
 
@@ -163,6 +163,72 @@ co_return RemoveSecondLayoutRsp();
 </a>
 
 状态为 INVALID 且辅助布局为空，随后写回 inode。这个片段能证明旧布局不再由此字段引用，无法单独证明所有设备都已完成物理回收。
+
+## A 已删，B 失败，重启后会再看到谁？
+
+把结果数组写成 [成功，失败]，然后在三个地方暂停阅读。这里假定没有另一位执行者改动队列。光看删除 RPC 的回包，三个位置的答案完全一样。队列里的内容却可能不同。
+
+![何时可以忘掉已经成功的文件 A](images/13-cases.svg)
+
+**[收齐删除结果后先检查停机 · GcQueues.cc L1688–1694](../../src/meta/components/GcQueues.cc#L1688)**
+
+<a href="../../src/meta/components/GcQueues.cc#L1688">
+
+```cpp
+auto results = co_await folly::coro::collectAllWindowed(std::move(tasks), window);
+// Shutting down: leave the batch in its queue. A restart re-runs it and chunk removal is
+// idempotent, whereas deferring it here would delay the retry by retry_delay.
+// 停机时保留原批次，已删的块允许重启后再次尝试删除。
+if (manager_.stop_) co_return Void{};
+// 新批次只收集本轮未成功的文件。
+GcFileBatch failed;
+```
+
+</a>
+
+| 暂停位置 | 队列中可以找到的文件 | 依据 |
+|---|---|---|
+| 收齐结果时已要求停机 | 原批次 A、B | 尚未筛选失败项就返回 |
+| 已在内存里选出 B，收尾事务尚未提交 | 原批次 A、B | 其他事务读不到未提交的交接 |
+| 交接和移除原项的事务成功提交 | 仅重试 B | [登记失败项](../../src/meta/components/GcQueues.cc#L1708) 和移除旧项共用事务 |
+
+**[收尾函数的正常返回有几种来源 · GcQueues.cc L1628–1635](../../src/meta/components/GcQueues.cc#L1628)**
+
+<a href="../../src/meta/components/GcQueues.cc#L1628">
+
+```cpp
+  if (!*present) co_return Void{};
+  // 回调在同一事务内登记后继或更新墓碑，失败时不清源。
+  CO_RETURN_ON_ERROR(co_await handoff(txn));
+  // 清除这一个版本的源任务，与回调写入一起提交。
+  co_return co_await erase(txn, entry);
+});
+// 已确认提交或收到停机信号都结束等待，后者可能仍留有源任务。
+if (result || manager_.stop_) co_return Void{};
+```
+
+</a>
+
+旧项已经消失时不会再登记一次。停机也能让函数结束，因此仅凭返回成功，不能断言本轮完成了交接。排查重复删除时，先找旧队列项和重试项，再去查 A 的两次调用。
+
+迁移里也有类似的误判。设第一次切换已经提交，回复却丢了。[交换两套布局并标记 STALE](../../src/meta/store/ops/CompleteMigration.cc#L70) 后，下一次进入同一操作时会发生什么？
+
+**[重新进入时先检查迁移状态 · CompleteMigration.cc L47–52](../../src/meta/store/ops/CompleteMigration.cc#L47)**
+
+<a href="../../src/meta/store/ops/CompleteMigration.cc#L47">
+
+```cpp
+if (inode->asFile().secondaryLayoutStatus != SecondaryLayoutStatus::MIGRATING) {
+  // 若上次提交结果未知，重试读到 STALE 会返回 kMigrationFailed，驱动不会重放上次的成功响应。
+  co_return makeError(
+      MetaCode::kMigrationFailed,
+      fmt::format("{} is not migrating, status {}", inode->id, int(inode->asFile().secondaryLayoutStatus)));
+}
+```
+
+</a>
+
+第二次会在交换前返回错误。要判断第一次是否生效，得核对当前主布局版本和辅助布局状态。再往后，[清理查询](../../src/migration/worker/CleanupTask.cc#L142) 同时列出 Copied 和 CleanFailed，[加入本轮清理列表](../../src/migration/worker/CleanupTask.cc#L159) 却只选早于时间界限的 Copied。看到 CleanFailed 出现在查询条件中，还不能据此承诺下一轮会自动重试。
 
 ## 顺着源码复盘
 

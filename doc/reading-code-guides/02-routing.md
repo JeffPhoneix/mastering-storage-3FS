@@ -147,6 +147,62 @@ return table->chains[index];
 
 普通表引用由表号、版本和索引组成。四条链按 11、17、23、29 排列时，索引 2 和 6 都指向 17。零索引无效。另看 [直接链号分支](../../src/fbs/mgmtd/RoutingInfo.cc#L39)，表号和版本都为零时直接解释 index。随后用 [getChain](../../src/fbs/mgmtd/RoutingInfo.cc#L58) 找链信息。不要把表下标当成副本编号。
 
+## 手算一次换链　三个 ONLINE 为什么只有一个能开始追赶？
+
+给 generateNewChain 一份有序输入。A 原来在 SERVING，B 在 WAITING，C 在 OFFLINE。三者最新报告的本地状态都是 ONLINE。先看 [原服务者分组](../../src/mgmtd/service/updateChain.cc#L43)，A 保留；接下来读 B 和 C 的判断。
+
+![逐轮分配同步位置](images/02-cases.svg)
+
+**[等待组先争取同步位置 · updateChain.cc L102–114](../../src/mgmtd/service/updateChain.cc#L102)**
+
+<a href="../../src/mgmtd/service/updateChain.cc#L102">
+
+```cpp
+for (const auto &ti : oldTargetsByPs[PS::WAITING]) {
+  // 需同时有服务来源、无已选同步成员且本地为 ONLINE。
+  if (!newTargetsByPs[PS::SERVING].empty() && newTargetsByPs[PS::SYNCING].empty() && ti.localState == LS::ONLINE) {
+    // 首个满足条件的等待者进入同步组，后续成员会看到位置已占用。
+    dispatch(newTargetsByPs, ti, PS::SYNCING, "Has SERVING && No SYNCING");
+  // WAITING 报告 UPTODATE 仍留在等待组，既不直接服务，也不占用本轮同步位置。
+  } else if (ti.localState == LS::ONLINE || ti.localState == LS::UPTODATE) {
+    // 留在队列中等待后续重算。
+    dispatch(newTargetsByPs, ti, PS::WAITING, "");
+  } else {
+    // 本地已不可用，移出等待队列。
+    dispatch(newTargetsByPs, ti, PS::OFFLINE, "");
+  }
+```
+
+</a>
+
+**[离线组读取已经累积的结果 · updateChain.cc L118–127](../../src/mgmtd/service/updateChain.cc#L118)**
+
+<a href="../../src/mgmtd/service/updateChain.cc#L118">
+
+```cpp
+for (const auto &ti : oldTargetsByPs[PS::OFFLINE]) {
+  // 已恢复在线且可从服务成员同步时才允许直接开始恢复。
+  if (!newTargetsByPs[PS::SERVING].empty() && newTargetsByPs[PS::SYNCING].empty() && ti.localState == LS::ONLINE) {
+    // 选入同步组后，本轮其余离线成员无法再通过同一条件。
+    dispatch(newTargetsByPs, ti, PS::SYNCING, "Has SERVING && No SYNCING");
+  // 本地可用但未进入同步组时，不能仅凭本地观测恢复公开服务。
+  } else if (ti.localState == LS::ONLINE || ti.localState == LS::UPTODATE) {
+    // 先排入等待组，下一轮按等待成员的规则处理。
+    dispatch(newTargetsByPs, ti, PS::WAITING, "");
+  } else {
+```
+
+</a>
+
+| 轮次 | A | B | C | 决定性条件 |
+|---|---|---|---|---|
+| 本轮 | SERVING | SYNCING | WAITING | B 先占了同步位置，轮到 C 时新 SYNCING 组已有成员 |
+| B 报告 UPTODATE 后再算一轮 | SERVING | SERVING | SYNCING | B 在处理旧 SYNCING 组时已晋升，C 随后取得空位 |
+
+如果 A 也不可用且没有任何可恢复的服务者，只有 ONLINE 的 B 和 C 不能凭空成为权威来源。再看 [最后一次归组](../../src/mgmtd/service/updateChain.cc#L134)，一旦有可服务成员，临时保留的 LASTSRV 会退到 OFFLINE。这样就能解释为什么在函数中途看到的状态还可能变化。
+
+还有一处容易误判的缓存行为。传入版本为零时，服务器会 [单独核对缓存年龄](../../src/mgmtd/service/MgmtdData.cc#L156)。强制刷新仍有机会拿到足够新的缓存图，不能据此推断每次都遍历了全部节点。
+
 ## 顺着源码复盘
 
 复盘时并排写下 hbVersion、routingInfoVersion、tableVersion 和 chainVer。前两个分别限制心跳与整图的新旧，后两个用于还原文件布局和检查当前链配置。

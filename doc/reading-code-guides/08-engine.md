@@ -197,6 +197,88 @@ writing_list.insert(
 
 假设 03 后进程停止，写入记录得以保留。[重开时遍历](../../src/storage/chunk_engine/src/core/engine.rs#L202) 重建占用关系，把记录放进 writing_list，带 abort 标识。恢复时发现候选与已经成功发布是两件事。继续读 [未提交项枚举](../../src/storage/chunk_engine/src/core/engine.rs#L1847) 核对可见范围。
 
+## 一批写返回错误，哪些变化可能已经发生？
+
+把上文的两个指针列表具体化。A 做提交，候选版本为 8；B 只做暂存。假设元数据写入已成功，A 已完成 commit_chunks_finish，随后 B 在 persist_chunks_finish 中发现相同键仍有活动写入。
+
+**[暂存登记遇到活动持有者 · engine.rs L1499–1506](../../src/storage/chunk_engine/src/core/engine.rs#L1499)**
+
+<a href="../../src/storage/chunk_engine/src/core/engine.rs#L1499">
+
+```rust
+std::collections::hash_map::Entry::Occupied(occupied_entry) => {
+    // 此错误发生在写库之后，调用方不能据此推断数据库没有变化。
+    return Err(Error::InvalidArg(format!(
+        "chunk {} is in writing ({:?})",
+        hex::encode_upper(&chunk.chunk_id),
+        occupied_entry.get().chunk.meta(),
+    )));
+}
+```
+
+</a>
+
+**[桥接层把整组作业标为失败 · ChunkEngine.cc L990–997](../../src/storage/store/ChunkEngine.cc#L990)**
+
+<a href="../../src/storage/store/ChunkEngine.cc#L990">
+
+```cpp
+if (UNLIKELY(!error.empty())) {
+  // 批级错误覆盖每个任务，包括同批中只有读锁的任务。
+  for (auto job : jobs) {
+    // 按原操作链重建等长错误链，替换前面预填的成功结果。
+    job->result() = list_make_error(job->commitCtx(), makeError(StorageCode::kChunkMetadataSetError, error));
+  }
+  // 监控与任务使用一致的元数据写入失败码。
+  recordGuard.reportWithCode(StorageCode::kChunkMetadataSetError);
+```
+
+</a>
+
+| 观察处 | 这一时刻能确定的事实 |
+|---|---|
+| Rust 已提交索引 | 假设中的 A 已发布，B 的后续错误没有把它换回版本 7 |
+| 暂存表 | B 没能通过本次登记，已有持有者如何退出要另外追踪 |
+| C++ 等待者 | 作业收到元数据错误，无法仅靠错误码定位失败发生在写库前还是写库后 |
+
+这是用执行顺序检查错误边界的假设。调用方是否会在某个部署中组织出这一组竞争请求，单靠错误分支无法判定。对比 meta_store.write 自身失败的情况，那条路径在调用两组 finish 之前就退出。
+
+### 后台回填显示剩余为零，能否保证所有块都有校验和？
+
+**[计数中同时扣除成功和跳过 · backfill.rs L74–78](../../src/storage/chunk_engine/src/core/backfill.rs#L74)**
+
+<a href="../../src/storage/chunk_engine/src/core/backfill.rs#L74">
+
+```rust
+let processed = self.processed.load(Ordering::Relaxed);
+// 跳过数也独立采样，读取期间工作线程可以继续清理队列。
+let skipped = self.skipped.load(Ordering::Relaxed);
+// 两次扣减都在零处截断，避免跨时刻取得的计数使无符号剩余数下溢。
+let remaining = total.saturating_sub(processed).saturating_sub(skipped);
+```
+
+</a>
+
+回填读取旧对象后放开锁计算。此时另一次读即使只改变访问计数，也可能 [创建新的 Arc](../../src/storage/chunk_engine/src/core/engine.rs#L655)。回填重新取得条目后用 [对象身份比较](../../src/storage/chunk_engine/src/core/backfill.rs#L205) 防止把旧计算结果覆盖到新对象上。
+
+**[条目已经变化时如何收尾 · backfill.rs L228–234](../../src/storage/chunk_engine/src/core/backfill.rs#L228)**
+
+<a href="../../src/storage/chunk_engine/src/core/backfill.rs#L228">
+
+```rust
+_ => {
+    // chunk is updated or deleted by other thread. the fragment checksums must have been handled already.
+    // 不检查新对象是否已有分片校验和，删键成功后下轮扫描也不会重试这一项。
+    self.meta_store.remove_backfill(chunk_id, false)?;
+    // 清理成功后记为跳过，离开回调时释放未发布副本持有的块引用。
+    self.backfill_state.skipped.fetch_add(1, Ordering::Relaxed);
+}
+```
+
+</a>
+
+若 total 为 100、processed 为 99、skipped 为 1，remaining 仍是 0。判断覆盖情况要查跳过原因及块的实际元数据。该计数能描述这批工作是否还有待处理条目，不能证明被跳过的块后来一定补齐。
+
 ## 顺着源码复盘
 
 复盘时把 committed=7、candidate=8 分两列，依次标注写候选、记录暂存、后继确认、批次写入、entry.insert。对照 [分配入口](../../src/storage/chunk_engine/src/alloc/group_allocator.rs#L47) 和 [位置校验](../../src/storage/chunk_engine/src/types/chunk_meta.rs#L158)，判断逻辑键与物理地址何时关联。

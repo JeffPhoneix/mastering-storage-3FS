@@ -64,7 +64,7 @@ if (!res) {
 
 </a>
 
-准备阶段选择 addSqeOnly 或 addSqe。放入队列失败时必须退回已拿到的槽并返回 EAGAIN，否则反复遇到队列满会耗尽可用索引。此时没有已成功提交的操作可等。
+准备阶段选择 addSqeOnly 或 addSqe。放入队列失败时必须退回已拿到的槽并返回 EAGAIN，否则反复遇到队列满会耗尽可用索引。本次未入队的那一项不会产生完成通知，之前已提交的项仍需正常收回。
 
 ## 02–03　批次边界和门铃分别做什么？
 
@@ -182,6 +182,61 @@ if (!ring.cqeTail.compare_exchange_strong(
 </a>
 
 先复制字段，再用 CAS 争取这条完成项。竞争失败时不能计入 filled。成功后才 [释放参数槽](../../src/lib/api/FuseIo.cc#L2009)。即使拿到了通知，也必须按返回条数读取结果，用 index 或 userdata 对应原请求。
+
+## 领到整批工作，应用也会一次看到整批结果吗？
+
+设环有 8 项，已经存在 3 项未消费的 CQE，另有 2 项在处理中。根据 [完成空间公式](../../src/fuse/IoRingQueue.cc#L57)，可再承诺的完成位置只有 8 − 1 − 3 − 2 = 2。队首有一个 3 项的严格批次，后面还有一个单项批次。
+
+**[看到批尾时才决定是否领取 · IoRingQueue.cc L69–83](../../src/fuse/IoRingQueue.cc#L69)**
+
+<a href="../../src/fuse/IoRingQueue.cc#L69">
+
+```cpp
+cnt++;
+// 只有遇到已标记的最后一项才能确定完整批长。
+if (args.getSubmit()) {
+  // 放不下整批就停止，不能越过它先领取后面的批次。
+  if (cqeAvail < cnt) break;
+  // 按确定的边界生成一个独立任务。
+  jobs.emplace_back(claimJob(head, cnt));
+  // 下一批从刚才的批尾之后开始，必要时回绕。
+  head = (spt + i + 1) % entries;
+  // 本轮剩余容量也要扣除刚预留的槽位。
+  cqeAvail -= cnt;
+  // 清零后重新统计下一批长度。
+  cnt = 0;
+  // 达到调用方本轮任务配额就结束扫描。
+  if ((int)jobs.size() == maxJobs) break;
+```
+
+</a>
+
+前一个批次放不下就 break。不能跳过它先取后面的小批次。消费者拿走一个旧 CQE 后，可承诺位置变为 3，下一次扫描才有机会领取队首批次。这个选择保留了批次边界，代价是队首大批次可能让后续工作等待。
+
+**[写完一条就公布新的队头 · IoRing.h L565–576](../../src/fuse/IoRing.h#L565)**
+
+<a href="../../src/fuse/IoRing.h#L565">
+
+```cpp
+auto &cqe = cqeSection[h];
+// 返回原参数槽号，让客户端知道应归还哪一槽。
+cqe.index = idx;
+// 保存实际字节数或已转换的负错误号。
+cqe.result = res;
+// 将提交时的用户指针随结果返还。
+cqe.userdata = userdata;
+
+// 先写完结果再推进头标，客户端此后可以取走该项。
+cqeHead.store((h + 1) % entries);
+// 成功表示结果已发布，整批通知由外层统一发送。
+return true;
+```
+
+</a>
+
+完成端在循环内逐项调用 addCqe，每一项都有自己的 cqeHead.store。循环外才执行 sem_post。[主动取结果的一端](../../src/lib/api/FuseIo.cc#L1968) 可以先查 cqeCount。因此轮询者可能看到部分完成项，即使整批的通知尚未发出。
+
+当应用只给两个结果位置时，[min_results 还会被截到容量](../../src/lib/api/FuseIo.cc#L1953)。消费端应按实际返回的条数处理，再继续等待剩余项。严格领取、完成可见和应用一次取走多少条是三种不同的边界。
 
 ## 顺着源码复盘
 

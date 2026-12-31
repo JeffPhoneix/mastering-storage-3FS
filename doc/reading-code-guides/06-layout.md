@@ -6,7 +6,7 @@
 
 ![12 KiB 如何越过一条块边界](images/06-layout.svg)
 
-01–03 跟踪地址，04–05 跟踪字节。06 要到下一章才真正完成。这里假定两条链均正常，且当前写入不需要前置截断。[支持的块长列表](../../src/fbs/storage/Common.h#L1963) 包含 1_MB，代码用二进制单位计数。
+01–03 跟踪地址，04–05 跟踪字节。06–07 跟踪收到的各项结果。第 7 章再展开链内的确认过程。这里假定两条链均正常，且当前写入不需要前置截断。[支持的块长列表](../../src/fbs/storage/Common.h#L1963) 包含 1_MB，代码用二进制单位计数。
 
 ## 01　用户交来哪一段内存？
 
@@ -147,7 +147,7 @@ bufOff += chunkLen;
 
 第一个操作读用户缓冲区 [0,4096)，第二个读 [4096,12288)。两个 userCtx 都指向原请求编号。分割完后沿 [executeWrite](../../src/fuse/PioV.cc#L317)，越过可能的前置截断，追到 [batchWrite](../../src/fuse/PioV.cc#L381)。
 
-## 06　路由怎样参与组批和重试？
+## 06–07　路由怎样参与组批和重试？
 
 **[写入选择链头 · StorageClientImpl.cc L2546–2554](../../src/client/storage/StorageClientImpl.cc#L2546)**
 
@@ -167,7 +167,7 @@ auto routingInfo = convertRoutingInfo(std::move(completeRoutingInfo));
 
 </a>
 
-[重试外层](../../src/client/storage/StorageClientImpl.cc#L2504) 会再次调用单轮路径。每一轮取得本轮路由快照，按 HeadTarget 选目标。下一轮可能接到不同的链头，文件区间仍由上面两个 ChunkId 表达。
+[重试外层](../../src/client/storage/StorageClientImpl.cc#L2504) 会再次调用单轮路径。每一轮重新取路由快照。本例使用[默认选择模式](../../src/client/storage/TargetSelection.h#L101)，按 HeadTarget 取[可选服务目标中的首项](../../src/client/storage/TargetSelection.cc#L147)。下一轮可能接到不同的链头，文件区间仍由上面两个 ChunkId 表达。
 
 **[再按目标和容量组批 · StorageClientImpl.cc L2561–2566](../../src/client/storage/StorageClientImpl.cc#L2561)**
 
@@ -184,7 +184,82 @@ auto batches = buildBatchesFromOps(requestCtx,
 
 </a>
 
-批次受数量、字节上限和打包方式约束。多合并可摊薄 RPC 成本，过大的批次则占用更多缓冲和等待时间。单个操作仍保留自己的结果，不能把一个批次的 RPC 成功解释成整笔写入成功。
+批次受数量、字节上限和打包方式约束。普通写可以把多个操作一起调度，发送时仍逐项发出请求。还要把每项的结果交回 PioV 归并，才能回答用户究竟写进了多少字节。
+
+## 三个子操作，同一批，实际发出了几条消息？
+
+把本章的长度上限改成 4096。假设选出的链 11 与链 17 的写目标恰好在同一节点，三项按原顺序进入同一个普通写批次。沿 [单轮调度](../../src/client/storage/StorageClientImpl.cc#L2616) 查发送函数。批次先统一检查路由和通道，进入循环后才逐项发送。
+
+![一次普通写批次里的三个区间](images/06-cases.svg)
+
+**[每轮等待一个普通写请求 · StorageClientImpl.cc L3117–3124](../../src/client/storage/StorageClientImpl.cc#L3117)**
+
+<a href="../../src/client/storage/StorageClientImpl.cc#L3117">
+
+```cpp
+status_code_t firstError = StatusCode::kOK;
+// 计时覆盖顺序等待的全部请求，包括导致中止的尝试。
+auto startTime = hf3fs::SteadyClock::now();
+
+// 批内按顺序推进，不要求不同批之间串行。
+for (auto &writeIO : writeIOs) {
+  // 等当前写回填状态后才决定是否发下一项。
+  co_await sendWriteRequest(requestCtx, writeIO, *nodeInfo, userInfo, options);
+```
+
+</a>
+
+**[在失败项处结束循环 · StorageClientImpl.cc L3166–3171](../../src/client/storage/StorageClientImpl.cc#L3166)**
+
+<a href="../../src/client/storage/StorageClientImpl.cc#L3166">
+
+```cpp
+} else {
+  // 保存触发中止的错误，稍后作为批级返回值。
+  firstError = writeIO->statusCode();
+  // 未发尾项保留初始状态或上轮错误，预算耗尽时只给仍未初始化的项补超时。
+  break;
+}
+```
+
+</a>
+
+| 项 | 文件区间 | 第二项遇错时的状态 | 后续判断 |
+|---|---|---|---|
+| A | [1044480, 1048576) | 已成功并归还通道 | 保留已有结果 |
+| B | [1048576, 1052672) | RPC 已发出，得到错误 | 查看错误类别，超时时还要考虑远端可能已执行 |
+| C | [1052672, 1056768) | 本轮没有执行到它 | 查下一轮保留集合和剩余时限 |
+
+所以这次循环实际调用两次 sendWriteRequest。进入待处理集合也不保证最终能再发。外层 [检查写范围](../../src/client/storage/StorageClientImpl.cc#L2516) 以及轮内 [校验路由与分配通道](../../src/client/storage/StorageClientImpl.cc#L2596) 都可能提前返回。
+
+### 再把上限放宽到 8192
+
+现在又是 4096 和 8192 两项。若两项都带注册缓冲，max_inline_write_bytes 为 8192，能内联吗？先看传给选择函数的范围，再算长度。
+
+**[内联阈值约束本次传入的集合 · StorageClientImpl.cc L2633–2644](../../src/client/storage/StorageClientImpl.cc#L2633)**
+
+<a href="../../src/client/storage/StorageClientImpl.cc#L2633">
+
+```cpp
+size_t requestedBytes = 0;
+// 按各项定义汇总字节，读锁用于比较的内联数据也占用预算。
+for (auto op : ops) requestedBytes += op->dataLen();
+// 读取允许直接放入消息的写字节上限。
+const auto maxInlineWriteBytes = requestCtx.clientConfig.max_inline_write_bytes();
+// 零阈值关闭小批内联优化，恰好达到非零上限仍可内联。
+const bool inlineSmallPayload = maxInlineWriteBytes > 0 && maxInlineWriteBytes >= requestedBytes;
+// 对每个子项保存本轮决定，便于后续组包和分类统计。
+for (auto op : ops) {
+  // 没有注册缓冲区时必须内联，即使整批超过阈值。
+  op->inlineXmit = op->buffer == nullptr || inlineSmallPayload;
+}
+```
+
+</a>
+
+普通写调用时 [范围长度只有 1](../../src/client/storage/StorageClientImpl.cc#L2697)，两项各自满足阈值。组合更新的 [调用点](../../src/client/storage/StorageClientImpl.cc#L5153) 传入整个 updateOps。假设该集合含上述两个有缓冲的写，合计 12288，超过阈值。调度批的字节数不能直接拿来预测内联方式。
+
+最后回到挂载端。[本例的 flushAll 为 false](../../src/fuse/AsyncFuse.cc#L3661)，若归并结果只有 8192，[循环条件](../../src/fuse/AsyncFuse.cc#L648) 不会要求这一层再补齐。前一段短写、后一段仍有有效数据时还须检查 [内部空洞处理](../../src/fuse/IoResult.h#L114)，不能只把两项长度相加。
 
 ## 顺着源码复盘
 

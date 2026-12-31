@@ -150,6 +150,54 @@ int IBSocket::onRDMAFinished(const ibv_wc &wc, Events &) {
 
 这里读 wc.wr_id，定位投递上下文并调用 finish。回到 [投递方](../../src/common/net/ib/IBSocket.cc#L1769)，分别判断投递错误和完成状态。一次网卡完成没有携带“整个文件写入成功”的业务结论。
 
+## 同一个超时，连接和地址会发生什么？
+
+沿第 01 步生成的 closeTransportOnTimeout 追到实际消费者。下面只讨论 IOWorker 提供连接、等待项返回 kTimeout 的路径。调用者直接传 Transport 时，前面的 [连接来源判断](../../src/common/serde/ClientContext.h#L218) 就会改变路线。
+
+**[先找本次使用的连接和地址 · ClientContext.h L223–231](../../src/common/serde/ClientContext.h#L223)**
+
+<a href="../../src/common/serde/ClientContext.h#L223">
+
+```cpp
+auto *ioWorker = std::get<net::IOWorker *>(connectionSource_);
+// 优先使用实际发送地址，没有传输记录时退回候选首地址。
+auto checkAddr = item.transport ? item.transport->serverAddr() : destAddrs_.front();
+// 尚无绑定的传输就无法关闭具体连接，后面仍可按地址检查。
+if (!item.transport) {
+  XLOGF(INFO, "req timeout but no transport");
+// 是否关闭由本次选项决定，依赖单边访问隔离的调用需等待关闭。
+} else if (options.closeTransportOnTimeout) {
+  XLOGF(INFO, "req timeout and close transport {}", fmt::ptr(item.transport.get()));
+```
+
+</a>
+
+| 条件 | 对连接的处理 | 对后续选择的影响 |
+|---|---|---|
+| 没有 transport | 不能关闭不存在的对象 | 以目标列表首地址为检查依据 |
+| 有连接且要求隔离 | 等待 closeIB，再标记当前地址失败 | 后续多地址选择可优先其他地址 |
+| 有连接且允许保留 | 沿用连接 | 仍要检查存活情况 |
+
+**[连接端点和单地址检查的选择 · ClientContext.h L245–253](../../src/common/serde/ClientContext.h#L245)**
+
+<a href="../../src/common/serde/ClientContext.h#L245">
+
+```cpp
+}
+// 有完整端点身份时按端点检查，保留连接的策略也会走到这里。
+if (item.transport && !item.transport->endpoint().empty()) {
+  // 零时长禁用空闲淘汰，仍检查该组 RDMA 连接的状态。
+  ioWorker->checkConnections(item.transport->endpoint(), Duration::zero());
+} else {
+  // Without an outgoing endpoint identity, retain address-based checking.
+  // 缺少端点信息时按先前选定的单个地址发起检查。
+  ioWorker->checkConnections(checkAddr, Duration::zero());
+```
+
+</a>
+
+关闭连接、降低某地址的优先级、发起存活检查分别针对传输对象、寻址选择和后续探测。它们都没有读取业务提交记录。若超时的是第 7 章的写，仍要沿相同业务标识检查副本结果。若是读，还要检查已经暴露给对端的缓冲区由哪种协议保护。
+
 ## 顺着源码复盘
 
 05–06 继续沿客户端 [响应反序列化](../../src/common/serde/ClientContext.h#L289) 回到调用层。复盘时画两列，左列填 UUID、timeout 和 item.status，右列填 WRId、completionPending 和 ctx.status。只允许画源码中确有等待关系的箭头。

@@ -165,6 +165,51 @@ if (outcome != CommitOutcome::Unknown) {
 
 明确结果走 finish，Unknown 走计数和放弃当前完成动作的分支。若实际已经提交，贸然按未提交释放会让旧值重新通过。后续恢复要结合 [分片退役条件](../../src/meta_cache_directory/common/ControlStore.cc#L433) 和新的许可边界，不能从这里推断解锁时限。
 
+## 两位写者拿到相同的提交版本会怎样？
+
+考虑两笔修改不同键的事务，恰好映射到同一个桶，且都取得 FDB 提交版本 83。第一位写者手中的单次修改结果未必反映第二位的修改。如果两次完成后只取最大值 83，读取路径的“小于等于”会放行恰好标为 83 的旧候选。
+
+![相同的提交版本如何影响读者](images/05-cases.svg)
+
+**[合并上界、扣除写者、最后发布 · DirectoryShard.cc L479–498](../../src/meta_cache_directory/server/DirectoryShard.cc#L479)**
+
+<a href="../../src/meta_cache_directory/server/DirectoryShard.cc#L479">
+
+```cpp
+if (upperBound) {
+  // 较新的提交或恢复上界必须覆盖旧值，较小值不能让版本倒退。
+  if (*upperBound > current.upperBound) {
+    // 先在私有状态中保存较大值，暂不让读者绕过其他写者。
+    current.upperBound = *upperBound;
+  // 上界相等且未达最大合法版本时再加一，同一屏障恢复同桶的两份登记也适用。
+  } else if (*upperBound == current.upperBound && current.upperBound < kVersionLimit - 1) {
+    // Different transactions can share one FDB commit version. Neither
+    // mutation payload is a snapshot of their combined effects, so reject
+    // candidates tagged with that version once both registrations finish.
+    // Saturate at the largest legal word; direct commit-value candidates
+    // at that version are forbidden, while real snapshots remain usable.
+    // 例如两份登记都报 80，桶上界从 79 升到 80 再升到 81，读版本 80 就会被判旧。
+    ++current.upperBound;
+  }
+}
+// 每份登记对一个去重后的桶只释放一名写者。
+--current.writers;
+// 根据剩余计数维持锁定或发布最终上界，并在空闲时移除私有桶。
+publish(bucket);
+```
+
+</a>
+
+| 步骤 | 内部上界 | writers | 读者能看到的公开字 |
+|---|---:|---:|---|
+| 两位写者均已登记 | 79 | 2 | LOCKED |
+| 第一位带 83 完成 | 83 | 1 | LOCKED |
+| 第二位也带 83 完成 | 84 | 0 | 84 |
+
+84 在这里是保守的校验界限，不代表底层又提交了一次。标为 83 的候选会失效，代价是多读一次，收益是避免误用只看见部分修改的候选。接近版本表示范围上限时，代码另有限制，不能把加一推广到所有数值。
+
+再把第二位的结果改成未知。[Writer 的提交分类](../../src/meta_cache_directory/client/Writer.cc#L376) 决定是否给登记项带回版本，Unknown 无法按上表完成正常收尾。此时优先查许可和恢复状态，不能自己把 writers 清成零。
+
 ## 顺着源码复盘
 
 复盘顺序为 readVersion → permit → floorVersion → word → Verdict → entries。切换到写端后追 prepare、Base::commit、complete，检查哪个阶段已经有对外可见的变化。

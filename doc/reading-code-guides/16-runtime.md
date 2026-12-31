@@ -160,6 +160,75 @@ void release() {
 
 把 acquired_ 当成一张收据。显式 release 后清掉标志，析构再次经过这里也不会重复 signal。跟到 [写服务的 tryWait](../../src/storage/service/StorageOperator.cc#L1661)，把未获准、获得后失败、正常结束三条路径并排画出来。重试还要受第 4 章的总预算约束。
 
+## 调度器已授予许可，调用者为何还能拿到空结果？
+
+沿第一个等待者的时间线走一遍。它已经入队，另一笔 I/O 恰好归还额度，此时调用方又撤销了请求。要同时回答两个问题。谁能继续执行？刚才记到盘上的用量由谁归还？
+
+![已经授予的额度最终交给谁](images/16-cases.svg)
+
+**[先取得等待结果，保留异常信息 · UserQosFairQueue.cc L603–609](../../src/storage/service/UserQosFairQueue.cc#L603)**
+
+<a href="../../src/storage/service/UserQosFairQueue.cc#L603">
+
+```cpp
+auto remaining = maxWait - (RelativeTime::now() - req.arrival);
+// 把通知或异常收进结果，先处理并发授权再决定是否返回失败。
+auto notified = co_await folly::coro::co_awaitTry(
+    // 负余量按零处理，转为定时器所用的微秒时舍去不足一微秒的部分。
+    folly::coro::timeoutNoDiscard(std::move(future), std::max(remaining, Duration::zero()).asUs()));
+// 临时许可在锁外析构，取消与授权同时发生时也能安全归还。
+Permit permit;
+```
+
+</a>
+
+**[在锁内区分还在排队与已经获准 · UserQosFairQueue.cc L614–627](../../src/storage/service/UserQosFairQueue.cc#L614)**
+
+<a href="../../src/storage/service/UserQosFairQueue.cc#L614">
+
+```cpp
+  std::lock_guard lock(state->mutex);
+  // 仍在队列说明等待先结束，必须主动撤回协程帧中的地址。
+  if (req.linked) {
+    // 按未授权移除，不为超时或取消额外收费。
+    state->remove(req, false, wakeups);
+    // 原本被此请求挡住的后继现在可以重新竞争。
+    state->dispatch(req.charges, wakeups);
+  }
+  // 已授权时先接管槽位，即使稍后判定取消也不会泄漏。
+  if (req.granted) {
+    // 将整批归还责任转入临时许可，离开临界区后才可能释放。
+    permit = Permit{state, std::move(req.charges)};
+  }
+}
+```
+
+</a>
+
+**[最后决定是否把许可交给调用方 · UserQosFairQueue.cc L629–633](../../src/storage/service/UserQosFairQueue.cc#L629)**
+
+<a href="../../src/storage/service/UserQosFairQueue.cc#L629">
+
+```cpp
+if (notified.hasException() || cancel.isCancellationRequested() || !req.granted) {
+  co_return std::nullopt;
+}
+// 成功时把唯一的归还责任移给调用方。
+co_return std::move(permit);
+```
+
+</a>
+
+| 重新拿锁时的情况 | 本次结果 | 额度去向 |
+|---|---|---|
+| 仍挂在等待队列 | 移除请求并再调度，未获准时返回空 | 没有取得额度 |
+| 已授予，等待没有异常，取消检查通过 | 返回持有计费项的许可 | 调用方使用完毕后释放 |
+| 已授予，但等待有异常或已经观察到取消 | 返回空 | 局部许可离开作用域，析构时归还 |
+
+最后一行最容易漏读。若先看取消就直接返回，已经授出的额度会失去归还者。现在把等待预算改成零，也不能仅看时长判断是否成功，仍要看锁内状态和最终检查。
+
+还有两个外观相似的结果值得分开。[关闭上限或没有计费项](../../src/storage/service/UserQosFairQueue.cc#L476) 时返回的是一个默认构造的 Permit，外层 optional 有值，允许继续。上表中的空结果是 nullopt，调用方并未拿到许可。
+
 ## 顺着源码复盘
 
 复盘整笔请求。打开时确认会话与权限，分块时换算地址，选链时确认路由，传输时保护缓冲，复制时等回程，读取时合并有效区间，异常时区分结果未知和明确失败。最后逐个注销未完成的责任。

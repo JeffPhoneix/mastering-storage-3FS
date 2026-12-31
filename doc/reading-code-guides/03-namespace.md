@@ -129,7 +129,7 @@ if (!rdonly) {
 
 </a>
 
-对普通文件先查 [迁移和权限条件](../../src/meta/store/ops/Open.cc#L230)。会话存在时进入写事务，createSession 的结果决定是否需要再写 inode。没有会话也有 [配置和读冲突检查](../../src/meta/store/ops/Open.cc#L299)。省掉会话可以减少写放大，却要另找并发变化的检测点。
+对普通文件先查 [迁移和权限条件](../../src/meta/store/ops/Open.cc#L230)。本例以写权限打开并携带会话，进入写事务。createSession 的布尔结果只贡献一个写回 inode 的条件。没有会话也有 [配置和读冲突检查](../../src/meta/store/ops/Open.cc#L299)。省掉会话可以减少写放大，却要另找并发变化的检测点。
 
 ## 05–06　申请到了，为什么还可能打不开？
 
@@ -194,6 +194,86 @@ if (fuse_reply_open(req, &fi.value()) < 0) {
 </a>
 
 本地 prepareFileOpen 先把租约放进句柄，随后尝试应答。如果接收失败，句柄无法指望未来的 release 来收尾，这里主动关闭并释放。漏掉此处会留下没有使用者的本地对象。
+
+## 两个写句柄交错关闭，谁还欠一次远端 close？
+
+设进程内第一次打开成功，引用计数为 1。第二次打开同一 inode，客户端找到现有 session。复用会话只省去分配新身份，仍然会发 open 请求。
+
+**[先增加引用再离锁请求 · MetaClientImpl.cc L1727–1734](../../src/client/meta/MetaClientImpl.cc#L1727)**
+
+<a href="../../src/client/meta/MetaClientImpl.cc#L1727">
+
+```cpp
+  session = *state->session;
+  // Keep the session alive until this RPC either returns a handle or rolls back.
+  // 先占一份引用，避免其他句柄关闭时提前结束远端会话。
+  ++state->references;
+}
+
+// 此时已归还 operations，靠预留的 references 保住会话，多个复用请求可并发发包。
+auto result = co_await requestOpen(session, false);
+```
+
+</a>
+
+| 时间 | 动作 | references | 远端会话的关闭责任 |
+|---|---|---:|---|
+| t₀ | 第一个写句柄已交付 | 1 | 第一个句柄持有 |
+| t₁ | 第二次复用，RPC 尚未回来 | 2 | 第二次尝试也占一份 |
+| t₂ | 第一个句柄关闭 | 1 | 仍有尝试在途，不能取走 session |
+| t₃ | 第二次打开失败 | 0 | 失败路径取得最后一份关闭责任 |
+
+**[最后一个释放者取走会话 · MetaClientImpl.cc L1872–1888](../../src/client/meta/MetaClientImpl.cc#L1872)**
+
+<a href="../../src/client/meta/MetaClientImpl.cc#L1872">
+
+```cpp
+  auto lock = co_await state->mutex.co_scoped_lock();
+  // 包括非最后引用早退在内，都在组锁内归还操作计数。
+  SCOPE_EXIT { releaseSharedLeaseState(state); };
+  // 只有带有效会话的已登记引用才可从此处释放。
+  assert(state->references && state->session);
+  // 递减后仍有引用时保留会话，当前关闭只需处理自己的属性。
+  if (--state->references) co_return std::nullopt;
+  // Retire the UUID and its uncertainty together before allowing a new open.
+  // 最后一个引用在锁内摘下会话号，新打开无法再复用它。
+  session = std::exchange(state->session, std::nullopt);
+  // 同时取走并清空该代会话的清理标志。
+  needPrune = std::exchange(state->needPrune, false);
+}
+// 锁外为旧会话登记延迟清理，新一代首开无需等待旧会话的关闭应答。
+if (needPrune) co_await pruneSession(*session);
+// 将正常关闭旧会话的责任交给最后释放者。
+co_return session;
+```
+
+</a>
+
+[复用失败分支](../../src/client/meta/MetaClientImpl.cc#L1744) 先放下本次 lease，再释放共享引用。只有拿到 closing 才发出后续关闭。若 t₂ 尚未发生，计数仍为 1，失败的打开就不能替第一个句柄关闭会话。这里说的是谁有权发 close，远端是否成功还要检查其返回值。
+
+追踪时把 operations 与 references 分开。[共享表清理](../../src/client/meta/MetaClientImpl.cc#L1638) 同时检查两者。一个描述仍在操作这份共享状态的过程，另一个描述保留会话的引用。单独看后者无法判断此刻能不能从表里抹掉对象。
+
+### 返回 false 时，会话可能已经写入
+
+**[先登记会话，再比较独占写凭证 · FileSession.cc L334–342](../../src/meta/store/FileSession.cc#L334)**
+
+<a href="../../src/meta/store/FileSession.cc#L334">
+
+```cpp
+CO_RETURN_ON_ERROR(co_await store(txn));
+// 直接引用调用方文件属性，避免只更新局部副本。
+auto &current = inode.asFile().exclusiveWriteToken;
+// 在覆盖前比较新旧凭证，判断凭证变化是否要求额外写回节点。
+const bool dirty = current != token;
+// 打开响应可带回新凭证，截断同步验证该凭证时要在同批会话被删除前查出唯一写者。
+current = token;
+// 返回的是节点是否变化，即使为假也已有待提交的会话写入。
+co_return dirty;
+```
+
+</a>
+
+设当前凭证为空，本次也不授予独占权。两个值相等，dirty 为 false，但事务里已经有了[按 inode 和会话号写入的记录](../../src/meta/store/FileSession.cc#L355)。打开路径对 dirty 做按位或，之前由权限位变化等原因置上的标记仍然有效。要回答“会话是否生效”，还要继续跟到事务提交。
 
 ## 顺着源码复盘
 

@@ -174,6 +174,98 @@ if (!fdb_error_predicate(predict, errcode)) {
 
 [策略入口](../../src/meta/store/Operation.h#L246) 从具体操作取得 retryMaybeCommitted。允许时使用较宽的可重试谓词，否则要求明确未提交。对结果未知的非幂等操作盲目重放，计数等副作用可能发生两次。全部拒绝重试则会把瞬时冲突直接暴露给用户。
 
+## 把“重复请求”还原成三层不同的结果
+
+查重的返回值里同时包含“查询本身是否成功”“有没有这一条记录”“原业务是成功还是失败”。例如一次确定性拒绝已经被保存。重发时查找和解码都成功，最后仍应把拒绝还给用户。把这三个结果压成一个布尔值，就无法区分重放旧错误与本轮查重失败。
+
+**[先核对记录身份，再解码业务结果 · Idempotent.h L98–107](../../src/meta/store/Idempotent.h#L98)**
+
+<a href="../../src/meta/store/Idempotent.h#L98">
+
+```cpp
+if (record.clientId != clientId || record.requestId != requestId) {
+  XLOGF(DFATAL, "IdempotentRecord mismatch, request {}, record {}", req, record);
+  // 能解码但身份不符属于元数据不一致。
+  co_return makeError(MetaCode::kInconsistent, "IdempotentRecord uuid mismatch");
+}
+
+// 先放入错误占位值，避免要求响应类型提供默认成功值。
+Result<T> result = makeError(StatusCode::kUnknown);
+// 按本次操作的响应类型还原包含成功值或错误状态的完整结果。
+auto desResult = serde::deserialize(result, record.result);
+```
+
+</a>
+
+| 读取情况 | 可以进入业务函数吗 | 原因 |
+|---|---|---|
+| 键不存在 | 可以继续当前尝试 | 返回空的可选值 |
+| 记录内的 UUID 不匹配 | 不可以 | 键对应的内容不可信，返回不一致 |
+| 结果字节无法解码 | 不可以 | 返回数据损坏，不能当成从未执行 |
+| 记录内保存了业务失败 | 不再执行 | 取回原结果，失败本身也是需要交付的答案 |
+
+**[在下一次事务尝试之前检查期限 · Operation.h L269–282](../../src/meta/store/Operation.h#L269)**
+
+<a href="../../src/meta/store/Operation.h#L269">
+
+```cpp
+if (deadline_ && deadline_.value() <= SteadyClock::now()) {
+  XLOGF(ERR, "Request {} timeout, return error {}", describe(), result);
+  // 退出时不改写结果，因此退避后超时可能返回上一轮错误。
+  break;
+}
+// run opration
+// 每次尝试都根据操作的只读判定选择执行路径。
+if (operation_.isReadOnly()) {
+  // 只读查询直接取响应，不写去重记录也不提交事务。
+  result = co_await operation_.run(*txn);
+} else {
+  // 写路径负责查重和提交，提交错误会替代本轮业务返回值。
+  result = co_await runAndCommit(*txn, operation_, duplicate);
+}
+```
+
+</a>
+
+再回到最外面的循环。result 初始为 [操作超时](../../src/meta/store/Operation.h#L262)。第一次进入前期限已到，循环带着初值退出；若已经尝试过一次，此处 break 并未改写 result，可能保留上次错误。排查超时时应同时核对哪一轮停止、最后一轮返回了什么，不能只按最终错误码判断是否耗尽时间。
+
+### 名字被复用后，旧的删除会误伤新目录吗？
+
+历史结果由[单独的清理流程](../../src/meta/store/Idempotent.h#L185)比较时间。查询路径不会因为时钟刚跨过这个界限就自动当成查无记录。历史项真的被移除后，递归删除还有一层保护。
+
+**[在重试循环外取得删除对象的身份 · MetaClientImpl.cc L2310–2319](../../src/client/meta/MetaClientImpl.cc#L2310)**
+
+<a href="../../src/client/meta/MetaClientImpl.cc#L2310">
+
+```cpp
+if (req.recursive) {
+  // 不跟随末级链接，以当前名字实际指向的目录项为准。
+  auto res = co_await stat(req.user, req.path.parent, req.path.path, false);
+  // 无法读出目标时不继续删除。
+  CO_RETURN_ON_ERROR(res);
+  // 绑定查到的编号，服务端发现名字已经改指时会返回未找到。
+  req.inodeId = res->id;
+}
+// 提交删除并只向调用方返回状态，具体类型检查由请求字段决定。
+co_return (co_await retry(&IMetaServiceStub::remove, req)).then(RETURN_VOID);
+```
+
+</a>
+
+**[重新解析名字后再核对身份 · Remove.cc L105–107](../../src/meta/store/ops/Remove.cc#L105)**
+
+<a href="../../src/meta/store/ops/Remove.cc#L105">
+
+```cpp
+if (req_.inodeId && resolveResult->dirEntry->id != req_.inodeId) {
+  co_return MAKE_ERROR_F(MetaCode::kNotFound, "remove {}, inodeId != {}", *resolveResult->dirEntry, *req_.inodeId);
+}
+```
+
+</a>
+
+假设原来的 tmp 对应 inode 41，删除后又创建了同名的 72。原请求仍携带 41，重试时会在这里得到 kNotFound。若应用重新发起一次递归删除，客户端可能已经查到 72。业务上同样是“再删一次”，两条请求能影响的对象却不同。
+
 ## 顺着源码复盘
 
 复盘时用同一对 UUID 走两遍。第一次读空，写业务和回执，提交。第二次读到结果，在进入 handler 前返回。再把 requestId 改掉，找出两条路线第一次分开的地方。

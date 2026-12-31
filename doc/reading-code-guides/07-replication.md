@@ -6,7 +6,7 @@
 
 ![一条副本链的去程与回程](images/07-replication.svg)
 
-01 将请求交给链头。02–03 中每个节点都还有一笔未完成责任。04–06 沿反方向结算。链尾没有后继与连接后继失败是两种情况。
+01 将请求交给链头。02–03 中 A 和 B 都有后继，向下游发出请求后还要等回程。04–06 沿反方向结算。链尾没有后继与连接后继失败是两种情况。
 
 ## 01　谁认领重发的写请求？
 
@@ -61,7 +61,7 @@ if (req.tag.channel.seqnum == reqResult->channelSeqnum &&
 
 </a>
 
-按 [客户端、链与通道](../../src/storage/service/ReliableUpdate.cc#L61) 找记录，再看通道锁。落后的序号被拒绝。相同序号且代次匹配时要核对 requestId 和载荷，符合条件的已有成功结果可走 [缓存返回](../../src/storage/service/ReliableUpdate.cc#L163)。进程内记录不能当作跨重启的永久去重账本。
+按 [客户端、链与通道](../../src/storage/service/ReliableUpdate.cc#L61) 找记录，再看通道锁。落后的序号被拒绝。相同序号且代次匹配时要核对 requestId。若有成功结果，还需检查结果链与载荷链的项数是否相同。这里并未比较各项内容或用户字节。满足条件才可走 [缓存返回](../../src/storage/service/ReliableUpdate.cc#L163)。进程内记录不能当作跨重启的永久去重账本。
 
 ## 02–03　为什么要等两次？
 
@@ -187,6 +187,54 @@ if (ret >= 0) {
 </a>
 
 回到 [完成批次](../../src/fuse/AsyncFuse.cc#L627)，经 [按原始请求归并](../../src/fuse/PioV.cc#L396)，检查 [负结果与已完成长度](../../src/fuse/AsyncFuse.cc#L634)，再由 finishWrite 收尾。图中只是第一段。第二段也成功且归并长度为 12288 时，才按这笔写入的完整长度返回。
+
+## 同一条写重发，会走哪条返回路径？
+
+先判定请求有没有经过通道去重，再区分通道记录和块版本。它们解决的问题不同。假设链头刚处理过通道 3、序号 42 的一笔写，返回消息丢失。
+
+**[链头是否设置跳过去重 · StorageOperator.cc L1715–1721](../../src/storage/service/StorageOperator.cc#L1715)**
+
+<a href="../../src/storage/service/StorageOperator.cc#L1715">
+
+```cpp
+void StorageOperator::applyHeadDeduplicationPolicy(UpdateReq &req, const Target &target) const {
+  // 非链头保留前驱传来的选项，避免自行变更重放策略。
+  if (target.isHead &&
+      (config_.skip_deduplication() || BITFLAGS_CONTAIN(req.featureFlags, FeatureFlags::SKIP_DEDUPLICATION))) {
+    // 可靠更新层看到此标志会直接进入实际更新流程。
+    req.options.skipDeduplication = true;
+  }
+```
+
+</a>
+
+如果进入 [直接执行分支](../../src/storage/service/ReliableUpdate.cc#L31)，这次请求不会用下面的通道缓存来回答。如果走可靠路径，按如下顺序检查。
+
+| 后来的请求 | 在通道记录处的结果 |
+|---|---|
+| 序号 41，历史记录已经到 42 | 过旧，返回重复更新错误 |
+| 序号 42，代次相同，请求 ID 不同 | 身份冲突，返回错误 |
+| 序号 42，代次和请求 ID 都相同，缓存为成功 | 检查结果链和载荷链的项数，相符才可复用 |
+| 缓存结果是失败，或目标代次已经改变 | 不能凭这份记录直接返回成功，继续看后续处理 |
+
+**[修正返回副本的首项长度 · ReliableUpdate.cc L148–153](../../src/storage/service/ReliableUpdate.cc#L148)**
+
+<a href="../../src/storage/service/ReliableUpdate.cc#L148">
+
+```cpp
+updateResult = reqResult->updateResult;
+
+// 普通操作的首项应答长度应等于请求长度，扩展操作允许两者不同。
+if (*updateResult.lengthInfo != req.payload.length && !req.payload.isExtend()) {
+  // 只改返回副本的首项字节数，其他项和版本信息保持原值。
+  updateResult.lengthInfo = req.payload.length;
+```
+
+</a>
+
+这里复制的是历史执行结果。若首项长度不同且请求不是 extend，代码调整返回副本的长度。前面的 [载荷链检查](../../src/storage/service/ReliableUpdate.cc#L129) 比较项数，未逐项比较块号、偏移和用户字节。上游必须保持同一请求标识与原操作的对应关系。
+
+再看 [已提交版本分支](../../src/storage/service/StorageOperator.cc#L2504)。它根据块版本处理已提交更新，[批次检查](../../src/storage/service/StorageOperator.cc#L2578) 还要看其他条目。仅凭版本不高于当前已提交版本，无法证明到达的是同一请求。遇到这种日志时，应把通道标识和块版本分别记下。
 
 ## 顺着源码复盘
 

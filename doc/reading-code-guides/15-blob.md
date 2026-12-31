@@ -56,7 +56,7 @@ if (version) {
 
 </a>
 
-目录索引给出属性，非空范围读取还会比对读版本。一个长对象分段读取时，若第一段来自旧代而第二段来自新代，合并长度可能完全正确，内容却不存在于任何一次完整发布中。
+目录索引给出属性。若提供了读版本，非空范围读取会比对身份并检查失效标记。一个长对象分段读取时，若第一段来自旧代而第二段来自新代，合并长度可能完全正确，内容却不存在于任何一次完整发布中。
 
 ## 入口二　01–04 为什么先写一条 Pending？
 
@@ -204,6 +204,66 @@ if (!reconstructResult) {
 </a>
 
 [读时重建策略](../../src/client/kvcache/KvCacheRead.cc#L1428) 和带宽、期限可能让修复被跳过。此处记录尽力修复失败。它不等价于用户内容无法解码，判断读成功要回到前面的有效片和数据校验。
+
+## 同名对象已经换代，旧读一定会失败吗？
+
+假设读者已经固定第 7 代，接着写者把名字指向第 8 代。只看最新目录项，猜不出读者能否拿齐旧内容。以下推演从非空的 readBlob 数据读取开始，假定入口的版本检查已通过。
+
+**[何时才需要重新查名字 · Read.cc L385–398](../../src/client/blobdir/Read.cc#L385)**
+
+<a href="../../src/client/blobdir/Read.cc#L385">
+
+```cpp
+if (!dataError) co_return readLen;
+
+// Index and data reads are not atomic. Recheck only after an anomaly, and never
+// switch versions here: the caller must observe a failed read, not mixed data.
+// 用首读闭包或普通点查复核名字，整批异常共用一次查询。
+auto current = stat ? co_await stat() : co_await statBlob(userInfo, dirId, layout, name);
+// 复查失败无法确认版本失效，直接返回查询错误。
+CO_RETURN_ON_ERROR(current);
+// 名称消失或完整标签变化都说明原快照已非当前版本。
+if (!*current || (*current)->version() != id) {
+  // 向同版本读者发布失效，未提供共享状态时只返回本次错误。
+  if (version) ReadVersions::invalidate(version);
+  // 让首读会话决定是否恢复，已固定的句柄则收到失效错误。
+  co_return makeError(StorageClientCode::kStaleVersion, "blob version changed or deleted during read");
+```
+
+</a>
+
+| 数据读取结果 | 接下来查询名字吗 | 交给上层的结果 |
+|---|---|---|
+| 每段都按约定长度返回 | 不查 | 返回本次的 readLen，可以读到第 7 代 |
+| 缺块或长度不符，复查发现名字消失或换代 | 查 | 持有读版本时将其标为失效，返回 kStaleVersion |
+| 缺块或长度不符，复查仍指向第 7 代 | 查 | [报告当前版本数据异常](../../src/client/blobdir/Read.cc#L410) |
+| 发生其他单项读取错误 | 不走这次复查 | [直接返回该错误](../../src/client/blobdir/Read.cc#L368) |
+
+表中假设需要的查询都成功。若查询本身出错，它会在比较代次前返回。已经固定的读操作会在[后续读取中沿用原属性](../../src/client/blobdir/Read.cc#L122)，因此按名字重新打开和继续同一笔读取可能得到不同结果。
+
+再换到 BlobKV。设 A 和 B 共用一块数据，只有 B 在发布键时遇到标签冲突。下一轮重试列表里应该是谁？
+
+**[从本轮操作下标找回原始键下标 · LWW.cc L575–585](../../src/client/blob_kv/LWW.cc#L575)**
+
+<a href="../../src/client/blob_kv/LWW.cc#L575">
+
+```cpp
+  } else if (ops[j].result.code() == StorageClientCode::kChunkETagMismatch ||
+             ops[j].result.code() == StorageClientCode::kChunkAlreadyExists) {
+    // 只传递原下标，下一轮须依据重新读到的版本生成提示。
+    nextPending.push_back(index);
+  } else {
+    // 其余错误不再重试，也不交出旧引用，外置写入组会保留未知状态并跳过关闭。
+    results[index] = makeError(std::move(ops[j].result));
+  }
+}
+// 用冲突子集替换本轮下标，未移交的暂存提示随本轮结束释放。
+pending = std::move(nextPending);
+```
+
+</a>
+
+B 的原始下标进入 nextPending。A 已成功的结果仍留在原位置。这里重排的是竞争键的发布工作，不能由此推出整个打包块都要重写。换到 KVCache 时，判断本次是否已经读到正确内容，要先看能否解码，再单独看冗余修复的结果。
 
 ## 顺着源码复盘
 

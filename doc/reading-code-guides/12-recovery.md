@@ -177,6 +177,43 @@ if (!result && result.error().code() == RPCCode::kInvalidMethodID && !allowLegac
 
 [第一张远端页](../../src/storage/sync/ResyncWorker.cc#L560) 就不支持方法，和中途方法消失有不同处理。内部会按是否仍允许回退转换错误，外层才决定要不要调用 handleLegacySync。避免在未知进度上无条件展开第二套同步协议。
 
+## 两层兼容选择　整表同步里还会调用 syncScan 吗？
+
+会。先决定本轮用分页扫描还是整表同步，遇到需要复查的单个块时还要再选一次查询方法。两处都可能遇到 kInvalidMethodID，但可接受的退路不同。
+
+**[单块复查何时切换方法 · ResyncWorker.cc L1444–1458](../../src/storage/sync/ResyncWorker.cc#L1444)**
+
+<a href="../../src/storage/sync/ResyncWorker.cc#L1444">
+
+```cpp
+if (page) {
+  // 核验覆盖进度、键序及范围，单键区间内至多能有一条合法记录。
+  CO_RETURN_ON_ERROR(validateSyncChunkPage(*page, req.begin, req.upperBound));
+  // 通过校验的空页才表示此刻后继没有该块。
+  if (page->entries.empty()) co_return std::nullopt;
+  // 移出唯一候选，避免返回指向临时页的引用。
+  co_return std::move(page->entries.front());
+}
+// 仅整表探测遇到方法不存在可换接口，分页复查或其他失败都必须上抛。
+if (method != RecheckMethod::ProbeSyncScan || page.error().code() != RPCCode::kInvalidMethodID) {
+  // 保留扫描失败原因，不把超时等错误误解为后继缺块。
+  co_return makeError(std::move(page.error()));
+}
+// 把兼容方式写回本轮共享变量，后续候选直接使用旧查询。
+method = RecheckMethod::QueryChunk;
+```
+
+</a>
+
+| 发起复查的路径 | 初始方法 | 遇到不支持的方法 |
+|---|---|---|
+| [分页同步](../../src/storage/sync/ResyncWorker.cc#L412) | SyncScan | 将错误交回本轮，不就地改成 queryChunk |
+| [整表同步](../../src/storage/sync/ResyncWorker.cc#L1024) | ProbeSyncScan | 改为 QueryChunk，后面的复查沿用旧查询 |
+
+假设整表路径第一次复查成功，第二次复查遇到不支持的方法。成功分支直接返回条目，未改变探测模式，第二次仍有机会切换。切换后还要看 [空块标识的限制](../../src/storage/sync/ResyncWorker.cc#L1463)。反过来，已经成功取得分页结果后扫描方法消失，不能把“后续失败”解释成“从未进行过分页”。
+
+重新加入链时还要再检查一次历史。[目标重载时保留的离线版本](../../src/storage/service/TargetMap.cc#L333) 在 [离线转同步的检查](../../src/storage/service/TargetMap.cc#L687) 中起作用。假定链 17 的离线决定在版本 8 作出，即使重载后当前报告版本归零，版本 7 和 8 也不能让它开始同步。版本 9 仅通过版本比较，还需满足链身份、本地状态和存储对象等条件。
+
 ## 顺着源码复盘
 
 复盘时把链版本、begin、coveredEnd、pending、localState 和 publicState 各写一列。让目标同时缺一块、多一块，手动推进两个游标，确认各自何时前进。

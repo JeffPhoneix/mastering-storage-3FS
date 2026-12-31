@@ -188,6 +188,60 @@ fuse_reply_buf(req, (char *)memh->data(), res[0]);
 
 若归并失败，走 [错误转换](../../src/fuse/AsyncFuse.cc#L3488)。成功路径使用 res[0] 而非分配容量。长度和数据都已确定，才可让内核读这段内存。
 
+## 一个逻辑块跨两个磁盘区间，谁宣布它读完了？
+
+上一节的 finishedCount_ 统计整批作业。先向下追一层。一个作业可能有多个物理段，设备按段返回，作业只有一个最终结果。
+
+**[最后一段负责提交作业结果 · AioStatus.cc L41–55](../../src/storage/aio/AioStatus.cc#L41)**
+
+<a href="../../src/storage/aio/AioStatus.cc#L41">
+
+```cpp
+void finishReadSegment(AioReadJob &job) {
+  // 同一任务的段由同一个消费者结算，计数保存在任务内以跨轮累积。
+  auto &state = job.state();
+  // 已失败的段也要计数，未收齐前不能唤醒批次并释放其他段。
+  if (++state.finishedReadSegments == state.readSegments.size()) {
+    // 全部段都未留下错误时才交付有效数据长度。
+    if (state.readResult) {
+      // 交给校验阶段的是裁到块尾的请求长度，不能累加各段实际读回的字节数。
+      job.setResult(state.dataLength);
+    } else {
+      // 转交累计错误，调用后任务及所属段都可能随批次销毁。
+      job.setResult(makeError(std::move(state.readResult.error())));
+    }
+    // The final completion can destroy the entire batch, including this segment.
+  }
+```
+
+</a>
+
+假设作业拆成 S₀、S₁ 两段。S₁ 先返回足够字节，此时 finishedReadSegments 为 1，无法向批次宣布完成。S₀ 随后返回 3072 字节，而该段 requiredLength 为 4096。即使返回值为正，仍然不满足 [所需长度检查](../../src/storage/aio/AioStatus.cc#L67)。最后一段会把此前记录的错误交给作业，不能用 S₁ 成功覆盖它。
+
+提交路径的失败又是另一类情况。[io_uring 的提交收尾](../../src/storage/aio/AioStatus.cc#L240) 会等待在途计数与待结算列表相符。对于还没有错误的作业，[设置资源忙](../../src/storage/aio/AioStatus.cc#L264) 后继续走相同的分段完成计数。这里不能据错误直接断定磁盘读坏了。
+
+### 读到正确字节，为什么下一次仍可能未命中缓存？
+
+**[填充前复查作业结果和条目资格 · StorageOperator.cc L1549–1557](../../src/storage/service/StorageOperator.cc#L1549)**
+
+<a href="../../src/storage/service/StorageOperator.cc#L1549">
+
+```cpp
+for (const auto &[job, key] : populateJobs) {
+  auto &state = job->state();
+  // 扩读取消、结果失败、缓冲缺失或缓存策略已变化时放弃填充。
+  if (!state.cachePopulate || !job->result().lengthInfo || !state.localbuf.valid() ||
+      !hotChunkCache.canStore(key, state.chunkLen)) {
+    continue;
+  }
+  // 仅在能取得弱身份凭据时缓存，避免长期持有读块。
+  if (auto identity = state.chunkHolder.downgrade()) {
+```
+
+</a>
+
+假设扩读已取得完整块且校验通过，普通 RDMA 回写随后失败。前面的失败分支会把错误写回每项 lengthInfo。即使内存中的块完整，这里仍会跳过填充。[退出清理](../../src/storage/service/StorageOperator.cc#L1020) 归还的是填充资格，[真正插入](../../src/storage/service/StorageOperator.cc#L1563) 还要求取得对应块身份。等待者被允许再试，不能由此断言它会命中。
+
 ## 顺着源码复盘
 
 复盘顺序为 rios_ → batchRead → AioReadJobIterator → finishedCount_ → lengthInfo → res[0]。让第二段先完成，再问第一段是短读、缺块还是一般错误。
