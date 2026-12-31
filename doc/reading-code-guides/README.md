@@ -284,7 +284,7 @@
 | 120 | ec_worker/background · 重同步编排 | 2 | [ResyncCoordinator.cc](../../src/ec_worker/background/ResyncCoordinator.cc#L829) |
 | 121 | ec_worker/service · 纠删服务运行态 | 8 | [EcWorkerServer.cc](../../src/ec_worker/service/EcWorkerServer.cc#L26) |
 | 122 | ec_worker/background · 纠删任务执行 | 4 | [EcTask.cc](../../src/ec_worker/background/EcTask.cc#L31) |
-| 123 | ec_worker/utils | 3 | [ResyncUtils.cc](../../src/ec_worker/utils/ResyncUtils.cc#L127) |
+| 123 | ec_worker/utils | 3 | [ResyncUtils.cc](../../src/ec_worker/utils/ResyncUtils.cc#L126) |
 | 124 | gc_worker/service · 回收服务和扫描 | 13 | [GcChainLocator.cc](../../src/gc_worker/service/GcChainLocator.cc#L223) |
 | 125 | gc_worker/service · 链处理 | 2 | [GcChainProcessor.cc](../../src/gc_worker/service/GcChainProcessor.cc#L1056) |
 | 126 | gc_worker/service · 访问统计与索引 | 5 | [GcAccessStats.cc](../../src/gc_worker/service/GcAccessStats.cc#L93) |

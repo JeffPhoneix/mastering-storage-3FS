@@ -39,7 +39,7 @@ namespace hf3fs::ec_worker::server {
 namespace {
 // 状态键与活跃索引键都以十进制链号结尾，由调用方传入本次扫描使用的前缀。
 flat::ChainId getChainIdFromKey(const hf3fs::String &key, std::string_view prefix) {
-  // 按前缀长度截取链号，若后缀无法转换或超出 stoull 范围，异常会直接传出。
+  // stoull 不检查数字后的剩余字符，无可转换数字或数值越界时抛出的异常也不进入事务重试。
   return flat::ChainId(std::stoull(key.substr(prefix.size())));
 }
 }  // namespace
@@ -73,9 +73,8 @@ ResyncUtils::~ResyncUtils() {
 
 // 仅在缺少共享引擎时初始化 FDB 客户端并构造只读引擎。
 void ResyncUtils::createKVEngine() {
-  // 协调器已提供引擎时，网络生命周期由外部管理。
+  // 协调器注入的引擎由工作进程管理网络，即使同时提供集群文件也不另建连接。
   if (kvEngine_) {
-    // 直接沿用该引擎，避免再次初始化进程级 FDB 网络。
     return;
   }
 
@@ -90,7 +89,7 @@ void ResyncUtils::createKVEngine() {
   }
   // 让独立线程运行阻塞的网络循环，保存线程句柄供析构时等待。
   fdbNetwork_ = std::jthread([&]() { kv::fdb::DB::runNetwork(); });
-  // 用指定集群文件创建只读数据库并交给引擎，此处未检查数据库句柄是否创建成功。
+  // 此处未检查只读数据库的创建结果，建库失败时引擎会返回空事务，而 WithTransaction::run 要求事务非空。
   kvEngine_ = std::make_shared<kv::FDBKVEngine>(kv::fdb::DB(options_.fdbClusterFile, true /* readonly */));
 }
 
@@ -107,13 +106,13 @@ CoTryTask<std::vector<std::pair<flat::ChainId, ResyncChainStatus>>> ResyncUtils:
 
   // 用链号与状态配对，保留状态值本身未携带的所属链号。
   std::vector<std::pair<flat::ChainId, ResyncChainStatus>> res;
-  // 按返回的键序逐条解码，包含没有活跃索引项的 NORMAL 记录。
+  // 按键的字节序解码，十进制后缀 10 排在 2 前面，NORMAL 记录也会列出。
   for (auto &kv : vec) {
     // 从状态键去掉固定前缀，恢复写入时使用的链号。
     auto chainId = getChainIdFromKey(kv.key, kResyncStatusPrefix);
     // 按 persistTargetData 写入的序列化格式读出重同步阶段和恢复所需字段。
     auto status = ResyncChainStatus::unpackFrom(kv.value);
-    // 任一状态损坏就停止组装，已解码的行也不会作为成功结果返回。
+    // 任一状态解码失败就返回错误，已解码的行也不会作为成功结果返回。
     CO_RETURN_ON_ERROR(status);
     // 将键中的链号和对应值放在同一行，供命令按状态选择展示字段。
     res.push_back(std::make_pair(chainId, status.value()));
@@ -125,7 +124,7 @@ CoTryTask<std::vector<std::pair<flat::ChainId, ResyncChainStatus>>> ResyncUtils:
 
 // 通过活跃索引找出需要纳入故障盘统计或备用盘预留核算的链。
 CoTryTask<std::vector<flat::ChainId>> ResyncUtils::listActiveResync() {
-  // 每次列举创建一个只读事务，索引较小时无需像全量状态那样分批开事务。
+  // 活跃索引无论有多少页，每次尝试都用同一个只读事务读完。
   auto txn = kvEngine_->createReadonlyTransaction();
 
   // 等待整次索引扫描完成后再解析链号，失败尝试中的部分键不会保留。
@@ -142,7 +141,7 @@ CoTryTask<std::vector<flat::ChainId>> ResyncUtils::listActiveResync() {
   // 查询失败时让协调器中止本次判断，不能把失败当成没有链在重同步。
   CO_RETURN_ON_ERROR(result);
 
-  // 协调器先按链号查路由或再查状态，无需保留原始键值。
+  // checkEcChainState 用链号查路由统计故障盘，createRecoveryTarget 则用链号点查备用盘位置。
   std::vector<flat::ChainId> res;
   // 遍历每个活跃键，写端在链恢复 NORMAL 时会清除对应键。
   for (auto &kv : result.value()) {
@@ -156,7 +155,7 @@ CoTryTask<std::vector<flat::ChainId>> ResyncUtils::listActiveResync() {
 
 // 读取指定链的恢复进度，供协调器初始化内存状态或检查备用目标是否仍需预留空间。
 CoTryTask<std::optional<ResyncChainStatus>> ResyncUtils::getResync(flat::ChainId chainId) {
-  // 为本次点查单独创建只读事务，不复用先前列举活跃链时的读版本。
+  // 每条链单独开只读事务，列举索引时仍活跃的链到这里可能已恢复 NORMAL。
   auto txn = kvEngine_->createReadonlyTransaction();
 
   // 只对事务读取应用重试策略，后续状态解码失败不会触发这里的重读。
@@ -166,7 +165,7 @@ CoTryTask<std::optional<ResyncChainStatus>> ResyncUtils::getResync(flat::ChainId
                       // 用链号构造状态键读取完整记录，活跃索引的空值无法恢复重同步阶段。
                       co_return co_await txn.get(getResyncStatusKey(chainId));
                     });
-  // 将最终读取错误传给协调器，初始化循环会在等待后重新尝试。
+  // 读取失败会中断本次初始化或选盘，协调器未取消时会在等待后重新执行相应步骤。
   CO_RETURN_ON_ERROR(result);
   // 保留可选的原始字节串，使缺键与已保存的 NORMAL 状态保持可区分。
   auto ret = result.value();
@@ -175,12 +174,12 @@ CoTryTask<std::optional<ResyncChainStatus>> ResyncUtils::getResync(flat::ChainId
   auto status = ResyncChainStatus::unpackFrom(ret);
   // 损坏的记录不能当作新链处理，将解码错误传回调用方。
   CO_RETURN_ON_ERROR(status);
-  // 没有持久化记录时，协调器无需回填索引或恢复内存字段。
+  // 缺键时 initialize 沿用现有内存状态，跳过索引校正。
   if (!status.value()) {
-    // 显式返回空值，预留空间统计也会跳过这条链。
+    // 选盘时也跳过这条链，只有读到 TARGET_CREATED 才会尝试按备用盘累计预留字节数。
     co_return std::nullopt;
   }
-  // 交付已解码的状态，初始化方随后获取写锁并尝试校正活跃索引。
+  // initialize 在点查结束后才获取进程内写锁，用读到的状态另开写事务校正活跃索引。
   co_return status.value().value();
 }
 }  // namespace hf3fs::ec_worker::server

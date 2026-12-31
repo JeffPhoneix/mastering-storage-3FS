@@ -40,7 +40,7 @@ class ResyncUtils {
     kv::FDBRetryStrategy retryStrategy;
   };
 
-  // 优先共享传入的引擎，缺省时要求 options 提供集群文件以启动 FDB 网络。
+  // 优先复用传入的引擎，未传引擎时若缺少集群文件路径或 FDB 网络设置失败，构造函数会抛出异常。
   ResyncUtils(Options options, std::shared_ptr<kv::IKVEngine> kvEngine = {});
   // 仅独立连接模式负责停止并等待网络线程，调用方应让查询协程在析构前结束。
   ~ResyncUtils();
@@ -49,9 +49,9 @@ class ResyncUtils {
   CoTryTask<std::vector<std::pair<flat::ChainId, ResyncChainStatus>>> listResync();
   // List chain ids currently in a non-NORMAL (resyncing) state via the small active index
   // prefix, avoiding a full scan of the status prefix.
-  // 返回活跃索引中的链号供协调器统计故障盘，核算备用盘预留空间还需逐链读取状态。
+  // 只返回索引中可见的链号，协调器按原目标所在盘去重计数，核算备用盘预留时还须逐链查状态。
   CoTryTask<std::vector<flat::ChainId>> listActiveResync();
-  // 按链号查询持久化状态，成功但无记录时返回空值，读取或解码失败则返回错误。
+  // 按原 EC 链号独立读取状态，缺键返回成功的空值，已保存的 NORMAL 仍返回完整记录，读取或解码失败则返回错误。
   CoTryTask<std::optional<ResyncChainStatus>> getResync(flat::ChainId chainId);
 
  private:
