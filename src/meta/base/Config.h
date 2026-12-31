@@ -47,11 +47,10 @@ struct GcDelayStep : ConfigBase<GcDelayStep> {
   static bool checkSteps(const std::vector<GcDelayStep> &steps) {
     // 非空表必须从零开始，保证低于第二档的使用率也有对应延迟。
     if (!steps.empty() && steps.front().used_ratio() != 0.0) return false;
-    // 按配置顺序逐档校验，从第二档起还要与前一档比较。
+    // 按配置原序检查，回收管理器查表时遇到高于当前使用率的阈值就停止。
     for (size_t i = 0; i < steps.size(); ++i) {
-      // 以当前档为基准同时核对使用率和延迟，避免只验证其中一列。
       const auto &step = steps[i];
-      // 排除越界或无法落入合法区间的比例以及负等待时间。
+      // 要求比例同时满足上下界，NaN 也会被拒绝。
       if (!(step.used_ratio() >= 0.0 && step.used_ratio() <= 1.0) || step.delay() < 0_s) return false;
       // 阈值必须严格递增，延迟允许持平，禁止空间越紧张反而等待越久。
       if (i && (step.used_ratio() <= steps[i - 1].used_ratio() || step.delay() > steps[i - 1].delay())) return false;
@@ -66,7 +65,7 @@ struct GcConfig : ConfigBase<GcConfig> {
   // Entry/retry transfers stay bounded independently of directory walks and file tasks.
   // 转移批次最多配置四千零九十六条记录，实际扫描还受分片扫描量约束。
   static constexpr size_t kMaxTransferBatchSize = 4096;
-  // 转移累计载荷按一兆字节限制，首条允许单独超出预算以免队首无法推进。
+  // 每批转移的载荷预算为 1 MiB，首条可单独超出预算，以免阻塞队首。
   static constexpr size_t kMaxTransferBatchBytes = 1024 * 1024;
   // 限制小文件任务的文件数，执行时也用此上限识别异常批次。
   static constexpr size_t kMaxFileBatchSize = 1024;
@@ -75,19 +74,15 @@ struct GcConfig : ConfigBase<GcConfig> {
 
   // 为文件和普通目录分别构造默认分档，空间压力升高时逐步缩短等待。
   static std::vector<GcDelayStep> defaultDelaySteps() {
-    // 每次构造独立列表，使两类回收策略可以分别更新。
     std::vector<GcDelayStep> steps;
     // 按阈值升序写入六档，默认从十二小时逐步降到使用率达到九成五时的一分钟。
     for (auto [usedRatio, delay] :
          {std::pair{0.0, 12_h}, {0.50, 6_h}, {0.75, 1_h}, {0.85, 30_min}, {0.90, 5_min}, {0.95, 1_min}}) {
-      // 原位创建一档，随后把同一对阈值和时长写入该配置对象。
+      // 每对数值构成一档，阈值本身也适用这一档的延迟。
       auto &step = steps.emplace_back();
-      // 设置本档开始生效的已用空间比例。
       step.set_used_ratio(usedRatio);
-      // 设置命中本档后用于计算队列到期时间的基础延迟。
       step.set_delay(delay);
     }
-    // 保留构造顺序，查找时遇到首个高于当前使用率的阈值就停止。
     return steps;
   }
 
@@ -105,7 +100,7 @@ struct GcConfig : ConfigBase<GcConfig> {
   // Entry/retry and legacy transfers are independently bounded by count and a 1 MiB payload budget.
   // 入口、重试和旧队列转移时取此值与扫描批量的较小者，再检查载荷预算。
   CONFIG_HOT_UPDATED_ITEM(transfer_batch_size, 128ul, [](size_t n) { return n > 0 && n <= kMaxTransferBatchSize; });
-  // 限制一次范围删除请求处理的块数，存储端报告还有剩余时继续发起删除。
+  // 文件删块按每条链限制单轮块数，本轮成功且有链报告剩余时对当前布局再发一轮。
   CONFIG_HOT_UPDATED_ITEM(remove_chunks_batch_size, 32);
   // 文件分档为空时用作基础等待，分档启用但活跃节点采样不全时用作等待上限。
   CONFIG_HOT_UPDATED_ITEM(gc_file_delay, 5_min);
@@ -120,14 +115,14 @@ struct GcConfig : ConfigBase<GcConfig> {
   // Empty keeps gc_file_delay and the legacy low-free-space threshold. Missing fields
   // use the default steps, including when upgrading an older configuration. The blob lane
   // adds its extra delay to this base even with empty steps.
-  // 取最大已用比例命中的最后一档，显式空表才退回固定延迟和剩余空间阈值。
+  // 取最大已用比例命中的最后一档，无有效比例时从首档起算，样本不全再用固定延迟封顶。
   CONFIG_HOT_UPDATED_ITEM(gc_file_delay_steps, defaultDelaySteps(), GcDelayStep::checkSteps);
   // 限制文件执行池同时处理的任务数，小文件批次内部还可并行删块。
   CONFIG_HOT_UPDATED_ITEM(gc_file_concurrent, 32ul, ConfigCheckers::checkPositive);
-  // 普通目录独立使用固定延迟，采样不全时也用它限制分档等待。
+  // 普通目录分档为空时以此为基础延迟，有分档但样本不全时以此为基础延迟的上限。
   CONFIG_HOT_UPDATED_ITEM(gc_directory_delay, 5_min);
   // Independent policy for ordinary directories, with the same default steps as files; empty uses gc_directory_delay.
-  // 目录分档与文件分档独立，实际目录准入还要覆盖会话快照有效期和宽限期。
+  // 目录任务可能转给内存模式节点，即使本机关闭写会话检查，入口也至少等快照有效期加宽限期。
   CONFIG_HOT_UPDATED_ITEM(gc_directory_delay_steps, defaultDelaySteps(), GcDelayStep::checkSteps);
   // 目录工作协程和遍历许可共用此并发额度，拆出的子任务也要占用许可。
   CONFIG_HOT_UPDATED_ITEM(gc_directory_concurrent, 4ul, [](size_t n) {
@@ -170,7 +165,7 @@ struct GcConfig : ConfigBase<GcConfig> {
   // execution of the root, persisted at each requeue. 0 disables the records.
   // 控制长时间目录回收的进度事件间隔，零值关闭这类记录。
   CONFIG_HOT_UPDATED_ITEM(gc_directory_progress_interval, 60_s);
-  // 为重新入队的记录计算下次到期时间，与单次存储请求内部的退避分开。
+  // 失败任务按当前时间加此间隔重新入队，文件批次只重排失败项，交接前停机则留原批次供重启后重做。
   CONFIG_HOT_UPDATED_ITEM(retry_delay, 10_min);
   // Legacy mode: disable base delay if the least-free data disk has less than 5% free.
   // 空分档模式按百分数比较最小剩余比例，严格低于阈值才取消基础等待。
@@ -182,15 +177,15 @@ struct GcConfig : ConfigBase<GcConfig> {
   // 启动时选择逐文件查询或完整扫描快照，内存模式缺少可用快照时不转为逐文件查询。
   CONFIG_ITEM(session_check_mode, std::string("memory"), [](const auto &v) { return v == "fdb" || v == "memory"; });
   // Cluster-wide entry/scan safety bounds. Increasing them requires draining admitted directory tasks.
-  // 内存模式要求普通文件删除时间早于扫描起点至少这一时长，重试队列不重复扣减。
+  // 用内存快照检查写会话时，普通文件须在扫描开始前已删除至少这段时间，重试键则只比较到期时间与扫描起点。
   CONFIG_ITEM(session_check_grace, 30_s, [](Duration v) { return v >= 0_s; });
-  // 从完整扫描开始计龄，超过期限的快照不能证明文件已无写会话。
+  // 从扫描开始用单调时钟计龄，恰好到上限仍可用，但扫描起点按墙钟看不能在未来。
   CONFIG_ITEM(session_snapshot_max_age, 2_min, [](Duration v) { return v > 0_s; });
   // FDB mode only: for files whose dynamic stripe is enabled but has not yet grown to the layout's max stripe size,
   // skip the (range-scan) client session existence check once the file has been idle long enough
   // (mtime older than the threshold). A threshold of 0 disables skipping for that size class (always
   // check). Files at or above large_file_size always check the session. Only takes effect when check_session is true.
-  // 小文件仅在动态条带尚未扩满且修改时间早于阈值时可跳过数据库会话查询，零值禁止跳过。
+  // FDB 模式下，动态条带未扩满的小文件仅在距上次修改严格超过非零时长时才可跳过写会话查询。
   CONFIG_HOT_UPDATED_ITEM(skip_session_check_small_file_mtime, 0_s);
   // 中等文件使用独立的空闲时长，达到大文件分界后不再享受跳过检查的条件。
   CONFIG_HOT_UPDATED_ITEM(skip_session_check_medium_file_mtime, 0_s);
@@ -211,7 +206,7 @@ struct GcConfig : ConfigBase<GcConfig> {
   // layout), so unlike the other GC delays it is NOT
   // disabled when free space is low. Must stay >= ~5x the fuse-side
   // blob_dir.revalidate_interval.
-  // 在文件基础延迟上追加对象目录保护期，给仍持有缓存布局的写客户端留出时间。
+  // 对象目录在文件基础延迟上加保护期，不套用普通文件的读会话下限，空间紧张也保留这段保护期。
   CONFIG_HOT_UPDATED_ITEM(blob_dir_gc_delay, 30_min);
 
   // Concurrency is controlled by gc_file_concurrent / gc_directory_concurrent. The batch lane and
@@ -238,11 +233,11 @@ struct GcConfig : ConfigBase<GcConfig> {
   });
   // 文件回收通过文件助手把这组重试参数传给存储客户端。
   CONFIG_OBJ(retry_remove_chunks, storage::client::RetryOptions, [](auto &c) {
-    // 删除请求首次退避的基准等待为十秒。
+    // 首轮额度为十秒，请求本身的耗时也计入这一轮。
     c.set_init_wait_time(10_s);
-    // 将指数退避的单次等待上限也设为十秒。
+    // 后续轮次的基础额度也封顶在十秒，重试前只等扣除请求耗时后的余量。
     c.set_max_wait_time(10_s);
-    // 存储客户端按三十秒重试预算处理本轮删除，失败文件还可由回收队列重新调度。
+    // 三十秒是一次存储批量删除的初始总预算，同一文件分轮或切换布局时另计。
     c.set_max_retry_time(30_s);
   });
 };
@@ -263,7 +258,7 @@ struct MetaCacheConfig : ConfigBase<MetaCacheConfig> {
   // below that version cannot be reused or admitted, including list/EOF and
   // negative entries. Invalidation does not synchronously free the caches.
   // Every Meta must observe false before true; toggling never resets an audit fault.
-  // 重新启用后先由后台取得安全读版本，版本下界就绪前继续绕过缓存。
+  // 重新启用后先绕过缓存，后台取得安全读版本并确认等待期间开关未再切换，才发布新的版本下界。
   CONFIG_HOT_UPDATED_ITEM(enable_read, false);
   // The following only take effect while enable_read is on, and each can be
   // switched off on its own. Values that cached reads load are always admitted.
@@ -277,7 +272,7 @@ struct MetaCacheConfig : ConfigBase<MetaCacheConfig> {
   CONFIG_HOT_UPDATED_ITEM(fill_on_commit, true);
   // Answer a batch of DataSyncs from the cached inode, without a transaction,
   // when that inode proves the batch would change nothing persistent.
-  // 批量数据同步可在缓存节点证明无需持久化修改时直接答复，条件不足仍走事务。
+  // 纯 DataSync 批次可凭缓存证明无需写入，异步校验后若服务转只读或已超时，仍交事务驱动裁决。
   CONFIG_HOT_UPDATED_ITEM(cached_data_sync, true);
   // Independently sample validated cache hits for a synchronous KV read on the
   // request's own transaction and directory revalidation. A confirmed mismatch
@@ -350,9 +345,9 @@ struct Config : ConfigBase<Config> {
   // 周期任务据此输出访问频繁的节点和目录项统计。
   CONFIG_OBJ(top_inodes, TopK::Config);
 
-  // 限制解析符号链接时的嵌套深度，退出一层即归还深度额度。
+  // 链接目标的中间路径再遇链接才增加嵌套深度，连续跟随末项链接复用当前层。
   CONFIG_HOT_UPDATED_ITEM(max_symlink_depth, 4L, ConfigCheckers::checkPositive);
-  // 限制一次路径解析累计跟随的链接数，超过上限返回符号链接过多。
+  // 同一解析器跨层累计每一跳，即使循环引用不增加深度，超过次数也会返回 kTooManySymlinks。
   CONFIG_HOT_UPDATED_ITEM(max_symlink_count, 10L, ConfigCheckers::checkPositive);
   // 该目录深度配置只校验正值，当前路径解析器接收的是另两项符号链接限制。
   CONFIG_HOT_UPDATED_ITEM(max_directory_depth, 64L, ConfigCheckers::checkPositive);
@@ -375,12 +370,15 @@ struct Config : ConfigBase<Config> {
   CONFIG_HOT_UPDATED_ITEM(ingore_length_hint, false);
   // Grant the writer credential at open/create(O_TRUNC) and trust the truncate of its
   // holder. Enable only after all meta servers revoke it on any other writable open.
-  // 允许截断打开时发放写凭据，同步时还要核对唯一写会话及客户端身份。
+  // 带写会话的 O_TRUNC 打开仅在登记前没有写会话时才可获授凭证，复用已有会话也会撤销旧凭证。
+  // 批量创建含多个请求时不授予凭证，截断同步使用已签发的凭证还须匹配唯一写会话的客户端。
   CONFIG_HOT_UPDATED_ITEM(otrunc_completion_hint, false);
   // Accept writable open/create without a write session. Such a writer is invisible to
   // GC's write-session check, to session pruning, to the writer credential (which it only
   // revokes) and to layout migration, so do not migrate files that may be written this way.
-  // 允许缺少写会话的可写打开或创建，回收和迁移无法从写会话表识别这类写者。
+  // 普通写打开和批量创建检查此项，禁用时拒绝无会话写并返回 kNotSupported。
+  // 多级路径创建在试开时若命中普通文件目录项上的同一非零请求 UUID，会先重放创建结果，跳过此项检查。
+  // 无会话写打开会撤销当前可见的独占凭证，openV2 返回本地写租约，回收和迁移却查不到对应写会话。
   CONFIG_HOT_UPDATED_ITEM(allow_sessionless_write_open, true);
   // Treat a truncate echoing the zero UUID as its caller's claim to be the only writer,
   // trusted as a valid credential is: the truncate version must match and the batch's
@@ -395,7 +393,7 @@ struct Config : ConfigBase<Config> {
   // removals against membership changes, so a membership change while servers disagree on
   // it (e.g. during a hot update) may leave a lazy anchor without writers until the file's
   // next length request.
-  // 允许符合条件的数据同步只保存长度锚点，精确末尾由存储尾块补齐。
+  // 延迟发布期间，同一尾块内的增长可按提示值应答而保留原锚点，跨块增长才推进锚点。
   CONFIG_HOT_UPDATED_ITEM(lazy_eof, false);
   // Rounds explicit times and times sampled by meta; client clock samples are stored at 1us.
   // 显式设置的时间和服务端采样按此粒度取整，客户端自动采样按微秒保存。
@@ -430,7 +428,7 @@ struct Config : ConfigBase<Config> {
   // 按预期文件字节数选择初始宽度，零值且无后缀覆盖时回退到固定宽度。
   CONFIG_HOT_UPDATED_ITEM(dynamic_stripe_initial_file_size, 4_MB);
 
-  // 后缀规则按忽略英文大小写的顺序存放，使文件名可以直接按原样查询。
+  // 后缀表按忽略英文大小写的顺序排列，查找时直接使用文件名中截取的末级扩展名。
   struct SuffixLess {
     // 允许用文件名中的字符串视图查找字符串键，避免额外构造后缀副本。
     using is_transparent = void;
@@ -486,7 +484,7 @@ struct Config : ConfigBase<Config> {
   }
   // UserInfo::groups come from the user store only for authenticated requests; otherwise they are what the client
   // sent, which FUSE leaves empty. A root token acting as any UID does not load them either.
-  // 仅在认证开启且未允许任意身份时，权限设置逻辑才依据用户组判断是否清除可执行文件的置组 ID 位。
+  // 只有开启认证且禁用任意 UID 代用时，创建和改权限才可据组列表认定用户不属于目标组并清除置组 ID 位。
   bool userGroupsTrusted() const { return authenticate() && !authenticate_allow_any_uid(); }
   // 创建时按布局和文件名计算动态条带初值，返回宽度供新节点记录。
   uint32_t dynamicStripeInitial(const Layout &layout, std::string_view name) const {
@@ -576,11 +574,11 @@ struct Config : ConfigBase<Config> {
   // Require an admin-whitelisted peer for recursive removes issued as UID 0.
   // Disabling this permits rw peers; ro peers remain blocked and root moveToTrash
   // still requires admin. User authentication and inode permissions still apply.
-  // 控制超级用户递归删除是否需要管理端准入，移入回收站仍要求管理权限且另有来源检查。
+  // 关闭后 UID 0 可从读写连接发起递归删除，移入回收站仍要求管理员连接，两者仍受 root_access 约束。
   CONFIG_HOT_UPDATED_ITEM(recursive_remove_root_requires_admin, true);
   // 要求非超级用户拥有目标目录，关闭后带粘滞位的目录仍检查所有者。
   CONFIG_HOT_UPDATED_ITEM(recursive_remove_check_owner, true);
-  // 限制递归权限预查可读取的目录页数，零值跳过子树预查但保留目标目录权限检查。
+  // 子树预查共用取页次数，每页请求 128 项，预算耗尽便停止取页，零值仍保留目标目录权限检查。
   CONFIG_HOT_UPDATED_ITEM(recursive_remove_perm_check, (size_t)1024);
 
   // idempotent operation
@@ -588,32 +586,34 @@ struct Config : ConfigBase<Config> {
   CONFIG_HOT_UPDATED_ITEM(idempotent_record_expire, 30_min);
   // 控制后台启动下一轮幂等记录清理的间隔，与记录保留时间分开。
   CONFIG_HOT_UPDATED_ITEM(idempotent_record_clean, 1_min);
-  // 请求标识有效时为普通删除启用去重，递归删除不受此开关限制。
+  // 客户端和请求 UUID 均非零时，普通删除按此开关启用去重，递归删除始终走去重路径。
   CONFIG_HOT_UPDATED_ITEM(idempotent_remove, true);
   // 普通重命名可选择记录幂等结果，交换和移入回收站另有强制去重条件。
   CONFIG_HOT_UPDATED_ITEM(idempotent_rename, false);
 
   // Per-server sync/close responses that queried storage length. Zero limits disable caching.
-  // 限制每台服务为查过存储长度的同步和关闭请求保存的结果数，零值停用缓存。
+  // 每台 Meta 限制可重放的同步和关闭结果数，零值停用缓存。
+  // 即使没查存储长度，带 mtime 或 timeNeutral 的请求、DataSync 和无会话写关闭成功后也可缓存。
   CONFIG_ITEM(sync_close_result_cache_max_entries, size_t{1'000'000});
-  // 重试可复用结果的时长不得超过十分钟，零值使查找和写入都跳过缓存。
+  // 从首次存入起最多保留十分钟，命中不续期，零值禁用重放，提前淘汰或重启后请求仍可能重做。
   CONFIG_ITEM(sync_close_result_cache_ttl, 10_min, [](Duration ttl) { return ttl >= 0_s && ttl <= 10_min; });
 
   // 本地值缓存、列表页缓存和目录协议共用此配置，与同步结果重放缓存分开。
   CONFIG_OBJ(meta_cache, MetaCacheConfig);
 
-  // 元数据操作据此设置截止时间，零值时普通事务驱动不额外设置该期限。
+  // 零值不设事务期限，否则各次尝试共用截止点，驱动只在每轮开始前检查，退避后到期可返回上一轮错误。
   CONFIG_HOT_UPDATED_ITEM(operation_timeout, 5_s);
 
   // Per-meta file length queries, including storage RPCs and retries. Match the semaphore capacity.
   // 限制单台服务同时执行的完整查长操作，许可覆盖存储查询和重试，退出时由守卫归还。
   CONFIG_HOT_UPDATED_ITEM(query_length_concurrency, 2048ul, [](size_t v) { return v > 0 && v <= kMaxMetaConcurrency; });
   // Admission has its own budget; the FileHelper operation deadline starts after admission.
-  // 全量查长和尾块探测共用排队时限，未取得许可就返回操作超时，获准后另计执行时间。
+  // 两类查询各自排队，零时限仍先尝试立即取许可，获取失败时在发往存储前返回 kOperationTimeout。
   CONFIG_HOT_UPDATED_ITEM(query_length_queue_timeout, 1_s, [](Duration v) { return v >= 0_s; });
   // Tail-chunk point reads of lazy-EOF files have their own permits, so a backlog of
   // full length queries cannot starve them. Admission uses query_length_queue_timeout.
-  // 延迟发布文件长度时使用独立的尾块探测许可，完整查长占满也不会消耗这组额度。
+  // 尾块点查独占一组许可，显式更新长度时探测失败会中止本轮。
+  // 若只清理最后的写会话，探测失败仍可删除会话并保留锚点，同批事务重试不再做这次可选探测。
   CONFIG_HOT_UPDATED_ITEM(query_tail_concurrency, 2048ul, [](size_t v) { return v > 0 && v <= kMaxMetaConcurrency; });
 
   // only for test

@@ -21,9 +21,9 @@
 
 namespace hf3fs::meta::server {
 
-// 限制 UID 为零的删除请求来源，操作范围和内联地址可随配置热更新。
+// 接入节点按请求中的 UID 0 筛选删除和移入回收站操作，来源检查先于 MetaOperator 的用户认证。
 struct RootAccessConfig : ConfigBase<RootAccessConfig> {
-  // 默认只限制递归删除和移入回收站，空列表使这层地址检查对所有操作失效。
+  // 默认只限制递归删除和移入回收站，清空操作列表会跳过地址匹配，连接权限要求仍由 RPC 层判断。
   CONFIG_HOT_UPDATED_ITEM(enable, std::vector<std::string>{"recursive_rm"}, [](const auto &operations) {
     // 任意一个操作名不合法就拒绝整组配置，避免拼写错误悄悄缩小保护范围。
     return std::all_of(operations.begin(), operations.end(), [](const auto &op) {
@@ -35,7 +35,7 @@ struct RootAccessConfig : ConfigBase<RootAccessConfig> {
   CONFIG_HOT_UPDATED_ITEM(allow_ips, std::vector<std::string>{}, validIps);
   // Union loopback and the Meta servers' own service addresses into the
   // whitelist. Refreshed with reload_interval; no manual IP list needed.
-  // 启用后合并回环网段、本机服务地址和路由中活跃 Meta 的服务端点。
+  // 自动名单包含 127.0.0.0/8、本机公布的 MetaSerde 地址和路由中活跃 Meta 的同名服务地址。
   CONFIG_HOT_UPDATED_ITEM(allow_meta_ips, true);
   // Optional TOML file holding an `allow_ips` array, unioned with allow_ips. The
   // path and reload period are fixed at startup; only the file contents reload.
@@ -55,11 +55,9 @@ struct RootAccessConfig : ConfigBase<RootAccessConfig> {
         // 即使解析成功也拒绝 IPv6，保持与入口对端地址的匹配范围一致。
         if (!network.first.isV4()) return false;
       }
-      // 所有条目都可用才允许调用方接收这组地址。
       return true;
     // 将地址解析异常收敛为校验失败，交由配置项或文件加载器报告。
     } catch (const std::exception &) {
-      // 不能只留下解析成功的前缀部分。
       return false;
     }
   }
@@ -84,14 +82,14 @@ class RootAccessPolicy {
  public:
   // 将受限操作和地址集合封装为同一版本，单次请求可跨热更新继续使用旧版本。
   struct Snapshot {
-    // 构造时解析所有来源，请求匹配时只需解析对端地址。
+    // 内联项和文件已校验，自动来源直接使用提供者返回的网段，构造后不再借用这些字符串。
     Snapshot(const std::vector<std::string> &operations,
              const std::vector<std::string> &inlineIps,
              const std::vector<std::string> &fileIps,
              const std::vector<std::string> &metaIps) {
       // 累加操作开关，允许配置顺序任意且重复项不改变结果。
       for (const auto &operation : operations) {
-        // 一旦出现普通删除开关，后续条目不能把它关闭。
+        // rm 连同递归删除和移入回收站一起限制。
         remove |= operation == "rm";
         // 单独记住递归限制，供未启用普通删除限制时判断。
         recursiveRemove |= operation == "recursive_rm";
@@ -100,7 +98,6 @@ class RootAccessPolicy {
       auto add = [this](const std::vector<std::string> &ips) {
         // 逐项保留网络前缀，重复或重叠网段不会改变准入结果。
         for (const auto &entry : ips) {
-          // 保存解析后的地址与前缀长度，快照不借用配置字符串。
           networks.push_back(folly::IPAddress::createNetwork(entry));
         }
       };
@@ -116,7 +113,7 @@ class RootAccessPolicy {
     // 返回真表示还要核对来源地址，移入回收站由调用方按递归操作传入。
     bool enabled(bool recursive) const { return remove || (recursive && recursiveRemove); }
 
-    // 仅检查传输层提供的对端地址，命中后仍由元数据操作检查用户权限。
+    // 入口用连接对端覆盖请求中的地址，无传输连接时传空串，不能用客户端自报地址准入。
     bool allows(std::string_view peer) const {
       try {
         // 将本次连接的地址文本转成可按前缀比较的地址对象。
@@ -132,7 +129,7 @@ class RootAccessPolicy {
       } catch (const std::exception &) {
         // Missing / malformed peer addresses fail closed.
       }
-      // 受限请求在此返回假时由入口返回无权限错误，不调用删除操作。
+      // 受限请求未命中时，invokeRemoval 直接返回 kNoPermission，不进入删除或改名事务。
       return false;
     }
 
@@ -148,7 +145,7 @@ class RootAccessPolicy {
   // 地址提供者按次返回独立列表，生产服务从本机配置和管理端路由收集地址。
   using MetaIpsProvider = std::function<std::vector<std::string>()>;
 
-  // 构造阶段只建立配置订阅，文件和路由的首次读取留给启动阶段。
+  // 构造时订阅配置并同步发布仅含内联地址的快照，启动时再加载文件和 Meta 地址。
   explicit RootAccessPolicy(const RootAccessConfig &config, MetaIpsProvider metaIps = {})
       // 复制启动时的路径，后台读取无需再进入配置对象。
       : file_(config.allow_ips_file()),
@@ -159,7 +156,7 @@ class RootAccessPolicy {
         // 回调借用配置和策略，配置须存活到策略注销订阅为止。
         guard_(config.addCallbackAndInvoke([this, &config] {
           // Runs under the config tree lock: only copy inline values and publish.
-          // 在配置锁内再取策略锁，防止重载线程用过期的开关覆盖这次发布。
+          // 先持配置锁再取策略锁，重载线程在策略锁内只读这些副本，避免反向取锁。
           std::lock_guard lock(mutex_);
           // 整组替换操作名，使移除某个限制也能反映到下一份快照。
           operations_ = config.enable();
@@ -257,7 +254,7 @@ class RootAccessPolicy {
     std::vector<std::string> fileIps;
     // 没有文件视为成功的空来源，否则记录加载结果供合并和报错分别使用。
     auto fileResult = file_.empty() ? Result<Void>(Void{}) : loadFile(file_, fileIps);
-    // 文件失败也照常调用地址提供者，未提供时以空列表参与比较。
+    // 若有提供者，即使文件加载失败或自动名单已关闭也会调用，取锁后再决定是否采用结果。
     auto metaIps = metaIpsProvider_ ? metaIpsProvider_() : std::vector<std::string>{};
     // 锁外采集完成后才串行更新来源，发布时使用回调最近写入的内联值。
     std::lock_guard lock(mutex_);
@@ -274,7 +271,7 @@ class RootAccessPolicy {
     if (!allowMetaIps_) metaIps.clear();
     // 比较筛选后的地址列表，路由变化可独立触发发布。
     if (metaIps != metaIps_) {
-      // 用本轮采集结果整体替换旧端点，已消失的端点随之退出该来源。
+      // 整组替换自动名单，若本轮没有路由快照，生产提供者只返回回环网段和本机地址。
       metaIps_ = std::move(metaIps);
       // 即使文件没有更新也要让请求看到新的服务地址。
       changed = true;
@@ -321,7 +318,6 @@ class RootAccessPolicy {
         auto value = entry.value<std::string>();
         // 任意非字符串元素都会使本轮已读的其他条目一起失效。
         if (!value) {
-          // 用配置错误指出数组元素类型不符合约定。
           return makeError(StatusCode::kInvalidConfig,
                            "Root access whitelist: allow_ips entries must be strings in " + file);
         }
