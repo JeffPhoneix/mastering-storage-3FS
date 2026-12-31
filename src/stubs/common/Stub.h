@@ -19,7 +19,7 @@ struct StubMockContext {};
 template <template <typename Ctx> typename StubImpl, bool SupportsStubStub = false>
 class SerdeStub {
  public:
-  // 真实请求经该实现交给绑定目标地址的 ClientContext。
+  // 元数据桩把每次调用的选项交给 MetaSerde，后者通过 ClientContext 向目标节点发包。
   using RealStub = StubImpl<serde::ClientContext>;
   // 这条模拟路径仍走序列化调用，目标是 ClientMockContext 自带的服务端。
   using MockStub = StubImpl<serde::ClientMockContext>;
@@ -30,33 +30,33 @@ class SerdeStub {
   // 元数据的转发实现每次调用都加载当前模拟桩，关闭时用 void 表示没有该实现。
   using StubStub = std::conditional_t<SupportsStubStub, StubImpl<MockContext>, void>;
 
-  // 上下文类型决定实际调用路径，省略节点信息时沿用无管理服务的模拟节点标记。
+  // 由上下文类型选定实现，节点编号和主机名只记录选点信息，不参与网络寻址。
   template <typename Ctx>
   SerdeStub(Ctx ctx, NodeId node = NodeId(0), std::string_view host = "mock")
-      // 记录传入的节点编号，网络寻址仍使用上下文中的地址。
+      // 省略节点信息时沿用 getServerNode 无管理客户端分支的占位编号。
       : nodeId(node),
         // 复制主机名内容，使返回的桩不再依赖调用方字符串视图的寿命。
         hostname(host),
         // 在变体内直接构造与上下文匹配的桩，接管按值传入的上下文。
         stub_{std::in_place_type<StubImpl<Ctx>>, std::move(ctx)} {}
 
-  // 让健康检查等调用可直接写成 stub->testRpc，沿用 get 返回的借用指针。
+  // checkServers 通过此入口调用 testRpc，探测成功后从故障集合移除该节点。
   IStub *operator->() { return get(); }
 
-  // 元数据重试协程用该指针调用选定的接口方法，等待期间由 ServerNode 持有桩。
+  // retryImpl 每轮通过借用指针调用指定的成员函数，等待结果期间由 ServerNode 持有桩。
   IStub *get() {
-    // 按引用访问当前实现并向上转换，调用方不能释放该指针或在包装对象销毁后继续使用。
+    // 取变体内实际对象的接口地址，重选节点销毁旧 ServerNode 后该指针即失效。
     return std::visit([](auto &v) -> IStub * { return &v; }, stub_);
   }
 
  public:
-  // 保存创建时的节点编号，未指定时为零，重试换节点由客户端另行决策。
+  // 保存建桩时的节点编号，retryImpl 登记故障时另从 server->node.nodeId 取值。
   NodeId nodeId{0};
-  // 自有字符串记录创建时的主机名，未传入时构造函数写入 mock。
+  // 未提供主机名时记录默认值 mock。
   std::string hostname;
 
  private:
-  // 编译期开关决定可存放的实现集合，运行时只持有构造时选中的一个桩。
+  // 关闭直接转发时从候选类型中排除 StubStub，此时它是不能存入变体的 void。
   std::conditional_t<SupportsStubStub, std::variant<RealStub, MockStub, StubStub>, std::variant<RealStub, MockStub>>
       // 实现对象随包装对象一起存放，移动包装对象后应从新对象重新取得接口指针。
       stub_;

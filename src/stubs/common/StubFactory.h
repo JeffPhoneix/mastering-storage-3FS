@@ -8,7 +8,7 @@
 
 namespace hf3fs::stubs {
 
-// 工厂在构造时选定上下文来源，元数据客户端为每个选中的节点按值取得一个调用桩。
+// MetaClientImpl 在选点后按值取得桩，retryImpl 保留当前 ServerNode 时会复用其中的桩。
 template <template <typename Ctx> typename StubImpl, bool SupportsStubStub = false>
 class SerdeStubFactory {
  public:
@@ -25,11 +25,11 @@ class SerdeStubFactory {
 
   // The creator receives all equivalent addresses of the target server; the net
   // layer picks a healthy one and fails over between them (see net::AddressList).
-  // 回调一次接收同一节点的完整地址列表，具体连接由异步 RPC 发起时的网络层选择。
+  // 同一节点的多个地址交给 IOWorker 选连接，跨节点重选由 MetaClientImpl::retryImpl 决定。
   using SerdeContextCreator = std::function<serde::ClientContext(net::AddressList)>;
   // 真实元数据客户端注入调用 net::Client::serdeCtx 的回调。
   explicit SerdeStubFactory(SerdeContextCreator creator)
-      // 保存可反复调用的创建器，供普通请求和后台节点探测分别绑定目标。
+      // 前台选点和后台探测可并发调用创建器，回调借用的网络客户端由 MetaClientImpl::netClient_ 持有。
       : ctx_(std::move(creator)) {}
   // 单个模拟上下文让所有请求都访问同一套内置服务。
   explicit SerdeStubFactory(serde::ClientMockContext context)
@@ -44,19 +44,19 @@ class SerdeStubFactory {
       // 元数据特化把共享持有者随上下文移入工厂，供后续桩共享。
       : ctx_(std::move(ctx)) {}
 
-  // 接收选点结果并同步构造桩，无管理服务时调用方可省略节点编号和主机名。
+  // getServerNode 选点失败会在建桩前返回，checkServers 则直接为故障节点建桩以绕过选点时的避让。
   Stub create(net::AddressList addrs, NodeId node = NodeId(0), std::string_view host = "mock") {
-    // 本次创建的目标信息只存于局部访问器，按工厂保存的上下文类型选择重载。
+    // 访问器按上下文来源决定使用哪些目标参数。
     struct MakeStub {
-      // 在访问变体之前收齐目标参数，让各条构造路径按需取用。
+      // 每次 create 独立保存目标参数，前台请求和后台探测各用自己的访问器。
       MakeStub(net::AddressList addrs, NodeId node, std::string_view host)
-          // 持有规范排序后的列表，真实路径使用全集，模拟表路径只取首项。
+          // 真实路径使用全集，模拟表路径只取首项。
           : addrs_(std::move(addrs)),
             // 节点编号与地址分开传递，同一节点可以对应多个网卡地址。
             node_(node),
-            // 仅借用到本次同步访问结束，接收主机名的桩会复制字符串。
+            // 接收主机名的桩会在构造时复制字符串。
             host_(host) {}
-      // 按目标创建真实上下文并保留节点信息，尚未向服务端发送请求。
+      // 创建器调用 net::Client::serdeCtx 时按 force_use_tcp 配置转换地址，实际取连接留到发起 RPC 时。
       Stub operator()(SerdeContextCreator &creator) { return Stub(creator(addrs_), node_, host_); }
       // 固定模拟服务忽略选点参数，桩使用默认编号零和主机名 mock。
       Stub operator()(serde::ClientMockContext &ctx) { return Stub(ctx); }
@@ -79,11 +79,11 @@ class SerdeStubFactory {
       }
 
      private:
-      // 只属于本次创建的等价地址集合，不会改写工厂中保存的创建器。
+      // AddressList 已过滤无效地址并排序去重，首项未必是调用方最先提供的地址。
       net::AddressList addrs_;
       // 真实路径和按地址查表的路径都会把该编号写入返回的桩。
       NodeId node_;
-      // 视图指向调用方提供的主机名，访问器本身不延长底层字符串的寿命。
+      // 主机名只需借用到本次同步分派结束。
       std::string_view host_;
     };
 

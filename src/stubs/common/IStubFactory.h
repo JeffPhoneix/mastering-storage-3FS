@@ -9,14 +9,15 @@ namespace hf3fs::stubs {
 template <typename IStub>
 class IStubFactory {
  public:
-  // 暴露调用方可用的服务接口，具体桩使用哪种上下文由派生工厂决定。
+  // 调用方可从工厂类型取得服务接口，无需指定桩使用的网络上下文。
   using Stub = IStub;
 
-  // 客户端通过基类指针持有工厂，销毁时也要释放派生类保存的创建器。
+  // 通过接口指针销毁工厂时一并释放派生类持有的资源。
   virtual ~IStubFactory() = default;
   // addrs may contain multiple equivalent addresses of the same server; the net
   // layer picks a healthy one and fails over between them (see net::AddressList).
-  // 一次只传同一服务端的等价地址，返回的桩由调用方独占，管理客户端切换地址时会丢弃旧桩。
+  // 调用方独占返回的桩，管理主循环的 Conn 只传当前地址，switchAddr 时销毁旧桩。
+  // 存储管理员鉴权则为每组候选地址单独建桩，不借用主循环的缓存。
   virtual std::unique_ptr<IStub> create(net::AddressList addrs) = 0;
 };
 }  // namespace hf3fs::stubs

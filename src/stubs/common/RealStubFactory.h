@@ -4,7 +4,7 @@
 #include "common/serde/ClientContext.h"
 
 namespace hf3fs::stubs {
-// 由持有网络客户端的一方提供回调，把目标地址列表绑定到该客户端的连接来源和请求选项。
+// 调用方提供上下文创建器，例如文件系统客户端捕获共享的 net::Client 并调用其 serdeCtx。
 using ClientContextCreator = std::function<serde::ClientContext(net::AddressList)>;
 
 // 接收以调用上下文为模板参数的服务桩，例如管理服务的 MgmtdServiceStub。
@@ -19,19 +19,19 @@ class RealStubFactory : public IStubFactory<typename Stub<serde::ClientContext>:
   // 交给调用方的是服务接口，后续请求通过该接口的虚方法发出。
   using InterfaceType = typename StubType::InterfaceType;
 
-  // 构造工厂时只要求提供可调用的创建器，此时还不需要知道目标节点。
+  // 同一工厂可服务多个节点，目标地址留到每次 create 时传入。
   explicit RealStubFactory(ClientContextCreator creator)
       // 移入回调供多次创建使用，回调捕获的裸指针仍由外部负责保活。
       : creator_(std::move(creator)) {}
 
-  // 每次为指定地址集合创建独立的桩，管理客户端在工厂外串行化创建并按连接缓存桩。
+  // MgmtdClient 用 SerializedMgmtdStubFactory 串行化主循环和鉴权的建桩操作，锁不跨越 RPC 等待。
   std::unique_ptr<InterfaceType> create(net::AddressList addrs) override {
-    // 完整移交候选地址，异步调用到 ClientContext::call 时才获取传输连接并报告发送错误。
+    // net::Client::serdeCtx 允许绑定空地址列表，异步调用走到选址时才撤销等待项并返回 kSendFailed。
     return std::make_unique<StubType>(creator_(std::move(addrs)));
   }
 
  private:
-  // 创建器可复用同一网络客户端，其工作线程和请求选项须在桩使用期间保持有效。
+  // net::Client::serdeCtx 返回的上下文借用 IOWorker 和原子配置对象，每次调用重新读取默认选项。
   ClientContextCreator creator_;
 };
 }  // namespace hf3fs::stubs
