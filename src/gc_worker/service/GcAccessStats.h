@@ -16,13 +16,11 @@ namespace hf3fs::gc_worker::server {
 /// zero-share ratios (per table and per hotspot).
 /// STATE reuse age uses only the merged primary timestamp; the general reuse
 /// age distribution uses the effective primary/secondary access time.
-// 链处理器在淘汰前用已合并的清单同步补齐各表统计，即使禁用删除也会执行。
+// processChain 在检查淘汰开关前统计头副本清单，合并失败且关闭 abort_on_merge_failure 时沿用已取得的访问数据。
+// 调用方须预建各映射表及热点槽位，统计时以整条链的扫描起点判断次时间戳是否有效。
 void computeAccessStats(const BlobEntries &allBlobs,
-                        // 整条链使用扫描开始时刻，分页和合并耗时不会改变次时间戳的判定基准。
                         UtcTime now,
-                        // 次时间戳非零且有效期覆盖扫描时刻时才与主时间戳取较新值。
                         Duration secondaryValidDuration,
-                        // 调用方须预建映射表和热点槽位，返回后再把表统计收集到链状态中。
                         robin_hood::unordered_map<std::string, gc_worker::GcTableStats> &tableAccum);
 
 }  // namespace hf3fs::gc_worker::server

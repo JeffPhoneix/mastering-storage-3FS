@@ -19,7 +19,7 @@ namespace hf3fs::gc_worker::server {
 
 /// Interface for an eviction rule.  Rules are evaluated in unison:
 /// a blob is retained only if ALL rules accept it, evicted if ANY rule rejects it.
-// 链处理器先逐条询问适用规则，全部放行才扣预算，任一拒绝只会标记删除候选。
+// evictByRules 遇到首个否决就标记删除候选，全部放行才扣预算，flushEvictBatch 收到逐项成功结果才置位 removed。
 class IGcRule {
  public:
   // 规则由本轮淘汰流程的基类智能指针持有，退出时连同派生类状态一起释放。
@@ -41,7 +41,7 @@ class IGcRule {
 };
 
 /// Capacity budget and optional STATE idle-time limit scoped to table/user types.
-// 隐式水位和显式表规则各有一份独立预算，同一对象可同时占用多份预算。
+// 隐式水位和显式表规则各有独立预算，未配置物理表只接受显式表规则检查，跳过水位和根规则。
 class TableRule : public IGcRule {
  public:
   // 用本轮链容量折算出的字节预算、表与用户范围以及扫描时间构造一条规则。
@@ -62,7 +62,7 @@ class TableRule : public IGcRule {
         filterUserType_(filterUserType),
         // 默认只按表名匹配，显式开启后还可覆盖未配置的物理表。
         matchUndefinedTables_(matchUndefinedTables),
-        // 用扫描时刻减去最大空闲期得到固定截止点，零时长关闭过期判断。
+        // 仅正的空闲时限才生成截止点，整轮都以扫描起点倒推。
         stateAccessCutoff_(stateMaxIdleTime > 0_s ? std::optional(now - stateMaxIdleTime) : std::nullopt),
         // 将扫描起点留给所有对象共用，避免遍历耗时改变有效期判断。
         now_(now),
@@ -77,7 +77,7 @@ class TableRule : public IGcRule {
     if (!userTypeMatchs(entry.userType)) return true;
     // Include valid secondary accesses using the same logic as GC ordering,
     // without applying eviction age boosts. Expiry is independent of capacity.
-    // 仅为启用了空闲限制的 STATE 检查时间，普通块直接进入容量判断。
+    // 仅对启用时限的 STATE 检查有效访问时间，排序时的大对象年龄调整不能推迟过期。
     if (stateAccessCutoff_ && entry.blobType == BlobType::STATE &&
         // 有效访问严格早于截止点才过期，恰好到期仍可参与容量比较。
         latestAccessTime(entry.accessTimestamp, now_, secondaryTsValidDuration_) < *stateAccessCutoff_) {
@@ -118,25 +118,19 @@ class TableRule : public IGcRule {
   // Check if the user type matches the filter of this rule.
   // 按规则的过滤类型判断条目归属，未知的条目类型不会命中指定的 WEB 或 API。
   bool userTypeMatchs(UserType userType) const {
-    // 分支依据是配置值，传入的用户类型只在具体类别下比较。
+    // 这里检查配置是否通配，PriorityCalculator 遇到用户类型未知的条目时会跳过用户筛选。
     switch (filterUserType_) {
-      // 通配配置覆盖所有条目，包括未识别出用户类型的对象。
+      // ANY 和 UNKNOWN 配置都覆盖全部用户，仍需检查空闲时限和容量。
       case UserType::ANY:
-      // 配置本身为 UNKNOWN 时同样不限制用户类别。
       case UserType::UNKNOWN:
-        // 通过用户筛选后仍需服从该规则的过期与容量限制。
         return true;
-      // 网页用户专属额度只对明确识别的 WEB 条目生效。
+      // 指定 WEB 或 API 时只让对应类别占用预算。
       case UserType::WEB:
-        // 其他类别不会占用这份网页用户预算。
         return userType == UserType::WEB;
-      // 接口用户规则与网页用户规则分别核算。
       case UserType::API:
-        // 只有明确标记为 API 的对象才受这项限制。
         return userType == UserType::API;
       // 未列举的过滤枚举沿用不限定用户的分支。
       default:
-        // 未知配置值不会让所有对象都绕过这条表规则。
         return true;
     }
   }
@@ -161,7 +155,7 @@ class TableRule : public IGcRule {
 };
 
 /// Capacity-budget rule scoped to a single root key.
-// 热点阈值为正且已配置表中该根的入选成员总字节数超过阈值时，链处理器为该根单独设限。
+// evictByRules 跨已配置物理表累加同根入选热点的逻辑字节数，仅在阈值为正且合计严格超限时建规则。
 class RootRule : public IGcRule {
  public:
   // 以原始根键和热点阈值字节数建立本轮共享额度。
@@ -173,7 +167,7 @@ class RootRule : public IGcRule {
         // 初始额度全部可用，随后按保留顺序分配给同根对象。
         remaining_(budget) {}
 
-  // 调用方已排除未配置表，此处只按根键限制，未入选热点的同根对象也受约束。
+  // 建规则后，已配置表中未入选热点的同根对象也要共享额度，调用方会跳过未配置表。
   bool canRetain(const BlobEntry &entry) const override {
     // 其他根无需消耗这里的额度，因此本规则不会否决它们。
     if (entry.blobKey.root != root_) return true;
@@ -245,7 +239,7 @@ class PriorityCalculator {
     uint64_t access_count;
   };
 
-  // 返回保留排序使用的优先级，数值较大的对象先尝试占用预算。
+  // BlobEntry::operator< 先按优先级降序分配保留机会，同分才依次比较调整后的年龄和逻辑键深度。
   uint32_t calculate(const BlobEntry &entry) const {
     // 未列入优先级配置的映射表无需扫描复用条件。
     if (!tables_.count(entry.table)) {
@@ -272,7 +266,7 @@ class PriorityCalculator {
         // 任一数值条件不满足都不能据此降低保留顺序。
         continue;
       }
-      // 首个命中组直接以访问次数作为优先级，次数越少越晚分配预算。
+      // 命中后用合并次数排序，零次排在正次数之后，次数达到 UINT32_MAX 时与默认优先级相同。
       return entry.accessCount;  // evicted first
     }
     // 条件组为空或全部未命中时，与未参与调整的表保持相同优先级。

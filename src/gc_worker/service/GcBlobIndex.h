@@ -11,10 +11,10 @@ namespace hf3fs::gc_worker::server {
 /// Non-owning index used only while merging replica metadata. Indexed entries
 /// must stay at the same addresses, and their physical table/key must not change
 /// until the index is destroyed. Other metadata may be updated through find().
-// 每条链在合并副本时临时索引头副本清单，合并协程返回后才允许原地排序。
+// mergeAccessTimesFromOtherTargets 跨分页等待复用同一索引，返回后 evictByRules 才能原地排序清单。
 class GcBlobIndex {
  public:
-  // 用分页结果中的两个字符串视图查找，查询结束后无需保留该页。
+  // find 只在查找期间借用表名和页内键，索引不会保存这两个视图。
   struct Lookup {
     // 使用副本实际列出的物理表名，避免虚拟表映射把不同来源的同名键合并。
     std::string_view table;
@@ -27,19 +27,19 @@ class GcBlobIndex {
 
   // 借用清单中地址稳定的条目，合并期间不得改写参与哈希的表名和键。
   void insert(BlobEntry *entry) {
-    // 插入结果同时给出同键槽位和本次是否新建了槽位。
+    // 集合按物理表和逻辑键判重，即使指针不同也可能命中已有条目。
     auto [it, inserted] = entries_.insert(entry);
     // 同一指针重复插入无需操作，只有同键指向另一条记录时才替换。
     if (!inserted && *it != entry) {
       // Keep the last entry for a duplicate physical key, as the old index did.
-      // 只移除旧指针，旧记录仍归头副本清单所有。
+      // 只移除旧指针，旧条目仍留在清单中，computeAccessStats 遍历时仍会采样。
       entries_.erase(it);
       // 后续副本的访问数据只会合并到最后插入的同键记录。
       entries_.insert(entry);
     }
   }
 
-  // 查询本身不改索引，调用方可通过返回值原地更新主次时间戳和访问次数的最大值。
+  // 合并协程按目标逐页查找，命中后由 BlobEntry::mergeAccessStats 分别更新主次时间戳和次数的最大值。
   BlobEntry *find(Lookup key) const {
     // 直接以物理表和逻辑键探测指针集合，无需构造临时 BlobEntry。
     auto it = entries_.find(key);

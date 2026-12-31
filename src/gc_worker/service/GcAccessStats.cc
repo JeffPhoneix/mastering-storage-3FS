@@ -32,19 +32,13 @@ void fillDistribution(DigestBuilder &builder, gc_worker::Distribution &dist) {
   auto digest = builder.build();
   // 先按协议字段转成单精度，再按十分之一为单位取整。
   auto round1 = [](double v) { return std::round(static_cast<float>(v) * 10.0f) / 10.0f; };
-  // 下界取摘要记录的最小样本值。
+  // 两端取样本极值，中间五个分位点由同一份摘要估算。
   dist.min = round1(digest.min());
-  // 下四分位点反映较小的四分之一样本所处的范围。
   dist.p25 = round1(digest.estimateQuantile(0.25));
-  // 中位数给出样本的中间水平，少量极大值对它的影响通常小于对均值的影响。
   dist.p50 = round1(digest.estimateQuantile(0.5));
-  // 上四分位点与下四分位点共同界定中间一半样本的大致范围。
   dist.p75 = round1(digest.estimateQuantile(0.75));
-  // 九成分位点给出高值尾部约一成样本的分界。
   dist.p90 = round1(digest.estimateQuantile(0.9));
-  // 再取更靠近上界的百分之九十九分位点，保留尾部差异。
   dist.p99 = round1(digest.estimateQuantile(0.99));
-  // 上界单独记录最大样本值，避免用高分位估计代替极值。
   dist.max = round1(digest.max());
 }
 
@@ -72,7 +66,7 @@ struct TableBuilders {
   std::optional<DigestBuilder> accessCount;
   /// Samples for the table-level access-count distribution and its zero share.
   /// Every scanned blob contributes, including blobs never accessed anywhere.
-  // 保留淘汰前分母，跨链合并占比时不能改用淘汰后剩余数量。
+  // 每个清单条目计一次，淘汰后表内的 blobCount 可能小于这个分母。
   uint64_t accessCountSamples = 0;
   // 按对象累计零次访问的数量，避免从近似分位数反推零值占比。
   uint64_t zeroAccessCount = 0;
@@ -89,7 +83,7 @@ float zeroRatio(uint64_t zeroCount, uint64_t sampleCount) {
 
 }  // namespace
 
-// 在链内同步遍历合并后的清单，返回后由调用方收集结果并持链状态写锁发布快照。
+// 同步写回本轮表统计，processChain 收集结果后才由 reportStatus 在链状态写锁下发布快照。
 void computeAccessStats(const BlobEntries &allBlobs,
                         UtcTime now,
                         Duration secondaryValidDuration,
@@ -116,17 +110,17 @@ void computeAccessStats(const BlobEntries &allBlobs,
     builders[table].hotspots.resize(ts.hotspots.size());
   }
 
-  // 每个头副本清单条目只贡献一份样本，其他副本的观测已经按字段取最大值。
+  // 按头副本清单逐条采样，副本合并只更新访问字段，不会增加样本数。
   for (const auto &entry : allBlobs) {
     // 依赖列举阶段已创建对应映射表，缺项时不会临时补出没有热点信息的表。
     auto &ts = tableAccum.at(entry.table);
     // 用相同的表名定位临时摘要，确保跨物理表映射的样本汇入同一表。
     auto &tb = builders.at(entry.table);
-    // 以固定扫描时刻判断次时间戳是否仍有效，过期后仅采用主时间戳。
+    // 次时间戳非零且加上有效期后不早于扫描起点时，才与主时间戳取较晚者。
     auto accessTime = latestAccessTime(entry.accessTimestamp, now, secondaryValidDuration);
     // 首条记录无条件建立下界，之后只有更早的有效访问才能替换它。
     if (!tb.hasAccessTime || accessTime < ts.oldestAccessTime) {
-      // 记录的是访问时刻本身，供调用方比较保留对象的时间范围。
+      // 这里记录淘汰前的下界，删除批次结束后 evictByRules 会按未标记 removed 的条目重算。
       ts.oldestAccessTime = accessTime;
     }
     // 上界同样使用有效访问时刻，包含仍在有效期内的检查操作。
@@ -147,7 +141,6 @@ void computeAccessStats(const BlobEntries &allBlobs,
     ++tb.accessCountSamples;
     // 仅当已合并的所有观测均为零时才计入分子。
     if (entry.accessCount == 0) {
-      // 单独保留零值个数，分位数取整不影响这个计数。
       ++tb.zeroAccessCount;
     }
 
@@ -167,7 +160,6 @@ void computeAccessStats(const BlobEntries &allBlobs,
       if (entry.blobType == BlobType::STATE) {
         // 只有本表确实出现符合条件的 STATE 才需要第二份摘要。
         if (!tb.stateReuseAge) {
-          // 专用摘要与通用摘要分开，避免混入其他对象类型。
           tb.stateReuseAge.emplace(kDigestBufferSize, kDigestSize);
         }
         // 从合并时间戳中单取主访问秒数，排除检查操作带来的延长。
@@ -183,14 +175,13 @@ void computeAccessStats(const BlobEntries &allBlobs,
       auto &hb = tb.hotspots.at(entry.hotspotIndex);
       // 首个成员到达时才为该槽位创建两份摘要和计数器。
       if (!hb) {
-        // 从零开始接收本热点的样本，其他槽位不受影响。
         hb.emplace();
       }
       // 热点年龄直接用扫描秒数减有效访问秒数，晚于扫描开始的访问可能得到负值。
       hb->age.append(static_cast<double>(now.toSeconds() - accessTime.toSeconds()));
       // 热点也纳入零次访问的成员，保持与列举时成员数一致。
       hb->accessCount.append(static_cast<double>(entry.accessCount));
-      // 检查当前成员是否属于热点内从未访问的那部分对象。
+      // 只按已取得的访问次数判零，未参与合并的副本不影响本轮占比。
       if (entry.accessCount == 0) {
         // 此处分子只对应当前槽位，不能复用整个映射表的零值计数。
         ++hb->zeroAccessCount;
@@ -234,7 +225,7 @@ void computeAccessStats(const BlobEntries &allBlobs,
     }
     // 按整表的实际计数求比例，不能直接平均各热点的占比。
     ts.zeroAccessCountRatio = zeroRatio(tb.zeroAccessCount, tb.accessCountSamples);
-    // 同步输出淘汰前分母，让消费者能按样本数加权合并多条链的占比。
+    // evictByRules 重算留存数量时会原样复制该分母、零访问占比和访问分布。
     ts.accessCountSamples = tb.accessCountSamples;
   }
 }
