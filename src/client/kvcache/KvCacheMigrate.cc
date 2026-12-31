@@ -22,7 +22,7 @@
 namespace hf3fs::kvcache {
 
 // Local copy of writeEC's batch-error extraction (the original is file-static in KvCacheWrite.cc).
-// 迁移提交同时改两个块，向事务层返回真正拒绝条件更新的那一项。
+// 迁移提交同时更新两个块，优先返回首个非批取消错误，保留可供事务层识别的冲突码。
 static Result<Void> migrateBatchRootError(std::span<UpdateOp> updates) {
   // 用成功状态表示目前还没碰到被同批操作连带取消的项。
   Status firstAborted = Status(StatusCode::kOK);
@@ -106,11 +106,11 @@ CoTask<std::vector<Result<KvMigrateRsp>>> KvCacheClient::migrate(const std::stri
   writeCtxs.reserve(reqs.size());
   // 相同键出现多次时也按位置分别分配迁移身份。
   for (size_t i = 0; i < reqs.size(); i++) {
-    // 预先固定新版本号和分片轮转种子，校验和与选组结果先留空。
+    // 固定新标签和轮转种子，目标组按需分配，迁移直接沿用旧元数据中的正文校验和。
     writeCtxs.push_back({Uuid::random().asString(), folly::Random::rand32(), std::nullopt, std::nullopt});
   }
 
-  // 等待所有单键事务结束，超时参数以微秒限制事务及底层读写的重试时长。
+  // timeout_us 大于零时按微秒分别限制事务和底层读写的重试时长，零或未传时不缩短配置值。
   auto results = co_await startTransactions<KvBlobMigrateReq, KvMigrateRsp>(
       reqs,
       // 回调借用外层请求和上下文数组，事务框架每次传回原请求元素。
@@ -131,7 +131,7 @@ CoTask<std::vector<Result<KvMigrateRsp>>> KvCacheClient::migrate(const std::stri
   num_blobs.addSample(reqs.size(), tableTagSet);
   // 逐项检查最终结果，不重复计算中间重试。
   for (size_t i = 0; i < results.size(); i++) {
-    // 跳过也有正常响应，只有缺少响应的错误结果计为失败。
+    // 各种跳过都属于成功响应，只有 Result 携带错误时才计入失败数。
     if (!results[i]) {
       // 按最终错误码区分路由、缓冲区和提交等失败。
       num_failed_blobs.addSample(1, errorTagSet(tableTagSet, results[i].error().code()));
@@ -176,7 +176,7 @@ CoTask<Result<KvMigrateRsp>> KvCacheClient::migrateImpl(KvExecutionContextWrappe
 
   // Target layout for this key — the same deterministic gate the write path uses (decideEcWrite).
   // No random_mode_select hatch here: migration must converge to a deterministic target.
-  // 未启用逐对象分组时以隐式映射为目标，支持从显式布局迁回。
+  // 回滚配置会清空逐对象分配器，此时与未配置分组一样以隐式映射为目标。
   bool targetUsePerBlob =
       config.per_blob_ec_group.has_value() &&
       // 同时应用根和键的比例规则，使迁移与正常写入对同一键得出一致的布局选择。
@@ -220,7 +220,7 @@ CoTask<Result<KvMigrateRsp>> KvCacheClient::migrateImpl(KvExecutionContextWrappe
   // can never equal our freshly minted newEtag.)
   // 若可见版本已经是本请求的新版本，说明前次提交已生效。
   if (meta->etag == newEtag) {
-    // 直接返回读到的提交结果，不重复编码或重新登记回收记录。
+    // 直接返回已发布版本，既不重复写片，也不在这条路径重做旧组清理或累加完成计数。
     co_return KvMigrateRsp{KvMigrateRsp::Outcome::kMigrated, std::move(meta)};
   }
 
@@ -249,7 +249,7 @@ CoTask<Result<KvMigrateRsp>> KvCacheClient::migrateImpl(KvExecutionContextWrappe
       // now (keeps the flow simple); GC settles it and a later round retries this key. A leftover
       // in-progress GcChunk from a crashed prior migrate() call (different newEtag) lands here too —
       // its fragments are reclaimed by GC, then a later round re-migrates from a clean state.
-      // 将其他在途写入和单纯的清理残留都记入本轮跳过数。
+      // 即使只剩待清理旧组也按活动写者跳过，这个结果不能证明仍有写者运行。
       num_pbmigrate_skipped_active_writer.addSample(1, context.ioTagCache.opTagSet);
       // 不在此处抢占或等待清理，调用方可在后续批次重新提交该键。
       co_return KvMigrateRsp{KvMigrateRsp::Outcome::kSkippedActiveWriter, std::nullopt};
@@ -260,7 +260,7 @@ CoTask<Result<KvMigrateRsp>> KvCacheClient::migrateImpl(KvExecutionContextWrappe
   const ETag oldEtag = meta->etag;
 
   // Resolve the current chains (C_old) for the disjointness check (handles implicit & per-blob meta).
-  // 隐式布局从映射还原，显式布局由读路径选出一个组参与比较。
+  // 隐式布局从映射还原，若有多个显式组，只随机选一个供链交集和缓冲区预检使用。
   auto oldGroupResult = resolveReadEcGroup(crChainId, *meta);
   // 无法还原旧组时不能证明搬移不会覆盖源分片。
   CO_RETURN_ON_ERROR(oldGroupResult);
@@ -271,7 +271,7 @@ CoTask<Result<KvMigrateRsp>> KvCacheClient::migrateImpl(KvExecutionContextWrappe
   // target → allocate from the per_blob_ec_group config; implicit target → synthesize from the live
   // CrEcMapping (k/encoding from the mapping, ecOffset from the seed), exactly like a fresh implicit
   // write (decideEcWrite).
-  // 仅首次尝试分配目标组，重试沿用已登记分片的布局。
+  // 首次分配成功就保存目标组，即使本轮尚未登记，重试也沿用该组。
   if (!writeCtx.ecDecision) {
     // 逐对象模式用逻辑键和 CR 链下标选组，种子决定组内轮转。
     auto groupResult = targetUsePerBlob ? allocatePerBlobEcGroup(config, key.key, crChainIdx, writeCtx.ecOffsetSeed)
@@ -309,7 +309,7 @@ CoTask<Result<KvMigrateRsp>> KvCacheClient::migrateImpl(KvExecutionContextWrappe
     // 以物理链号判断复用，即使链表版本不同也能识别相交。
     if (oldSet.count(newChains[i])) intersection++;
   }
-  // 新链全部命中且两组大小一致时，按相同布局位置处理。
+  // 两组等长且每条新链都命中就跳过，即使布局模式或轮转偏移不同也不改写元数据。
   if (intersection == newChains.size() && newChains.size() == oldChains.size()) {
     // 不改元数据，向调用方附上当前可见版本。
     co_return KvMigrateRsp{KvMigrateRsp::Outcome::kSkippedIdentical, std::move(meta)};
@@ -318,7 +318,7 @@ CoTask<Result<KvMigrateRsp>> KvCacheClient::migrateImpl(KvExecutionContextWrappe
   if (intersection > 0) {
     // 单独记录因链重叠无法搬移的请求。
     num_pbmigrate_skipped_overlap.addSample(1, context.ioTagCache.opTagSet);
-    // 返回重叠结论和旧元数据，尚未创建迁移记录。
+    // 返回旧元数据，本轮不登记也不写片。
     co_return KvMigrateRsp{KvMigrateRsp::Outcome::kSkippedOverlap, std::move(meta)};
   }
 
@@ -348,7 +348,7 @@ CoTask<Result<KvMigrateRsp>> KvCacheClient::migrateImpl(KvExecutionContextWrappe
   uint64_t readNeed = (uint64_t)oldFragmentLen * (oldK + oldM);
   // 目标编码区需容纳补齐后的原文和全部新校验片。
   uint64_t writeNeed = (uint64_t)newFragmentLen * (newK + newM);
-  // 两阶段顺序复用同一块内存，只需容纳较大布局。
+  // 读旧片与重编码顺序复用缓冲区，按这两组所需字节数的较大值预检。
   uint64_t needed = std::max(readNeed, writeNeed);
   // 空缓冲区或容量不足都无法完成这次原地转换。
   if (!buffer || buffer.size() < needed) {
@@ -360,7 +360,8 @@ CoTask<Result<KvMigrateRsp>> KvCacheClient::migrateImpl(KvExecutionContextWrappe
 
   // Step 0 (cont.): read + decode the original data via the existing EC read path. readEC lays the
   // decoded data out contiguously at buffer.ptr()[0, meta->length).
-  // 等待读路径按旧版本校验并在需要时恢复数据，失败则不启动新组写入。
+  // readEC 会重新选组并检查容量，多个显式组时可能读到与预检不同的组。
+  // 读路径按分片标签筛选并按需解码，只有开启 enable_checksum_on_read 才核对原文校验和。
   CO_RETURN_ON_ERROR(co_await readEC(context, crChainId, blobId, key, *meta, buffer));
 
   // Step 1: re-encode the original data for the new group, IN PLACE in the same buffer — the decoded
@@ -389,7 +390,7 @@ CoTask<Result<KvMigrateRsp>> KvCacheClient::migrateImpl(KvExecutionContextWrappe
   } else {
     // 创建只跟踪新组的记录，旧组仍由可见元数据引用。
     inProgressGc = KvCacheGcInfo::forMigrationInProgress(newEtag, newGroup, targetUsePerBlob);
-    // 构造仅当回收块不存在才创建的内联写，暂不修改源元数据。
+    // 登记只要求回收块不存在，不锁定源版本，提交时才用旧标签约束元数据更新。
     auto gcOp = context.createInlineWrite(crChainId,
                                           blobId,
                                           KvGcChunk,
@@ -403,7 +404,7 @@ CoTask<Result<KvMigrateRsp>> KvCacheClient::migrateImpl(KvExecutionContextWrappe
     auto op = std::move(*gcOp);
     // 等待 CR 链上的登记操作完成，不启用链不可用时快速失败。
     co_await context.multiUpdate({&op, 1}, false, context.ioTagCache.migrate_start);
-    // 从操作回执判断登记是否成功，排队完成本身不能证明已取得写入资格。
+    // 只有登记回执成功才开始写片，之后仍可能被并发覆盖或删除接管。
     if (!op.status()) {
       // FailIfExists failed → a concurrent writer/migration created a GcChunk between our Step 0 read
       // and now. Return the error; the transaction retry re-reads and skips/resumes accordingly.
@@ -416,7 +417,7 @@ CoTask<Result<KvMigrateRsp>> KvCacheClient::migrateImpl(KvExecutionContextWrappe
 
   // Step 2 (cont.): write the new group's fragments to the (fresh, disjoint) target chains with
   // FailIfExists. ownGcEtag ties the rare round-2 ownership check to our in-progress GcChunk.
-  // 等待目标组写片，若异版冲突触发复查，仍可见的源元数据会让写片函数在第二轮前返回冲突。
+  // 若新链已有异版片，复查只要读到元数据就返回 kChunkETagMismatch，即使读到的仍是迁移源版本。
   auto writeResult = co_await writeECFragments(context,
                                                crChainId,
                                                blobId,
@@ -427,7 +428,7 @@ CoTask<Result<KvMigrateRsp>> KvCacheClient::migrateImpl(KvExecutionContextWrappe
                                                /*expectedTags=*/{},  // C_new disjoint from C_old → all fresh
                                                inProgressGc.gcEtag,
                                                key);
-  // 分片结果未达到提交条件时保留原元数据和新组登记。
+  // 写片失败时本轮不切换元数据，也不主动撤销新组登记。
   if (!writeResult) {
     // 统计分片阶段失败，便于与正常跳过区分。
     num_pbmigrate_failed.addSample(1, context.ioTagCache.opTagSet);
@@ -465,7 +466,7 @@ CoTask<Result<KvMigrateRsp>> KvCacheClient::migrateImpl(KvExecutionContextWrappe
 
   // forCleanup on the OLD meta → old implicit blob: create(E_old, started=true); old per-blob blob:
   // removingGroups(old groups). Either way a legal Meta(EC)+GcChunk residual with no active writer.
-  // 仅从旧版本生成清理记录，提交后新组由新元数据负责引用。
+  // 旧隐式版本记入可清理槽，旧显式组全部进入待删列表，提交时一并替换新组的在途登记。
   KvCacheGcInfo commitGc = KvCacheGcInfo::forCleanup(*meta, std::nullopt);
 
   {
@@ -493,7 +494,7 @@ CoTask<Result<KvMigrateRsp>> KvCacheClient::migrateImpl(KvExecutionContextWrappe
 
     // 服务端按块号顺序独占元数据块和回收块，两个版本条件都满足才能一起切换。
     co_await context.multiUpdate({updates.begin(), updates.end()}, false, context.ioTagCache.migrate_commit);
-    // 从逐项回执中找出原始错误，避免批取消掩盖版本冲突。
+    // 优先提取版本冲突等直接错误，避免同批另一项的取消状态掩盖重试依据。
     auto commitErr = migrateBatchRootError({updates.begin(), updates.end()});
     // 提交未获确认时不能依据本地构造的清理记录删除旧片。
     if (!commitErr) {
@@ -515,7 +516,7 @@ CoTask<Result<KvMigrateRsp>> KvCacheClient::migrateImpl(KvExecutionContextWrappe
 
   // 计入走完本次提交和清理路径的迁移数。
   num_pbmigrate_done.addSample(1, context.ioTagCache.opTagSet);
-  // 把作为存储写入参数传递的新版本补到内存中的元数据。
+  // 本地副本只补上新标签，创建时间等读回字段仍来自旧版本，未重新读取提交后的块。
   newMeta.etag = newEtag;
   // 返回迁移成功以及读端可使用的新布局。
   co_return KvMigrateRsp{KvMigrateRsp::Outcome::kMigrated, std::move(newMeta)};

@@ -50,9 +50,9 @@ static Result<Void> findBatchRootError(std::span<UpdateOp> updates) {
       firstAborted = update.status();
     }
   }
-  // 如果没有更具体的错误，批取消本身也表示提交未成功。
+  // 若失败项全是连带取消，也要把这批更新判为失败。
   if (!firstAborted.isOK()) {
-    // 返回暂存的失败，阻止调用方进入提交后的清理阶段。
+    // 把首个取消状态交给调用方，登记失败时停止写片，提交失败时跳过清理。
     return makeError(firstAborted);
   }
   // 只有全批未发现错误时才允许继续。
@@ -65,7 +65,7 @@ static Result<Void> findBatchRootError(std::span<UpdateOp> updates) {
 // 分片按已达到目标版本、可换预期版本再写、本轮不再补写三类汇总，避免把幂等命中算作失败。
 enum class FragWriteResult : uint8_t { kSuccess, kRetryable, kNonRetryable };
 
-// 从待删除列表中剔除所有链都将被新写覆盖的旧组，减少提交后的回收工作。
+// 按目标链集合裁剪显式待删组，此时尚未写片，覆盖范围不代表各片都能写成功。
 void pruneFullyCoveredGroups(std::vector<KvCacheEcGroup> &removing,
                              const detail::ECChainsView &newChains,
                              const std::function<Result<detail::ECChainsView>(const KvCacheEcGroup &)> &resolveChains) {
@@ -144,7 +144,7 @@ CoTask<std::vector<Result<KvWriteRsp>>> KvCacheClient::write(const std::string &
     writeCtxs.push_back({Uuid::random().asString(), folly::Random::rand32(), std::nullopt, std::nullopt});
   }
 
-  // 等待各事务收尾，调用方给出的微秒上限同时约束事务及读写重试时长。
+  // timeout_us 大于零时按微秒分别限制事务、读、写的重试时长，零或未传时沿用各层配置。
   auto results = co_await startTransactions<KvBlobUpdate, KvWriteRsp>(
       blobs,
       // 闭包借用本批数组，框架每次重试都传入原请求元素的引用。
@@ -181,7 +181,7 @@ CoTask<std::vector<Result<KvWriteRsp>>> KvCacheClient::write(const std::string &
     // 每批汇总一次成功字节数，避免重复计入重试传输。
     data_bytes.addSample(totalDataBytes, tableTagSet);
   }
-  // 返回逐项元数据或错误，库接口据此转换成对应的成功或失败状态。
+  // KvCacheLibImplClient::write 只把各项转成 Status，元数据留在内部响应中。
   co_return results;
 }
 
@@ -227,7 +227,7 @@ CoTask<Result<KvWriteRsp>> KvCacheClient::writeImpl(KvExecutionContextWrapper &c
   if (crResult->meta && crResult->meta->etag == newEtag) {
     // 取首次计算后缓存的原文 CRC32C，避免重试反复扫描数据。
     auto &checksum = writeCtx.ensureChecksum(blob.buffer.ptr(), blob.dataLength);
-    // 同时核对校验和与原始字节数，确认读回的确是请求期望的内容。
+    // 只比对元数据中的 CRC32C 和原文字节数，幂等检查不回读正文或分片。
     if (crResult->meta->checksum == checksum.value && crResult->meta->length == blob.dataLength) {
       XLOGF(INFO,
             "writeImpl: blob key={} chain={} already committed with matching etag and checksum, skipping",
@@ -274,7 +274,7 @@ CoTask<Result<KvWriteRsp>> KvCacheClient::writeImpl(KvExecutionContextWrapper &c
     // check we'd wrongly fall into the takeover branch and re-attempt a write that was already preempted.
     // 自己的版本已转为可清理的隐式槽或待删组时，说明写入资格已被接管。
     if (gc.writePreempted(newEtag)) {
-      // 将抢占视为本事务的永久失败，避免原写者重来又夺回资格。
+      // 返回事务永久错误，默认不再重跑已被接管的写入。
       co_return makeError(StorageClientCode::kTxnPermanentError,
                           "GcChunk preempted by concurrent delete/GC or competing write");
     }
@@ -282,7 +282,7 @@ CoTask<Result<KvWriteRsp>> KvCacheClient::writeImpl(KvExecutionContextWrapper &c
     if (!gc.hasActiveWriterSuspect()) {
       // GcChunk has no active writer: committed cleanup pending (implicit started and/or
       // explicit removingGroups). Safe to proceed with overwrite — no age check needed.
-    // 发现活动写者且版本不属于自己时才检查接管条件。
+    // 在途标签不属于本次请求时按记录年龄判断能否接管，写者可能已经退出。
     } else if (!gc.writeInProgressBy(newEtag)) {
       // Taking over another writer's in-progress write. The small overwrite_in_progress_after window is
       // safe ONLY when this write CAS-overwrites every one of the victim's fragment chains (full coverage
@@ -301,7 +301,7 @@ CoTask<Result<KvWriteRsp>> KvCacheClient::writeImpl(KvExecutionContextWrapper &c
         if (threshold.count() > 0 && age < threshold.asUs().count()) {
           // 记录本轮因在途写过新而放弃的覆盖。
           num_overwrite_skipped.addSample(1, context.ioTagCache.opTagSet);
-          // 返回写冲突，事务框架不会在本次调用内等待保护期结束。
+          // 写冲突默认不触发事务重试，调用方可在保护期后重新提交。
           co_return makeError(StorageClientCode::kWriteConflict, "in-progress blob too recent to overwrite");
         }
       }
@@ -314,7 +314,7 @@ CoTask<Result<KvWriteRsp>> KvCacheClient::writeImpl(KvExecutionContextWrapper &c
   if (crResult->meta) {
     // During rollback, allow immediate overwrite of committed per-blob data with an implicit version.
     // writeEC records the old fragments in GcChunk.removingGroups for garbage collection.
-    // 开启回退并且旧版本显式记录了 EC 组时，允许绕过已有对象的等待期。
+    // 回滚时覆盖显式 EC 版本可跳过已提交对象的保护期，新写仍按长度选择 CR 或隐式 EC。
     bool rollbackPerBlob = config.per_blob_ec_rollback && crResult->meta->isPerBlobEc();
     // 其他已提交对象按其创建时间判断能否覆盖。
     if (!rollbackPerBlob) {
@@ -326,7 +326,7 @@ CoTask<Result<KvWriteRsp>> KvCacheClient::writeImpl(KvExecutionContextWrapper &c
       if (threshold.count() > 0 && age < threshold.asUs().count()) {
         // 将保留旧版本的请求计入跳过覆盖次数。
         num_overwrite_skipped.addSample(1, context.ioTagCache.opTagSet);
-        // 返回对象已存在，区别于另一写者仍在写入的冲突。
+        // 对象过新返回 kBlobAlreadyExists，默认不重试，块级创建冲突 kChunkAlreadyExists 则会转成等待重试。
         co_return makeError(StorageClientCode::kBlobAlreadyExists, "existing blob too recent to overwrite");
       }
     }
@@ -617,7 +617,7 @@ bool KvCacheClient::ecWriteCoversInProgressWriters(const KvCacheEcGroup &group,
   if (victim.implicitWriteInProgress() && usePerBlob) {
     // 根据 CR 链号还原隐式组，种子只影响轮转而不改变链集合。
     auto impl = resolveImplicitWriteEcGroup(chainId, ecOffsetSeed);
-    // 无法解析或既不同组又不能覆盖全部实际链时，无法证明接管安全。
+    // 解析失败或存在未覆盖的隐式链时，不能采用完全覆盖的等待期。
     if (!impl || (!impl->group.sameEcGroup(group) && !coveredByEcChains(impl->chains))) {
       // 要求调用方使用保守的抢占等待期。
       return false;
@@ -752,7 +752,7 @@ CoTask<Result<KvWriteRsp>> KvCacheClient::writeEC(KvExecutionContextWrapper &con
   // the exact same decision (deterministic on the key, so also stable across overwrites). The group
   // is cached too — its random ecGroupId/ecOffset MUST NOT drift across retries, or a retry would
   // write to different chains and orphan a prior attempt's fragments. See decideEcWrite.
-  // 首次进入才做分组决定，已登记过的重试不能更换目标。
+  // 选组成功后才缓存决策，选组本身失败时下次尝试仍需重新计算。
   if (!writeCtx.ecDecision) {
     // 用当前键、链号、表内位置和稳定种子计算布局与轮转偏移。
     auto decision = decideEcWrite(config, blob, chainId, crChainIdx, writeCtx.ecOffsetSeed);
@@ -792,7 +792,7 @@ CoTask<Result<KvWriteRsp>> KvCacheClient::writeEC(KvExecutionContextWrapper &con
   // 仅当回收记录含疑似活动写者且不符合本次续写身份时检查接管保护期。
   if (existingGcInfo && existingGcInfo->hasActiveWriterSuspect() &&
       !existingGcInfo->writeInProgressBy(newEtag, usePerBlob, &group)) {
-    // 核对其他在途组的每条物理链，决定能否通过本次写入全部替换。
+    // 新旧均为隐式写时沿用同一映射，涉及显式组时再按组描述或实际链检查覆盖。
     bool fullyCovers = ecWriteCoversInProgressWriters(group,
                                                       ecChains,
                                                       chainId,
@@ -808,7 +808,7 @@ CoTask<Result<KvWriteRsp>> KvCacheClient::writeEC(KvExecutionContextWrapper &con
     if (threshold.count() > 0 && age < threshold.asUs().count()) {
       // 统计因保护期未结束而跳过的 EC 覆盖。
       num_overwrite_skipped.addSample(1, context.ioTagCache.opTagSet);
-      // 返回写冲突，本次调用不会继续争抢旧写者的回收块。
+      // 返回默认不重试的写冲突，本轮尚未修改旧写者的回收块。
       co_return makeError(StorageClientCode::kWriteConflict, "in-progress blob too recent to overwrite");
     }
   }
@@ -867,7 +867,7 @@ CoTask<Result<KvWriteRsp>> KvCacheClient::writeEC(KvExecutionContextWrapper &con
       // 按旧版本删除元数据，防止撤下读后才发布的并发版本。
       updates.push_back(context.createRemoveUpdate(chainId, blobId, KvMetaChunk, existingMeta->etag));
     } else {
-      // 要求元数据仍不存在，阻止其他写者在读取后插入新版本。
+      // 若其他写者已抢先发布，缺失检查会让整个登记批失败。
       updates.push_back(context.createCheckNotExists(chainId, blobId, KvMetaChunk));
     }
 
@@ -905,7 +905,7 @@ CoTask<Result<KvWriteRsp>> KvCacheClient::writeEC(KvExecutionContextWrapper &con
   // At this point blob is invisible (MetaChunk deleted or never existed)
 
   // Step 2: EC encode
-  // 此时元数据已不可见，在原文之后补齐并生成校验片，分片视图共用请求缓冲区。
+  // 登记成功后才检查编码空间，覆盖写到这里时已撤下旧元数据。
   auto fragments = ecEncode(blob.dataLength, encodingArgs, blob.buffer);
   // 编码失败不会自动恢复旧元数据，已登记的在途状态留给续写或回收。
   CO_RETURN_ON_ERROR(fragments);
@@ -999,12 +999,12 @@ CoTask<Result<KvWriteRsp>> KvCacheClient::writeEC(KvExecutionContextWrapper &con
     // 将存储层写入的版本号填入返回给调用方的元数据。
     meta.etag = newEtag;
 
-    // 已在提交批删除回收块的写入可直接返回。
+    // 仅当提交批保留了旧片清单时才等待内联清理。
     if (residualForCleanup) {
       // Best-effort: try to clean old explicit groups inline. If successful, the residual
       // GcChunk is removed immediately (no async GC needed); if it fails, the GcChunk stays
       // and will be picked up by the next GC scan.
-      // 等待一次旧片回收，失败时由后续扫描处理，不把已提交的写入改判为失败。
+      // 清理报错或被接管都不改变写入结果，留下的回收块仍可由 GC 扫描。
       IGNORE_RESULT(co_await cleanupGcChunk(context, chainId, blobId, *residualForCleanup));
     }
 
@@ -1096,7 +1096,7 @@ CoTryTask<void> KvCacheClient::writeECFragments(KvExecutionContextWrapper &conte
   {
     // 首轮为全部分片保存操作和独立回执。
     std::vector<UpdateOp> writes;
-    // 按总片数预留操作空间，保证回执顺序与编码顺序对应。
+    // 首轮为每片追加一个操作，回执下标就是原始片号。
     writes.reserve(fragments.size());
     // 逐片将缓冲区、版本条件和轮转后的物理链配对。
     for (size_t idx = 0; idx < ecChains.size(); idx++) {
@@ -1120,7 +1120,7 @@ CoTryTask<void> KvCacheClient::writeECFragments(KvExecutionContextWrapper &conte
                                          fragments[idx].second));
     }
 
-    // 各链独立写入并启用不可用时快速失败，队列模式由收集协程完成派发后通过 Baton 唤醒等待者。
+    // 各链独立写入，链不可用时快速失败，队列模式下收集协程等本轮操作完成后才用 Baton 唤醒等待者。
     co_await context.batchUpdate({writes.begin(), writes.end()}, true, context.ioTagCache.writeEC_frags);
 
     // Analyze failures for retry.
@@ -1272,7 +1272,7 @@ CoTryTask<void> KvCacheClient::writeECFragments(KvExecutionContextWrapper &conte
             "Blob key={} chain={} meta exists during fragment retry, another writer committed, giving up",
             blobKey,
             crChainId);
-      // 返回版本冲突，由事务层决定是否重跑整笔请求，本轮不再发片。
+      // 即使只有一片冲突且未超容忍值，也先返回版本冲突，由外层按重试预算重跑该键。
       co_return makeError(StorageClientCode::kChunkETagMismatch, "another writer committed during EC fragment write");
     }
     // Check GcChunk: if it changed, we've been preempted
@@ -1331,7 +1331,7 @@ CoTryTask<void> KvCacheClient::writeECFragments(KvExecutionContextWrapper &conte
                                               fragments[idx].second));
     }
 
-    // 等待补写子批返回，链不可用仍快速失败，之后不再发起第三轮。
+    // 本次写片只补写一轮，外层重试若再次进入写片函数，仍从全组首轮写入开始。
     co_await context.batchUpdate({retryWrites.begin(), retryWrites.end()}, true, context.ioTagCache.writeEC_fragsRetry);
 
     // Count Round 2 failures
@@ -1425,7 +1425,7 @@ Result<std::vector<std::pair<net::RDMABuf, ChecksumInfo>>> KvCacheClient::ecEnco
   auto parityBufs = storage::client::blob::tailParityBufs(encodingArgs, length, buffer);
   // 片数无效或尾部空间不足时立即返回，避免编码写越界。
   RETURN_ON_ERROR(parityBufs);
-  // 由共享编码器补零并生成校验片，返回的各片仍引用同一缓冲区。
+  // 编码器拒绝 ISA-L 不支持的算法，成功时返回的各片仍引用补零并写入校验片后的原缓冲区。
   return storage::client::blob::encodeFragments(encodingArgs,
                                                 length,
                                                 buffer,
