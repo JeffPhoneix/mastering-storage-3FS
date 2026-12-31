@@ -17,7 +17,7 @@ monitor::ValueRecorder allocatedBytes("meta_cache_directory.server.read_session_
 
 // 接收时刻存在不足一秒的尾数时进到下一秒，避免截断读保护时间。
 int64_t ceilSeconds(BootTime time) { return std::chrono::ceil<std::chrono::seconds>(time.time_since_epoch()).count(); }
-// 清扫只推进到已经到达的整秒，不能预先删除本秒内仍有效的记录。
+// 截止时间都是整秒，清扫向下取整后用小于等于判断，与查询的失效边界一致。
 int64_t floorSeconds(BootTime time) {
   // 以启动时钟原点为基准，与表中接收秒使用同一时间轴。
   return std::chrono::floor<std::chrono::seconds>(time.time_since_epoch()).count();
@@ -29,7 +29,7 @@ uint32_t receiptStamp(BootTime now) { return static_cast<uint32_t>(ceilSeconds(n
 
 // 服务器启动时传入本机负责的分片列表和配置的读会话保护时长。
 ReadSessionStore::ReadSessionStore(std::vector<uint32_t> shards, Duration ttl)
-    // 不足整秒的 TTL 也按一整秒计，与 Meta 端比较应答时的取整方式一致。
+    // TTL 含小数秒时进到下一个整秒，与 Meta 的 ReadSessionManager::ttlSeconds 取整方式一致。
     : ttlSeconds_(static_cast<uint32_t>(std::chrono::ceil<std::chrono::seconds>(ttl).count())) {
   // 先为每个分片建立独立的窗口状态，避免启动时为未访问的分片分配整张表。
   for (auto shard : shards) shards_.emplace(shard, std::make_unique<Shard>());
@@ -60,11 +60,11 @@ Result<Void> ReadSessionStore::validate(uint32_t shard, std::span<const uint64_t
 
 // 上报与查询在分片锁内共用此入口，以首次观察到实例的时间开始收集。
 void ReadSessionStore::observe(Shard &shard, const Uuid &instance, BootTime now) {
-  // 同一实例的后续请求保留起点，否则频繁续报会使窗口一直无法就绪。
+  // 服务层核对实例时用的目录锁已释放，这里按取得分片锁的顺序比较实例，不能假定请求按换代顺序到达。
   if (shard.instance != instance) {
-    // 记录服务层已核对的实例标识，供后续请求判断窗口是否仍适用。
+    // 只要标识不同就切换窗口，即使是先通过校验、后拿到锁的旧实例请求。
     shard.instance = instance;
-    // 以本批接收时刻重新计时，旧实例期间收集的时间不能抵扣新窗口。
+    // 用本批采样时间重设起点，同一实例连续上报或查询都不会推迟就绪。
     shard.since = now;
   }
   // 只有首次访问分片才建表，切换实例后旧记录仍按各自的接收秒自然到期。
@@ -129,7 +129,7 @@ Result<ReadSessionReply> ReadSessionStore::query(uint32_t shardId,
     if (now < (*shard)->since + std::chrono::seconds(ttlSeconds_)) {
       // 一次未就绪按分片请求项计数，与该项包含的 inode 数无关。
       notReady.addSample(1);
-      // 返回错误时自动释放分片锁并保留窗口，GC 对没有答案的待回收文件保留原任务。
+      // 保留窗口供后续请求复查，ReadSessionClient 会让本项所有位置保持无答复。
       return makeError(MetaCode::kReadSessionNotReady, "read-session collection window is incomplete");
     }
     // 窗口已满后借出表指针，逐键查找期间无需占用分片锁。
@@ -137,15 +137,15 @@ Result<ReadSessionReply> ReadSessionStore::query(uint32_t shardId,
   }
   // 为本分片项单独组织应答，服务层按请求项顺序收集结果。
   ReadSessionReply reply;
-  // 客户端会拒绝与 Meta 预期 TTL 不一致的整项结果。
+  // 返回配置的保护时长供 Meta 校验，不能据此推算某个 inode 还剩几秒。
   reply.ttlSeconds = ttlSeconds_;
   // 每个输入位置都需要一个答案，包括重复出现的编号。
   reply.states.reserve(inodes.size());
   // 保持分组内顺序，客户端才能按保存的位置还原到原始请求。
   for (auto inode : inodes) {
-    // 每次查找只锁住对应桶所在的分区，两次查找之间可能有并发续报。
+    // 每次查找独立加锁，即使同一编号出现两次，中间插入的续报也可能让两次答案不同。
     auto stamp = table->find(inode);
-    // 只有命中且仍在保护期内才延后回收，缺失和已到期都返回空闲。
+    // 命中且未到期才返回持有，空闲只表示通过读会话检查，GC 仍要检查写会话等条件。
     reply.states.push_back(stamp && held(*stamp, now) ? ReadSessionState::kHeld : ReadSessionState::kIdle);
   }
   // 仅将通过窗口检查并生成答案的 inode 计入查询量。
@@ -184,7 +184,7 @@ ReadSessionTable::Usage ReadSessionStore::sweep(BootTime now) {
   entries.set(total.entries);
   // 将同一轮统计的表空间字节数单独上报。
   allocatedBytes.set(total.bytes);
-  // 返回这次汇总值，后台任务无需再访问各表即可结束。
+  // 周期任务忽略返回值，本轮用量已通过上面的两个指标发布。
   return total;
 }
 

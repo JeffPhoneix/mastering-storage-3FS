@@ -25,7 +25,7 @@ namespace hf3fs::meta_cache_directory::server {
 // 单个逻辑分片的内存表只保存每个 inode 最近的接收秒，多个读者共用一条记录。
 class ReadSessionTable {
  public:
-  // 分片和桶已编码低 25 位的信息，桶内只需用高 32 位作键映射到接收秒。
+  // 分片号和桶号由低 25 位置换得到，桶内用 57 位 inode 号的高 32 位作键，值为接收秒。
   using Bucket = folly::sorted_vector_map<uint32_t, uint32_t>;
   // 桶号右移八位得到锁下标，连续 256 个桶共享一把互斥锁。
   static constexpr uint32_t kStripeShift = 8;
@@ -35,7 +35,7 @@ class ReadSessionTable {
   explicit ReadSessionTable(uint32_t ttlSeconds);
 
   // Ids must not exceed ReadSessionLayout::kMaxId. A stamp only moves forward.
-  // 调用方已核对分片归属，整批共用向上取整的接收秒，逐个 inode 加锁续期。
+  // 调用方先核对分片归属，now 是整批向上取整的接收秒，已有记录只取两次上报中较晚的值。
   void record(std::span<const uint64_t> inodes, uint32_t now);
   // The stamp regardless of expiry, or nullopt when absent.
   // 返回接收秒的副本，查询方用本批时间判定有效性，无须等待清扫。
@@ -55,11 +55,11 @@ class ReadSessionTable {
   Usage usage() const;
 
  private:
-  // 清扫时到期秒等于当前整秒也可删除，先扩宽时间戳再相加以免加法溢出。
+  // 此处的 now 已向下取整，满桶插入用的是向上取整的接收秒，不能复用这个含等号的判断。
   bool expired(uint32_t stamp, uint32_t now) const { return uint64_t(stamp) + ttlSeconds_ <= now; }
   // 读写和清扫都由桶号定位同一把锁，防止遍历时底层向量搬移。
   std::mutex &stripe(size_t bucket) const { return stripes_[bucket >> kStripeShift]; }
-  // 调用方持有对应锁并确认键不存在，插入前可就地回收过期槽位。
+  // 调用方持有对应锁并确认键不存在，只有桶满时才顺带清理该桶的过期记录。
   void insert(Bucket &bucket, uint32_t key, uint32_t now);
   // 清扫在锁内按剩余条目数决定释放空桶或收缩过大的向量。
   static void trim(Bucket &bucket);

@@ -33,9 +33,9 @@ class ReadSessionStore {
   // 按本机承载的逻辑分片建索引，所有分片共用向上取整到秒的保护时长。
   ReadSessionStore(std::vector<uint32_t> shards, Duration ttl);
 
-  // 服务层核对实例后传入单个分片的 inode 列表和本批接收时间，成功表示整项已在内存中处理完。
+  // 服务层核对实例后按分片上报，成功表示该项已逐键合入内存表，不保证整项同时可见。
   Result<Void> report(uint32_t shard, const Uuid &instance, std::span<const uint64_t> inodes, BootTime now);
-  // 当前实例收集满一个保护周期后才按输入顺序返回状态，否则整项返回未就绪。
+  // 通过分片和编号校验后，当前窗口未满一个 TTL 就返回未就绪，满期才按输入顺序逐键查询。
   Result<ReadSessionReply> query(uint32_t shard, const Uuid &instance, std::span<const uint64_t> inodes, BootTime now);
   // 后台任务用同一个时间点清理已建表的分片，返回各表清理后的用量之和。
   ReadSessionTable::Usage sweep(BootTime now);
@@ -47,7 +47,7 @@ class ReadSessionStore {
     std::mutex mutex;  // guards instance, since and table creation
     // 零值表示尚未观察到非零实例，后续与服务层传来的实例标识比较。
     Uuid instance = Uuid::zero();
-    // 记录本次窗口首个请求的启动时钟时间，同实例续报不会推迟查询就绪。
+    // 保存开启窗口的那批请求的 BootClock 原始时刻，判定就绪时不按接收秒取整。
     BootTime since{};
     // 首次上报或查询才分配桶和锁，表的所有权一直保留到分片销毁。
     std::unique_ptr<ReadSessionTable> table;
@@ -64,7 +64,7 @@ class ReadSessionStore {
   // 按接收秒和保护时长判定是否仍需推迟回收，恰好到期即解除保护。
   bool held(uint32_t stamp, BootTime now) const;
 
-  // 同一秒数用于窗口预热、记录过期和应答中的 TTL 校验。
+  // 窗口和记录共用这个时长，查询应答也带上它供 Meta 核对配置。
   const uint32_t ttlSeconds_;
   // 以逻辑分片号索引独占的分片状态，构造后不再增删索引项。
   std::map<uint32_t, std::unique_ptr<Shard>> shards_;

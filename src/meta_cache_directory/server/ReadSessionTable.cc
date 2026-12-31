@@ -15,18 +15,18 @@ ReadSessionTable::ReadSessionTable(uint32_t ttlSeconds)
 
 // 统计即使没有读者也会常驻的表结构开销。
 size_t ReadSessionTable::fixedBytes() const {
-  // 桶头和互斥锁按数组长度计费，桶内动态容量由扫描时另计。
+  // 固定部分只统计桶头和互斥锁数组，桶内动态容量在扫描时另计。
   return buckets_.size() * sizeof(Bucket) + (buckets_.size() >> kStripeShift) * sizeof(std::mutex);
 }
 
 // 调用者在锁内确认键缺失后插入，槽位不足时先尝试复用过期记录的空间。
 void ReadSessionTable::insert(Bucket &bucket, uint32_t key, uint32_t now) {
-  // 还有空位就直接插入，只有满桶才值得先遍历一次检查过期。
+  // 有空位就跳过清理，首次写入容量为零的桶也会进入下面的扩容分支。
   if (bucket.size() == bucket.capacity()) {
     // Reclaim expired entries of a bucket that is being written anyway before allocating more.
     // `now` is a receipt stamp, rounded up, so the true time may be up to a second earlier:
     // keep entries that expire exactly at `now`.
-    // 接收秒向上取整可能领先实际时刻，只有截止秒严格更早的条目才能安全删除。
+    // 例如在 400.2 秒收到上报时 now 为 401，截止于 401 秒的旧记录仍受保护，只能删除截止秒小于 401 的记录。
     erase_if(bucket, [&](const auto &entry) { return uint64_t(entry.second) + ttlSeconds_ < now; });
     // Grow by 1.25x instead of the vector's 2x to bound spare capacity.
     // 回收后仍满才扩容，按当前大小的四分之一向下取整且至少增加四个槽位。
@@ -46,16 +46,15 @@ void ReadSessionTable::record(std::span<const uint64_t> inodes, uint32_t now) {
     std::lock_guard lock(stripe(location.bucket));
     // 桶数组长度固定，持锁期间可以安全修改该桶的有序向量。
     auto &bucket = buckets_[location.bucket];
-    // 用 inode 高 32 位查找旧记录，多个读者的上报会命中同一键。
+    // 同一 inode 的所有读者共用一个键，续报只更新接收秒，不累计读者数。
     auto it = bucket.find(location.key);
     // 只有键缺失时才需要为这次上报寻找新槽位。
     if (it == bucket.end()) {
       // 沿用当前锁完成必要的回收和插入，避免重复创建同一条记录。
       insert(bucket, location.key, now);
-    // 相同接收秒无需改写，迟获锁的旧报告也不能缩短保护期。
+    // 已有记录只接受更晚的接收秒，防止迟获锁的旧上报缩短保护期。
     } else if (it->second < now) {
       // Reports may take the lock in a different order from their stamps.
-      // 用较晚的接收秒覆盖旧值，后续查询据此重新计算截止时间。
       it->second = now;
     }
   }
@@ -77,7 +76,7 @@ std::optional<uint32_t> ReadSessionTable::find(uint64_t inode) const {
   return it->second;
 }
 
-// 清扫删除过期键后，根据剩余条目决定该桶值得保留多少空闲容量。
+// 清扫后释放空桶的条目空间，非空桶允许保留一步扩容所需的余量。
 void ReadSessionTable::trim(Bucket &bucket) {
   // 以删除后的实际键数计算下一次扩容的步长。
   const auto size = bucket.size();
