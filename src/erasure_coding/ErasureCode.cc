@@ -12,19 +12,15 @@ namespace hf3fs::erasure_coding {
 std::optional<ec_backend_id_t> getBackend(EncodingType type) {
   // 按实现库和矩阵类型同时匹配，避免恢复时选用不同的校验系数。
   switch (type) {
-    // Jerasure 的柯西编码走其专用后端。
     case EncodingType::JERASURE_RS_CAUCHY:
       return EC_BACKEND_JERASURE_RS_CAUCHY;
-    // 保留 Jerasure 范德蒙德编码的后端选择。
     case EncodingType::JERASURE_RS_VAND:
       return EC_BACKEND_JERASURE_RS_VAND;
-    // 通用重建也能通过库描述符使用 ISA-L 柯西算法。
+    // Blob 即使直接用 ISA-L 编码，降级读仍用对应的库后端重建。
     case EncodingType::ISA_L_RS_CAUCHY:
       return EC_BACKEND_ISA_L_RS_CAUCHY;
-    // ISA-L 的范德蒙德布局需要匹配相应的库后端。
     case EncodingType::ISA_L_RS_VAND:
       return EC_BACKEND_ISA_L_RS_VAND;
-    // 库自带的范德蒙德实现有独立标识。
     case EncodingType::LIBERASURECODE_RS_VAND:
       return EC_BACKEND_LIBERASURECODE_RS_VAND;
     default:
@@ -67,7 +63,7 @@ FragmentRef EncodeFragments::getRef(uint32_t idx) {
 // 重建接口已输出裸字节，读取时无需再扣除分片头。
 FragmentRef ReconstructFragment::getRef() {
   FragmentRef ref;
-  // 借用整个恢复区间，finishRead 会按原始请求的偏移和长度裁剪。
+  // finishRead 只复制请求覆盖的字节，修复时的对象校验则取整片计算校验和。
   ref.data = std::span<uint8_t>(data_.get(), dataLen_);
   // 附上恢复结果的编号、长度和编码参数。
   ref.meta = meta_;
@@ -140,7 +136,7 @@ Result<std::unique_ptr<IEncodeFragments>> ErasureCode::encode(std::span<uint8_t>
   char **encodedParity = nullptr;
   // 由库回填单片总字节数，供取视图时确定载荷边界。
   uint64_t fragmentLen = 0;
-  // 按输入视图的实际字节数编码，分片及其头部由库生成。
+  // Blob 只传原文的有效字节，库自行补齐，调用方另用已补零的数据区比对结果。
   auto ret = liberasurecode_encode(desc_, (char *)data.data(), data.size(), &encodedData, &encodedParity, &fragmentLen);
   // 仅返回零时才读取分片头并接管分配结果。
   if (ret == 0) {
@@ -204,7 +200,7 @@ Result<std::unique_ptr<IReconstructFragment>> ErasureCode::reconstruct(uint32_t 
   std::vector<char *> dataPtrs(availableFragments.size());
   // 按同一个下标填充两张表，保证编号不会与其他片的地址错配。
   for (uint32_t i = 0; i < availableFragments.size(); i++) {
-    // 采用实际视图长度，允许只重建对齐后的部分区间。
+    // 只取视图的实际字节数和来源片号，不用 meta.size，也不逐片核对编码参数。
     metas[i].size = availableFragments[i].data.size();
     // 用组内编号标识来源，输入排列顺序不代表矩阵行号。
     metas[i].idx = availableFragments[i].meta.idx;
@@ -214,9 +210,9 @@ Result<std::unique_ptr<IReconstructFragment>> ErasureCode::reconstruct(uint32_t 
 
   // 按首片大小分配独立输出，调用方负责提供等长且偏移一致的输入。
   std::unique_ptr<uint8_t[]> outData(new uint8_t[availableFragments[0].data.size()]);
-  // 库在实际重建时填写此结构，目标已在输入中的复制分支会跳过赋值。
+  // 只有实际重建才会填写 outMeta，若把目标也作为源片传入，库可直接复制成功而留下未初始化的字段。
   fragment_external_metadata_t outMeta;
-  // 库按编号划分数据片与校验片，缺片超过 m 时在调用后端前报错。
+  // 库按片号归位，越界编号会报错，重复编号只保留最后一个地址，空槽超过 m 个就无法重建。
   auto ret = liberasurecode_reconstruct_fragment_external(desc_,
                                                           dataPtrs.data(),
                                                           metas.data(),
@@ -240,7 +236,7 @@ Result<std::unique_ptr<IReconstructFragment>> ErasureCode::reconstruct(uint32_t 
     // 转移数组所有权，调用者可在输入视图释放后继续使用结果。
     return std::make_unique<ReconstructFragment>(std::move(outData), availableFragments[0].data.size(), m);
   } else {
-    // 失败时局部数组自动回收，调用方只收到带库返回码的错误。
+    // 本层释放输出并返回错误，不换片重试，Blob 的 finishRead 遇到此错误会记录致命日志。
     return makeError(StorageClientCode::kErasureCodeError,
                      fmt::format("liberasurecode_reconstruct_fragment_external error {}", ret));
   }
@@ -266,7 +262,7 @@ Result<std::vector<uint32_t>> ErasureCode::fragmentsNeeded(const std::set<uint32
     }
   }
 
-  // 候选全选仍不足 k 时无法恢复，这里依赖上层传入有效且可用的优先集合。
+  // 优先片直接计入可用数，Blob 选源时须先排除故障片，否则这里可能高估可用数。
   if (remainFragments.size() + fragmentsToInclude.size() < args_.dataFragments) {
     // 返回选片失败，Blob 的范围规划函数将其转换为 kNotAvailable。
     return makeError(StorageClientCode::kErasureCodeError, "No enough fragments");
@@ -309,7 +305,7 @@ Result<int> ErasureCode::getAlignSize() {
     return makeError(StorageClientCode::kErasureCodeError,
                      fmt::format("liberasurecode_get_aligned_data_size error {}", ret));
   }
-  // 将整组对齐长度均分给数据片，BlobMeta 当前要求结果为一字节。
+  // 除以 k 得到单片对齐字节数，BlobMeta::getErasureCode 对非一字节的结果记致命日志。
   return ret / args_.dataFragments;
 }
 

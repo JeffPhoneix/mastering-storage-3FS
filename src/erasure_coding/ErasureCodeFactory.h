@@ -9,7 +9,7 @@ namespace hf3fs::erasure_coding {
 // 集中创建持有 liberasurecode 描述符的实现，缓存和加锁由 Blob 层负责。
 class ErasureCodeFactory {
  public:
-  // 按 args 建立共享实例，描述符无效时返回空指针供上层跳过缓存。
+  // 每次调用都新建实例，只有取得正描述符才返回共享指针，否则返回空指针。
   static std::shared_ptr<IErasureCode> createErasureCode(const EncodingArgs &args);
 };
 

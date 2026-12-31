@@ -46,7 +46,7 @@ struct EncodingArgs {
 struct FragmentMeta {
   // 组内编号从零开始，前 k 个位置是数据片，随后 m 个位置是校验片。
   SERDE_STRUCT_FIELD(idx, 0u);
-  // 记录当前分片或所取区间的字节数，不含库内分片头。
+  // 以字节记录载荷或区间长度，通用重建实际按 FragmentRef::data 的长度向库报送。
   SERDE_STRUCT_FIELD(size, 0u);
   // 保留生成这组分片的参数，供取片时区分数据区和校验区。
   SERDE_STRUCT_FIELD(encodingArgs, EncodingArgs{});
@@ -56,7 +56,7 @@ struct FragmentMeta {
 struct FragmentRef {
   // 即使只读分片的一段，也需保留该片在整组中的编号。
   FragmentMeta meta;
-  // 借用连续载荷，编码或重建结果销毁前应完成读取或复制。
+  // 重建输入借用子读缓冲区，getRef 的返回值借用结果对象的存储，均须在所有者释放前用完。
   std::span<uint8_t> data;
 };
 
@@ -90,10 +90,10 @@ class IErasureCode {
   virtual ~IErasureCode() = default;
   // 以原始数据区为输入，成功时交回可按编号取片的结果对象。
   virtual Result<std::unique_ptr<IEncodeFragments>> encode(std::span<uint8_t> data) = 0;
-  // 用同一组中等长且偏移一致的可用区间恢复缺失的 index 号片区间。
+  // 调用方须提供同组同版本、同偏移等长的至少 k 个不同源片，目标 index 必须合法且未列入输入。
   virtual Result<std::unique_ptr<IReconstructFragment>> reconstruct(uint32_t index,
                                                                     std::span<FragmentRef> availableFragments) = 0;
-  // 优先采用指定输入，再从待恢复、已选和禁用集合之外补足 k 个编号。
+  // 优先集合须只含可用源片，按编号升序选满 k 个即停，不足时从三个集合之外随机补齐。
   virtual Result<std::vector<uint32_t>> fragmentsNeeded(const std::set<uint32_t> &fragmentsToReconstruct,
                                                         const std::set<uint32_t> &fragmentsToInclude,
                                                         const std::set<uint32_t> &fragmentsToExclude) = 0;

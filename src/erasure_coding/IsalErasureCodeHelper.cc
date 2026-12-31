@@ -58,9 +58,9 @@ IsalErasureCodeHelper::IsalErasureCodeHelper(IsalErasureCodeHelper &&other) noex
       k_(other.k_),
       // 校验表的输出行数沿用原布局。
       m_(other.m_),
-      // 转移生成矩阵后，源对象不再持有可用于重建的行。
+      // 移动后源对象仍保留片数，但不再持有重建所需的生成矩阵。
       encodeMatrix_(std::move(other.encodeMatrix_)),
-      // 编码表一同移交，源对象留下的片数不表示仍可编码。
+      // 编码表随矩阵移交，两者必须使用同一组校验系数。
       encodeTables_(std::move(other.encodeTables_)) {}
 
 // 将现有对象替换为另一组完整的编码参数和预计算结果。
@@ -131,7 +131,7 @@ Result<IsalErasureCodeHelper> IsalErasureCodeHelper::create(EncodingType type, u
   }
   // 先拓宽再求和，避免溢出绕过本实现固定的 256 个片位上限。
   if (static_cast<uint64_t>(k) + m > 256) {
-    // 超过上限会使后续按片号访问栈上数组越界，因此在创建时返回错误。
+    // 重建时用全局片号索引 available[256]，因此上限约束的是两类片数之和。
     return makeError(StatusCode::kInvalidArg, fmt::format("k + m must be <= 256, got {}", k + m));
   }
 
@@ -147,7 +147,7 @@ Result<IsalErasureCodeHelper> IsalErasureCodeHelper::create(EncodingType type, u
 Result<std::shared_ptr<IsalErasureCodeHelper>> IsalErasureCodeHelper::getOrCreate(EncodingType type,
                                                                                   uint32_t k,
                                                                                   uint32_t m) {
-  // 构造与查找和发布共用的键，防止混用不同算法或分片布局。
+  // 预热和实际读写使用同一组键，缓存只共享预计算结果。
   CacheKey key{type, k, m};
 
   // Fast path: check if already cached.
@@ -209,7 +209,7 @@ Result<Void> IsalErasureCodeHelper::encode(uint8_t *data, uint64_t dataLength, u
   // Zero-pad the last data fragment if needed.
   // 以宽整数计算补齐后的数据区总字节数，调用方须为它留足空间。
   uint64_t totalDataRegion = static_cast<uint64_t>(blkSize) * k_;
-  // 输入已能整分时跳过写入，保留原有有效字节。
+  // 补零可能跨片，例如 5 字节分成 4 片时，每片 2 字节，末尾 3 字节横跨后两片。
   if (totalDataRegion > dataLength) {
     // 仅清零有效数据之后的空位，避免旧缓冲区内容参与校验。
     std::memset(data + dataLength, 0, totalDataRegion - dataLength);
@@ -254,7 +254,7 @@ Result<Void> IsalErasureCodeHelper::encode(uint32_t blockSize,
   }
 
   // ISA-L only reads the data fragments; its API is not const-qualified.
-  // 从 k 个输入直接生成 m 个校验片，调用方随后可对完整分片计算校验和。
+  // encodeFragments 已把原文尾部补零，校验片和随后计算的逐片校验和都覆盖这些填充字节。
   ec_encode_data(blockSize,
                  k_,
                  m_,
@@ -269,7 +269,7 @@ Result<Void> IsalErasureCodeHelper::encode(uint32_t blockSize,
   return Void{};
 }
 
-// 利用可用片的生成矩阵行求出单个目标片的恢复系数并写入调用方缓冲区。
+// KV Cache 的 selectAndDecodeFragments 固定一组源片，逐次调用这里补回一个缺失的数据片。
 Result<Void> IsalErasureCodeHelper::reconstruct(uint32_t targetIdx,
                                                 const uint8_t *const *fragmentPtrs,
                                                 const uint32_t *fragmentIndices,
@@ -309,7 +309,7 @@ Result<Void> IsalErasureCodeHelper::reconstruct(uint32_t targetIdx,
   }
 
   // If the target is already available, just copy it.
-  // 若映射中已经有目标地址，可在检查唯一片数之前直接取回它。
+  // KV Cache 跳过已选数据片，只有调用者把目标也列作有效输入时才会走复制分支。
   if (available[targetIdx]) {
     // 按单片长度复制到调用方提供的独立输出区，省去矩阵求逆。
     std::memcpy(outputBuffer, available[targetIdx], blockSize);
@@ -360,7 +360,7 @@ Result<Void> IsalErasureCodeHelper::reconstruct(uint32_t targetIdx,
   auto invertMatrix = std::make_unique<unsigned char[]>(k_ * k_);
   // 在有限域上求逆，若所选行线性相关便无法由它们唯一恢复数据。
   if (gf_invert_matrix(decodeMatrix.get(), invertMatrix.get(), k_) < 0) {
-    // 求逆失败直接返回，不会改选剩余输入重试，两个局部矩阵自动释放。
+    // 求逆失败时尚未写入本片，也不换片重试，selectAndDecodeFragments 将错误转为 kServerError。
     return makeError(StatusCode::kInvalidArg, "failed to invert decode matrix");
   }
 
@@ -398,7 +398,7 @@ Result<Void> IsalErasureCodeHelper::reconstruct(uint32_t targetIdx,
   // 按建矩阵时的输入顺序运算，将 blockSize 字节直接写入目标片位置。
   ec_encode_data(blockSize, k_, 1, gTbls, const_cast<unsigned char **>(selectedPtrs), &outPtr);
 
-  // 目标片已写回，局部矩阵和临时表随返回释放，KV Cache 随后按配置校验数据。
+  // 本次只填好一个目标槽位，KV Cache 补齐全部数据片后才按配置校验原文。
   return Void{};
 }
 

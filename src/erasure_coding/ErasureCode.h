@@ -44,7 +44,7 @@ class EncodeFragments : public IEncodeFragments {
   char **encodedParity_;
   // 单个库分片的总字节数，包括取视图时剔除的头部。
   uint64_t fragmentLen_;
-  // 该引用确保清理函数能从有效描述符查回 k 和 m。
+  // 即使调用者先释放编码器，析构函数仍能用原实例的描述符清理这批分片。
   std::shared_ptr<ErasureCode> ec_;
 };
 
@@ -64,7 +64,7 @@ class ReconstructFragment : public IReconstructFragment {
   FragmentRef getRef() override;
 
  private:
-  // 最后一个结果所有者销毁时自动释放这段输出。
+  // 结果独占这段输出，getRef 返回的视图不参与所有权管理。
   std::unique_ptr<uint8_t[]> data_;
   // 构造视图采用的长度，局部重建时可小于整片大小。
   uint64_t dataLen_;
@@ -86,7 +86,7 @@ class ErasureCode : public IErasureCode, public std::enable_shared_from_this<Era
   Result<std::vector<uint32_t>> fragmentsNeeded(const std::set<uint32_t> &fragmentsToReconstruct,
                                                 const std::set<uint32_t> &fragmentsToInclude,
                                                 const std::set<uint32_t> &fragmentsToExclude) override;
-  // 把后端的整组对齐字节数换算为每片的最小读取粒度。
+  // 把整组对齐字节数换算为单片重建粒度，直接读无需按此扩展范围。
   Result<int> getAlignSize() override;
 
   // 工厂据此过滤无效实例，编码结果析构也用它定位库内分配信息。

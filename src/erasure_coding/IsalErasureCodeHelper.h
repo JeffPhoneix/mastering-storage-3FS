@@ -30,7 +30,7 @@ class IsalErasureCodeHelper {
   // 移动赋值会替换已有表，不能与使用该实例的计算并发执行。
   IsalErasureCodeHelper &operator=(IsalErasureCodeHelper &&) noexcept;
 
-  // 按 ISA-L 算法、数据片数 k 和校验片数 m 建立不经缓存的实例。
+  // 独立建表要求 k、m 均非零且总和不超过 256，片数或算法不支持时返回 kInvalidArg。
   /**
    * Create a new helper instance.
    * type must be ISA_L_RS_VAND or ISA_L_RS_CAUCHY.
@@ -46,7 +46,7 @@ class IsalErasureCodeHelper {
   // 从上层参数提取三项缓存键，wordSize 不参与这条路径。
   static Result<std::shared_ptr<IsalErasureCodeHelper>> getOrCreate(const EncodingArgs &args);
 
-  // 连续输入需可写且留足补零空间，成功时连续校验区已填好。
+  // 连续区接口拒绝空输入，调用者须预留可写的补零区，并确保各片起点的字节偏移能用 uint32_t 表示。
   /**
    * In-place encode.
    *
@@ -61,7 +61,7 @@ class IsalErasureCodeHelper {
    */
   Result<Void> encode(uint8_t *data, uint64_t dataLength, uint8_t *parityOut);
 
-  // 分散输入由调用方预先补齐，输出可分别指向不同的 RDMA 缓冲区。
+  // Blob 和 KV Cache 经 encodeFragments 调用此重载，片长为零时直接成功，否则由调用者补齐数据并提供各片地址。
   /**
    * Encode with caller-provided fragment pointers; fragments need not be contiguous.
    *
@@ -73,7 +73,7 @@ class IsalErasureCodeHelper {
    */
   Result<Void> encode(uint32_t blockSize, const uint8_t *const *dataPtrs, uint8_t *const *parityPtrs);
 
-  // 按一一对应的编号和地址选片，将一个目标片直接恢复到预分配区域。
+  // 至少传入 k 项，目标已有非空地址时直接复制，否则按片号升序取前 k 个不同的非空源片求逆。
   /**
    * Reconstruct a single missing fragment directly into outputBuffer.
    *
@@ -99,7 +99,7 @@ class IsalErasureCodeHelper {
   uint32_t m() const { return m_; }
 
   // Whether the helper can handle `type` (ISA_L_RS_VAND / ISA_L_RS_CAUCHY).
-  // Blob 编码根据此判断选择直接写校验区或调用通用后端。
+  // Blob 按类型分流，支持的类型若建表或编码失败，encodeBlobFragments 会直接返回错误。
   static bool supports(EncodingType type) {
     // 只有这两种类型在 init 中有对应的生成矩阵实现。
     return type == EncodingType::ISA_L_RS_VAND || type == EncodingType::ISA_L_RS_CAUCHY;
