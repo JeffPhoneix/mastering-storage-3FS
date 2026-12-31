@@ -27,7 +27,7 @@ void IovTable::init(const Path &mount, int cap) {
 
 // 把链接名中的标识、内存分块和环调度参数汇集起来，供映射前校验。
 struct IovAttrs {
-  // 首段 UUID 对应提交项参数中的缓冲区标识，查找时无需携带后缀。
+  // 注册名首段是映射的 UUID，数据区对应请求的 bufId，环对应轮询绑定时传入的标识。
   Uuid id;
   // 以字节指定每个内存注册块的大小，零让共享缓冲区把整个映射当作一块。
   size_t blockSize = 0;
@@ -35,9 +35,9 @@ struct IovAttrs {
   bool isIoRing = false;
   // 读环从存储取数据，写环把用户数据送往存储，普通缓冲区不靠这个字段定方向。
   bool forRead = true;
-  // 正数要求凑齐固定批量，负数的绝对值限制批量上限，零按可用队列空间取任务。
+  // 非严格模式下正数指定每批请求数，负数的绝对值为上限，零自动分批，严格模式按提交标记划界。
   int ioDepth = 0;
-  // 遇到超时、标志或旧优先级后缀才构造此对象，客户端建环时会带超时后缀。
+  // 只有 t、f 或 p 后缀才构造环参数，IovsNode::symlink 建环时直接解引用，FuseIo 创建环时会写入 t。
   std::optional<IorAttrs> iora;
   // this registration came from hf3fs_iovshare(): the key carries a '.s'
   // suffix, and removing the registration must not unlink the owner's shm
@@ -64,17 +64,15 @@ static Result<IovAttrs> parseKey(const char *key) {
 
   // 从第二段起逐个应用后缀，重复设置的数值以最后一次赋值为准。
   for (size_t i = 1; i < fnParts.size(); ++i) {
-    // 本轮只解释当前段，前面已解析的其他属性继续保留。
     auto dec = fnParts[i];
     // 首字符决定参数种类，没有匹配分支的首字符会被忽略。
     switch (dec[0]) {
-      // 块大小后缀控制数据内存分几次向存储客户端注册。
+      // 数据区按此字节数分块注册，ShmBufForIO::memh 要求单次非空请求的首尾字节落在同一块。
       case 'b': {  // block size
         // 跳过标记读取十进制字节数，此处没有检查数字后的剩余字符。
         auto i = atoll(dec.c_str() + 1);
         // 显式块大小必须为正，只有省略该段才能使用整段映射的默认值。
         if (i <= 0) {
-          // 拒绝非正块长，避免把无效设置误当成未指定。
           return makeError(StatusCode::kInvalidArg, "invalid block size set in shm key");
         }
         // 先保存正值，取得文件实际长度后再检查是否超出映射。
@@ -98,7 +96,7 @@ static Result<IovAttrs> parseKey(const char *key) {
       // 读写环共用批量解析逻辑，方向由各自的首字符决定。
       case 'r':
       case 'w': {  // is io ring
-        // 保留批量的符号，负数允许队列在等待超时后提交不足一批的任务。
+        // atoll 未读到数字时得到零，非严格环按自动分批处理。
         auto i = atoll(dec.c_str() + 1);
         // if (i < 0) {
         //   return makeError(StatusCode::kInvalidArg, "invalid io depth set in shm key");
@@ -112,7 +110,7 @@ static Result<IovAttrs> parseKey(const char *key) {
         break;
       }
 
-      // 超时字段控制负批量模式下等待凑齐一批的时长。
+      // 非严格环深度为负且超时非零时，jobsToProc 首次发现短批才开始计时，后续扫描再判断是否到期。
       case 't': {
         // 仅在尚无环参数时初始化，避免覆盖前面读到的执行标志。
         if (!iova.iora) {
@@ -142,7 +140,7 @@ static Result<IovAttrs> parseKey(const char *key) {
         char *ep;
         // 按二进制还原位掩码，保持各个环选项的位序。
         auto i = strtoull(dec.c_str() + 1, &ep, 2);
-        // 结束指针未到串尾时拒绝该字段，无符号结果与零比较不能检出负号。
+        // 只检查转换后是否还有字符，单独的 f 会得到零，无符号比较也不能排除负号。
         if (*ep != 0 || i < 0) {
           // 报告标志字段格式错误，不使用只解析了一部分的掩码。
           return makeError(StatusCode::kInvalidArg, "invalid io exec flags {}", dec.c_str() + 1);
@@ -270,13 +268,13 @@ Result<std::pair<VirtAttrs, std::shared_ptr<lib::ShmBuf>>> IovTable::addIov(cons
     return makeError(StatusCode::kInvalidArg, "invalid io batch size set in shm key");
   }
 
-  // 当前实现成功和失败都会返回，原先因槽位竞争而重试的分支已停用。
+  // 每次创建链接只尝试分配一次槽号，分配或映射失败都直接返回。
   while (true) {
     // 槽位分配器在内部加锁，优先复用回收的下标，再尝试扩展已分配范围。
     auto iovdRes = iovs->alloc();
     // 既无空闲下标又达到挂载上限时，本次注册没有可用位置。
     if (!iovdRes) {
-      // 用打开文件数过多的错误向上层报告注册表已满。
+      // 注册槽耗尽映射为 EMFILE，客户端不会因此改用另一种注册方式。
       return makeError(ClientAgentCode::kTooManyOpenFiles, "too many iovs allocated");
     }
     // 保留本次独占分配的下标，后续发布和失败回收都使用同一编号。
@@ -307,7 +305,7 @@ Result<std::pair<VirtAttrs, std::shared_ptr<lib::ShmBuf>>> IovTable::addIov(cons
       auto *mapped = mmap(nullptr, st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, memFd, 0);
       // 映射失败时尚未构造缓冲区对象，退出保护会归还槽号。
       if (mapped == MAP_FAILED) {
-        // 将系统映射错误交给注册调用方，上层负责关闭借来的描述符。
+        // 系统错误保留在消息中，kIovShmFail 对应 EACCES，不触发客户端的路径回退。
         return makeError(ClientAgentCode::kIovShmFail, fmt::format("failed to map iov memory: {}", strerror(errno)));
       }
       // 让缓冲区接管映射地址，不把上层临时打开的文件描述符交给它关闭。
@@ -339,7 +337,7 @@ Result<std::pair<VirtAttrs, std::shared_ptr<lib::ShmBuf>>> IovTable::addIov(cons
          &ibRegLatency = ibRegLatency](auto p) {
           // 从最后一个引用消失时开始计算注销耗时。
           auto start = SteadyClock::now();
-          // 注销时若注册已启动而末块还没有句柄，就等待整批注册结束，再清空各块句柄。
+          // 已启动注册且末块句柄仍为空时才等整轮通知，末块已有句柄时可直接清空各块引用。
           folly::coro::blockingWait(p->deregisterForIO());
           // 以注销返回作为两个清理阶段的计时分界。
           auto now = SteadyClock::now();
@@ -381,13 +379,13 @@ Result<std::pair<VirtAttrs, std::shared_ptr<lib::ShmBuf>>> IovTable::addIov(cons
 
     // 保留完整链接名，列目录和进程退出清扫时都需要复用它。
     shm->key = key;
-    // 记录注册用户，后续属性查询和列目录按此编号隔离不同用户。
+    // 属性查询和列目录使用映射后的业务 UID，描述符属主检查用的是调用者的原始 UID。
     shm->user = ui.uid;
     // 把借用标记交给退出清扫逻辑，避免删除其他注册者的共享文件。
     shm->isShared = iovaRes->shared;
     // 用发起注册的线程组编号与目录句柄所属进程匹配。
     shm->pid = pid;
-    // 同时保存进程启动时间，避免迟到的目录释放请求清扫复用同一编号的新进程。
+    // 保存 /proc 中的启动滴答数，releasedir 按进程号和启动值匹配，零值无法匹配已确认的目录属主。
     shm->pidStartTime = pidStartTime;
     // 删除时上层据此区分需要拆除的环和普通数据缓冲区。
     shm->isIoRing = iovaRes->isIoRing;
@@ -421,7 +419,8 @@ Result<std::pair<VirtAttrs, std::shared_ptr<lib::ShmBuf>>> IovTable::addIov(cons
 
     // 环只承载提交与完成队列，只有普通数据区需要供存储客户端执行远程内存访问。
     if (!iovaRes->isIoRing) {  // io ring bufs don't need to be registered for ib io
-      // 有执行器时只等到任务入队，无执行器时就地注册，失败的块只记日志且不唤醒该块的等待者。
+      // IovsNode 传入后台执行器，blockingWait 只等任务投递，IoRing::process 仍可能在 memh 中等目标块。
+      // 单块失败只记日志，不重试也不通知该块，整轮结束的通知不能唤醒该块的等待者。
       folly::coro::blockingWait(shm->registerForIO(exec, sc, recordMetrics));
     }
 
@@ -448,7 +447,7 @@ Result<std::pair<VirtAttrs, std::shared_ptr<lib::ShmBuf>>> IovTable::addIov(cons
 
     // 注册成功后取消退出回收，槽号留给正常移除流程释放。
     dealloc = false;
-    // 仅为环返回建环所需的引用，若管道与环类型不匹配或建环失败，上层会按名称移除注册。
+    // 环要等 addIoRing 成功才回填 iorIndex，门铃失配、接入失败或建环失败时上层按名称尝试撤销登记。
     return std::make_pair(*statRes, iovaRes->isIoRing ? shm : std::shared_ptr<lib::ShmBuf>());
   }
 }
@@ -465,7 +464,7 @@ Result<std::shared_ptr<lib::ShmBuf>> IovTable::rmIov(const char *key, const meta
   {
     // 查找时的共享锁已经释放，重新独占名称索引以执行删除。
     std::unique_lock lock(iovdLock_);
-    // 另一条删除路径可能已在查找后移除该名称，以实际删除数为准。
+    // 这里只检查名称是否还在，若其间同名登记被替换，不会复核它是否仍指向首次查到的槽号。
     if (!iovds_.erase(key)) {
       // 名称已消失时停止清理，避免重复归还同一个槽号。
       return makeError(MetaCode::kNotFound, std::string("iov key not found ") + key);
@@ -484,9 +483,9 @@ Result<std::shared_ptr<lib::ShmBuf>> IovTable::rmIov(const char *key, const meta
 
   // 离开内部作用域后使用首次查到的虚拟节点编号反解下标。
   auto iovd = iovDesc(res->id);
-  // 在清空槽位前先持有引用，让上层仍能检查环编号和文件清理标记。
+  // 先取引用供上层检查环编号和文件清理标记，若槽位已经清空则取到空指针。
   auto shm = iovs->table[*iovd].load();
-  // 原子换出表中的指针，原槽非空才回收编号，在途引用仍保持映射存活。
+  // remove 另做一次原子交换，换出非空指针才退号，已取得引用的请求仍可使用旧映射。
   iovs->remove(*iovd);
 
   // 把取出的引用交给删除或清扫调用方，最后一次释放才负责注销和解映射。
@@ -519,7 +518,7 @@ Result<VirtAttrs> IovTable::statIov(int iovd, const meta::UserInfo &ui) {
 
   XLOGF(DBG, "iovd stat ok {}", iovd);
 
-  // 仅为共享内存名称补目录前缀，普通路径和描述符目标沿用注册时的文本。
+  // addIov 的两条构造路径都将 useShmOpen 设为假，readlink 因而保留原路径或 fd: 目标。
   auto path = shm->useShmOpen ? (linkPref / shm->path) : shm->path;
   // 把槽号编码到虚拟节点中，用请求用户和组构造仅属主可读的链接属性。
   return makeVirtSymlink(meta::InodeId::iov(iovd), path.native(), 0400, ui.uid.toUnderType(), ui.gid.toUnderType());
@@ -541,12 +540,11 @@ Result<VirtAttrs> IovTable::lookupIov(const char *key, const meta::UserInfo &ui)
       // 返回名称不存在，跳过后续的槽位和权限检查。
       return makeError(MetaCode::kNotFound, std::string("iov key not found ") + key);
     } else {
-      // 在锁内复制下标，避免索引更新后再解引用旧迭代器。
       iovd = it->second;
     }
   }
 
-  // 解锁后重新读取槽位并核对属主，期间槽位可能已移除或复用。
+  // 解锁后槽号可能已被复用，statIov 核对当前属主，但不再比较原注册名。
   return statIov(iovd, ui);
 }
 

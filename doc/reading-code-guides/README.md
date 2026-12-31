@@ -238,7 +238,7 @@
 | 043 | fuse · 共享内存队列 | 6 | [IoRing.cc](../../src/fuse/IoRing.cc#L19) |
 | 044 | fuse/virt · 对象虚拟目录 | 12 | [BlobFileNode.cc](../../src/fuse/virt/BlobFileNode.cc#L223) |
 | 045 | fuse · 对象直通 | 5 | [BlobUsrbioRecord.h](../../src/fuse/BlobUsrbioRecord.h#L40) |
-| 049 | fuse · 用户缓冲区 | 4 | [IovTable.cc](../../src/fuse/IovTable.cc#L212) |
+| 049 | fuse · 用户缓冲区 | 4 | [IovTable.cc](../../src/fuse/IovTable.cc#L210) |
 | 135 | lib/api · 共享内存接口 | 2 | [FuseIo.cc](../../src/lib/api/FuseIo.cc#L509) |
 | 161 | lib/api · 高层接口 | 5 | [HighLevelFuseIo.cc](../../src/lib/api/HighLevelFuseIo.cc#L229) |
 | 175 | lib/py | 2 | [fuse_io_binding.cc](../../src/lib/py/fuse_io_binding.cc#L68) |

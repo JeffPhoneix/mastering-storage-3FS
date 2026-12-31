@@ -18,7 +18,7 @@ class IovTable {
   // maps the file at `shmPath`, or, for an fd registration, the already opened
   // and checked `memFd` (then `shmPath` is the registration target, shown by
   // readlink, and there is no file to unlink on removal)
-  // 借用已核验的描述符或按路径映射，返回链接属性并仅为环附带共享引用。
+  // 成功时返回链接属性，数据区的分块注册可能尚未完成，环则另带映射引用供调用方建环。
   Result<std::pair<VirtAttrs, std::shared_ptr<lib::ShmBuf>>> addIov(const char *key,
                                                                     const Path &shmPath,
                                                                     int memFd,
@@ -27,7 +27,7 @@ class IovTable {
                                                                     const meta::UserInfo &ui,
                                                                     folly::Executor::KeepAlive<> exec,
                                                                     storage::client::StorageClient &sc);
-  // 按注册名和用户撤下索引与槽位，把缓冲区引用交给调用方继续清理环或文件。
+  // 按完整名称和属主撤销登记，返回取到的映射引用，调用方仍须判空再清理环或文件。
   Result<std::shared_ptr<lib::ShmBuf>> rmIov(const char *key, const meta::UserInfo &ui);
   // 按完整注册名查找链接属性，访问其他用户的条目会返回权限错误。
   Result<VirtAttrs> lookupIov(const char *key, const meta::UserInfo &ui);
@@ -46,9 +46,9 @@ class IovTable {
  public:
   // 保存挂载路径的原生字符串，供注册与映射指标标记来源。
   std::string mountName;
-  // 批量请求查找缓冲区时共享持锁，注册和移除时独占修改标识索引。
+  // 工作线程整批查表和轮询句柄绑定时共享持锁，增删 UUID 索引时独占持锁。
   std::shared_mutex shmLock;
-  // 以请求中的缓冲区 UUID 查找槽号，省去重新解析带参数的注册名。
+  // 数据请求用 bufId 找缓冲区，轮询绑定用环 UUID 找队列映射，两者共用这个索引。
   robin_hood::unordered_map<Uuid, int> shmsById;
   // 槽位原子持有映射的共享引用，读者取得副本后可跨越目录项删除继续使用。
   std::unique_ptr<AtomicSharedPtrTable<lib::ShmBuf>> iovs;

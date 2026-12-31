@@ -22,7 +22,7 @@ inline constexpr std::string_view kIovFdRegFeature = "fd-reg";
 // 只有以此前缀开头的链接目标才按调用线程的描述符编号解释。
 inline constexpr std::string_view kIovFdTargetPrefix = "fd:";
 
-// 保存从链接文本取出的两个编号，实际打开的文件由注册请求另行持有。
+// 两个编号都属于发起 symlink 的线程，守护进程须在该调用返回前重新打开文件。
 struct IovFdTarget {
   // 共享内存编号必须提供，负初值不能作为有效的映射来源。
   int memFd = -1;
@@ -37,19 +37,20 @@ std::optional<Result<IovFdTarget>> parseIovFdTarget(std::string_view target);
 
 // Every failure below is kNotSupported: the registering library then falls
 // back to the /dev/shm protocol.
+// 新建 IOV 遇到 EOPNOTSUPP 可改走路径，跨挂载共享已有 memfd 时只能返回该错误。
 
 // opens descriptor `fd` of thread `tid` of process `tgid` through /proc
-// 调用线程仍在等待创建链接时，按指定打开标志取得守护进程自己持有的文件。
+// 返回的文件由守护进程独立持有，关闭它不影响调用线程的原描述符。
 Result<folly::File> openCallerFd(pid_t tgid, pid_t tid, int fd, int flags);
 
 // memory an fd registration may map: a regular file on tmpfs or hugetlbfs
 // (memfd_create() and /dev/shm files) owned by `uid`. The daemon reopens the
 // caller's descriptor with its own credentials, so the owner check stands in
 // for the caller's write permission.
-// 核对映射对象的类型和注册者身份，成功返回检查时的文件字节数。
+// 按内核报告的原始 UID 核对文件属主，返回检查时的字节数，允许为零。
 Result<size_t> checkIovMemory(int fd, uid_t uid);
 
 // a doorbell: an anonymous pipe owned by `uid`; returns the pipe's identity
-// 返回匿名管道的设备号和索引节点号，供多个环复用同一管道的监听。
+// 只接受原始 UID 拥有的匿名管道，返回设备号和 inode 号供多个环复用监听。
 Result<std::pair<dev_t, ino_t>> checkIovDoorbell(int fd, uid_t uid);
 }  // namespace hf3fs::fuse
