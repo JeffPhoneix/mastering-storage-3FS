@@ -9,52 +9,77 @@ use crate::{
     Allocators, Bytes, ChunkArc, Engine, Error, MetaKey, MetaStore, Result, RocksDB, WorkerState,
 };
 
+// 引擎通过跨语言接口返回这份进度，CheckWorker 汇总剩余数并检查错误。
 /// Status of the fragment checksums backfill operation.
 /// This is used to report progress to external monitoring or management tools.
 #[derive(Clone, Debug, Default)]
 pub struct BackfillStatus {
+    // 运行标志来自工作线程自身，剩余数为零时线程也可能尚未退出。
     /// Whether the backfill worker is currently running.
     pub is_running: bool,
+    // 总数按本轮开始时扫描到的回填键计算，只包含已排队的块。
     /// Total number of chunks detected in the system at the start of the operation.
     pub total: u64,
+    // 用总数扣除成功和跳过的条目估算，停止后仍可能有未处理项。
     /// Number of chunks still waiting to be processed.
     pub remaining: u64,
+    // 仅统计写批提交成功且已替换缓存条目的块。
     /// Number of chunks successfully upgraded with fragment checksums.
     pub processed: u64,
+    // 已删除、已具备校验和、内联或复查时对象改变的条目都计入跳过数。
     /// Number of chunks skipped (already upgraded, deleted, or in-flight).
     pub skipped: u64,
+    // 保存本轮任务返回的错误文本，主动停止不会设置该字段。
     /// Fatal error message if the worker crashed.
     pub error: Option<String>,
 }
 
+// 每次启动回填时从引擎取得共享资源，线程结束后释放本轮持有的引用。
 /// A background worker responsible for migrating existing chunks to the new
 /// fine-grained checksum format.
 pub struct BackfillWorker {
+    // 与前台共用元数据存储，从中扫描待办键并提交块元数据变更。
     pub meta_store: Arc<MetaStore>,
+    // 以块标识字节为键保存共享块对象，前台和回填通过同一条目锁协调替换。
     pub meta_cache: Arc<LruLockMap<Bytes, ChunkArc>>,
+    // 缓存未命中时用引擎的分配器为持久化元数据所指的物理块建立引用。
     pub allocators: Allocators,
+    // 引擎也持有这份状态，线程退出后仍能查询最后一轮的结果。
     pub backfill_state: Arc<BackfillState>,
 }
 
+// 工作线程逐项更新进度，查询方可独立读取各计数，无需锁住整个扫描过程。
 /// Thread-safe state for the backfill worker, allowing status queries
 /// while the worker is running in the background.
 #[derive(Default)]
 pub struct BackfillState {
+    // 只有本轮计数扫描成功才覆盖总数，启动时可能暂时保留上轮值。
     pub total: AtomicU64,
+    // 每次成功发布新块对象后递增，下一轮开始时清零。
     pub processed: AtomicU64,
+    // 每清理一个无需发布新对象的回填键就递增一次。
     pub skipped: AtomicU64,
+    // 写锁保护错误文本的清空和替换，查询方在读锁内复制文本。
     pub error: RwLock<Option<String>>,
 }
 
+// 将线程运行标志与共享的扫描进度汇总为可独立持有的查询结果。
 impl BackfillState {
+    // 引擎先在工作线程锁下读取运行标志，再调用这里采集进度，各字段可能来自不同时刻。
     /// Captures a snapshot of the current backfill progress.
     pub fn status(&self, is_running: bool) -> BackfillStatus {
+        // 读取本轮计数扫描的结果，不为查询重新遍历数据库。
         let total = self.total.load(Ordering::Relaxed);
+        // 只需读取单项进度，宽松顺序不用于同步缓存中块对象的发布。
         let processed = self.processed.load(Ordering::Relaxed);
+        // 跳过数也独立采样，读取期间工作线程可以继续清理队列。
         let skipped = self.skipped.load(Ordering::Relaxed);
+        // 两次扣减都在零处截断，避免跨时刻取得的计数使无符号剩余数下溢。
         let remaining = total.saturating_sub(processed).saturating_sub(skipped);
+        // 持读锁复制可选错误，返回的状态无需继续占用锁。
         let error = self.error.read().unwrap().clone();
 
+        // 将估算值和独立采集的字段一并交给查询方，停止状态仍可带有错误。
         BackfillStatus {
             is_running,
             total,
@@ -66,115 +91,171 @@ impl BackfillState {
     }
 }
 
+// 回填任务每次启动只扫描一轮，进度与错误留在引擎共享的状态中。
 impl BackfillWorker {
+    // 作为 Worker 的线程回调重置本轮统计，并将执行结果转换为停止指令。
     /// The entry point for the background backfill thread.
     ///
     /// Manages worker lifecycle, state cleanup, and error reporting.
     pub fn backfill_worker_task(&self, stopping: &AtomicBool) -> WorkerState {
         // Reset state and get total count.
+        // 清除上轮成功数，总数留待内部扫描成功后更新。
         self.backfill_state.processed.store(0, Ordering::Relaxed);
+        // 跳过数也从零累计，避免重复扣除上轮已经清理的键。
         self.backfill_state.skipped.store(0, Ordering::Relaxed);
+        // 在写锁下取走旧错误，释放锁后才开始可能耗时的数据库扫描。
         self.backfill_state.error.write().unwrap().take();
 
+        // 将工作线程的停止标志传入逐键扫描，保留返回结果供查询路径使用。
         let result = self.backfill_worker_task_inner(stopping);
+        // 主动中断已在内层转换为成功，只有返回的错误需要公布。
         if let Err(e) = &result {
+            // 取得独占写锁，避免查询方在替换错误文本时读取它。
             let mut error_guard = self.backfill_state.error.write().unwrap();
+            // 保存可跨线程查询的错误说明，CheckWorker 会通过状态接口读取。
             *error_guard = Some(e.to_string());
         }
+        // 成功、停止和失败都结束本轮，Worker 不会自动重试。
         WorkerState::Stop
     }
 
+    // 先统计回填键，再逐键补算校验和，任一未处理的错误都会终止本轮。
     /// Inner implementation of the backfill worker task.
     ///
     /// It processes chunks in batches, reading their data, regenerating checksums,
     /// and updating the metadata store.
     fn backfill_worker_task_inner(&self, stopping: &AtomicBool) -> Result<()> {
+        // 旧格式升级时将已有块加入回填队列，计数扫描失败会直接返回错误。
         let total = self.meta_store.count_backfill()?;
+        // 发布本轮待办总数，后续删除队列键时只更新成功数或跳过数。
         self.backfill_state.total.store(total, Ordering::Relaxed);
 
+        // 队列为空就无需再创建迭代器或读取块数据。
         if total == 0 {
             tracing::info!("backfill worker completed: no chunks to process");
+            // 空队列按正常完成处理，外层仍会通知线程退出。
             return Ok(());
         }
 
+        // 处理阶段另建迭代器，与前面的计数扫描不共用同一快照。
         let mut it = self.meta_store.iterator();
+        // 从回填前缀起逐键调用闭包，值为空，闭包报错时迭代器立即停止推进。
         let result = it.iterate(MetaKey::backfill_key_prefix(), |key, _| {
+            // 每个键开始处理前检查停止请求，已经开始的读块和提交不会被此检查打断。
             let need_stop = stopping.load(Ordering::Relaxed);
+            // 收到停止请求时尚未修改当前键，后续启动仍能扫描到它。
             if need_stop {
                 tracing::info!("backfill worker stopping as requested");
+                // 用中断错误跳出整个前缀遍历，避免仅跳过当前键又继续处理下一项。
                 return Err(Error::Interrupted(
                     "backfill worker stopping as requested".into(),
                 ));
             }
 
             // 1. Get the next chunk ID from the backfill queue.
+            // 去掉单字节回填标记，剩余字节就是完整块标识，只在本次回调内借用。
             let chunk_id = &key[1..];
 
             // 2. Lock the chunk in the cache.
+            // 按块标识锁住缓存条目，使查找和缺失时的装载不会与同键替换交错。
             let mut entry = self.meta_cache.entry_by_ref(chunk_id);
+            // 命中时核对归属，未命中则查库并引用物理块，出错时释放条目锁并终止扫描。
             Engine::get_with_entry(chunk_id, &mut entry, &self.meta_store, &self.allocators)?;
 
+            // 装载后条目仍为空表示查不到块元数据，队列中的旧键已失去对应块。
             let Some(old_chunk) = entry.get() else {
                 // Chunk has been deleted, just remove from backfill queue.
+                // 锁内以非同步写选项删除孤立键，删除失败直接返回且不计入跳过数。
                 self.meta_store.remove_backfill(chunk_id, false)?;
+                // 删除成功才把该项从估算的剩余数中扣除。
                 self.backfill_state.skipped.fetch_add(1, Ordering::Relaxed);
+                // 仅结束当前回调并释放条目锁，迭代器继续扫描下一个键。
                 return Ok(());
             };
+            // 复制共享引用以保留原对象及其物理块，稍后还要用它核对缓存身份。
             let old_chunk = old_chunk.clone();
+            // 在整块读取前释放条目锁，允许前台并发替换或删除这个块。
             drop(entry);
 
             // 3. Check if fragment checksums already exist or if it's an inline chunk.
+            // 从保留的旧对象读取元数据，后续缓存替换不会改变这份视图。
             let meta = old_chunk.meta();
+            // 已有分片校验和的块无需重算，内联块没有要按物理位置读取的数据块。
             if !meta.fragment_checksums.is_empty() || meta.is_inline() {
+                // 此路径已释放条目锁，直接删除回填键，不改动块元数据。
                 self.meta_store.remove_backfill(chunk_id, false)?;
+                // 只有队列键清理成功才计为跳过，删除错误会中止本轮。
                 self.backfill_state.skipped.fetch_add(1, Ordering::Relaxed);
+                // 返回后释放本次持有的旧对象引用，继续处理后续键。
                 return Ok(());
             }
 
             // 4. Read the full chunk data.
+            // 克隆块元数据并共享底层物理块引用，在副本上计算以免提前改变读者所见内容。
             let mut new_chunk = old_chunk.as_ref().clone();
+            // 对齐读取整块后按有效长度重算，读失败或总校验和不符时保留待办键并退出。
             new_chunk.regenerate_fragment_checksums(chunk_id)?;
 
             // 5. lock chunk and write the updated meta and remove from backfill queue.
+            // 重新取得同一块的条目锁，直到复查和提交结束才允许前台再次替换它。
             let mut entry = self.meta_cache.entry_by_ref(chunk_id);
+            // 直接检查当前缓存对象，条目为空时这里不会再次从数据库装载。
             match entry.get() {
+                // 仅当缓存仍指向原分配的对象才发布结果，同块标识或相同内容都不足以通过检查。
                 Some(chunk) if Arc::ptr_eq(chunk, &old_chunk) => {
+                    // 把本块的队列删除和元数据更新放进同一写批，避免只提交其中一项。
                     let mut write_batch = RocksDB::new_write_batch();
+                    // 先把删除回填键的操作追加到批中，此时数据库仍保留该键。
                     self.meta_store
                         .remove_backfill_mut(chunk_id, &mut write_batch);
+                    // 序列化副本的完整块元数据并追加写入，失败时未提交的删除操作也随批丢弃。
                     self.meta_store.update_fragment_checksums_mut(
                         chunk_id,
                         new_chunk.meta(),
                         &mut write_batch,
                     )?;
+                    // 持锁直接提交非同步写批，返回错误时不替换缓存，也不增加成功数。
                     self.meta_store.write(write_batch, false)?;
 
+                    // 数据库接受写批后再发布新对象，已持有旧引用的读者仍可使用原对象。
                     entry.insert(Arc::new(new_chunk));
+                    // 在缓存替换完成后记一次成功，查询方据此扣减剩余数。
                     self.backfill_state
                         .processed
                         .fetch_add(1, Ordering::Relaxed);
                 }
+                // 条目消失或引用改变都放弃副本，单独更新访问统计也可能替换缓存对象。
                 _ => {
                     // chunk is updated or deleted by other thread. the fragment checksums must have been handled already.
+                    // 只删除待办键，不覆盖当前元数据，也不复查新对象是否已有分片校验和。
                     self.meta_store.remove_backfill(chunk_id, false)?;
+                    // 清理成功后记为跳过，离开回调时释放未发布副本持有的块引用。
                     self.backfill_state.skipped.fetch_add(1, Ordering::Relaxed);
                 }
             }
 
+            // 正常返回使迭代器推进一项，条目锁不会跨到下一个块。
             Ok(())
         });
 
+        // 按遍历结果区分主动停止、处理失败和前缀扫描完成。
         match result {
+            // 将中断视为协作停止，已经提交的块保持生效，尚未处理的键留在队列中。
             Err(Error::Interrupted(_)) => {
                 tracing::info!("backfill worker interrupted and stopping");
+                // 不向共享错误字段写入停机消息，剩余进度仍可查询。
                 Ok(())
             }
+            // 其他错误终止本轮，先前各块独立提交的写批不会回滚。
             Err(e) => {
                 tracing::error!("backfill worker failed: {e:?}");
+                // 将原错误交给外层保存，后续重新启动时从仍存在的回填键继续。
                 Err(e)
             }
+            // 迭代器返回成功完成回调的次数，包含跳过项，不能当作实际升级数。
             Ok(n) => {
                 tracing::info!("backfill worker completed: processed {n} chunks");
+                // 遍历结束且迭代器状态正常，本轮无需记录错误。
                 Ok(())
             }
         }
