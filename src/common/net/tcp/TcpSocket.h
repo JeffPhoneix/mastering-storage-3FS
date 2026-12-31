@@ -25,7 +25,7 @@ class TcpSocket : public Socket {
   int fd() const final { return fd_; }
 
   // start the connection with timeout in the IO thread pool executor.
-  // 在当前 I/O 线程池内按给定时限连接目标地址，成功返回时已完成本地初始化。
+  // 须在 IOThreadPoolExecutor 上调用，成功仅表示本次建连和初始化完成，尚未注册事件或入池。
   CoTryTask<void> connect(Address addr, Duration timeout);
 
   // describe the address of the peer.
@@ -36,7 +36,7 @@ class TcpSocket : public Socket {
   // 返回地址副本，IOWorker 据其中的类型创建入站 Transport。
   auto peerAddr() const { return peerAddr_; }
 
-  // 按网络字节序还原访问控制所用的对端 IPv4，域套接字初始化后对应 0.0.0.0。
+  // 访问控制读取缓存的 IPv4，入站 Unix 域连接经 init(true) 后按 0.0.0.0 匹配。
   folly::IPAddressV4 peerIP() final { return folly::IPAddressV4::fromLong(peerAddr_.ip); }
 
   // poll read and/or write events for this socket.
@@ -44,11 +44,11 @@ class TcpSocket : public Socket {
   Result<Events> poll(uint32_t events) final;
 
   // receive a piece of buffer. return the received size.
-  // 向给定范围写入可立即读到的数据，成功返回零字节时上层可等待下一次就绪。
+  // 成功值是本次填入的字节数，非空范围暂时无数据可返回零，读到流末尾则返回 kSocketClosed。
   Result<size_t> recv(folly::MutableByteRange buf) final;
 
   // send a batch of buffers. return the send size.
-  // 发送前 len 个分段，短写可能改动段描述符，调用者按返回字节数推进原始队列。
+  // len 是段数，短写可改动传入的 iovec，调用者须按成功返回的字节数推进原始队列。
   Result<size_t> send(struct iovec iov[], uint32_t len) final;
 
   // flush the write buffers. ignore for TCP.
@@ -72,15 +72,15 @@ class TcpSocket : public Socket {
   bool valid() const { return fd_.valid(); }
 
   // ::poll with timeout.
-  // 同步等待指定的 poll 事件，等待超时或被信号打断可成功返回空掩码。
+  // 输入 poll 事件位，成功返回 Socket 就绪位，单次等待超时或中断均返回空掩码。
   Result<Events> pollWithTimeout(short events, Duration timeout);
 
   // send a buffer in sync mode.
-  // 从请求起点计算剩余等待时间，连续缓冲区的全部字节交给内核后返回成功。
+  // 从 buff 发送 size 字节，只有仍需等待可写时才检查从 startTime 算起的请求期限。
   Result<Void> sendSync(uint8_t *buff, uint32_t size, RelativeTime startTime, Duration timeout);
 
   // receive a piece of buffer in sync mode.
-  // 按同一请求时限读满指定范围，调用者可分两次读取响应头和定长正文。
+  // 读满指定范围才成功，callSync 读取帧头和正文时沿用发送阶段的起点和时限。
   Result<Void> recvSync(folly::MutableByteRange buf, RelativeTime startTime, Duration timeout);
 
  private:

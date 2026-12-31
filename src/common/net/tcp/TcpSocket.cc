@@ -18,21 +18,19 @@
 
 namespace hf3fs::net {
 namespace {
-// 将描述符开关记录送到单独的网络调试日志类别。
+// 单独记录接管和关闭描述符的日志，便于按编号追踪连接。
 folly::Logger debugLogger("common.net.debug");
 
 // 把 Folly 建连异常映射为连接管理器判断超时和重试次数所用的状态码。
 status_code_t connectErrorCode(const folly::exception_wrapper &error) {
-  // 尝试从异常包装中取出带有套接字错误类型和系统错误号的对象。
   auto *socketError = error.get_exception<folly::AsyncSocketException>();
-  // 其他异常缺少这里能识别的瞬时失败依据。
+  // 无法取得套接字异常时，连接管理器会从本轮 TCP 重试候选中移除该地址。
   if (!socketError) {
-    // 普通建连失败会让 TCP 重试策略停止重试该错误。
     return RPCCode::kConnectFailed;
   }
   // Folly 自身的计时器和内核都可能先报告超时。
   if (socketError->getType() == folly::AsyncSocketException::TIMED_OUT || socketError->getErrno() == ETIMEDOUT) {
-    // 超时单独返回，不计入连接循环对可重试错误的三次限制。
+    // 超时仍可在剩余预算内重试，但不占用 connectLoop 的三次失败额度。
     return RPCCode::kConnectTimeout;
   }
   // NOT_OPEN ("Socket not open") also covers transient connect failures. Use
@@ -56,11 +54,10 @@ status_code_t connectErrorCode(const folly::exception_wrapper &error) {
     // 暂时无法执行或被信号中断时同样交给上层重新建连。
     case EAGAIN:
     case EINTR:
-      // 连接循环累计三次此类 TCP 失败后会转为带耗尽标记的建连失败。
+      // connectLoop 累计三次此类失败后返回带耗尽标记的 kConnectFailed，多地址 acquire 另行跨地址计数。
       return RPCCode::kConnectRetryable;
-    // 未列出的错误没有进入 TCP 瞬时错误集合。
     default:
-      // 保留普通失败分类，由外层决定是否还有其他地址可用。
+      // 其他错误不再重试当前 TCP 地址，多地址获取仍可尝试其他候选。
       return RPCCode::kConnectFailed;
   }
 }
@@ -107,21 +104,19 @@ void TcpSocket::close() {
   if (logDebugInfo_ && fd_.valid()) {
     FB_LOGF(debugLogger, DBG3, "TcpSocket close fd={}", static_cast<int>(fd_));
   }
-  // 包装器只关闭有效描述符并将其置为 -1，后续关闭会跳过系统调用。
+  // FdWrapper 对有效编号只尝试关闭一次，无论系统调用结果如何都将编号置为 -1。
   fd_.close();
 }
 
 // 为出站 Transport 建立一次连接，重试和等待者唤醒由连接管理器负责。
 CoTryTask<void> TcpSocket::connect(Address addr, Duration timeout) {
-  // 获取当前协程的执行器，后续要从它取得驱动建连的事件循环。
+  // 建连所需的 EventBase 来自当前协程所在的 I/O 线程池。
   auto executor = co_await folly::coro::co_current_executor;
-  // 检查执行器是否提供 I/O 线程池的 EventBase 接口。
   auto ioExecutor = dynamic_cast<folly::IOThreadPoolExecutor *>(executor);
-  // 执行器类型不符时无法按此路径调度异步建连。
+  // 执行器类型不符时尚未发起网络操作，参数错误不触发 TCP 建连重试。
   if (UNLIKELY(ioExecutor == nullptr)) {
     auto msg = fmt::format("this is not IOThreadPoolExecutor!");
     XLOG(ERR, msg);
-    // 在发起网络操作前返回参数错误，避免将调度问题归为对端故障。
     co_return makeError(StatusCode::kInvalidArg, std::move(msg));
   }
 
@@ -147,7 +142,7 @@ CoTryTask<void> TcpSocket::connect(Address addr, Duration timeout) {
   auto &tr = result.value();
   // 从 AsyncSocket 分离描述符交给 fd_，使临时传输对象销毁后连接仍可使用。
   fd_ = tr.getTransport()->getUnderlyingTransport<folly::AsyncSocket>()->detachNetworkSocket().toFd();
-  // 按默认非域套接字路径初始化，失败时描述符仍由本对象持有。
+  // 异步出站即使目标是 UNIX 也走默认的 IPv4 查询分支，初始化失败时 fd_ 仍负责关闭。
   CO_RETURN_AND_LOG_ON_ERROR(init());
   // 本地连接已可交给上层注册 epoll，此时尚未通知连接池等待者。
   co_return Void{};
@@ -167,14 +162,12 @@ Result<TcpSocket::Events> TcpSocket::poll(uint32_t events) {
   }
   // 从空集合开始，只向上层传递 Socket 接口定义的位。
   TcpSocket::Events out{};
-  // 有输入事件时允许 Transport 调度读任务。
+  // 可读只表示可以尝试收取字节，帧是否完整由 Transport 判断。
   if (events & EPOLLIN) {
-    // 标记可尝试读取，完整消息仍需上层按帧解析。
     out |= kEventReadableFlag;
   }
-  // 独立检查输出位，保留同时可读可写的情况。
+  // 可写位可与可读位并存，Transport 还需有待发消息才启动正常写任务。
   if (events & EPOLLOUT) {
-    // 标记可尝试发送，实际调度还取决于是否有待写消息。
     out |= kEventWritableFlag;
   }
   // 仅有未映射的事件时返回空掩码。
@@ -201,11 +194,11 @@ Result<size_t> TcpSocket::recv(folly::MutableByteRange buf) {
     } else if (ret == 0) {
       auto msg = fmt::format("connection is closed: fd {}, peer {}", fd_, describe());
       XLOG(INFO, msg);
-      // 即使本轮调用此前读到过数据也返回关闭错误，Transport 将进入清理。
+      // 即使本次已收到部分字节，doRead 也会直接进入清理，不再扩展读缓冲区的有效范围。
       return makeError(RPCCode::kSocketClosed, std::move(msg));
     // 非阻塞读取暂时无数据时结束本轮，保留已经取得的进度。
     } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-      // 返回零时 Transport 会检查是否有新唤醒，再决定挂起或重试。
+      // 累计为零时 doRead 尝试挂起，先检查连接是否失效，再看有无新唤醒需要立即重试。
       return readSize;
     // 信号中断没有带来新字节，保留当前写入位置。
     } else if (errno == EINTR) {
@@ -284,7 +277,7 @@ Result<size_t> TcpSocket::send(struct iovec iov[], uint32_t len) {
       return makeError(RPCCode::kSocketClosed, std::move(msg));
     // 内核暂时无法接收更多数据时，将未发送部分留给上层续写。
     } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-      // Transport 按累计值推进队列，若不足预期则检查能否挂起写任务。
+      // writeAll 按累计值推进写链，短写且连接仍有效时根据新可写通知决定重试或挂起。
       return writeSize;
     // 信号中断未提交本轮数据，保持向量和累计值不变。
     } else if (errno == EINTR) {
@@ -294,7 +287,7 @@ Result<size_t> TcpSocket::send(struct iovec iov[], uint32_t len) {
     } else {
       auto msg = fmt::format("write error: fd {}, peer {}, errno {}", fd_, describe(), errno);
       XLOG(INFO, msg);
-      // 即使先前已有部分写入也只返回错误，Transport 转入失败清理。
+      // 错误结果不带已写字节数，writeAll 不推进写链，清理时再筛选可换连接重发的请求。
       return makeError(RPCCode::kSocketError, std::move(msg));
     }
   }
@@ -325,7 +318,7 @@ Result<Void> TcpSocket::init(bool isDomainSocket /* = false */) {
     return makeError(RPCCode::kSocketError, std::move(msg));
   }
 
-  // 监听器接收 Unix 域连接时显式选择此分支，无需解析 IPv4 地址。
+  // 由 Listener 按监听类型显式传入，下面的 getpeername 路径不检查地址族。
   if (isDomainSocket) {
     // 域连接没有 IPv4 对端，访问控制看到的地址为 0.0.0.0。
     peerAddr_.ip = 0;
@@ -354,7 +347,7 @@ Result<Void> TcpSocket::init(bool isDomainSocket /* = false */) {
   // 把网络字节序端口转换为 Address 使用的主机序数值。
   peerAddr_.port = ntohs(addr.sin_port);
 
-  // 地址已缓存，后续诊断无需再次查询内核。
+  // 此分支只写 IP 和端口，新对象的地址类型仍是 TCP，IOWorker 据此创建入站 Transport。
   return Void{};
 }
 
@@ -362,13 +355,11 @@ Result<Void> TcpSocket::init(bool isDomainSocket /* = false */) {
 Result<Socket::Events> TcpSocket::pollWithTimeout(short events, Duration timeout) {
   // 本轮只等待当前连接，不复用异步 Transport 的事件循环。
   struct pollfd fds[1];
-  // 监听本对象持有的描述符。
   fds[0].fd = fd_;
   // 建连和发送等待可写，接收等待可读，具体掩码由调用方给出。
   fds[0].events = events;
-  // 清空返回位，后续只解释本轮内核报告的事件。
   fds[0].revents = 0;
-  // 将剩余等待时长换成毫秒，阻塞当前调用线程。
+  // asMs 截去不足一毫秒的余数，剩余时间小于一毫秒时 poll 只检查当前就绪状态。
   int ret = ::poll(fds, 1, timeout.asMs().count());
   // 除暂时不可用和信号中断外，负返回值都终止本次等待。
   if (UNLIKELY(ret < 0 && (errno != EAGAIN && errno != EINTR))) {
@@ -389,7 +380,7 @@ Result<Socket::Events> TcpSocket::pollWithTimeout(short events, Duration timeout
     // 把实际事件掩码随失败带回，阻止调用方继续使用本次连接。
     return makeError(RPCCode::kConnectFailed, std::move(msg));
   }
-  // 分别映射可读和可写位，其他未处理的位不会出现在结果中。
+  // 只映射读写位，单独出现的 POLLNVAL 也会被折算为空掩码。
   return ((fds[0].revents & POLLIN) ? kEventReadableFlag : 0) | ((fds[0].revents & POLLOUT) ? kEventWritableFlag : 0);
 }
 
@@ -397,15 +388,14 @@ Result<Socket::Events> TcpSocket::pollWithTimeout(short events, Duration timeout
 Result<Void> TcpSocket::sendSync(uint8_t *buff, uint32_t size, RelativeTime startTime, Duration timeout) {
   // 用累计字节数记录原缓冲区内的下一发送位置。
   uint32_t written = 0;
-  // 从 ClientContext 给出的请求起点计算截止时刻，建连耗时也占用预算。
+  // callSync 在编码前计时，借连接有独立的建连时限，但编码和借连接的耗时都会挤占收发预算。
   auto deadlineTime = startTime + timeout;
   // 逐轮发送剩余字节，长度为零时直接成功。
   while (written < size) {
     // 每轮重建单段向量，避免沿用 send 在短写时改动过的描述符。
     struct iovec iov;
-    // 从原始缓冲区跳过累计已发送的前缀。
+    // 用原始起点和累计字节数重建未发送的后缀。
     iov.iov_base = buff + written;
-    // 限制本轮长度到原请求末尾。
     iov.iov_len = size - written;
     // 先尝试非阻塞发送，能一次写完就无需调用 poll。
     auto result = this->send(&iov, 1);
@@ -428,7 +418,7 @@ Result<Void> TcpSocket::sendSync(uint8_t *buff, uint32_t size, RelativeTime star
       // 返回请求超时，已经交给内核的前缀无法在这里撤回。
       return makeError(RPCCode::kTimeout, std::move(msg));
     }
-    // 最多等待剩余时长，轮询错误直接返回，空事件也回到循环重新试写。
+    // 这里只检查轮询错误，即使 poll 超时也先试写，若写完则直接成功。
     RETURN_AND_LOG_ON_ERROR(pollWithTimeout(POLLOUT | POLLERR | POLLHUP, deadlineTime - now));
   }
   // 全部请求字节已提交给内核，RPC 结果仍需从响应中取得。
@@ -447,9 +437,8 @@ Result<Void> TcpSocket::recvSync(folly::MutableByteRange buf, RelativeTime start
     RETURN_AND_LOG_ON_ERROR(result);
     // 按实际读取量推进外层视图，下一轮从未填充的位置继续。
     buf.advance(result.value());
-    // 读满指定区域就具备交给上层解析的条件。
+    // 先判断是否读满，即使刚才的 poll 已超时，最后一次试读补齐数据仍算成功。
     if (LIKELY(buf.empty())) {
-      // 直接结束，避免等待属于下一段数据的可读事件。
       break;
     }
 
