@@ -48,7 +48,7 @@ KvCacheClient::ApiTxnPolicy KvCacheClient::txnPolicyForApi(KvApiType apiType) co
     case KvApiType::kWrite:
     // 强制删除按键读取当前元数据，先检查是否允许删除。
     case KvApiType::kRemoveForce:
-    // 条件删除的目标未指定链时，需要根据目标键补算链号。
+    // 已注册表的条件删除整批加载链表，只有未指定链的目标才按键选链。
     case KvApiType::kRemoveCond:
     // 迁移先按键找到旧元数据，再据此解析原分片组。
     case KvApiType::kMigrate:
@@ -69,18 +69,18 @@ KvCacheClient::ApiTxnPolicy KvCacheClient::txnPolicyForApi(KvApiType apiType) co
 txn::TransactionOptions KvCacheClient::buildTxnOptions(const ApiTxnPolicy &policy,
                                                        bool enableChecksumOnRead,
                                                        std::optional<uint64_t> timeout_us) const {
-  // 从独立选项开始，单次调用的时限只影响这一批请求。
+  // 每层只从 KVCache 的重试配置复制三项时长，永久错误重试等开关由存储层合并。
   txn::TransactionOptions txnOptions;
 
   // Merge each retry profile's override (if any) over the KvCacheClientConfig default.
   // 有专用策略时用常规事务参数补齐其中为零的时长，否则直接取常规配置。
   auto txnRetry =
       policy.txnRetryOverride ? kvConfig_.txn_retry().mergeWith(policy.txnRetryOverride->get()) : kvConfig_.txn_retry();
-  // 首次重跑事务前的退避从这个间隔起步。
+  // 首轮从这个间隔起步，重试前只等待扣除本轮执行耗时后剩下的部分。
   txnOptions.retry().set_init_wait_time(txnRetry.init_wait_time());
   // 限制单次退避的长度，防止后续等待持续增长。
   txnOptions.retry().set_max_wait_time(txnRetry.max_wait_time());
-  // 整笔事务的重试窗口由 batchTransaction 交给存储客户端执行。
+  // batchTransaction 为整批事务共用一个重试窗口，每轮只重跑仍可重试的失败项。
   txnOptions.retry().set_max_retry_time(txnRetry.max_retry_time());
   // 检查请求可覆盖底层读重试，普通读取直接继承客户端的读配置。
   auto readRetry = policy.readRetryOverride ? kvConfig_.read_retry().mergeWith(policy.readRetryOverride->get())
@@ -98,13 +98,13 @@ txn::TransactionOptions KvCacheClient::buildTxnOptions(const ApiTxnPolicy &polic
   txnOptions.write().retry().set_init_wait_time(writeRetry.init_wait_time());
   // 单次写重试的等待上限独立于读操作。
   txnOptions.write().retry().set_max_wait_time(writeRetry.max_wait_time());
-  // 写请求可用于重试的总时长也受下方调用时限约束。
+  // 这里设置单次写调用的重试预算，外层事务重跑时会重新计时。
   txnOptions.write().retry().set_max_retry_time(writeRetry.max_retry_time());
 
   // Per-call timeout_us is a hard cap on all max_retry_time values.
-  // 未指定时限或传零都保留配置值，正值只收紧各层重试窗口。
+  // 正值分别限制三处 max_retry_time，不设统一取消时间，传零或省略则保留配置值。
   if (timeout_us.has_value() && *timeout_us > 0) {
-    // 按微秒解释调用参数，转换后才能和配置中的时长比较。
+    // 入参以微秒计，存储层按毫秒构造退避器，若总预算小于单轮上限则上调到该上限。
     auto cap = Duration(std::chrono::microseconds(*timeout_us));
     // 事务预算为零时先取存储默认值，再与本次上限取小。
     txnOptions.retry().set_max_retry_time(capRetryDuration(txnOptions.retry().max_retry_time(), cap));
@@ -176,7 +176,7 @@ KvCacheClient::~KvCacheClient() = default;
 Result<Void> KvCacheClient::start(folly::Executor::KeepAlive<> executor) {
   // 本实例独占事务客户端，各表共用它访问存储。
   txnClient_ = std::make_unique<txn::StorageClientTxn>(clientId_, storageConfig_, mgmtdClient_);
-  // 把执行器参数转交存储层启动接口，失败直接返回，此时成员仍持有事务客户端。
+  // 底层启动失败立即返回并保留 txnClient_，此时尚未注册缓存层的两个回调。
   RETURN_ON_ERROR(txnClient_->start(executor));
 
   // 底层启动已检查首份路由并安装自己的刷新监听，可从这里取得当前版本。
@@ -186,7 +186,7 @@ Result<Void> KvCacheClient::start(folly::Executor::KeepAlive<> executor) {
 
   // 表配置中的跨分区布局需要查询已启动的事务客户端所持路由。
   auto configResult = rebuildResolvedTableConfigs();
-  // 首次加载没有旧表快照可沿用，任一表被拒绝都要撤销本次启动。
+  // 首次重建报错时只拆除已启动的事务层，上一步发布的映射仍留在本对象中。
   if (!configResult) {
     // 先注销存储层监听并等待其消息收发线程退出。
     txnClient_->stop();
@@ -196,9 +196,9 @@ Result<Void> KvCacheClient::start(folly::Executor::KeepAlive<> executor) {
     return makeError(configResult.error());
   }
 
-  // 为同一客户端标识加后缀，与存储层仅用标识注册的监听区分。
+  // 管理客户端按名称顺序通知，存储层先检查路由版本，带后缀的回调再检查映射，两者分开发布。
   auto listenerName = fmt::to_string(clientId_) + "kvCacheUpdateCrEcMapping";
-  // 管理客户端用写锁按名称插入回调，捕获的裸指针要求停机时先撤销监听。
+  // 注册只插入回调，不回放当前路由，初次取路由到注册之间已分发的变化要等下次通知才能补上。
   bool ok = mgmtdClient_.addRoutingInfoListener(listenerName, [this](auto &&ri) {
     // 管理客户端持监听表读锁分发新路由，直接用通知携带的版本重建索引。
     updateCrEcMapping(std::forward<decltype(ri)>(ri));
@@ -206,11 +206,11 @@ Result<Void> KvCacheClient::start(folly::Executor::KeepAlive<> executor) {
   // 名称冲突会触发致命日志，启动函数没有为此提供可恢复的错误返回。
   XLOGF_IF(FATAL, !ok, "Failed to add routing info listener {}", listenerName);
 
-  // 配置更新在配置互斥锁内调用此回调，保存守卫以便停机时注销。
+  // 配置节持锁同步调用此回调，守卫负责注销，回调没有向配置更新方返回错误的通道。
   onConfigUpdated_ = kvConfig_.addCallbackGuard([this]() {
     // 每次从当前配置重建全部表，路由通知本身只负责更新映射。
     auto result = rebuildResolvedTableConfigs();
-    // 失败时尚未发布候选快照，原表配置仍可用，修正后需再次触发更新。
+    // 重建失败保留旧表快照，不回滚已写入的原始配置，路由恢复也不会自动重试本次配置更新。
     if (!result) {
       XLOGF(DFATAL,
             "Rejected KvCache config update; keeping the previous effective table snapshot. "
@@ -223,7 +223,7 @@ Result<Void> KvCacheClient::start(folly::Executor::KeepAlive<> executor) {
   return Void{};
 }
 
-// 调用方应先结束在途请求，再解除更新订阅并关闭存储层。
+// 此处不等待业务请求退出，调用方须先结束在途读写，并保留管理客户端供两层监听注销。
 void KvCacheClient::stop() {
   // 销毁守卫时用配置更新所用的同一把锁移除回调，避免清空快照后又被它发布。
   onConfigUpdated_.reset();
@@ -250,7 +250,7 @@ Result<CrChainSelection> KvCacheClient::getCRChain(const std::string &table,
                                                    const KvBlobKey &key,
                                                    const ResolvedTableConfig &config,
                                                    const std::vector<flat::ChainId> &crChains) {
-  // 批次持有路由以维持链数组有效，写入按下标分组，访问元数据则使用链号。
+  // 调用方持有链数组所属路由，显式分配用表内下标，访问元数据和查隐式映射用链号。
   return config.chain_mapper->getCRChain(table, key, crChains, config.chains_per_tree);
 }
 
@@ -258,12 +258,12 @@ Result<CrChainSelection> KvCacheClient::getCRChain(const std::string &table,
 Result<KvCacheClient::ECChainsView> KvCacheClient::resolveEcGroupChains(const KvCacheEcGroup &g) {
   // 先拓宽再相加，数据片和校验片各占一条链。
   auto total = static_cast<uint32_t>(g.ecDataFragments) + g.ecParityFragments;
-  // 空组无法按组宽取模，也没有可访问的分片链。
+  // 空组没有可访问的链，视图按片号轮转时也无法用零作除数。
   if (total == 0) {
     // 已形成的组描述违反布局约束，按内部错误返回。
     return makeError(StorageClientCode::kFoundBug, "EC group has zero fragments");
   }
-  // 每次解析重新取路由，写重试可复用组描述并看到更新后的链表。
+  // 写入和迁移重试复用已选组号和版本，每轮重新取路由解析该版本的链。
   auto routing = txnClient_->getCurrentRoutingInfo();
   // 没有路由就无法把组号换成物理链号。
   if (!routing) {
@@ -395,7 +395,7 @@ Result<KvCacheClient::ResolvedEcGroup> KvCacheClient::resolveReadEcGroup(flat::C
   // one; fall back to the blob's meta.etag so the read path always has the etag to verify fragments.
   // 优先沿用组自己的标签，缺失时以对象标签验证分片归属。
   if (g.etag.empty()) g.etag = meta.etag;
-  // 解析选中组的链表切片，查表失败直接返回给读或检查路径。
+  // 解析失败时 readEC 尚未发出分片读，只有定位成功后才可能在同组追加扫描。
   return resolveEcGroup(std::move(g));
 }
 
@@ -533,7 +533,7 @@ Result<KvCacheEcGroup> KvCacheClient::buildImplicitEcGroup(flat::ChainId crChain
   auto mapping = crEcMapping_.load();
   // 映射尚未建立或上次重建失败时没有可用索引。
   if (!mapping) {
-    // 把缺少映射的状态返回给请求，等后续路由通知重新建立索引。
+    // 此处只返回路由错误，事务重试可重新查索引，但不会因这个错误主动刷新路由。
     return makeError(StorageClientCode::kRoutingError, "crEcMapping not initialized");
   }
   // 索引按链号组织，调用方无需再次持有 CR 表下标。
@@ -571,7 +571,7 @@ Result<KvCacheClient::ResolvedEcGroup> KvCacheClient::resolveImplicitWriteEcGrou
                                                                                   uint32_t ecOffsetSeed) {
   // 明确传空元数据，使用当前映射和本次写入的轮转种子。
   auto g = buildImplicitEcGroup(crChainId, /*meta=*/nullptr, ecOffsetSeed);
-  // 合成失败时无法证明新写入覆盖旧链，向上返回错误。
+  // 合成失败时，接管检查按未能覆盖旧链处理，推算分片标签时则跳过这条线索。
   RETURN_ON_ERROR(g);
   // 解析出的链集合供覆盖判断和逐链匹配预期标签使用。
   return resolveEcGroup(std::move(*g));
@@ -581,7 +581,7 @@ Result<KvCacheClient::ResolvedEcGroup> KvCacheClient::resolveImplicitWriteEcGrou
 void KvCacheClient::updateCrEcMapping(std::shared_ptr<const hf3fs::client::RoutingInfo> routing) {
   // 先持有已发布映射的共享引用，比较期间请求仍可读取它。
   auto mapping = crEcMapping_.load();
-  // 没有快照或映射记录发生变化才重建，其他路由变动沿用原索引。
+  // 只比较映射记录，复用索引依赖同一版本的 CR 链数组顺序不变。
   if (!mapping || mapping->needUpdate(routing->raw())) {
     // 用同一份原始路由展开全部映射，避免混用不同版本的链表。
     auto newMapping = CrEcMapping::create(routing->raw());
@@ -603,7 +603,7 @@ void KvCacheClient::updateCrEcMapping(std::shared_ptr<const hf3fs::client::Routi
     // 重建失败时不保留可能指向过期位置的旧索引。
     } else {
       XLOGF(CRITICAL, "failed to create kvcache cr ec mapping: {}", newMapping.error());
-      // 后续隐式选组会报路由错误，下次收到路由时即使映射内容相同也会重建。
+      // 新的隐式查找返回路由错误，下次收到新路由即重建，管理端回复路由未变时不会通知。
       crEcMapping_.store({});
     }
   }
@@ -661,7 +661,7 @@ Result<Void> KvCacheClient::rebuildResolvedTableConfigs() {
     // Disabled → nullopt → all writes implicit (decision short-circuits on has_value()).
     // 此处只读取本表的逐对象分配参数，尚未决定某个键是否命中。
     const auto &pb = tc.per_blob_ec_group();
-    // 启用跨分区选组时，除配置自身约束外还要核对路由中的实际布局。
+    // 跨分区校验先于回滚开关，即使稍后要禁用分配器，这里的布局错误仍会阻止整份快照发布。
     if (pb.enabled() && pb.ec_spread_factor() > 1) {
       // 为本表的容量计算与前缀比较固定同一份路由。
       auto routing = txnClient_->getCurrentRoutingInfo();
@@ -822,11 +822,11 @@ Result<Void> KvCacheClient::rebuildResolvedTableConfigs() {
     }
 
     // Hot-reloadable table settings inherit global defaults unless overridden.
-    // 非空数据达到阈值才直接写 EC，零长度对象始终走 CR。
+    // 按正文字节数分流，非空对象达到阈值即写 EC，阈值为零时空对象仍走 CR。
     resolved.direct_write_ec_threshold = tc.direct_write_ec_threshold().value_or(kvConfig_.direct_write_ec_threshold());
     // 写前检查不可用链数和写后统计分片失败数都使用这一上限。
     resolved.max_tolerated_failures = tc.max_tolerated_failures().value_or(kvConfig_.max_tolerated_failures());
-    // 按已提交对象的年龄限制覆盖，零时长允许立即覆盖。
+    // 按创建时间保护已提交版本，零值仅关闭这项检查，回滚时显式 EC 版本也跳过它。
     resolved.overwrite_existing_after = tc.overwrite_existing_after().value_or(kvConfig_.overwrite_existing_after());
     // 新 EC 写入能覆盖旧写入的全部分片链时使用这段接管等待期。
     resolved.overwrite_in_progress_after =
@@ -836,7 +836,7 @@ Result<Void> KvCacheClient::rebuildResolvedTableConfigs() {
         tc.preempt_inprogress_write_after().value_or(kvConfig_.preempt_inprogress_write_after());
     // 回收遇到疑似活跃写入时，未过宽限期先跳过，超时后再尝试条件更新。
     resolved.gc_mark_started_after = tc.gc_mark_started_after().value_or(candidate->gc_mark_started_after);
-    // 这里配置的是读时尝试修复的概率，零和一分别表示不尝试和总是尝试。
+    // 读后修复先按此概率抽样，即使概率为一也可能因写带宽或剩余时间不足而跳过。
     resolved.enable_reconstruct_on_read =
         tc.enable_reconstruct_on_read().value_or(kvConfig_.enable_reconstruct_on_read());
     // 按概率优先读取数据片，凑齐原始数据片即可省去解码。
@@ -847,7 +847,7 @@ Result<Void> KvCacheClient::rebuildResolvedTableConfigs() {
     // 全组扫描遇到不可用链是否立即失败只取全局设置。
     resolved.ec_read_full_scan_fail_fast_if_chain_unavailable =
         kvConfig_.ec_read_full_scan_fail_fast_if_chain_unavailable();
-    // 限制首次读取元数据时顺带探读的数据字节数，零表示先只读元数据。
+    // 正文探读上限取配置字节数与用户缓冲区容量的较小值，零值、仅检查或首尾双读均跳过探读。
     resolved.read_cr_buffer_size = tc.read_cr_buffer_size().value_or(kvConfig_.read_cr_buffer_size());
     // 为本表的元数据块和回收记录确定大小限制。
     resolved.max_meta_chunk_size = tc.max_meta_chunk_size().value_or(candidate->max_meta_chunk_size);
@@ -858,10 +858,10 @@ Result<Void> KvCacheClient::rebuildResolvedTableConfigs() {
     resolved.enable_checksum_on_read = tc.enable_checksum_on_read().value_or(candidate->enable_checksum_on_read);
     // 仅查元数据时可绕过批量事务框架，直接走快速检查。
     resolved.enable_check_fast_path = tc.enable_check_fast_path().value_or(kvConfig_.enable_check_fast_path());
-    // 检查允许更新时间戳时，此项决定是否向所有副本更新次访问时间。
+    // 检查允许更新次访问时间时，开启此项会并发发出偏向链首和链尾的两次元数据读。
     resolved.check_update_all_replicas_access_ts =
         tc.check_update_all_replicas_access_ts().value_or(kvConfig_.check_update_all_replicas_access_ts());
-    // 完整读取允许更新时间戳时，此项决定是否向所有副本更新主访问时间。
+    // 正文读允许更新主访问时间时，开启此项也走首尾双读，正文留到确认布局后再取。
     resolved.read_update_all_replicas_access_ts =
         tc.read_update_all_replicas_access_ts().value_or(kvConfig_.read_update_all_replicas_access_ts());
     // 有读截止时间且剩余时间低于非零阈值时，可跳过修复写回等附带操作。
@@ -895,7 +895,7 @@ Result<Void> KvCacheClient::rebuildResolvedTableConfigs() {
 // Table configuration — resolved registered tables and explicit-chain maintenance
 // ============================================================================
 
-// 为已知物理链的回收和未知表条件删除构造临时配置，无需推导键所在的链。
+// 未注册表的按链回收和条件删除从同一生效快照取维护参数，目标链由扫描方或删除方提供。
 ResolvedTableConfig KvCacheClient::maintenanceConfig(const EffectiveConfig &snapshot,
                                                      const std::string &table,
                                                      KvApiType apiType) const {
@@ -923,7 +923,7 @@ ResolvedTableConfig KvCacheClient::maintenanceConfig(const EffectiveConfig &snap
   config.uid = snapshot.uid;
   // 为按链处理的内联记录设置全局大小限制。
   config.max_meta_chunk_size = snapshot.max_meta_chunk_size;
-  // 补入同一快照的读校验默认值，具体事务仍按接口选择校验策略。
+  // 虽然保留全局默认值，startTransactions 对回收和条件删除的内部读始终开启校验。
   config.enable_checksum_on_read = snapshot.enable_checksum_on_read;
   // 临时配置只服务当前维护接口，调用方必须传入有效枚举值。
   const auto api = static_cast<size_t>(apiType);
