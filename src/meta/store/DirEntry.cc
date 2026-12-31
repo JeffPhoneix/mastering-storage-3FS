@@ -36,7 +36,7 @@ namespace {
 constexpr auto prefix = kv::KeyPrefix::Dentry;
 // 点查按尝试次数统计，缺键和失败也会计入。
 monitor::CountRecorder entryLoads("meta_server.dir_entry_load");
-// 范围扫描按实际返回的键值数量统计，与点查分开。
+// loadImpl 在解码前统计整批键值数，直接调用 snapshotLoadRaw 的读取不经过此计数点。
 monitor::CountRecorder scannedEntries("meta_server.dir_entry_scan_entries");
 
 // 检查名称能否作为单个真实目录项持久化，长度限制另行处理。
@@ -57,7 +57,7 @@ std::string DirEntry::packKey(InodeId parent, std::string_view name) {
   Serializer ser{buf};
   // 先标识目录项键空间，范围扫描据此隔离其他元数据。
   ser.put(prefix);
-  // 父编号按固定宽度的小端序编码，同一父目录的名称共享此前缀。
+  // 父编号占八字节，按小端序编码，同一父目录的名称共享此前缀。
   ser.put(parent.packKey());
   // 原样追加名字节，使键的后缀顺序与名称字节顺序一致。
   ser.putRaw(name.data(), name.size());
@@ -132,7 +132,7 @@ Result<Void> DirEntry::validateName(std::string_view name) {
   // 恰好等于系统上限仍可使用，多字节字符按实际字节数计。
   if (name.size() > NAME_MAX) {
     XLOGF(DBG, "length of name {} > {}", name, NAME_MAX);
-    // 超长时返回实际长度与上限，不向事务发起点查。
+    // 错误消息带原名称和字节上限，点查在构造键之前终止。
     return makeError(MetaCode::kNameTooLong, fmt::format("{} > {}", name, NAME_MAX));
   }
   // 长度合格不代表可以写入，保留名称由写入路径拒绝。
@@ -199,7 +199,7 @@ CoTryTask<std::optional<DirEntry>> DirEntry::load(IReadOnlyTransaction &txn, Ino
 
 // 校验目录映射后将写入交给外层事务，节点本身须另行保存。
 CoTryTask<void> DirEntry::store(IReadWriteTransaction &txn) const {
-  // 拒绝不支持元数据变更跟踪的事务，避免绕过目录键的写入记录。
+  // 未跟踪元数据变更的事务会记下拒写状态，即使调用方忽略错误，本轮也无法提交。
   CO_RETURN_ON_ERROR(txn.checkMetadataWrite());
   // 调试时要求快照取得的对象已显式登记读冲突。
   assert(!snapshotLoaded_);
@@ -318,7 +318,7 @@ CoTryTask<Inode> DirEntry::snapshotLoadInode(IReadOnlyTransaction &txn) const {
 }
 
 /** DirEntryList */
-// 将列目录请求的条数提示换算为缓存整页可容纳的条数。
+// 按每个缓存页的目录项数向上取整，供 ListOp 和 MetaCache 计算扫描上限。
 int32_t DirEntryList::alignLimit(int32_t limit, size_t pageSize) {
   // 结果须能放进范围读接口的有符号条数参数。
   const auto maximum = size_t(std::numeric_limits<int32_t>::max());
@@ -347,7 +347,7 @@ CoTryTask<IReadOnlyTransaction::GetRangeResult> DirEntryList::snapshotLoadRaw(IR
     const auto remaining = limit - int32_t(result.kvs.size());
     // 沿用原右边界和事务快照，从当前游标继续扫描。
     auto page = co_await txn.snapshotGetRange(begin, end, remaining);
-    // 任一批读取失败都放弃本次累积结果，不返回残缺页。
+    // 任一批失败就丢弃已拼接的前缀，ListOp 若获准重试会从请求的 prev 重新取页。
     CO_RETURN_ON_ERROR(page);
     // 空批却声称可继续会使游标停滞，超额返回则破坏页大小约定。
     if ((page->kvs.empty() && page->hasMore) || page->kvs.size() > size_t(remaining))
@@ -409,7 +409,7 @@ CoTryTask<DirEntryList> DirEntryList::loadImpl(IReadOnlyTransaction &txn,
                                                : (txn.*func)(begin, end, normalizeLimit(limit)));
   // 范围读取失败时不解码也不启动节点任务。
   CO_RETURN_ON_ERROR(result);
-  // 在移动结果内容前保存后续页标志，供两种返回路径共用。
+  // 这里的 more 描述原始键区间，ListOp 过滤客户端不支持的特殊节点后才确定响应标志。
   bool more = result->hasMore;
 
   // 按实际扫描条目计数，后续解码失败也已经产生扫描开销。
@@ -487,12 +487,12 @@ CoTryTask<DirEntryList> DirEntryList::loadImpl(IReadOnlyTransaction &txn,
       // 已安排的项不再进入下一批，即使本批还未完成。
       iter++;
     }
-    // 移交任务集合并等待整批汇合，结果按输入次序排列。
+    // 节点读取以 Result 返回业务错误，整批汇合后才检查错误，期间事务和目录项仍须有效。
     auto results = co_await folly::coro::collectAllRange(std::move(tasks));
     // 按任务顺序检查返回值，避免完成先后改变节点与名称的对应关系。
     for (auto &result : results) {
       XLOGF_IF(INFO, result.hasError(), "here error {}", result.error());
-      // 任一结果失败即放弃整页，也不再发起下一批。
+      // 返回按目录项顺序遇到的首个错误，丢弃已收集的节点且不启动下一批。
       CO_RETURN_ON_ERROR(result);
       // 将通过校验的节点追加到与目录项对应的位置。
       inodes.push_back(std::move(*result));
@@ -511,7 +511,7 @@ CoTryTask<DirEntryList> DirEntryList::snapshotLoad(IReadOnlyTransaction &txn,
                                                    bool loadInodes,
                                                    size_t loadInodesConcurrent,
                                                    bool fillPage) {
-  // 将客户端提供的上一页末名还原为本目录中的完整起点键。
+  // prev 也可来自服务端跳过的整页隐藏项，用其末名构造排他起点。
   std::string beginKey = DirEntry::packKey(parent, prev);
   // 用空名称得到所有同目录键共享的固定前缀。
   std::string prefix = DirEntry::packKey(parent, "");

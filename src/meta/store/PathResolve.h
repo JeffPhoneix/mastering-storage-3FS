@@ -33,7 +33,7 @@ class PathResolveOp : folly::NonCopyableNonMovable {
     // for parent, we may already got it's Inode, or just dirEntry points to it, or just cached acl
     // 按已有信息保存编号和缓存权限、完整节点或指向父目录的目录项，避免为取权限重复读库。
     std::variant<std::pair<InodeId, Acl>, Inode, DirEntry> parent;
-    // 空值表示当前名称未命中，创建操作仍可利用上面的父目录。
+    // 空值表示本次查名未命中，若跟随了末尾链接，父目录对应链接目标所在的位置。
     std::optional<DirEntry> dirEntry;
 
     // 接管两份结果，使调用者无需持有遍历过程中临时构造的对象。
@@ -67,13 +67,13 @@ class PathResolveOp : folly::NonCopyableNonMovable {
   struct ResolveRangeResult : ResolveResult {
     // 从首个未命中分量开始保存剩余路径，全部命中时为空。
     Path missing;
-    // 移入已有解析结果并保存独立路径，使返回值不依赖原迭代器。
+    // 移入已有解析结果并复制后缀，使返回值不依赖原路径的迭代器。
     ResolveRangeResult(ResolveResult result, Path missing)
         : ResolveResult(std::move(result)),
           missing(missing) {}
   };
 
-  // 简便入口默认允许累计跟随四次、嵌套八层，权限缓存时长为五秒。
+  // 仅此重载固定为累计四次、嵌套八层、缓存五秒，生产操作由 Operation::resolve 另传配置。
   PathResolveOp(IReadOnlyTransaction &txn, AclCache &aclCache, const UserInfo &userInfo, Path *trace = nullptr)
       : PathResolveOp(txn, aclCache, userInfo, trace, 4, 8, 5_s) {}
   // 操作层传入服务配置并借出事务、权限缓存、用户及可选的轨迹输出。
@@ -98,7 +98,7 @@ class PathResolveOp : folly::NonCopyableNonMovable {
   // 结束时按本次累计的非点分量数记录统计，包括提前失败的解析。
   ~PathResolveOp();
 
-  // 支持直接按编号取节点，可分别拒绝零链接目标和通过已删除父目录查到的项。
+  // checkRefCnt 检查目标链接数，checkParentRefCnt 仅在按路径查找时检查末项的非根父目录。
   CoTryTask<Inode> inode(const PathAt &path, AtFlags flags, bool checkRefCnt, bool checkParentRefCnt = false);
   // 要求给出路径且最终命中目录项，末尾链接由请求标志决定是否展开。
   CoTryTask<DirEntry> dirEntry(const PathAt &path, AtFlags flags);
@@ -107,7 +107,7 @@ class PathResolveOp : folly::NonCopyableNonMovable {
   CoTryTask<ResolveResult> path(const PathAt &path, AtFlags flags);
   // 按目录编号反查其在父目录中的名字，供无路径的删除请求使用。
   CoTryTask<ResolveResult> byDirectoryInodeId(InodeId inodeId);
-  // 返回最长已匹配前缀对应的查找结果和未消费路径，末尾链接保留原样。
+  // 首次缺名时返回所在目录及从该名称开始的后缀，全部命中时保留末项本身。
   CoTryTask<ResolveRangeResult> pathRange(const PathAt &path);
 
   // 从链接所在目录展开目标，连续链接共享本次解析的总次数限制。
@@ -135,7 +135,7 @@ class PathResolveOp : folly::NonCopyableNonMovable {
   const UserInfo &user_;
   // 共享的分片缓存只保存目录权限，跨协程等待时不持有分片锁。
   AclCache &aclCache_;
-  // 非空时由调用者提供可写路径，链接展开会回退并续写。
+  // GetRealPathOp 借出轨迹缓冲区，解析成功且未要求绝对路径时才将轨迹化简后返回。
   Path *trace_;
 
   // 记录链接解析的嵌套层数，同层连续跳转不另占一层。
@@ -147,7 +147,7 @@ class PathResolveOp : folly::NonCopyableNonMovable {
   size_t maxSymlinkCount_;
   // 限制链接目标的中间分量再次触发链接展开的层数。
   size_t maxSymlinkDepth_;
-  // 权限缓存的有效时长，零值禁用缓存读取和回填。
+  // AclCache 每次查询在此时长的八成至全长间随机取有效期，零值禁用查询和回填。
   Duration aclCacheTime_;
 
   // 统计进入单分量解析的非点名称次数，包含双点和链接目标中的名称。

@@ -61,7 +61,7 @@ static CoTryTask<std::variant<std::pair<InodeId, Acl>, Inode, DirEntry>> loadPar
     parentInfo = std::get<DirEntry>(parent);
     // 仅在缓存启用且确为目录时读取目录专有的权限字段。
     if (cacheTime.count() != 0 && std::get<DirEntry>(parent).isDirectory()) {
-      // 更新该编号所属分片的权限和时间戳，写锁随缓存调用结束释放。
+      // 按目录项的目标编号回填其自带权限，分片锁只保护本次替换，不核对事务版本。
       cache.set(parentId, getDirectoryAcl(parentInfo));
     }
   } else {
@@ -117,7 +117,7 @@ PathResolveOp::~PathResolveOp() {
 CoTryTask<Inode> PathResolveOp::inode(const PathAt &path, AtFlags flags, bool checkRefCnt, bool checkParentRefCnt) {
   // 先放入内部错误占位，两个读取分支都会替换它或提前返回。
   Result<Inode> inode = makeError(MetaCode::kFoundBug);
-  // 未提供路径或显式允许空路径时，直接把起点编号当作目标。
+  // 省略路径时直接查编号，显式传空串则还须设置 AT_EMPTY_PATH 才走此分支。
   if (!path.path.has_value() || (path.path->empty() && flags.contains(AT_EMPTY_PATH))) {
     // 编号查询没有目录项可供比对，快照中缺失即返回未找到。
     inode = (co_await Inode::snapshotLoad(txn_, path.parent)).then(checkMetaFound<Inode>);
@@ -128,7 +128,7 @@ CoTryTask<Inode> PathResolveOp::inode(const PathAt &path, AtFlags flags, bool ch
     CO_RETURN_ON_ERROR(entry);
     // 要求跟随时，成功结果不应仍是符号链接。
     assert(!flags.followLastSymlink() || !entry->isSymlink());
-    // 硬链接源等需要额外检查最终目录项的父节点，根目录免查。
+    // HardLinkOp 对源路径额外检查最终目录项的直接父目录，按编号取源或父目录为根时跳过。
     if (checkParentRefCnt && entry->parent != InodeId::root()) {
       // reject entries that are only reachable through a removed directory (e.g. a directory
       // pending GC that a client still addresses by cached inode id)
@@ -206,7 +206,7 @@ CoTryTask<ResolveResult> PathResolveOp::byDirectoryInodeId(InodeId inodeId) {
   auto entry = co_await inode->snapshotLoadDirEntry(txn_);
   // 非目录、目录项消失或指向改变时不返回过期映射。
   CO_RETURN_ON_ERROR(entry);
-  // 按反查得到的父编号取得权限信息，供删除方进一步鉴权。
+  // 反查不经过逐级搜索鉴权，RemoveOp 随后用 getParentInode 取得父节点检查写权限和目录锁。
   auto parentAcl = co_await loadParentAcl(txn_, aclCache_, user_, entry->parent, aclCacheTime_);
   // 父目录不可用时不能构造完整的删除定位结果。
   CO_RETURN_ON_ERROR(parentAcl);
@@ -288,7 +288,7 @@ CoTryTask<ResolveRangeResult> PathResolveOp::pathRange(const PathAt &path) {
     auto result = co_await pathRange(path.parent, begin, end);
     // 只有正常未命中才生成后缀，读取和鉴权错误直接上送。
     CO_RETURN_ON_ERROR(result);
-    // 以路径拼接运算收集未消费区间，全部命中时得到空路径。
+    // MkdirsOp 用后缀长度判断是否需要递归创建，后缀为空时检查末项的非零 UUID 能否匹配请求。
     co_return ResolveRangeResult(std::move(*result), std::accumulate(begin, end, Path(), std::divides()));
   }
 }
@@ -388,7 +388,7 @@ CoTryTask<ResolveResult> PathResolveOp::pathRange(InodeId parentId,
       CO_RETURN_ON_ERROR(resolveResult);
       // 链接目标末项缺失意味着原路径缺少中间目录。
       if (!resolveResult->dirEntry.has_value()) {
-        // 悬空中间链接不能作为原路径中可直接创建的普通名称返回。
+        // 即使是递归建目录，也不能把链接目标缺失的部分当作原路径的待建后缀。
         co_return makeError(MetaCode::kNotFound);
       }
     }
@@ -439,7 +439,7 @@ CoTryTask<ResolveResult> PathResolveOp::pathComponent(const std::variant<InodeId
   // 单点不计入访问量，双点和普通名称即便查找失败也计数。
   if (!name.filename_is_dot()) pathComponents_++;
 
-  // 优先复用父目录项的权限，只有编号时才考虑缓存和快照补读。
+  // 这里只核对父目录类型和搜索权限，不逐层检查链接数，缓存命中时可省去父节点读取。
   auto result = co_await loadParentAcl(txn_, aclCache_, user_, parent, aclCacheTime_);
   // 非目录或读取失败时不能继续提取目录权限。
   CO_RETURN_ON_ERROR(result);
@@ -479,7 +479,7 @@ CoTryTask<ResolveResult> PathResolveOp::pathComponent(const std::variant<InodeId
       auto ppId = parent.asDirectory().parent;
       // 在移出节点前复制当前目录的权限，此处没有读取上级权限。
       auto parentAcl = parent.acl;
-      // 合成项从当前目录指向上级，携带的权限仍来自当前目录。
+      // 继续解析 ../name 时按上级编号查找 name，搜索权限却取自当前目录。
       co_return ResolveResult(std::move(parent), DirEntry::newDirectory(parentId, "..", ppId, parentAcl));
     } else {
       // 缓存或目录项缺少可靠的目录父指针，按当前编号补读完整节点。
@@ -490,7 +490,7 @@ CoTryTask<ResolveResult> PathResolveOp::pathComponent(const std::variant<InodeId
       auto &parent = *loadInodeResult;
       // 从补读的目录记录提取上级编号，避免依赖文本路径回退。
       auto ppId = parent.asDirectory().parent;
-      // 此分支同样使用当前节点的权限填充双点项。
+      // 此分支也沿用当前目录的权限，若继续解析且缓存已启用，loadParentAcl 会按上级编号回填这份权限。
       auto parentAcl = parent.acl;
       // 在移动节点后通过已复制的编号和权限构造虚拟目录项。
       co_return ResolveResult(std::move(parent), DirEntry::newDirectory(parentId, "..", ppId, parentAcl));
@@ -519,7 +519,7 @@ static CoTryTask<Path> loadSymLinkTarget(IReadOnlyTransaction &txn, const DirEnt
 CoTryTask<ResolveResult> PathResolveOp::symlink(DirEntry entry) {
   // 先计入本层再比较上限，恰好达到配置值仍可展开。
   if (++depth_ > maxSymlinkDepth_) {
-    // 超深时直接失败，此时尚未安装本层的退出守卫。
+    // 超深分支在安装守卫前返回，本次自增不会回退，错误沿调用链退出本次解析。
     co_return makeError(MetaCode::kTooManySymlinks);
   }
   // 通过深度检查后，无论成功或出错都在退出本层时回退一级。

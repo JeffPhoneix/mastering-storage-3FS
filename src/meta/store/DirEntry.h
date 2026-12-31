@@ -108,7 +108,7 @@ class DirEntry : public meta::DirEntry {
   Result<Void> unpackKey(const std::string_view key);
 
   // Load the inode and validate its existence and type against this directory entry.
-  // 普通读取目录项所指节点，并校验指向关系。
+  // 按目标编号普通读并核对类型，缺少节点时对 . 和 .. 返回未找到，对真实名称返回元数据不一致。
   CoTryTask<Inode> loadInode(IReadOnlyTransaction &txn) const;
   // 快照读取同样检查缺失和类型不符，但不会补登记读冲突。
   CoTryTask<Inode> snapshotLoadInode(IReadOnlyTransaction &txn) const;
@@ -118,7 +118,7 @@ class DirEntry : public meta::DirEntry {
     // 调试标记仅跟踪调用约定，实际登记是否成功仍取决于事务返回值。
     snapshotLoaded_ = false;
 #endif
-    // 只登记这个名称，依赖的父节点和目标节点需分别登记。
+    // 只登记名称键，即使该键尚不存在，也能在提交时检测另一事务抢先创建同名项。
     co_return co_await txn.addReadConflict(packKey());
   }
   // 向支持元数据变更跟踪的事务写入目录映射，提交由外层负责。
@@ -143,7 +143,7 @@ class DirEntry : public meta::DirEntry {
 
 // 一批同目录下的有序名称及可选节点，供列目录和回收遍历使用。
 struct DirEntryList {
-  // 正数指定条数上限，非正值按一批一百二十八项读取。
+  // 单位为目录项数，非正值在此回退到 128，ListOp 会先用服务配置替换非正请求值。
   static int32_t normalizeLimit(int32_t limit) { return limit > 0 ? limit : 128; }
 
   // Bound the hint before alignment to keep one RPC's snapshot scan finite.
@@ -160,14 +160,14 @@ struct DirEntryList {
   bool more;
 
   // Fill a raw page on one snapshot, continuing across natural short batches.
-  // 在同一事务快照内拼接多个短批次，返回未解码的键值和续读标志。
+  // 在同一事务快照内拼接短批次，调用者须保持两个选择器借用的边界键有效直到读取结束。
   static CoTryTask<IReadOnlyTransaction::GetRangeResult> snapshotLoadRaw(IReadOnlyTransaction &txn,
                                                                          IReadOnlyTransaction::KeySelector begin,
                                                                          IReadOnlyTransaction::KeySelector end,
                                                                          int32_t limit);
 
   // (prev, end)
-  // 从上一页末名之后读取，可选并发补取节点或跨短批次填满一页。
+  // 从 prev 之后快照读取，fillPage 控制是否跨批补页，补读节点时并发度为零按八个一批。
   static CoTryTask<DirEntryList> snapshotLoad(IReadOnlyTransaction &txn,
                                               InodeId parent,
                                               std::string_view prev,
@@ -208,7 +208,7 @@ struct DirEntryList {
   // For recursive remove and move to the trash, permission checks are required.
   // However, because the directory may be very large, we may not able to check permissions for entire
   // directory tree. This method is best effort.
-  // 递归删除或移入回收站前，按共享的扫描批次预算抽查子目录权限。
+  // RemoveOp 和 RenameOp 用 limit 限制整棵子树的取页次数，listBatchSize 控制每页请求条数。
   static CoTryTask<Void> recursiveCheckRmPerm(IReadWriteTransaction &txn,
                                               InodeId parent,
                                               flat::UserInfo user,
@@ -244,7 +244,7 @@ struct DirEntryList {
           // 仅结束当前目录的分页，外层仍会取出已排队的编号。
           break;
         }
-        // 每批请求至少三十二项，只取目录项中已有的权限信息。
+        // 每页请求上限至少为 32 项，短批次也消耗一次预算，不补页也不另读子节点。
         auto list = co_await DirEntryList::snapshotLoad(txn, currDir, prev, std::max(listBatchSize, 32ul));
         // 快照读取失败时退出整个检查，由守卫记录失败。
         CO_RETURN_ON_ERROR(list);
@@ -308,7 +308,7 @@ struct DirEntryList {
   operator ListRsp() && {
     // 新响应由本次转换独占，原列表中的元素将被移出。
     ListRsp rsp;
-    // 保留调用方过滤后确定的续读标志。
+    // ListOp 已跳过整页隐藏项，并在没有可见名称可作游标时清除续读标志。
     rsp.more = more;
     // 按最终可见的名称数量预留响应空间。
     rsp.entries.reserve(entries.size());
