@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::types::*;
 
-// 管理客户端和单节点客户端共用此初值，服务端改配后需用 with_auth 覆盖。
+// 两类客户端共用此初值，服务端改用其他非空令牌时需用 with_auth 覆盖。
 /// Default HTTP auth token matching the server-side default in Processor::Config.
 pub const DEFAULT_HTTP_AUTH_TOKEN: &str = "hf3fs-default-http-token";
 
@@ -15,7 +15,7 @@ pub const DEFAULT_HTTP_AUTH_TOKEN: &str = "hf3fs-default-http-token";
 // 两类客户端共用单次调用的错误类型，管理客户端还会包装整轮失败。
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
-    // 由 reqwest 自动转换请求构造、发送或读取响应体时的错误。
+    // 通过 From 接收 reqwest 在构造请求、发送或读取响应体时返回的错误。
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
 
@@ -77,12 +77,10 @@ impl MgmtdClient {
         let http = reqwest::Client::builder()
             // 禁用自动代理，使请求直接使用配置的管理地址。
             .no_proxy()
-            // 完成本地 HTTP 客户端初始化。
             .build()
             // 初始化失败在构造阶段触发 panic，尚未进入可切换地址的调用流程。
             .expect("failed to build reqwest client");
 
-        // 将传输实例和集群参数绑定到同一客户端。
         Self {
             http,
             endpoints,
@@ -197,7 +195,7 @@ impl MgmtdClient {
         let response = builder.send().await?;
         // 读完响应体才能区分业务结果与 HTTP 层返回的错误文本。
         let body = response.text().await?;
-        // 按具体响应类型解析信封，认证失败等字符串错误体可能在此变成 JSON 错误。
+        // Processor 的 401 和未知路由的 404 都把 error 写成字符串，无法解成 RpcError，因而返回 Json 错误。
         let result: RpcResult<Rsp> = serde_json::from_str(&body)?;
 
         // 根据最外层标签区分成功载荷和服务端状态。
@@ -218,7 +216,7 @@ impl MgmtdClient {
 
     // -- public API ---------------------------------------------------------
 
-    // 查询路由快照，服务端版本与已持有版本相同时允许成功返回空值。
+    // 同版请求成功返回空快照，即使管理端已收到新的心跳时间或用量也不会单独下发。
     /// Fetch the full routing info snapshot.  Pass `version = 0` to get the
     /// latest version unconditionally.
     pub async fn get_routing_info(&self, version: u64) -> Result<GetRoutingInfoRsp, ClientError> {
@@ -229,7 +227,7 @@ impl MgmtdClient {
             &GetRoutingInfoReq {
                 // 复制实例的集群名，管理端会在读取路由前校验它。
                 cluster_id: self.cluster_id.clone(),
-                // 零表示强制刷新，非零传现有版本，超前于主节点的版本会被拒绝。
+                // 版本超前会被拒绝，传零请求全量时主节点仍可复用未超过配置时限的同版缓存。
                 routing_info_version: version,
             },
         )
@@ -257,7 +255,7 @@ impl MgmtdClient {
                 node_type,
                 // 保留调用方版本，服务端先检查它是否超过最新版本。
                 config_version: version,
-                // 仅正值启用精确匹配，历史版本缺失时可成功返回空配置。
+                // 正值精确查找，上界内缺版时返回空配置，传零则只在最新版本大于零时取回正文。
                 exact_version: version > 0,
             },
         )
@@ -308,7 +306,7 @@ impl MgmtdClient {
         .await
     }
 
-    // 此封装请求启用目标，当前服务定义仅在 StorageSerde 注册了同名方法。
+    // 当前只注册了 /StorageSerde/enableTarget，认证通过后请求下方管理路径会得到未知路由的 404。
     /// Enable a previously disabled storage target.
     pub async fn enable_target(&self, target_id: u64) -> Result<EnableTargetRsp, ClientError> {
         // 固定向管理端发送，换址不会自动改用存储服务。
@@ -316,13 +314,13 @@ impl MgmtdClient {
             "Mgmtd",
             "enableTarget",
             &EnableTargetReq {
-                // 请求体按管理端约定带上集群名。
+                // 这里沿用管理请求的集群名，存储服务的 EnableTargetReq 并无此字段。
                 cluster_id: self.cluster_id.clone(),
                 // 传入目标编号，此处没有据此解析目标所在的存储节点。
                 target_id,
             },
         )
-        // 仅按管理端实际响应返回结果，未轮询目标是否恢复服务。
+        // 各地址若都返回上述 404，最终错误为 AllEndpointsFailed 包裹最后一次 Json 错误。
         .await
     }
 
@@ -336,11 +334,11 @@ impl MgmtdClient {
             &DisableTargetReq {
                 // 本请求只提供集群和目标，未填用户信息或操作时间戳。
                 cluster_id: self.cluster_id.clone(),
-                // 管理端按目标编号更新内存状态，缺省时间戳由服务端补齐。
+                // 每次重发都由服务端重新取时，已禁用的目标也可能更新禁用时间。
                 target_id,
             },
         )
-        // 此处不等待后台写入或路由版本推进，持久化进度可对照目标的两个时间戳。
+        // 服务端未找到正式目标时返回错误，空成功应答不区分本次改写与沿用旧记录，也不等待持久化。
         .await
     }
 

@@ -162,7 +162,7 @@
 | 048 | fuse · 向量读写与直读 | 5 | [PioV.cc](../../src/fuse/PioV.cc#L230) |
 | 083 | fbs/storage · 数据块与操作类型 | 2 | [Common.cc](../../src/fbs/storage/Common.cc#L380) |
 | 097 | client/fs | 4 | [Client.cc](../../src/client/fs/Client.cc#L566) |
-| 156 | client/hf3fs-client/src · 客户端和数据类型 | 3 | [client.rs](../../src/client/hf3fs-client/src/client.rs#L127) |
+| 156 | client/hf3fs-client/src · 客户端和数据类型 | 3 | [client.rs](../../src/client/hf3fs-client/src/client.rs#L125) |
 | 183 | client/hf3fs-client/src · 布局和存储 | 3 | [storage.rs](../../src/client/hf3fs-client/src/storage.rs#L266) |
 
 ### [07 链式复制](07-replication.md)

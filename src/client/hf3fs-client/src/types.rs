@@ -248,7 +248,7 @@ pub struct TargetInfo {
     pub local_state: LocalTargetState,
     // 记录目标关联的链，孤立目标也可能保留上报的链编号。
     pub chain_id: u32,
-    // 缺少节点编号时无法继续解析副本地址，拓扑调用方会报错。
+    // 缺少节点编号时无法沿 targets → nodes 找到副本地址，GC 选取负责节点时也会跳过该目标。
     pub node_id: Option<u32>,
     // 节点内磁盘下标可缺失，零号盘和位置未知需要分开表示。
     pub disk_index: Option<u32>,
@@ -270,7 +270,7 @@ pub struct ChainTable {
     pub chain_table_id: u32,
     // 标识该表的具体版本，决定布局看到哪一组链。
     pub chain_table_version: u32,
-    // 保留位置顺序，按下标取链时不能先按编号排序或去重。
+    // C++ 的 RoutingInfo::getChainId 拒绝表内索引零，对正索引按 (索引 - 1) % 表长取实际链号。
     pub chains: Vec<u32>,
     // 保存该版链表的说明文字，不参与槽位计算。
     pub desc: String,
@@ -338,11 +338,11 @@ pub struct CrEcMappingInfo {
 pub struct RoutingInfo {
     // 快照的全局版本，可原样带入下一次条件查询。
     pub routing_info_version: u64,
-    // 主节点租约仍处于启动窗口时置位，调用方可据此识别过渡期。
+    // 记录构造快照时主节点是否仍在租约启动窗口内，命中缓存时不会按请求时间重算。
     pub bootstrapping: bool,
     // 以节点编号索引进程及服务地址，是目标寻址的最后一跳。
     pub nodes: HashMap<String, NodeInfo>,
-    // 先按链表编号再按版本查找，两层 HashMap 都没有版本顺序保证。
+    // 外层键是表号，内层键是版本号，要找最新版需按数值比较版本，不能按字符串排序或取迭代末项。
     pub chain_tables: HashMap<String, HashMap<String, ChainTable>>,
     // 以链编号取有序成员，供布局解析和副本查询共用。
     pub chains: HashMap<String, ChainInfo>,
@@ -362,7 +362,7 @@ pub struct RoutingInfo {
 pub struct GetRoutingInfoReq {
     // 主节点读取路由前先核对请求所属集群。
     pub cluster_id: String,
-    // 已知版本过大会被拒绝，相等时无需传回快照，零用于强制刷新。
+    // 主节点拒绝超前版本，同版时省略快照，落后时返回完整快照而非版本间的差量。
     pub routing_info_version: u64,
 }
 
@@ -455,7 +455,7 @@ pub struct ClientSession {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ListClientSessionsRsp {
-    // 主节点逐个取得分片读锁并复制会话，跨分片没有统一的采样时点。
+    // 主节点逐分片加读锁复制现存记录，遍历时不按 last_extend 过滤，不能据此断言客户端仍在线。
     pub sessions: Vec<ClientSession>,
     // 按主节点租约开始时间和启动窗口计算，帮助解释启动期的会话列表。
     pub bootstrapping: bool,
@@ -694,13 +694,13 @@ pub struct HotspotEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GcTableStats {
-    // 回收工作进程归集对象时使用的表名。
+    // 按映射后的表名汇总，条件删除时仍按对象原属的物理表分组。
     pub table: String,
     // 保留对象数量，可因淘汰而低于扫描样本数。
     pub blob_count: u64,
     // 保留对象的总字节数，供按表核算空间。
     pub total_size: u64,
-    // 保留对象中最早的有效访问时间，无保留对象时为零时间。
+    // 淘汰后遍历未删除对象才计算最早访问时间，未进入淘汰阶段时即使表非空也可能是零时间。
     /// Oldest access timestamp among retained blobs in this table.
     pub oldest_access_time: String,
     // 最近的有效访问时间，与最早时间共同界定保留范围。
@@ -737,7 +737,7 @@ pub struct GcTableStats {
     pub access_count_samples: u64,
 }
 
-// 服务端将磁盘快照的链归属与实时处理进度合并，非本地链头不应据此推断回收结果。
+// 查询按链号补入最近发布的进度，链号、回收归属和容量上限仍取自该盘快照。
 /// Per-chain GC summary within a disk.
 /// For local-head chains, all status fields are populated;
 /// for non-head chains, only chain_id and is_local_head are meaningful.
@@ -746,9 +746,10 @@ pub struct GcTableStats {
 pub struct GcChainSummary {
     // 关联当前磁盘上的链，也是服务端查找实时状态的键。
     pub chain_id: u32,
-    // 为真时链头在本地，才适合解读后续处理进度。
+    // GC 从有节点号的 UPTODATE 目标中选取目标号与节点号组合哈希最高者，写链头可在别处。
+    // 选中的存储节点与 GC 进程同主机且心跳已连接时置真，供扫描器筛选任务。
     pub is_local_head: bool,
-    // 客户端按文本接收阶段名，区分空闲、列举、合并和淘汰。
+    // LISTING 初期仍可读到上轮统计，列举失败或合并中止也会回到 IDLE。
     /// Current processing state: 0=IDLE, 1=LISTING, 2=MERGING, 3=EVICTING.
     pub state: String,
     // 本轮或最近一轮开始列举链头对象的时间。
@@ -768,16 +769,16 @@ pub struct GcChainSummary {
     // 从其他副本合并访问元数据所耗的毫秒数。
     /// Phase 2 (merge) duration in milliseconds.
     pub last_merge_duration_ms: i64,
-    // 最近一轮进入淘汰阶段的时间，无需淘汰时可为零时间。
+    // 进入淘汰阶段即记录时间，即使最终没有候选对象也会更新，跳过该阶段则沿用旧值。
     pub last_gc_start_time: String,
     // 条件删除所在淘汰阶段的耗时，单位为毫秒。
     /// Phase 3 (evict) duration in milliseconds.
     pub last_gc_duration_ms: i64,
-    // 最近一轮实际淘汰的对象数，未计入跳过项。
+    // 最近一次完成淘汰阶段时删除成功的对象数，本轮提前退出时仍可保留上轮计数。
     pub evicted_blobs: u64,
-    // 已淘汰对象的累计字节数，区别于计划删除预算。
+    // 按删除成功对象的扫描长度逐项累加字节数，不能据此推算磁盘空闲量的增幅。
     pub evicted_size: u64,
-    // 扫描后对象标记或访问时间改变等原因导致条件删除跳过的数量。
+    // 条件删除逐项返回的所有失败都计入，因预算耗尽而未提交的对象不计入。
     pub skipped_blobs: u64,
     // 最近一次链处理结束的时间，区别于开始扫描或开始淘汰的时间。
     pub last_gc_time: String,
@@ -822,7 +823,7 @@ pub struct GcDiskStatus {
     pub disk_free: u64,
     // 统计在本盘有目标的复制链，同一条链只计一次。
     pub total_chains: u32,
-    // 链头位于本盘的复制链数量，反映本地承担的回收范围。
+    // 本盘所列复制链中由本机负责回收的链数，同一条链跨盘出现时扫描器只调度一次。
     pub local_head_chains: u32,
     // 盘上纠删码目标的已用字节合计，供区分两类空间占用。
     /// Sum of usedSize for all EC targets on this disk.
@@ -953,14 +954,14 @@ pub struct ListOrphanTargetsRsp {
 // QueryChunk types (StorageSerde method #12)
 // ---------------------------------------------------------------------------
 
-// 向已选定的存储节点查询一块的元数据，本请求不读取块正文。
+// 向指定存储节点查询目标和块元数据，内联块的正文也会随 inlineData 以 Base64 返回。
 /// Request to query chunk metadata from a single storage target.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct QueryChunkReq {
-    // 存储端按链号查本地目标并忽略链版本，找不到目标时外层调用失败。
+    // 按链号查本地目标时跳过版本比较，仍要求本地未离线、有存储实例且公开状态为 SERVING、SYNCING 或 WAITING。
     pub chain_id: u32,
-    // 使用可读的十六进制块号，解码后的字节与目标前缀共同构成引擎键。
+    // 十六进制文本解码后与目标前缀拼成引擎键，空键会跳过点查并保留 meta 的初始错误 kInvalidArg。
     /// Chunk ID as the readable dash-separated hex string, e.g.
     /// "00000000-00000000-03E80000-00000000"
     pub chunk_id: String,
@@ -995,7 +996,7 @@ pub struct ChunkMeta {
     pub timestamp: serde_json::Value,
     // 当前副本记录的访问次数，尚未与其他副本合并。
     pub access_count: u32,
-    // 独立保存访问时间字段，供区分数据时间与访问记录。
+    // primaryTs 和 secondaryTs 分别记录最近读取和检查的时间，精度为秒，零值展开为纪元起点。
     pub access_timestamp: serde_json::Value,
     // 服务端复制分片校验值及访问记录后，用 release_raw_chunk 归还本次查询持有的引用。
     pub fragment_checksums: Vec<u32>,
@@ -1009,7 +1010,7 @@ pub struct ChunkMeta {
 pub struct QueryChunkRsp {
     // 保留目标的完整序列化形态，调用方可从 vChainId 对象取链版本。
     pub target: serde_json::Value,
-    // 字段缺失或为 null 才解为 None，块不存在等错误也可作为 Some 中的 error 返回。
+    // 只有缺字段或 null 才解为 None，点查未命中时仍是 Some，需读取 meta.error，命中则读取 meta.value。
     /// None if the target doesn't have the chunk or returned an error.
     pub meta: Option<serde_json::Value>,
 }
@@ -1047,17 +1048,18 @@ pub struct BatchStatReq {
 pub struct InodeLayout {
     // 用链表编号定位路由中的版本集合。
     pub table_id: u32,
-    // 优先选布局记录的版本，拓扑解析函数在缺失时尝试最新表。
+    // ChainRange 必须指定非零表版本，File::getChainId 找不到该版时返回路由未就绪，不回退到最新版。
+    // 对显式链列表，表号和版本均为零时 RoutingInfo::getChainId 直接把槽内的值当作链号。
     pub table_version: u32,
     // 每个逻辑块的字节大小，用来将文件内偏移换算为块序号。
     pub chunk_size: u64,
     // 条带宽度以链槽位计，chain_slot 遇到零宽度会返回错误。
     pub stripe_size: u32,
-    // 每个新增槽位初期分配的块数，与增长因子同为零时按全宽轮转。
+    // 渐进模式先让每个新增槽位分到 Q 块，从块号 Q × stripe_size 起回到槽零并按全宽轮转。
     /// Q: initial chunks per chain (1..254), not bytes; (0,0) is legacy mapping.
     /// Directory templates reserve (255,255) for force-disable; files store resolved values.
     pub stripe_quota_chunks: u8,
-    // 控制阶段宽度的增长倍数，双 255 走传统映射，仅一项为 255 则报错。
+    // 累计宽度按倍率增长并截到条带宽度，双零或双 255 从首块全宽轮转，单个零、单个 255 或倍率一均报错。
     /// G: cumulative width multiplier (2..254). Exactly one 255 is invalid.
     pub stripe_growth_factor: u8,
 }
