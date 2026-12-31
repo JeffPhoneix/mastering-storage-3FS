@@ -78,7 +78,7 @@ CoTryTask<Inode> StatCoalescer::stat(StatReq request, Read read) {
 
 // 先在分片内决定由谁读，再在锁外等待或执行回调并发布终态。
 CoTryTask<Inode> StatCoalescer::run(StatReq request, Read read) {
-  // 先复制查询条件，回调移走 request 后仍能用原键清理索引和记录类型。
+  // 回调会移走请求，保留原键供收尾时查表和区分 lookup、getattr。
   const Key key{request.user, request.path, request.flags};
   // 记住本键所属分片，入队、接手和清理都必须锁住同一张表。
   const auto shard = shards_.position(Hash{}(key));
@@ -88,7 +88,7 @@ CoTryTask<Inode> StatCoalescer::run(StatReq request, Read read) {
   std::shared_ptr<Batch> previous;
   // 默认只等结果，只有在锁内创建批次的调用者才取得领读权。
   bool leader = false;
-  // 把查表和创建批次放在同一片锁下，防止两个并发请求同时取得领读权。
+  // 在同一片锁下查表并登记批次，确保同一批只有一个调用者负责读取。
   shards_.withLockAt(
       [&](Map &map) {
         // 按完整键查找，哈希相同的其他用户不会进入本次查询的队列。
@@ -106,7 +106,7 @@ CoTryTask<Inode> StatCoalescer::run(StatReq request, Read read) {
           auto &state = it->second;
           // 待执行位置为空时，本次调用负责安排下一次读取。
           if (!state.pending) {
-            // 先在表内公布待执行批次，让后来的请求可在前批结束前加入。
+            // 从登记到提升为 active 期间都可加入，即使前批已通知、接手者还没拿到锁。
             state.pending = std::make_shared<Batch>();
             // 保存前批的强引用，出锁后即使通知先到也能等待同一个 Baton。
             previous = state.active;
@@ -133,7 +133,7 @@ CoTryTask<Inode> StatCoalescer::run(StatReq request, Read read) {
   if (previous) {
     // 只依赖前批的完成通知，即使前批失败也要为新成员重新查询。
     co_await previous->done;
-    // 等待期间允许其他调用加入 pending，醒来后重新加锁划定本批成员范围。
+    // 与新请求竞争同一把片锁，谁先拿到锁决定新请求能否赶上本批。
     shards_.withLockAt(
         [&](Map &map) {
           // 挂起期间同片其他键可能引起重排，接手时按键重新查找表项。
@@ -153,7 +153,7 @@ CoTryTask<Inode> StatCoalescer::run(StatReq request, Read read) {
   // Also catch exceptions thrown while constructing the callback's task.
   // 把调用回调和等待协程都纳入捕获范围，避免异常绕过通知步骤。
   try {
-    // 领读者在锁外执行一次完整查询，连同重试和延迟文件长度解析一起等待。
+    // statUncoalesced 内部完成 RPC 重试和必要的文件长度解析，合并器不再重试返回的错误。
     batch->result = folly::Try<Result<Inode>>(co_await read(request));
   // 回调抛异常时仍走与正常返回相同的清理和唤醒路径。
   } catch (...) {
@@ -171,7 +171,7 @@ CoTryTask<Inode> StatCoalescer::run(StatReq request, Read read) {
                  "StatCoalescer active batch missing or replaced");
         // 有后继时保留前后两批供接手者校验，无后继才结束这个键的队列。
         if (!it->second.pending) {
-          // 移除索引后新请求可直接发起新读，现有成员仍靠各自的强引用取值。
+          // 移除该键并解锁后，新请求可以在本批 post 前另起查询，本批成员仍持有结果。
           map.erase(it);
         }
       },

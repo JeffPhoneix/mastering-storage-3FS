@@ -21,7 +21,7 @@ namespace hf3fs::meta::client {
 // value per copy, decoded only when the server confirms it. Inodes are stored
 // raw, before any client-side adjustment (such as lazy EOF resolution),
 // because "not modified" refers to the server's value; their ids are the keys.
-// 为条件 stat 和 batchStat 保存待服务端验证的副本，同一客户端的不同用户可复用这些数据。
+// 不同用户可共用副本，stat 和 batchStat 仍须以本次调用者的身份向 Meta 验证。
 class StatVersionCache {
  public:
   // 0 bytes disables the cache; shards is rounded up to a power of two.
@@ -30,18 +30,18 @@ class StatVersionCache {
   // 客户端初始化和配置更新时传入 S3FIFO 参数，采用 LRU 的实例会忽略这些调整。
   void setS3Fifo(const ValueCache::S3FifoOptions &options) { values_.setS3Fifo(options); }
 
-  // 只反映构造时是否分配了正容量，调用方还需检查运行时开关。
+  // 只检查构造时的总字节数是否大于零，调用方另查运行时开关，条目能否驻留取决于分片预算。
   bool enabled() const { return enabled_; }
 
   // The copy of an inode; decode it only once the server says it is current.
   // 按目标编号取得可跨 RPC 持有的只读句柄，未命中时请求不携带该 inode 的版本。
   ValueCache::Handle inode(InodeId id);
-  // 用发送条件时对应的编号补回副本中省去的 id，解码失败由查询方返回错误。
+  // 调用方核对未修改应答和版本后，传入发包时的编号与副本，解码失败会使整次查询失败。
   static Result<Inode> decode(InodeId id, const ValueCache::Entry &copy);
   // Keeps the newer of two copies of one inode. An unlabeled reply (version
   // 0: an older Meta, or one not validating copies) drops the copy instead,
   // which the reply has superseded.
-  // 保存服务端原始属性和版本，调用方须在解析延迟文件长度之前写入。
+  // 在解析延迟文件长度前保存 Meta 返回的原始属性，版本只覆盖这份原始值。
   void putInode(const Inode &inode, uint64_t version);
   // Drops a copy whose inode is gone; it could never be current again.
   // 按编号移除索引中的当前副本，已发出查询持有的句柄仍有效。
@@ -49,9 +49,9 @@ class StatVersionCache {
 
   // 单个名字只缓存目标编号和目录项版本，目标属性另按编号查找。
   struct Entry {
-    // 此名字上次指向的 inode，也是查询携带的 cachedInodeId。
+    // 用缓存的目标编号查属性副本，命中后才把它填入 cachedInodeId。
     InodeId id;
-    // 目录项版本独立于目标 inode 的版本，零表示没有可验证的标签。
+    // 只标识名字到编号的绑定，putEntry 遇到零版本会删除映射。
     uint64_t version = 0;
   };
   // 按父目录和单个名字查找映射，缺失或字节长度异常都按未命中返回。
@@ -63,7 +63,7 @@ class StatVersionCache {
   void eraseEntry(InodeId parent, std::string_view name);
 
   // Drops up to maxCopies copies in eviction order; returns how many.
-  // 后台关闭缓存时按条数分批移除索引引用，返回零时结束本轮回收。
+  // 运行时停用后，releaseStatCopies 每轮最多移除 1024 条，返回零或重新启用时停止。
   size_t release(size_t maxCopies) { return values_.evict(maxCopies); }
 
  private:

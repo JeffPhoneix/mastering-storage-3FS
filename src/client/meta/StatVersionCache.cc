@@ -15,7 +15,7 @@ ValueCache::Metrics metrics("meta_client.stat_cache");
 StatVersionCache::StatVersionCache(size_t capacityBytes, size_t shards, ValueCache::Eviction eviction)
     // 容量为零时跳过前台查写，避免构造键和序列化副本。
     : enabled_(capacityBytes > 0),
-      // 底层将分片数向上取到至少为一的二次幂，并在各片间分配预算。
+      // 分片数向上取整为至少 1 的二次幂，每片预算取总字节数除以片数的整数部分。
       values_(capacityBytes, shards, &metrics, eviction) {}
 
 // 为单次或批量条件查询取得指定 inode 的原始副本。
@@ -26,7 +26,7 @@ ValueCache::Handle StatVersionCache::inode(InodeId id) {
   return values_.get(ValueCache::Key::inode(id));
 }
 
-// 服务端回显版本后，从本次请求一直持有的副本恢复属性。
+// 单项查询检查 unchanged 标记，批量查询检查对应位置是否为空，两者都要核对回显版本才解码。
 Result<Inode> StatVersionCache::decode(InodeId id, const ValueCache::Entry &copy) {
   // 在调用者持有句柄期间借用条目内的序列化字节。
   const auto value = copy.value();
@@ -34,7 +34,7 @@ Result<Inode> StatVersionCache::decode(InodeId id, const ValueCache::Entry &copy
   if (!value) return makeError(StatusCode::kDataCorruption, "inode copy without a value");
   // 编号只存于键中，先用请求对应的目标编号构造外层 inode。
   Inode inode{id};
-  // 只反序列化写入时保存的 InodeData 部分，格式错误直接传给查询方。
+  // 仅解码 InodeData，失败时调用方直接返回错误，不再请求完整属性。
   RETURN_ON_ERROR(serde::deserialize(static_cast<InodeData &>(inode), *value));
   // 返回独立对象，后续解析延迟文件长度不会改动共享副本。
   return inode;
@@ -46,13 +46,13 @@ void StatVersionCache::putInode(const Inode &inode, uint64_t version) {
   if (!enabled_) return;
   // 直接查询和经目录项定位到同一目标的查询共用这个编号键。
   const auto key = ValueCache::Key::inode(inode.id);
-  // 零版本表示应答无法用于条件验证，按键删除当前条目而不做新旧比较。
+  // 查询回填传入零版本时直接按键删除，写操作的 keepLabeledCopies 会先跳过零版本。
   if (!version) return values_.erase(key);
-  // 仅序列化属性部分，底层复制字节后在片锁内比较版本，拒绝以较旧应答覆盖较新副本。
+  // 底层在片锁内拒绝较旧版本，等于或高于现有版本的属性若超出整片预算，旧值也会被撤下。
   values_.put(key, version, serde::serialize(static_cast<const InodeData &>(inode)));
 }
 
-// 按编号查询未找到目标或批量应答中目标不可见时，撤下对应属性副本。
+// 按编号查询返回 kNotFound，或批量查询持有副本却收到未确认版本的空项时，撤下属性副本。
 void StatVersionCache::eraseInode(InodeId id) {
   // 仅移除缓存索引的引用，其他在途查询仍可按各自的应答验证旧句柄。
   if (enabled_) values_.erase(ValueCache::Key::inode(id));
@@ -72,7 +72,7 @@ std::optional<StatVersionCache::Entry> StatVersionCache::entry(InodeId parent, s
   uint64_t id;
   // 按字节复制，避免把条目内可能未对齐的地址当作整数指针解引用。
   std::memcpy(&id, value->data(), sizeof(id));
-  // 将同一条目的编号和版本一起交回，调用者还需命中目标 inode 才会同时发送两份版本。
+  // 若属性副本缺失，statUncoalesced 不发送任一版本，但即使关闭新增也可用完整应答更新已有映射。
   return Entry{InodeId(id), copy->readVersion()};
 }
 
@@ -84,15 +84,15 @@ void StatVersionCache::putEntry(InodeId parent, std::string_view name, InodeId i
   const auto key = ValueCache::Key::entry(parent, name);
   // 无目录项标签时按键撤下映射，目标 inode 的版本由另一条写入路径管理。
   if (!version) return values_.erase(key);
-  // 只保留目标编号的原生 64 位表示，属性变化无需重写这份载荷。
+  // 只存目标编号的原生 64 位表示，多个硬链接可各自保存映射并共用同一份属性。
   const auto raw = id.u64();
   // 底层在返回前复制栈上编号的字节，按目录项版本决定是否替换现有映射。
   values_.put(key, version, std::string_view(reinterpret_cast<const char *>(&raw), sizeof(raw)));
 }
 
-// 单名查询返回未找到时，清除该名字先前指向的目标。
+// 单名查询返回 kNotFound 时，只撤下父目录中这个名字的映射。
 void StatVersionCache::eraseEntry(InodeId parent, std::string_view name) {
-  // 用父目录和名字构造目录项键，不连带删除目标的属性副本。
+  // 按键删除不核对旧版本，并发回填的同名映射也可能被移除。
   if (enabled_) values_.erase(ValueCache::Key::entry(parent, name));
 }
 
