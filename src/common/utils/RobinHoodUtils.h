@@ -25,7 +25,7 @@ using RHStringHashFlatMap = robin_hood::unordered_flat_map<std::string, T, Strin
 template <typename T>
 using RHStringHashNodeMap = robin_hood::unordered_node_map<std::string, T, StringHash, std::equal_to<>>;
 
-// 按键值对大小及移动是否抛异常选择存储方式，管理服务用它按节点类型名返回配置版本。
+// 键值对不超过六个 size_t 且移动构造和移动赋值均不抛异常时用平表，否则用节点表。
 template <typename T>
 using RHStringHashMap = robin_hood::unordered_map<std::string, T, StringHash, std::equal_to<>>;
 
@@ -37,7 +37,7 @@ struct RobinHoodHasher {
   // 按分量的静态类型分派，无需先把不同字段拼成字符串。
   template <typename T>
   size_t operator()(const T &x) const {
-    // 编译期检查该类型能否构造 robin_hood 哈希对象。
+    // 这里只检查哈希器能否默认构造，若随后调用不合法，编译器不会改走备用分支。
     if constexpr (requires { robin_hood::hash<T>{}; }) {
       // 优先采用与表实现配套的分量哈希。
       return robin_hood::hash<T>{}(x);

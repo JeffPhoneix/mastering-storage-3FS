@@ -1,7 +1,7 @@
 #include "StringUtils.h"
 
 namespace hf3fs {
-// 在传入的副本上计算固定宽度的字节串后继，保留进位后产生的尾零。
+// 按固定宽度进位，例如 61 FF 变为 62 00，长度更短的 62 在字典序中仍小于这个结果。
 String getPrefixEnd(String prefix) {
   // 以尚未处理的前缀长度定位下一个待检查字节。
   int32_t i = prefix.size();
@@ -11,7 +11,7 @@ String getPrefixEnd(String prefix) {
     if (prefix[i - 1] != '\xff') {
       // 将当前位置增一，更高位无需改变。
       ++prefix[i - 1];
-      // 保留非零位置计数，表示已找到可返回的后继。
+      // 此时 i 仍大于零，可与进位越过首字节的情形区分。
       break;
     }
     // 最大字节回绕为零，下一轮继续向高位进位。
@@ -23,7 +23,6 @@ String getPrefixEnd(String prefix) {
     // 返回空串作为无法继续进位的标记。
     return {};
   }
-  // 返回修改后的副本，原始调用参数若为左值则保持不变。
   return prefix;
 }
 
@@ -139,20 +138,20 @@ String encodeOrderPreservedStrings(std::initializer_list<std::string_view> keys,
   String result;
   // 在列表有效期间依次读取每个字段。
   for (const auto &k : keys) {
-    // 沿用单字段编码，保证与字符串跨度入口产生相同边界。
+    // 与接收 span 的重载共用编码规则，相同字段序列生成相同字节。
     encodeOrderPreservedString(result, k, mayContainNull);
   }
   // 最后一项的编码结束后即可交回整个缓冲区。
   return result;
 }
 
-// 字段个数未知时逐项收集，任一损坏都会使整次解析失败。
+// 字段个数未知时至少尝试解析一项，遇到格式错误只返回错误，不交付已解出的字段。
 Result<std::vector<String>> decodeOrderPreservedStrings(std::string_view key, bool mayContainNull) {
   // 用局部向量暂存已完成字段，失败时随函数退出释放。
   std::vector<String> result;
   // 以视图记录未处理的后缀，避免重复复制剩余字节。
   std::string_view remaining = key;
-  // 先解析再检查是否耗尽，因此空输入也会尝试读取首标记。
+  // 空输入也会进入首轮并返回 kDataCorruption，与指定零个输出槽时不同。
   for (;;) {
     // 每轮独立保存当前字段，避免覆盖先前已解出的值。
     String k;
@@ -173,7 +172,7 @@ Result<std::vector<String>> decodeOrderPreservedStrings(std::string_view key, bo
   return std::move(result);
 }
 
-// 由调用方的输出跨度规定字段数，要求输入恰好全部消费。
+// 每个输出槽对应一个字段，输入提前耗尽或填满后还有剩余字节都算损坏。
 Result<Void> decodeOrderPreservedStrings(std::string_view key, bool mayContainNull, std::span<String> result) {
   // 保留原键用于错误诊断，另用视图追踪解析位置。
   std::string_view remaining = key;

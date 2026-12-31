@@ -110,7 +110,7 @@ class TagsMap {
   // would flip the on-disk byte order.
   // 从最新插入项开始逆向遍历，空表直接到达反向终点。
   reverse_iterator rbegin() { return items.rbegin(); }
-  // 通用二进制写出从这里取最后一对，随后向前遍历。
+  // 二进制序列化从末项开始逐对往缓冲区前端写，读端仍按插入顺序取到标签。
   const_reverse_iterator rbegin() const { return items.rbegin(); }
   // 标记反向遍历已经越过首个标签。
   reverse_iterator rend() { return items.rend(); }
@@ -123,7 +123,7 @@ class TagsMap {
   size_type max_size() const { return items.max_size(); }
   // 只判断标签数，含有空值的标签仍算一项。
   bool empty() const { return items.empty(); }
-  // 反序列化读到数量后先移除旧内容，后续失败不会恢复旧表。
+  // 二进制读入项数失败时旧表仍在，读到项数后才清空，后续失败可能留下部分新标签。
   void clear() { items.clear(); }
   // 按预计键值对数预留空间，不提前创建标签。
   void reserve(size_type n) { items.reserve(n); }
@@ -231,11 +231,11 @@ class TagsMap {
   // are linear scans anyway.
   // 忽略位置提示，复制插入后只返回插入迭代器需要的位置。
   iterator insert(const_iterator, const value_type &value) { return insert(value).first; }
-  // 通用反序列化通过此重载移入临时键值对，重复键仍保留首值。
+  // 二进制读端解完一整对才插入，重复键仍消耗一项输入，表中只保留首值。
   iterator insert(const_iterator, value_type &&value) { return insert(std::move(value)).first; }
 
   /// Map-like equality: same keys with the same values, regardless of insertion order.
-  // 在键唯一的前提下按映射内容比较，允许双方插入顺序不同。
+  // 键唯一时只比较映射内容，插入顺序不同的两张表可以相等，序列化字节却可能不同。
   bool operator==(const TagsMap &o) const {
     // 键数不同就不可能包含完全相同的映射。
     if (items.size() != o.items.size()) {

@@ -26,18 +26,18 @@ constexpr std::string_view kLabelInfinity = "infinity";
 
 }  // namespace
 
-// 将配置文本或文件读写参数折算为字节数。
+// 把输入折算为字节数，速率配置中的时间单位由使用该值的限流器约定。
 Result<Size> Size::from(std::string_view input) {
   // 在扫描数字前先匹配完整的无限值标记。
   if (input == kLabelInfinity) {
     // 直接返回保留值，跳过数字和单位解析。
     return infinity();
   }
-  // 先尝试同时读出无符号整数和单位字符串。
+  // 先尝试读出无符号整数和单位字符串，两种读法都未额外检查输入是否耗尽。
   auto [r, i, s] = scn::scan_tuple<uint64_t, std::string>(input, "{}{}");
   // 两项未能同时读出时，仍允许只给出字节数。
   if (!r) {
-    // 从原输入重新扫描整数，这里未另行检查剩余文本。
+    // 从原输入重读整数，避免沿用上一次扫描停下的位置。
     r = scn::scan(input, "{}", i);
     // 省略单位时按字节解释，后续仍走统一查表路径。
     s = kLabelB;
@@ -65,7 +65,7 @@ static std::string toStringBase1024(uint64_t s) {
   auto level = __builtin_ctzll(s) / 10;
   // 按可整除的档数输出整数，避免引入小数舍入。
   switch (level) {
-    // 不足一个完整的千字节倍数时保留字节后缀。
+    // 字节数不是 1024 的整数倍时，二进制候选只能使用 B。
     case 0:
       return fmt::format("{}B", s);
     // 恰能消去一组十个零位，按 KB 表示。
@@ -121,7 +121,7 @@ std::string Size::toString(uint64_t s) {
   auto base1024 = toStringBase1024(s);
   // 同时计算十进制候选，其中可能只有数字。
   auto base1000 = toStringBase1000(s);
-  // 只有严格更短时才选十进制，等长保留二进制写法。
+  // 只有十进制候选更短时才选它，例如 1536 字节输出为 1536，省去 B。
   return base1000.length() < base1024.length() ? base1000 : base1024;
 }
 

@@ -22,7 +22,7 @@ inline String toString(T t) {
   return String(magic_enum::enum_name(t));
 }
 
-// 只需比较或查询时可直接借用枚举名，例如按节点类型查版本。
+// 管理服务构造配置键时把节点类型名视图直接交给 putShortString 写入。
 template <typename T>
   requires(std::is_enum_v<T>)
 inline std::string_view toStringView(T t) {
@@ -41,7 +41,7 @@ const char *hexDigits(HexCase hexCase);
 
 // Hex encoding of a byte sequence, two digits per byte.
 // Table based: this runs per row in parquet dumps, where fmt per byte is too slow.
-// 将单字节序列追加到已有文本，调用方须保证扩容不破坏输入范围。
+// 输入须能重复遍历，且调整 out 长度后仍指向原来的字节范围，不能把 out 自身作为输入序列。
 template <typename Bytes>
   // 要求只读输入能取得迭代区间，后续会先量长度再遍历。
   requires requires(const Bytes &bytes) {
@@ -118,7 +118,7 @@ auto splitAndTransform(std::string_view src, auto &&delimiterPredicte, auto &&tr
   for (auto slice : slices) {
     // 跳过首尾或连续分隔符产生的空串。
     if (!slice.empty()) {
-      // 每个有效片段只转换一次，例如把逗号分隔的组号解析为整数。
+      // 每个非空片段调用一次转换函数，返回值直接入列，这里不检查转换是否成功。
       result.push_back(transform(slice));
     }
   }
@@ -134,12 +134,12 @@ using StringMap = std::map<String, T, std::less<>>;
 // 从末字节起进位求同长度后继，空串或全为最大字节时返回空串。
 String getPrefixEnd(String prefix);
 
-// 向现有缓冲区追加一个字段，可能含零的数据必须启用转义。
+// 追加字段前须确保 key 不会因 buf 扩容而失效，关闭转义时载荷不得含零。
 void encodeOrderPreservedString(String &buf, std::string_view key, bool mayContainNull);
 // 将一个字段写入结果并返回借用输入的剩余视图，转义设置须与写入一致。
 Result<std::string_view> decodeOrderPreservedString(std::string_view key, String &result, bool mayContainNull);
 
-// 按跨度中给出的字段顺序拼接编码，不附加字段总数。
+// 依次拼接字段，不记录总数，空序列编码为空串，单个空字段编码为一个零字节。
 String encodeOrderPreservedStrings(std::span<const String> keys, bool mayContainNull);
 // 接受临时视图列表，在调用期间把内容复制进返回的编码串。
 String encodeOrderPreservedStrings(std::initializer_list<std::string_view> keys, bool mayContainNull);

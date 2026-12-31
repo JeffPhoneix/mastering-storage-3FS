@@ -68,11 +68,11 @@ class Sampler {
   uint64_t below(uint64_t bound) {
     // 单步至少包含当前位置和前一个位置，首元素无需抽样。
     assert(bound >= 2);
-    // 旧版以可均分的前缀为有效区间，尾部不足一桶的部分重抽。
+    // GCC 10 只接受前 bound 个等宽桶，落在其后的样本一律重抽。
     if constexpr (V == Version::GCC10) {
       // GCC 10 partitions the accepted prefix into equal buckets. Its width
       // calculation uses 2^64 - 1 even when bound divides 2^64 exactly.
-      // 以最大无符号值为分子，保持旧版即使整除随机空间也采用的桶宽。
+      // 桶宽按 (2^64 - 1) / bound 取整，例如 bound 为 2 时仍会舍弃最大的两个样本。
       const auto width = std::numeric_limits<uint64_t>::max() / bound;
       // 有效范围的右端点不属于任何桶。
       const auto limit = width * bound;
@@ -182,7 +182,7 @@ void std_shuffle(std::vector<T> &vec, uint64_t mt19937_64_seed) {
   std::shuffle(vec.begin(), vec.end(), gen);
 }
 
-// 链范围按元数据中的种子重建索引，具体实现由编译选项确定。
+// 编译选项决定重排算法，调用方负责按原顺序准备完整的条带索引或分片链列表。
 template <typename T>
 void hf3fs_shuffle(std::vector<T> &vec, uint64_t mt19937_64_seed) {
 #if defined(USE_STD_SHUFFLE)
@@ -237,15 +237,15 @@ inline bool safe_shuffle_seed(uint32_t vec_len, uint64_t mt19937_64_seed) {
 #error "not libcxx"
 #endif
 
-  // 本机实现核对通过仍不够，三个结果都一致才允许跨版本使用。
+  // 只比较本机标准库和两种模拟实现的最终排列，不要求中间抽样过程相同。
   return vec1 == vec2 && vec1 == vec3;
 }
 
-// 为指定条带宽度或分片总数寻找各实现重放一致的种子。
+// 文件布局传入完整条带宽度，纠删码布局传入数据片数与校验片数之和。
 inline std::optional<uint64_t> find_safe_seed(uint32_t vec_len) {
   // 将尝试次数限制在一千次，避免分配请求无限寻找候选。
   for (size_t i = 0; i < 1000; i++) {
-    // 每轮重新抽取 64 位种子，不继承上次试排的引擎状态。
+    // 每轮独立抽取 64 位候选，不排除零，也不对已试过的值去重。
     auto seed = folly::Random::rand64();
     // 只接受该长度下完整位置序列一致的候选。
     if (safe_shuffle_seed(vec_len, seed)) {
@@ -256,7 +256,8 @@ inline std::optional<uint64_t> find_safe_seed(uint32_t vec_len) {
   // probability should be very low
   // 耗尽候选时记录诊断，便于按出问题的长度排查。
   XLOGF(DFATAL, "can't find safe shuffle seed for vec size {}", vec_len);
-  // 若诊断后继续执行，以空值报告失败，轮询分配器据此返回忙错误。
+  // 若诊断后继续执行，轮转分配器将空值转为 kBusy，均衡分配器选桶成功后遇此错误直接返回 kInvalidArg。
+  // 纠删码编码在此失败则返回 kTxnWaitAndRetry，是否重试由上层决定。
   return std::nullopt;
 }
 

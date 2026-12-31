@@ -36,7 +36,7 @@ class Size {
   static constexpr std::string_view kLabelB = "B";
   // KB 与 K 在解析表中是不同的键。
   static constexpr std::string_view kLabelKB = "KB";
-  // MB 用于表示能够整除二的二十次方的字节数。
+  // 精确输出使用 MB 时，原字节数一定是 2^20 的整数倍。
   static constexpr std::string_view kLabelMB = "MB";
   // GB 标识二进制的吉字节倍率。
   static constexpr std::string_view kLabelGB = "GB";
@@ -59,7 +59,7 @@ class Size {
   // 可从原始字节数隐式构造，默认容量为零。
   constexpr Size(uint64_t value = 0) noexcept
       : value_(value) {}
-  // 允许读写请求直接把解析结果赋给整数偏移或长度。
+  // 隐式转换只交出字节数，例如每盘读带宽把 1M 和 1MB 分别计为每秒 1000000 和 1048576 字节。
   constexpr operator uint64_t() const { return value_; }
   // 显式取出原始字节数，不做单位缩放。
   constexpr uint64_t toInt() const { return value_; }
@@ -67,7 +67,7 @@ class Size {
   std::string toString() const { return toString(value_); }
   // 可读序列化复用精确输出，避免近似显示造成精度损失。
   std::string serdeToReadable() const { return toString(); }
-  // 反序列化保留解析错误，交由上层决定是否接受配置。
+  // 可读反序列化先解析临时值，Serde 只在转换成功后替换目标对象。
   static Result<Size> serdeFromReadable(std::string_view input) { return from(input); }
   // 以两位小数显示较大容量，仅供估读。
   std::string around() const { return around(value_); }
@@ -79,7 +79,7 @@ class Size {
   // 按字节数的有效位数选单位，允许显示时舍入。
   static std::string around(uint64_t s);
 
-  // 用无符号最大值表示无限，该数值输出时也会变成特殊字符串。
+  // 最大值经 toString 输出为 infinity，是否允许该值由配置项另行校验。
   static constexpr Size infinity() { return std::numeric_limits<uint64_t>::max(); }
 
  private:
