@@ -16,12 +16,12 @@
 
 namespace hf3fs::migration::server {
 
-// 对外承载迁移和 Core 两组 RPC，对管理端则以客户端身份维护会话。
+// 注册迁移和 Core 两个 RPC 服务，向管理端续期时使用客户端身份。
 class MigrationServer : public net::Server {
  public:
   // 单阶段应用用此名称生成日志配置，迁移 RPC 的注册名另由协议指定。
   static constexpr auto kName = "Migration";
-  // 声明进程的节点角色，启动时构造会话载荷也显式指定 CLIENT。
+  // 单阶段应用不读取这个角色常量，beforeStart 构造会话时显式指定 CLIENT。
   static constexpr auto kNodeType = flat::NodeType::CLIENT;
 
   // 这里定义服务自己的公共配置，当前入口的 OnePhaseApplication 使用其模板内部的 CommonConfig。
@@ -41,7 +41,7 @@ class MigrationServer : public net::Server {
 
   // 应用配置的 server 子树同时提供入站监听参数和访问集群所需的客户端参数。
   struct Config : public ConfigBase<Config> {
-    // 基类按这里的组配置建立监听器，再按服务名把实现分配给对应组。
+    // 基类按组准备监听器，注册时按配置顺序选取首个声明该服务名的组。
     CONFIG_OBJ(base, net::Server::Config, [](net::Server::Config &c) {
       // 先分配两个组，后续分别按下标设置迁移和管理入口。
       c.set_groups_length(2);
@@ -54,7 +54,7 @@ class MigrationServer : public net::Server {
       c.groups(1).set_network_type(net::Address::TCP);
       // 管理请求默认经 9000 端口进入。
       c.groups(1).listener().set_listen_port(9000);
-      // 让基类为该组选用独立线程池，避免与默认迁移组共用处理线程。
+      // 默认迁移组使用主线程池，Core 与其他启用此选项的组共用另一套线程池。
       c.groups(1).set_use_independent_thread_pool(true);
       // 用 CoreServiceBase 声明的协议名匹配管理服务。
       c.groups(1).set_services({"Core"});
@@ -63,7 +63,7 @@ class MigrationServer : public net::Server {
     CONFIG_OBJ(background_client, net::Client::Config);
     // 客户端角色默认自动刷新路由和续期会话，关闭服务节点的自动心跳。
     CONFIG_OBJ(mgmtd_client, ::hf3fs::client::MgmtdClientForClient::Config);
-    // 存储工厂按这里的实现类型选择并启动相应客户端。
+    // 默认 RPC 实现启动时要求管理客户端已有可用的路由快照。
     CONFIG_OBJ(storage_client, storage::client::StorageClient::Config);
   };
 

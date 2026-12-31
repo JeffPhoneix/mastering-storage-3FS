@@ -14,9 +14,9 @@ class MigrationService : public serde::ServiceWrapper<MigrationService, Migratio
 // 方法借用本次调用的上下文和已解码请求，协程将响应或错误交回分派层。
 #define DECLARE_SERVICE_METHOD(METHOD, REQ, RESP) CoTryTask<RESP> METHOD(serde::CallContext &, const REQ &req)
 
-  // 方法 1 接收启动或停止命令，当前均返回未实现错误，调用方拿不到作业编号。
+  // 方法 1 对所有命令均返回 kNotImplemented，重发也不会创建或停止作业。
   DECLARE_SERVICE_METHOD(enqueue, JobReq, JobRsp);
-  // 方法 2 接收作业筛选条件，当前返回未实现错误，调用方不能据此判定没有匹配项。
+  // 方法 2 返回 kNotImplemented，调用方不能将其当作查询成功但列表为空。
   DECLARE_SERVICE_METHOD(list, ListJobsReq, ListJobsRsp);
 
 #undef DECLARE_SERVICE_METHOD
