@@ -30,7 +30,7 @@ struct BlobUsrbioRecord {
   std::string name;
   // 读时接收对象内容，写时提供完整对象，删除时保持空指针。
   uint8_t *data = nullptr;
-  // 记录扣除头部和填充后的字节数，读到文件尾时实际返回量可以更小。
+  // 扣除头部和填充后，剩余字节数是读缓冲容量或整对象写入量，删除时为零。
   uint32_t dataLen = 0;
   // 保存读区间在对象内的起点，与记录内部的数据偏移分别计算。
   uint32_t blobOff = 0;  // READ only: the IO's file offset
@@ -41,11 +41,9 @@ inline Result<BlobUsrbioRecord> parseBlobUsrbioRecord(uint8_t *record,
                                                       uint64_t length,
                                                       uint64_t fileOff,
                                                       bool forRead) {
-  // 用本地结构承接固定头，后续判断都针对这份副本。
   hf3fs_blob_io header;
   // 空地址或不足一个完整头时不能解引用提交者的记录。
   if (!record || length < sizeof(header)) {
-    // 用参数错误结束这一项，避免越界读取名称数组。
     return makeError(StatusCode::kInvalidArg, "blob usrbio record shorter than its header");
   }
   // 一次复制包含名称的整个头，后续共享内存改写不会改变已取出的控制字段。
@@ -58,7 +56,7 @@ inline Result<BlobUsrbioRecord> parseBlobUsrbioRecord(uint8_t *record,
   switch (header.op) {
     // 读请求允许指定对象内的起始字节。
     case HF3FS_BLOB_IO_READ:
-      // 写环的打开权限不能用来向缓冲区读取对象。
+      // 即使控制文件以读写方式打开，写环也不能提交读操作。
       if (!forRead) return makeError(StatusCode::kInvalidArg, "blob usrbio read on a write ring");
       break;
     // 普通写允许替换已有名称。
@@ -78,7 +76,6 @@ inline Result<BlobUsrbioRecord> parseBlobUsrbioRecord(uint8_t *record,
   }
   // 空名称无法指定目录中的对象。
   if (header.name_len == 0) {
-    // 将空名称作为参数错误，与超长名称分开报告。
     return makeError(StatusCode::kInvalidArg, "empty blob name");
   }
   // 复制名称前先限制长度，防止读取越过头中的定长数组。
@@ -99,17 +96,15 @@ inline Result<BlobUsrbioRecord> parseBlobUsrbioRecord(uint8_t *record,
   const uint64_t dataOff = header.data_off ? header.data_off : sizeof(header);
   // 拒绝把控制字段当作读写载荷的重叠布局。
   if (dataOff < sizeof(header)) {
-    // 避免读数据覆盖记录头或写入时将头部误作对象内容。
     return makeError(StatusCode::kInvalidArg, "blob usrbio data overlaps the header");
   }
   // 起点允许等于末尾以表达空数据，超过末尾会使后续无符号减法下溢。
   if (dataOff > length) {
-    // 数据区起点超出本次提交范围时不构造指针。
     return makeError(StatusCode::kInvalidArg, "blob usrbio data starts past the record");
   }
   // 从总长扣除数据起点之前的所有字节，填充不参与对象传输。
   const uint64_t dataLen = length - dataOff;
-  // 先确认偏移可表示，再用剩余容量判断区间末端，避免加法溢出。
+  // 对象偏移加数据区字节数不能超过 UINT32_MAX，读请求在按对象末尾裁剪前就要通过检查。
   if (fileOff > kBlobUsrbioMaxLength || dataLen > kBlobUsrbioMaxLength - fileOff) {
     // 区间超限时返回文件过大，禁止窄化后绕回对象开头。
     return makeError(MetaCode::kFileTooLarge, "blob usrbio addresses at most 4 GiB of a blob");
@@ -120,7 +115,6 @@ inline Result<BlobUsrbioRecord> parseBlobUsrbioRecord(uint8_t *record,
   parsed.dataLen = uint32_t(dataLen);
   // 对象起点取自提交项的文件偏移，独立于头部填充。
   parsed.blobOff = uint32_t(fileOff);
-  // 将已验证的控制信息和借用的数据视图一起交给准备阶段。
   return parsed;
 }
 

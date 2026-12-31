@@ -31,7 +31,7 @@ namespace hf3fs::fuse {
 std::chrono::nanoseconds boottimeNow();
 
 // Unsealed put sessions, counted independently of the directory cache.
-// 按增量统计未封口的写会话，创建时加一，封口时减一。
+// 统计路径写句柄尚未结束的会话，自动提交空代后仍计入，直通写不计入。
 void countBlobSessions(int64_t delta);
 
 // Own the real addressing/ACL snapshot independently of the normal inode
@@ -129,9 +129,9 @@ struct BlobDeleteFileHandle : VirtFileHandle {
   flat::UserInfo ui;
   // Serializes commits, including their completion notification. No data buffers
   // are acquired, so holding this mutex across deletion cannot block put staging.
-  // 串行化同一打开上的同步调用，首个提交者等名称失效通知完成后才交锁。
+  // 同一打开的显式同步共用此锁，删除成功或名称已缺失时还要等失效通知回调返回才解锁。
   folly::coro::Mutex mtx;
-  // 未设置时尚无可重放结果，一旦保存提交成功或错误就不再重复删除。
+  // 锁内只读预检失败仍可再试，一旦进入 commit，后续显式同步连失败结果也会重放。
   std::optional<Result<Void>> result;
 };
 
@@ -169,7 +169,7 @@ struct BlobPutContext {
   // while `finalizing` is false (reads/writes reject finalizing first), so
   // once the runner has flipped `finalizing` those fields are frozen and
   // commitPut/abortAndSeal may read them and call `session` without the lock.
-  // 首写认领和收尾权交接在锁内完成，数据提交在锁外等待缓冲池以避免循环等待。
+  // 读写可能持有池中缓冲区等这把锁，收尾者须解锁后再借缓冲区，自动空提交无需借用，可持锁完成。
   folly::coro::Mutex mtx;
   // 当前代的写入状态由句柄独占，空代发布后的首写会换入新的会话。
   blobdir::BlobDirectory::PutSession session;
@@ -190,7 +190,7 @@ struct BlobPutContext {
   // An AUTO zero-write flush successfully completed its empty commit. With no
   // owner, session still holds that closed empty put; the first write replaces
   // it with a fresh replacement session. Published E survives a failed continuation.
-  // 记录自动模式下空提交已成功返回，尚无首写时重复关闭无需重发。
+  // 自动空提交成功后，首写前的 flush 不再提交，显式同步可直接封口，若先写入则另开替换会话。
   bool emptyPublished = false;
   // 区分主动放弃与正常提交，避免向同步调用者误报发布成功。
   bool aborted = false;
@@ -202,11 +202,11 @@ struct BlobPutContext {
   // `session` while finalizing. Release can also become an abort runner.
   // 收尾者在解锁前置位，之后读写被拒绝，其他同步者等待同一结果。
   bool finalizing = false;
-  // 封口者写定结果并解锁后发出一次通知，等待者可直接读取终态。
+  // sealPut 写定结果并解锁后唤醒等待者，release 直接放弃未收尾的自动写时不走此通知。
   folly::coro::Baton finalDone;
   // the session owner: the lock_owner of the first write; nullopt = no write
   // yet. Non-owner writes are rejected, non-owner flushes are no-ops
-  // 首次写入的锁所有者标识决定后续写权限和哪次关闭有权结束会话。
+  // 首写认领后，收尾前拒绝其他 lock_owner 的写并忽略其 flush，显式同步无需匹配所有者。
   std::optional<uint64_t> owner;
   // CLOCK_BOOTTIME at the first write: the session age cap must keep
   // counting across suspend, which CLOCK_MONOTONIC does not
@@ -427,7 +427,7 @@ class BlobDirTable {
 
   // 检查自目录确认请求发起以来是否仍在允许复用的时长内。
   bool dirFresh(meta::InodeId dir, std::chrono::nanoseconds maxAge);
-  // 仅接受仍有链接的对象目录，按请求起点更新存活记录。
+  // 仅接受仍有链接的对象目录，返回真只确认类型和链接，调用者另判本次查询是否超时。
   bool confirmDir(const meta::Inode &inode, std::chrono::nanoseconds requestedAt);
   // 清除目录存活凭据，使下次检查重新请求元数据。
   void invalidateDir(meta::InodeId dir);

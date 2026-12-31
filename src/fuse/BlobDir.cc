@@ -49,7 +49,7 @@ std::shared_ptr<const BlobDeleteEntry> BlobDeleteSessionTable::get(meta::InodeId
   auto locked = state_.lock();
   // 只查本次会话的编号，不按名称匹配其他删除请求。
   auto it = locked->entries.find(ino);
-  // 已遗忘时返回空指针，命中则由返回值维持锁外访问期间的寿命。
+  // 即使内核已遗忘目录项，打开引用仍能保留会话，两份引用都归还后才查不到。
   return it == locked->entries.end() ? nullptr : it->second.entry;
 }
 
@@ -80,7 +80,7 @@ void BlobDeleteSessionTable::release(meta::InodeId ino, uint64_t n) {
   }
 }
 
-// 把真实目录绑定到虚拟入口，同一入口的重复查找共享最新快照。
+// 重复查找只给已有入口增加引用，传入的目录即使权限有变也须经 updateAcl 才能替换快照。
 std::shared_ptr<const meta::Inode> BlobPortalTable::bind(const meta::Inode &dir) {
   // 表锁覆盖首次创建和引用递增，避免与最后一次释放交错。
   auto locked = dirs_.lock();
@@ -157,7 +157,7 @@ bool BlobPortalTable::updateAcl(const meta::Inode &dir, SteadyTime requestedAt) 
   }
   // 即使权限相同也推进时间，阻止更旧的不同权限随后覆盖。
   it->second.aclUpdatedAt = requestedAt;
-  // 权限未变时沿用现有副本，避免无谓的替换和通知。
+  // 权限相同就保留整个旧副本，单独变化的数据布局也不会在这里刷新。
   if (it->second.inode->acl == dir.acl) {
     // 只更新时间的回复不触发入口属性失效。
     return false;
@@ -395,7 +395,7 @@ std::pair<std::shared_ptr<BlobInode>, BlobAttrs> BlobDirTable::bindObserved(
   auto attrs = attrsLocked(*inode);
   // A conflicting negative observation must not hide this successful lookup/list.
   // Preserve the shared cache; needsRefresh makes the reply expire immediately.
-  // 并发缺失观测使共享属性为空且待刷新时，仍需回答本次成功查找。
+  // 冲突时优先用缓存中仍有的属性，只有缓存记为缺失时才借本次成功观测回答查找。
   if (!attrs.attr && attrs.needsRefresh) {
     // 仅给回复副本补回本次查到的属性，保持共享缓存的冲突状态。
     attrs.attr = attr;
@@ -462,7 +462,7 @@ BlobAttrs BlobDirTable::attrs(const BlobInode &inode, const std::optional<BlobAt
   auto locked = state_.lock();
   // 先按普通或私有身份选择默认属性。
   auto attrs = attrsLocked(inode);
-  // 只有普通缓存仍待刷新且调用方有成功观测时才采用临时回复。
+  // 单项属性查询遇到冲突时，即使普通缓存仍有旧值，也优先用调用方刚查到的属性回复。
   if (attrs.publication == Publication::Normal && attrs.needsRefresh && observed) {
     // 替换回复副本，不把冲突观测直接写进共享属性。
     attrs.attr = observed;
@@ -505,7 +505,7 @@ VirtAttrBatch BlobDirTable::getChildrenAttrs(std::span<const meta::InodeId> vino
       if (it == locked->byVino.end()) continue;
       // 复制共享指针，锁外组装属性时仍可访问名称条目。
       auto inode = it->second;
-      // 只枚举普通且有属性的对象，跳过私有会话及已删除名称。
+      // 只接收普通编号且缓存有值的项，待刷新项也可占槽，稍后将其属性有效期置零。
       if (inode->publication_ != Publication::Normal || !inode->entry->cache.attr) continue;
       // 先登记可供回滚定位的编号，再增加对应引用。
       batch.attrs[i].emplace().id = vinos[i];
@@ -622,13 +622,13 @@ void BlobDirTable::unbindName(meta::InodeId dir,
   if (it == locked->names.end()) return;
   // 读取该名称最新的本地修订和版本。
   auto &entry = *it->second;
-  // 若删除期间已有不同版本的更新，不能让旧删除结果抹去后来的绑定。
+  // 删除只返回 UUID，按序号零比较，删除期间缓存若已记下同一 UUID 的带序号修订也要保留。
   if (entry.cache.revision > observedAt && entry.cache.attr &&
       entry.cache.attr->version() != blobdir::BlobVersion{removedGeneration}) {
     // 保留并发更新的属性，不为这次迟到的删除发通知。
     return;
   }
-  // 排除新版本后用当前修订确认缺失，即使期间曾再次观测到被删代次。
+  // 用当前表修订号合并缺失，让并发读回的被删版本直接清空，避免被当作冲突而只标记待刷新。
   changed = observeLocked(*locked, entry, {}, locked->revision);
 }
 
@@ -686,7 +686,7 @@ void BlobDirTable::commitSuperseded(const BlobInode &inode, const Uuid &observed
   if (binding.publication_ == Publication::Pending) binding.publication_ = Publication::Revoked;
   // 仅检查该名称本地仍保留的索引属性。
   auto &cache = binding.entry->cache;
-  // 没有缓存或缓存已离开先前观测的无序号代次时，不覆盖更近的结果。
+  // 只有缓存仍等于首次冲突所见的 UUID 且序号为零时才标记待刷新。
   if (!cache.attr || cache.attr->version() != blobdir::BlobVersion{observedBefore}) return;
   // 旧版本已不足以代表当前名称，下次使用需重新查询。
   cache.needsRefresh = true;
@@ -760,7 +760,7 @@ bool BlobDirTable::confirmDir(const meta::Inode &inode, std::chrono::nanoseconds
     // 乱序成功回复只保留较晚的请求起点，不让旧回复缩短已确认窗口。
     it->second = std::max(it->second, requestedAt);
   }
-  // 表示目录类型和链接有效，调用者还会检查回复本身是否超时。
+  // 普通查找可顺带登记这次确认，ensureBlobDirAlive 在有效期为正时还会检查本次查询耗时。
   return true;
 }
 
@@ -784,7 +784,7 @@ VirtAttrs blobEntryAttrs(const BlobInode &inode, const blobdir::BlobDirectory::B
   attrs.mode = S_IFREG | 0444 | (acl.perm.toUnderType() & 0222);
   // 继承目录属主，使内核按相同身份解释属主权限。
   attrs.uid = acl.uid.toUnderType();
-  // 继承目录属组，使组权限与目录一致。
+  // 沿用目录属组，组读位固定开启，组写位取自上面的目录权限快照。
   attrs.gid = acl.gid.toUnderType();
   // 使用本次版本的逻辑字节数，不包含索引和分块开销。
   attrs.length = attr.length;

@@ -51,7 +51,8 @@ CoTryTask<uint64_t> readOne(FuseClients &d, const meta::UserInfo &ui, const Op &
     // 超限时在读取数据前退出，防止回填总长时截断。
     co_return makeError(MetaCode::kFileTooLarge, "blob exceeds the 4 GiB USRBIO limit");
   }
-  // 按快照分块读入注册区，缺块或短读时下层复查索引以区分版本失效与数据异常。
+  // 各切片读足就返回该版本的数据，只有缺块或切片长度不符才复查索引。
+  // 复查发现名称消失或版本变化时，完成项报告 -ESTALE，本项不会换代重读。
   auto read = co_await d.blobDir->readBlob(ui,
                                            op.dir->id,
                                            layout,
@@ -73,7 +74,7 @@ CoTryTask<uint64_t> readOne(FuseClients &d, const meta::UserInfo &ui, const Op &
 // A whole-blob put straight from the ring buffer.
 // 一个写提交项自带完整载荷，在同一协程内创建会话并尝试发布索引。
 CoTryTask<uint64_t> putOne(FuseClients &d, const meta::UserInfo &ui, const Op &op) {
-  // 从创建会话之前开始计时，准备布局和写数据的耗时都计入上限。
+  // 从准备创建会话开始计时，不计入此前等待执行名额和校验记录的时间。
   const auto started = boottimeNow();
   // 从同一目录快照取得索引布局和新对象可用的数据布局。
   const auto &dir = op.dir->asDirectory();
@@ -95,11 +96,11 @@ CoTryTask<uint64_t> putOne(FuseClients &d, const meta::UserInfo &ui, const Op &o
   // session age cap the scrub's stale-uuid TTL relies on, and, as puts bypass meta, an
   // index only in a directory confirmed alive after the data phase, or directory GC
   // could miss it.
-  // 直接借用注册区提交整对象，满足条件时首块可与索引合批发送。
+  // 首块与索引同链且允许合批时，只先写其余块，首块直接借用注册区随索引提交。
   auto committed =
-      // 下层在数据阶段结束后、条件写索引前调用此检查，拒绝时关闭会话并清理本代。
+      // 数据准备完成后只检查一次，拒绝时关闭会话并尽力清理本代，后续索引重试不再调用此检查。
       co_await session->commitWhole(op.record.data, op.record.dataLen, op.io->buffer, [&]() -> CoTryTask<void> {
-        // 使用包含系统休眠的时长判断是否超过清理策略允许的写入窗口。
+        // 在查询目录存活状态前比较会话年龄，系统休眠也计入，恰好等于上限仍可继续。
         if (boottimeNow() - started > d.config->blob_dir().max_put_duration()) {
           // 超时阻止本代进入索引，避免过老的数据重新变得可见。
           co_return makeError(MetaCode::kOperationTimeout, "blob put exceeded max_put_duration");
@@ -114,22 +115,22 @@ CoTryTask<uint64_t> putOne(FuseClients &d, const meta::UserInfo &ui, const Op &o
   }
   // 其他提交错误原样上报，这里不自行重发或清除结果未定的数据。
   CO_RETURN_ON_ERROR(committed);
-  // 协议返回已发布或被并发写取代都按整笔写成功计数，不保证本代仍是当前值。
+  // 普通覆盖若在条件写冲突中先后见到两个不同的已有代，也按整笔成功返回，本代可能从未发布。
   co_return op.record.dataLen;
 }
 
 // 删除直接作用于名称索引，无需创建由文件句柄持有的删除会话。
 CoTryTask<uint64_t> deleteOne(FuseClients &d, const meta::UserInfo &ui, const Op &op) {
-  // 下层按读到的代次条件删除索引，遇到代次竞争可重新读取并有限重试。
+  // 条件删除遇到标签不匹配才重读索引，最多尝试八轮，最终删掉的可能是重读时看到的新代。
   auto removed = co_await d.blobDir->removeBlob(ui, op.dir->id, op.dir->asDirectory().layout, op.record.name);
   // 存储失败或不支持的索引版本保留原错误。
   CO_RETURN_ON_ERROR(removed);
-  // 空结果表示名称原本不存在或另一删除已先完成。
+  // 名称缺失、并发删除先完成或去重应答未确认删掉索引时，都拿不到被删代的 UUID。
   if (!*removed) {
     // 环接口向调用者明确报告未找到目标。
     co_return makeError(MetaCode::kNotFound, "blob not found");
   }
-  // 删除成功不传输对象载荷，完成字节数为零。
+  // 零字节表示已删索引，旧代数据只尽力清理，直通路径也不主动使内核名称缓存失效。
   co_return 0;
 }
 
@@ -186,7 +187,7 @@ CoTryTask<Op> prepare(const meta::UserInfo &ui, bool forRead, BlobUsrbioIo &io, 
   const auto access = record->op == HF3FS_BLOB_IO_READ
                           ? meta::AccessType::EXEC
                           : meta::AccessType(meta::AccessType::WRITE | meta::AccessType::EXEC);
-  // 每项都核对环用户是否持有方向匹配的控制文件打开记录，不能只信提交的编号。
+  // 即使关闭 usrbio_enforce_access，这里也逐项要求环用户有相应方向的打开记录，检查后不持有打开凭据。
   if (!rcinode->userOpens.allows(ui.uid, forRead)) {
     // 缺少相应打开权限时禁止凭虚拟编号访问该目录。
     co_return makeError(MetaCode::kNoPermission, "the ring's user does not hold the blob usrbio file open");
@@ -203,11 +204,10 @@ CoTryTask<Op> prepare(const meta::UserInfo &ui, bool forRead, BlobUsrbioIo &io, 
 CoTask<void> processBlobUsrbio(const meta::UserInfo &ui, bool forRead, std::span<BlobUsrbioIo> ios) {
   // 复用当前挂载实例的对象客户端、目录存活缓存和配置。
   auto &d = AsyncFuse::getFuseClientsInstance();
-  // 对象目录功能不可用时跳过整批解析与存储访问。
+  // 未启用对象目录、未协商原子截断或启用了内核写回缓存时，整批对象请求都不可用。
   if (!d.blobDirActive()) {
     // 为每个提交项填写未找到，避免默认的零值被误当成成功。
     for (auto &io : ios) io.result = -static_cast<ssize_t>(MetaCode::kNotFound);
-    // 所有结果已填妥，交还外层完成队列。
     co_return;
   }
   // 仅收集通过记录和权限校验的操作。
@@ -234,9 +234,9 @@ CoTask<void> processBlobUsrbio(const meta::UserInfo &ui, bool forRead, std::span
   std::vector<CoTask<void>> tasks;
   // 只为通过准备的操作预留协程任务位置。
   tasks.reserve(ops.size());
-  // 每个有效对象生成一个任务，块级合批由存储客户端完成。
+  // 每条有效记录独立执行，同名操作也不串行，有先后依赖时应用须等前一项完成再提交。
   for (const auto &op : ops) tasks.push_back(runOne(d, ui, op));
-  // 限制本作业的在途任务数并等到全部结束，随后 IoRing 才归并结果并发布完成通知。
+  // 等所有对象任务写回后返回，IoRing 还要等普通文件分支结束，才按原下标覆盖该分支可能写入的批次错误。
   co_await folly::coro::collectAllWindowed(std::move(tasks), kConcurrency);
 }
 

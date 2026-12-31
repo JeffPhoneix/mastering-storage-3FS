@@ -27,9 +27,9 @@ struct BlobUsrbioIo {
   uint8_t *record = nullptr;
   // 记录总字节数包含固定头、可选填充和数据区。
   uint64_t length = 0;
-  // 注册范围由外层作业维持，分块读写用它定位数据区对应的内存。
+  // IoRing 已为整条记录取得同一注册块的句柄，作业持有共享映射，分块读写只借用此指针。
   storage::client::IOBuffer *buffer = nullptr;
-  // 完成值只计算对象数据字节，删除成功为零，失败保留负的内部状态码。
+  // 成功只计对象数据字节，删除返回零，失败的负内部状态码由 IoRing::completeSqes 转成负 errno。
   ssize_t result = 0;  // bytes or a negative status code, like IoRing results
 };
 
@@ -41,7 +41,7 @@ inline bool isBlobUsrbio(uint64_t fileIid) {
 
 // Serve a ring job's blob submissions concurrently through the single-blob APIs, on
 // behalf of the ring owner `ui`. Read rings accept READ records, write rings PUT/PUT_EXCL/DELETE records.
-// 调用方须保留整批描述和注册内存直到协程返回，逐项错误从各自的结果字段读取。
+// IoRing 保留描述和注册内存直到协程返回，应用须等取回对应完成项后才能复用记录。
 CoTask<void> processBlobUsrbio(const meta::UserInfo &ui, bool forRead, std::span<BlobUsrbioIo> ios);
 
 }  // namespace hf3fs::fuse
