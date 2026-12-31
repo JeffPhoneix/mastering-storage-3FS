@@ -69,13 +69,13 @@ namespace hf3fs::net {
 namespace {
 // 按设备端口和区域记录活动状态，活动取一，非活动取负一。
 monitor::ValueRecorder deviceCnt("common.ib.devicecnt", {});
-// 同一设备每次成功注册加一，成功注销减一，用于观察仍在使用的 MR 数量。
+// 按设备统计已注册且未成功注销的 MR，缓冲块回池后保留的注册也计在内。
 monitor::CountRecorder mrcnt("common.ib.mrcnt", {}, false);
 // 按注册区字节数累计增减，同一段内存在多台设备上分别计入。
 monitor::CountRecorder mrSize("common.ib.mrsize", {}, false);
 // 注册失败按 errno 归类，注销失败按 verbs 返回码归类。
 monitor::CountRecorder mrError("common.ib.mrerr");
-// 仅成功注册的调用会记录从开始到拿到句柄的耗时。
+// 仅成功注册时采样，纳秒数还包含驱动返回后到记录耗时前的日志和计数开销。
 monitor::LatencyRecorder mrLatency("common.ib.mr_reg_latency");
 // 按事件类别及受影响的设备或端口累计异步通知。
 monitor::CountRecorder events("common.ib.events");
@@ -172,21 +172,15 @@ Result<RoCEv2GIDResult> queryAllRoCEv2GIDs(const IBDevice &device,
   // Keep the existing connection-path scan budget; diagnostics dump the full table.
   // 以端口表长和三十二项中的较小值为界，超出范围的地址不参与建连。
   for (int index = 0; index < std::min(gidTableLength, 32); index++) {
-    // 每轮清空地址，避免把上一个槽位的值带入本轮筛选。
+    // 扩展接口同时返回地址和类型，旧接口先排除无效地址再补查类型。
     ibv_gid gid{};
-    // 类型暂置零，确认是 RoCEv2 后才允许入选。
     uint32_t gidType = 0;
 #if HF3FS_HAVE_IBV_QUERY_GID_EX
-    // 扩展查询通过同一条目返回地址和协议类型。
     ibv_gid_entry entry{};
-    // 使用设备上下文、物理端口与当前下标读取完整条目。
     auto ret = ibv_query_gid_ex(device.context(), portNum, index, &entry, 0);
-    // 取出网络字节序的地址供后续 IP 分类。
     gid = entry.gid;
-    // 直接使用扩展接口给出的类型，无需再次访问驱动。
     gidType = entry.gid_type;
 #else
-    // 兼容旧版 verbs，先取出地址再为有用的条目补查类型。
     auto ret = ibv_query_gid(device.context(), portNum, index, &gid);
 #endif
     // 查询失败时先区分空槽与会使本次扫描失效的错误。
@@ -451,7 +445,7 @@ Result<std::vector<IBDevice::Ptr>> IBDevice::openAll(const IBConfig &config) {
     ib2net = std::map<IBDevPort, NetDev>();
   }
 
-  // 读取 IfAddrs 缓存的首次加载结果，供本轮所有设备共用。
+  // IfAddrs::load 连首次失败也会缓存，同一进程重启管理器不会重新枚举接口地址。
   auto ifaddrs = IfAddrs::load();
   // 接口地址加载错误与缺少个别接口映射不同，会中止初始化。
   if (ifaddrs.hasError()) {
@@ -684,7 +678,7 @@ Result<IBDevice::Ptr> IBDevice::open(ibv_device *dev,
              portNum,
              magic_enum::enum_name(portAttr.state),
              config.skip_inactive_ports());
-    // 关闭跳过策略时，非活动端口也可入表等待后续刷新。
+    // 允许保留非活动端口时仍需通过后续探测，RoCE 端口此时就必须有可用 GID。
     if (inactive && config.skip_inactive_ports()) {
       // 被跳过的端口不会进入后台巡检范围。
       continue;
@@ -867,7 +861,7 @@ Result<IBPort> IBDevice::openPort(size_t portNum,
   }
   // 在该端口读锁下比较关键字段，条件求值结束即释放读锁。
   if (!comparePortAttr(attr, *ports_.at(portNum).attr.rlock())) {
-    // 检测到变化后在写锁内重新查询并更新共享状态，刷新失败则中止建连。
+    // 写锁内重查只更新共享缓存，失败则中止建连，成功也不替换本次快照中的 attr。
     RETURN_ON_ERROR(updatePort(portNum));
   }
 
@@ -996,12 +990,12 @@ Result<IBPort> IBDevice::openPort(size_t portNum,
     // 若设备已失效，放弃本次选择且不改写调用方的区域输出。
     return makeError(RPCCode::kIBDeviceNotFound, fmt::format("device {} has failed", name_));
   }
-  // 只有需要通告本地实际区域的调用方才提供输出指针。
+  // 客户端将此结果填入 connect.zone，服务端收到空串时仍可从客户端 GID 推断区域。
   if (chosenZone) {
     // 写回命中的名称，默认回退和原生 IB 都会清空输出。
     *chosenZone = std::move(selectedZone);
   }
-  // 快照持有设备并使用首次查询的属性，套接字随后还会检查端口活动性。
+  // 套接字先按快照检查活动性，登记新 QP 时才按掉线策略复查端口缓存。
   return IBPort(shared_from_this(), portNum, attr, rocev2Gid);
 }
 
@@ -1125,7 +1119,7 @@ ibv_mr *IBDevice::regMemory(void *addr, size_t length, int access) const {
     // 用设备名和系统错误号记录失败，不增加在用区域数。
     mrError.addSample(1,
                       {{monitor::TagKey::kInstance, name()}, {monitor::TagKey::kTag, folly::to<std::string>(errno)}});
-    // RDMABuf 据此停止逐设备注册，BufferMem 则将其转换为 RDMA 错误。
+    // 多设备注册在此中止，临时 Inner 析构时逐一尝试注销已有 MR，套接字的 BufferMem::create 则返回 kRDMAError。
     return nullptr;
   }
 
@@ -1138,7 +1132,7 @@ ibv_mr *IBDevice::regMemory(void *addr, size_t length, int access) const {
   mrSize.addSample(length, tag);
   // 统计注册开销，此时尚未向 QP 提交数据传输。
   mrLatency.addSample(SteadyClock::now() - begin, tag);
-  // 调用方保存句柄，构造本地散布聚集项时使用 lkey，授权远端时提供 rkey。
+  // rdmaPostWR 按本地设备号取 MR 的 lkey，远端键表则供对端按握手获知的设备号查 rkey。
   return mr;
 }
 
@@ -1153,7 +1147,7 @@ int IBDevice::deregMemory(ibv_mr *mr) const {
     XLOGF(CRITICAL, "IBDevice {} failed to dereg_mr {}, ret {}", name(), (void *)mr, ret);
     // 注销错误以返回码为标签，和注册时读取 errno 的路径区分开。
     mrError.addSample(1, {{monitor::TagKey::kInstance, name()}, {monitor::TagKey::kTag, folly::to<std::string>(ret)}});
-    // 原样交回失败码，由缓冲区析构路径记录异常，本层不重试。
+    // 原样返回非零码，Inner 和 BufferMem 析构时都按 DFATAL 记录，均不重试注销。
     return ret;
   }
 
@@ -1288,7 +1282,7 @@ IBDevice::PortSocketRegistrationPtr IBDevice::registerSocket(ibv_qp *qp, uint8_t
   auto registration = PortSocketRegistrationPtr(new PortSocketRegistration(qp));
   // 与端口扫描复制集合、析构移除条目共用设备级互斥锁。
   auto guard = portSockets_.lock();
-  // 先发布注册项，确保随后取得锁的掉线扫描能够看到它。
+  // 先登记再复查，后续扫描可见此项，若扫描已取走快照则由下方检查补做置错。
   guard->operator[](portNum).insert(registration);
 
   // Serialize this check with closeSocketsOnPort. If a port-down event updated the
@@ -1303,7 +1297,7 @@ IBDevice::PortSocketRegistrationPtr IBDevice::registerSocket(ibv_qp *qp, uint8_t
     auto state = port->second.attr.rlock()->state;
     // 致命故障可能先于逐端口标记，设备标志和端口状态任一异常都需置错。
     if (deviceFailed_ || (state != IBV_PORT_ACTIVE && state != IBV_PORT_ACTIVE_DEFER)) {
-      // 若此前的扫描已结束，在这里补做新 QP 的状态切换。
+      // 若掉线扫描正等待注册表锁，它稍后还可能对同一 QP 再次尝试置错。
       registration->forceQpError();
     }
   }
@@ -1336,7 +1330,7 @@ size_t IBDevice::closeSocketsOnPort(uint8_t portNum) const {
   {
     // 复制期间禁止同一设备上的注册和移除改变集合。
     auto guard = portSockets_.lock();
-    // 只处理收到故障的端口，其他端口连接继续工作。
+    // 本次只取指定端口的登记项，设备致命事件会对每个受管端口分别调用。
     auto it = guard->find(portNum);
     // 没有该端口的记录就没有需要操作的 QP。
     if (it == guard->end()) {
@@ -1410,7 +1404,7 @@ void IBDevice::markPortDown(uint8_t portNum) const {
   }
   // 用端口写锁只改状态字段，保留原有链路参数供之后重新查询。
   port->second.attr.wlock()->state = IBV_PORT_DOWN;
-  // 同步发布该端口的负值状态，查询失败时也能看到掉线记录。
+  // 此时属性写锁已释放，并发刷新可能已恢复活动状态，不能用该指标代替端口缓存判定。
   deviceCnt.set(-1, getPortTags(*this, portNum, port->second.zones));
 }
 
@@ -1497,7 +1491,7 @@ void IBDevice::handleAsyncEvent(const ibv_async_event &event, void (*dumpDevices
         // 在各自的属性写锁下标记掉线并更新该端口的状态值。
         markPortDown(portNum);
       }
-      // 主动置错策略只控制已有连接的处置，不影响故障标志。
+      // 关闭主动置错只跳过这里的逐端口扫描，下方仍会递增全局故障计数。
       if (IBManager::instance().config().close_connections_on_port_down()) {
         // 第二轮逐端口扫描注册快照，此时没有持有任何端口属性锁。
         for (auto &[portNum, _] : ports_) {
@@ -1506,7 +1500,7 @@ void IBDevice::handleAsyncEvent(const ibv_async_event &event, void (*dumpDevices
           XLOGF_IF(CRITICAL, closed != 0, "IBDevice {} force {} sockets on port {} to error", name(), closed, portNum);
         }
       }
-      // 客户端轮询到累计值增加时丢弃连接，非纯 TCP 应用主循环也会请求停止。
+      // Client 发现计数增加会清理全部出入站连接，非纯 TCP 的应用主循环见到非零值就进入退出路径。
       ++IBDevice::fatalEvent;
       break;
     // 单端口故障可通过后续查询恢复，不设置整台设备的永久故障标志。
@@ -1518,7 +1512,7 @@ void IBDevice::handleAsyncEvent(const ibv_async_event &event, void (*dumpDevices
       markPortDown(event.element.port_num);
       // 立即尝试获取最新状态，查询失败不会阻止下方按事件处理旧连接。
       updatePort(event.element.port_num);
-      // 即使重查时链路已恢复，开启策略后仍对本次故障端口执行扫描。
+      // 启用主动置错时，即使重查已恢复活动也会扫描，恢复后到截取快照前新登记的 QP 也可能被置错。
       if (IBManager::instance().config().close_connections_on_port_down()) {
         // 仅尝试置错事件所指端口的 QP，其他端口无需断开。
         auto closed = closeSocketsOnPort(event.element.port_num);
@@ -1830,7 +1824,7 @@ Result<Void> IBManager::startImpl(IBConfig config) {
       // 将底层返回值随初始化错误交回，保留以后再尝试初始化的机会。
       return makeError(RPCCode::kIBInitFailed, msg);
     }
-    // 记录已执行成功的路径，后续设备打开失败也不会撤销此标志。
+    // 非负返回值都会置位，即使本轮稍后启动失败，下次启动也会跳过 ibv_fork_init。
     forkInited = true;
   }
 
@@ -1845,7 +1839,7 @@ Result<Void> IBManager::startImpl(IBConfig config) {
     return makeError(devices.error());
   // 只有探测成功却没有保留设备时才进入空列表分支。
   } else if (devices->empty()) {
-    // 允许无可用设备时继续建立事件循环和管理组件。
+    // 允许空表时仍可完成启动，RDMABuf 的逐设备注册循环也会直接结束，得不到任何设备键。
     if (config_.allow_no_usable_devices()) {
       XLOGF(WARN, "IBManager can't find available device!");
     } else {
@@ -1927,7 +1921,7 @@ void IBManager::reset() {
 
   // 只有套接字管理器创建成功后才有待排空的连接需要处理。
   if (socketManager_) {
-    // 保持事件循环运行，给排空队列最多约五百毫秒等待时间后清除余项。
+    // 事件循环继续处理完成通知，套接字管理器按 500 毫秒预算等待，随后清除剩余排空项。
     socketManager_->stopAndJoin();
     // 撤销管理器持有的共享引用，其他持有者仍可延长对象寿命。
     socketManager_.reset();

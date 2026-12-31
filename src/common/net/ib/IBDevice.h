@@ -53,7 +53,7 @@ class IBConfig : public ConfigBase<IBConfig> {
   // 用 IPv4 地址和前缀长度统一表示本地分区规则与远端地址过滤条件。
   class Network : public folly::CIDRNetworkV4 {
    public:
-    // 配置解析只接受 IPv4 网段，解析失败或地址族不符均返回参数错误。
+    // 只接受 IPv4 网段，非 IPv4 或解析时捕获的 std::runtime_error 转为 kInvalidArg。
     static Result<Network> from(std::string_view str);
     // 保留 Folly 已解析的地址与前缀，供子网匹配直接使用。
     Network(folly::CIDRNetworkV4 network)
@@ -101,7 +101,7 @@ class IBConfig : public ConfigBase<IBConfig> {
   // 单台设备打开失败时允许继续枚举其余设备。
   CONFIG_ITEM(skip_unusable_device, true);
 
-  // 关闭此选项会拒绝区域集合只有 UNKNOWN 的端口所在设备。
+  // 关闭后，任一入选端口只有 UNKNOWN 就拒绝整台设备，选路时也要求两端区域有交集。
   CONFIG_ITEM(allow_unknown_zone, true);
   // 空列表放行全部端口，否则匹配设备名或该端口对应的网络接口名。
   CONFIG_ITEM(device_filter, std::vector<std::string>());
@@ -118,17 +118,17 @@ class IBConfig : public ConfigBase<IBConfig> {
   // CONFIG_ITEM(default_gid_index, uint8_t(0));      // for RoCE
   // 连接未覆盖流量类别时使用此值填写 RoCE 路由参数。
   CONFIG_ITEM(default_traffic_class, uint8_t(0));  // for RoCE
-  // 有原生 IB 匹配项时优先从中选取，否则仍可使用 RoCE。
+  // 启用且本轮有原生 IB 匹配时只在其中选路，即使随后排除全部路径也不改选 RoCE。
   CONFIG_ITEM(prefer_ibdevice, true);              // prefer use ibdevice instead of RoCE device.
   // 控制延迟关闭队列的淘汰水位，积压超过其一点五倍时可跳过排空。
   CONFIG_ITEM(max_draining_sockets, 4096u, ConfigCheckers::checkPositive);
-  // AppInfo 按这些网段筛选远端候选地址，空列表禁用筛选。
+  // 管理器就绪后，AppInfo 按非空网段列表筛选远端地址，无一匹配时清空候选。
   CONFIG_ITEM(remote_address_filter, std::vector<Network>());
   // On a local port-down event (IBV_EVENT_PORT_ERR / IBV_EVENT_DEVICE_FATAL), immediately
   // force all QPs on the affected port to ERROR. Pending work is flushed and transports
   // observe the failure at once, so peers/retries fail over to another NIC instead of
   // waiting out QP timeouts.
-  // 允许掉线事件和周期检查主动将受影响的队列对置为错误状态。
+  // 控制掉线事件、属性刷新及新 QP 登记时的主动置错，关闭后仍会更新端口和设备故障状态。
   CONFIG_ITEM(close_connections_on_port_down, true);
 };
 
@@ -151,9 +151,9 @@ class IBDevice : public std::enable_shared_from_this<IBDevice> {
 
   // 设备表中的端口保留启动时的拓扑信息和可独立刷新的实时属性。
   struct Port {
-    // 对应网络接口的全部 IPv4 地址，缺少接口映射时可为空。
+    // 取自 IfAddrs 首次加载的同名接口 IPv4 记录，刷新端口属性不会更新此表。
     std::vector<folly::IPAddressV4> addrs;
-    // 合并接口地址和 RoCE GID 匹配的区域，供连接双方筛选端口。
+    // 握手直接比较两端的区域集合，默认区域也能参与求交，但未必对应本地 RoCEv2 GID。
     std::set<std::string> zones;
     // 每个端口独立加锁，事件和轮询更新时读者只能取到完整的属性快照。
     mutable folly::Synchronized<ibv_port_attr> attr;
@@ -195,13 +195,13 @@ class IBDevice : public std::enable_shared_from_this<IBDevice> {
 
   // RDMABuf 的 MR 和远端密钥数组按设备编号索引，容量固定为四。
   static constexpr size_t kMaxDeviceCnt = 4;
-  // 借用管理器本轮启动的设备列表，停止时列表会清空。
+  // RDMABuf::Inner 注册和析构都遍历此表，需在管理器清表前销毁仍带注册的块。
   static const std::vector<IBDevice::Ptr> &all();
   // 按触发原因记录实时设备和地址，诊断失败不会向调用者抛出异常。
   static void dumpAllDevices(std::string_view reason) noexcept;
   // 服务端用握手请求中的目标设备编号查找本机设备。
   static IBDevice::Ptr get(uint8_t devId) {
-    // 这里只拦截大于列表长度的编号，等于长度时仍会进入 at 的越界检查。
+    // 编号等于设备数时会越过此判断，随后 at 抛出 std::out_of_range，握手方收不到空指针。
     if (all().size() < devId) {
       // 返回空指针让握手服务报告找不到目标设备。
       return nullptr;
@@ -236,7 +236,7 @@ class IBDevice : public std::enable_shared_from_this<IBDevice> {
   //   3. the port's default GID.
   // When `chosenZone` is non-null, it is set to the zone whose GID was actually used
   // (empty when the default GID fell back, or on a non-RoCE port).
-  // 按物理端口号取建连快照，可选输出实际命中的区域，活动性由套接字另行检查。
+  // 成功时才写回 chosenZone，回退到默认 GID 或使用原生 IB 时写空串，活动性由 IBSocket::checkPort 检查。
   Result<IBPort> openPort(size_t portNum,
                           const std::string &zone = "",
                           std::optional<ibv_gid> peerGid = {},
@@ -251,7 +251,7 @@ class IBDevice : public std::enable_shared_from_this<IBDevice> {
   // 按指定端口估算带宽，端口缺失、未激活或编码未知时返回零。
   uint64_t linkSpeedGbps(uint8_t portNum) const;
 
-  // 按字节长度和访问权限注册调用方内存，成功后由调用方保管 MR 并负责注销。
+  // 在本设备保护域注册从 addr 起的 length 字节，失败返回空指针，成功后调用方负责维持内存并注销 MR。
   ibv_mr *regMemory(void *addr, size_t length, int access) const;
   // 传入仍有效的注册句柄，返回 verbs 注销状态，底层缓冲区另由持有者释放。
   int deregMemory(ibv_mr *mr) const;
@@ -285,7 +285,7 @@ class IBDevice : public std::enable_shared_from_this<IBDevice> {
 
   // Registration is serialized with closeSocketsOnPort and immediately errors a new
   // QP if the live port state is already down, preventing a missed port-down event.
-  // QP 创建后按本地端口登记，返回的凭据供析构时清空和移除。
+  // qpCreate 在初始化收发缓冲区前登记 QP，即使后续建连失败，套接字析构也要清空并移除登记项。
   PortSocketRegistrationPtr registerSocket(ibv_qp *qp, uint8_t portNum) const;
   // 从指定端口移除凭据，已复制到扫描快照的引用仍可存在。
   void unregisterSocket(const PortSocketRegistrationPtr &registration, uint8_t portNum) const;
@@ -452,7 +452,7 @@ class IBManager {
 
   // 调用方遍历的是管理器持有的列表，应在停止清空前完成访问。
   const std::vector<IBDevice::Ptr> &allDevices() const { return devices_; }
-  // 按值返回区域到设备及端口的多重映射，副本会继续持有设备。
+  // 索引副本会继续持有设备，握手选路则由 IBQueryRsp::findMatchDevices 直接遍历端口表。
   const std::multimap<std::string, std::pair<IBDevice::Ptr, uint8_t>> zone2port() const { return zone2port_; }
   // 建连和故障路径读取启动时保存的配置。
   const auto &config() const { return config_; }
@@ -476,7 +476,7 @@ class IBManager {
 
   // 保存本次启动参数，供后续 GID 匹配和断链策略查询。
   IBConfig config_;
-  // 最后一个处理器安装完成并建好索引后才置位，无法串行化并发启动。
+  // 监听和索引就绪后置位，清理前复位，调用方仍须串行安排启动和停止。
   std::atomic<bool> inited_ = false;
   // 下标与本地设备编号一致，缓冲区按此顺序注册。
   std::vector<IBDevice::Ptr> devices_;
