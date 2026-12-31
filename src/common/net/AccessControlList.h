@@ -98,7 +98,7 @@ enum class AclIpMode : uint8_t {
 // whitespace and comments alone do not cause a new version or a change log.
 // Still update the file atomically (write to a temp file, then rename) — a
 // half-written file whose prefix happens to be fully valid would be applied as-is.
-// 处理器用节点本地白名单判定连接权限，读请求共享不可变规则快照。
+// 处理器从本地白名单取得对端权限，再按受控方法的读、写或管理要求决定是否放行。
 class AccessControlList {
  public:
   // 配置变更可触发即时重载，服务组另按配置间隔检查文件内容变化。
@@ -111,7 +111,7 @@ class AccessControlList {
     CONFIG_HOT_UPDATED_ITEM(ip_mode, AclIpMode::TCP);  // which peer IP(s) to match, see AclIpMode
     // Background read and validation period. Do NOT hot-update to 0: BackgroundRunner
     // treats a zero interval as "run once and exit", permanently stopping the reload.
-    // 服务组按此周期复查磁盘文件，零间隔会让后台任务执行一次后退出。
+    // 服务组每轮重载后读取间隔，换算为微秒后为零就退出，之后调大间隔也不会重启该任务。
     CONFIG_HOT_UPDATED_ITEM(reload_interval, 5_s);
   };
 
@@ -237,7 +237,7 @@ class AccessControlList {
   mutable std::mutex reloadMutex_;              // serializes reload(), see its comment
   // 读锁只用于复制共享指针，写锁只用于替换指针，遍历旧规则时无需持锁。
   mutable folly::Synchronized<std::shared_ptr<const Snapshot>> snap_;
-  // 从一开始为连接缓存保留零值空槽，每次换入快照后再发布新版本。
+  // 初值 1 让未加载时的拒绝结果也能与空缓存区分，首次发布快照后版本变为 2。
   mutable std::atomic<uint64_t> version_{1};  // bumped on every snapshot swap
 };
 

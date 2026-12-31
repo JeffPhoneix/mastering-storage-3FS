@@ -34,7 +34,7 @@ void ConnectionProbe::start(folly::Executor &executor) {
 
 // 先通知循环停止，再等待可能仍占用连接的回显返回。
 void ConnectionProbe::stopAndJoin() {
-  // 取消可打断轮间睡眠，已进入回显调用的任务会等到正常收尾。
+  // 取消可打断轮间睡眠，已通过发送前检查的任务仍可能发出回显。
   cancel_.requestCancellation();
   // 客户端启动中途失败时可能根本没有投递探测任务。
   if (future_.valid()) {
@@ -62,7 +62,7 @@ CoTask<Void> ConnectionProbe::run() {
     if (!config_.enabled()) {
       // 让下次启用重新选择首轮起点。
       enabled = false;
-      // 关闭前积累的失败不会参与重新启用后的阈值判断。
+      // 清除关闭前的连续失败记录，两次轮询之间短暂关闭又开启则可能跳过此处。
       failures.clear();
     } else {
       // 仅在进入启用状态时重设时间基准，避免每次轮询都推迟首轮。
@@ -87,7 +87,7 @@ CoTask<Void> ConnectionProbe::run() {
         auto result = co_await folly::coro::co_awaitTry(probeRound(failures));
         // 整轮抛出异常时无法用完整结果重建失败表。
         if (result.hasException()) {
-          // 停机引起的中断直接结束循环，无需安排恢复轮次。
+          // 若此时已请求停机，无论异常来自哪里都不再安排下一轮。
           if (cancel_.isCancellationRequested()) {
             break;
           }
@@ -140,7 +140,7 @@ CoTask<void> ConnectionProbe::probeRound(FailureMap &failures) {
 
   // Only this coroutine accesses the map. Rebuilding also drops state for removed
   // connections; weak ownership keys cannot transfer failures to a reused pointer.
-  // 用本轮结果整体替换旧表，已离池的连接自然失去记录。
+  // 只保留本轮返回非零次数的连接，复查后才离池的连接可能在表中多留一轮。
   failures.clear();
   // 按任务输入顺序将每个结果对应回原连接。
   for (size_t i = 0; i < results.size(); ++i) {
@@ -171,28 +171,29 @@ CoTask<uint32_t> ConnectionProbe::probeOne(ConnectionManager::OutcomeTransportRe
 
   // ClientContext only stores tr.get(); keep the strong reference until the RPC
   // completes. Never retry through IOWorker: another connection cannot validate tr.
-  // 上下文只借用裸指针，由局部强引用跨越回显挂起期保活。
+  // 上下文只借用裸指针，局部强引用让原连接在回显挂起期间仍然存活。
   serde::ClientContext ctx(tr);
-  // 单独设置探测选项，避免沿用普通请求的发送重试策略。
+  // 直接绑定连接的上下文使用进程默认选项，下面单独覆盖回显的超时和重试次数。
   UserRequestOptions options;
-  // 给这次回显设置至少一毫秒的等待期限。
+  // 交给传输后才按整毫秒登记响应超时，至少一毫秒，不含等待并发名额的时间。
   options.timeout = std::max(config_.timeout(), Duration(1_ms));
   // 禁止写队列把失败的探测转交其他连接重试，否则无法判断原连接是否可用。
   options.sendRetryTimes = 0;
-  // 回显服务原样返回消息，空字符串即可验证请求和响应链路。
+  // 发送空串，只检查 RPC 返回状态，不比对响应内容。
   serde::echo::Message req{};
-  // 通过前置检查后才开始计时，排队和跳过的任务不计入回显耗时。
+  // 从调用前开始计时，排除等待并发名额和核实连接的耗时。
   auto record = probeRecorder.record(rdmaTags);
   // Waiter owns a reference to an item in the RPC coroutine. Drain the call even
   // during shutdown; stop only prevents further probes and failure-driven closes.
-  // 屏蔽外层取消，响应、发送失败和超时按请求编号竞争取走等待项，只有取到的一方能唤醒调用。
+  // 等待表借用调用协程中的对象，屏蔽外层取消，让应答、发送失败或超时唤醒调用。
+  // 直接绑定传输的调用超时后跳过工作器的 closeIB 和地址降权分支，由下方判断是否失效。
   auto result = co_await co_withCancellation(CancellationToken{}, serde::echo::Service<>::echo(ctx, req, &options));
   // 将正常应答归为成功，保留失败码供统计和失效判断分别使用。
   auto code = result.hasValue() ? StatusCode::kOK : result.error().code();
   // 即使等待期间连接已被移除，也记录本次实际调用的结果。
   record.reportWithCode(code);
 
-  // 挂起期间可能停机、关闭探测或移除连接，重新核对后才允许按失败次数处置。
+  // 回显后复查停机、开关和原连接的池成员身份，分片锁不会一直持有到失效操作。
   if (cancellation.isCancellationRequested() || !config_.enabled() || !ioWorker_.acquireOutcomeTransport(ref)) {
     // 丢弃过期结果，避免把旧连接的失败带入后续轮次。
     co_return 0;
@@ -210,11 +211,12 @@ CoTask<uint32_t> ConnectionProbe::probeOne(ConnectionManager::OutcomeTransportRe
   // 历史次数尚未包含本次失败，比较阈值减一也能处理运行中调低阈值的情况。
   if (failures >= threshold - 1) {
     XLOGF(WARN, "Connection probe failed {} times, invalidate {}: {}", threshold, tr->describe(), result.error());
-    // 记录触发失效的次数，未达阈值的单次失败只计入回显结果。
+    // 记录达到阈值的次数，即使其他线程抢先移除了连接也会计入。
     invalidatedRecorder.addSample(1, rdmaTags);
     // Only this transport is removed. Its existing cleanup handles waiter failure
     // and RDMA path repair; no address-wide drop or new probe-driven connect.
-    // 标记原连接失效并启动读写清理，两侧结束后由等待表唤醒仍绑定它的请求。
+    // 首次置位者摘除原连接，此处不等待读写清理完成。
+    // 写侧先解绑可重发的请求，两侧收尾后等待表才以 kTimeout 唤醒仍绑定的请求。
     tr->invalidate();
     // 已发起清理的连接无需再累加失败次数。
     co_return 0;

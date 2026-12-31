@@ -44,7 +44,7 @@ AccessLevel AccessControlList::match(const Snapshot &snap, const folly::IPAddres
   if (check(snap.admin, "admin")) return AccessLevel::kAdmin;
   // 读写组命中后无需再检查限制更严的只读组。
   if (check(snap.rw, "rw")) return AccessLevel::kRW;
-  // 只读命中允许读方法，写方法由处理器进一步拒绝。
+  // 对标为写的二进制方法，处理器将只读权限转为 kReadOnlyMode，未获授权则返回 kAccessDenied。
   if (check(snap.ro, "ro")) return AccessLevel::kRO;
   // 没有任何白名单规则覆盖该地址，受控方法默认拒绝。
   return AccessLevel::kDenied;
@@ -198,7 +198,7 @@ Result<Void> AccessControlList::reload() const {
   std::lock_guard lock(reloadMutex_);
   // 在取得重载锁后复查开关，等待期间配置可能已经关闭。
   if (!enabled()) {
-    // 停用时不读文件也不清空旧快照，鉴权入口会直接放行。
+    // 停用时保留旧快照，重新启用后若加载失败，仍按上次成功发布的规则鉴权。
     return Void{};
   }
   // 在串行区内复制本轮路径，后续文件读取和错误信息都使用这个值。
@@ -213,7 +213,7 @@ Result<Void> AccessControlList::reload() const {
   // 读取、语法或任一规则校验失败都不能进入发布流程。
   if (loaded.hasError()) {
     // Keep the last good snapshot, or keep denying if none has ever been loaded.
-    // 将具体错误交回调用方，既不替换旧规则也不改变连接缓存键。
+    // 加载错误不推进快照版本，若同时更改了地址模式，连接缓存键仍会变化。
     return makeError(std::move(loaded.error()));
   }
   // 在候选指针仍由加载结果持有时比较两版内容。
@@ -221,13 +221,13 @@ Result<Void> AccessControlList::reload() const {
   // 仅当路径和三组有序网段逐一相等才复用旧版本，数组次序变化也会触发发布。
   if (previous && previous->file == next->file && previous->ro == next->ro && previous->rw == next->rw &&
       previous->admin == next->admin) {
-    // 注释或空白变化不使已有连接重新计算权限。
+    // 仅改文件注释或空白时，已有连接可继续复用同一地址模式下的缓存。
     return Void{};
   }
   // 短持写锁换入完整候选快照，此前复制了旧指针的请求仍能读完旧版。
   *snap_.wlock() = next;
   // Bump AFTER publication so transports observing the new key see the new rules.
-  // 先发布规则再以释放语义推进版本，看到新键的处理器会重新匹配已换入的规则。
+  // 先换快照再发布版本，处理器看到新版本后若需重新匹配，取到的规则不会早于这一版。
   version_.store(nextVersion, std::memory_order_release);
 
   // 仅在实际发布后格式化规则，供变更日志对照两版内容。

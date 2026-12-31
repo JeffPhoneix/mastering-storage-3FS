@@ -35,11 +35,11 @@ class Client {
     CONFIG_OBJ(rdma_control, RDMAControlImpl::Config);
     // 为反向拉取服务提供接收端参数。
     CONFIG_OBJ(rdma_pull, RDMAPullConfig);
-    // 异步请求获取连接和发送后等待响应分别使用此超时时长。
+    // 经工作器发送时，取连接和交付写项后等响应各有一份完整预算。
     CONFIG_HOT_UPDATED_ITEM(default_timeout, kClientRequestDefaultTimeout);
     // 非零时按 RPC 总耗时判断是否记录慢请求。
     CONFIG_HOT_UPDATED_ITEM(default_log_long_running_threshold, kClientRequestLogLongRunningThreshold);
-    // 写队列提取失败请求时按此上限分配额外发送机会。
+    // 限制写队列可将同一请求取出重发的次数，不重试已返回的业务错误。
     CONFIG_HOT_UPDATED_ITEM(default_send_retry_times, kDefaultMaxRetryTimes, ConfigCheckers::checkPositive);
     // 压缩级别为零时客户端不设置请求压缩标志。
     CONFIG_HOT_UPDATED_ITEM(default_compression_level, 0u);
@@ -49,7 +49,7 @@ class Client {
     // whole message packet (see serde::EssentialFlags::CompressPayload). This lets servers cache the
     // compressed payload bytes (e.g. mgmtd's routing info) instead of compressing every response.
     // Old servers ignore the flag and fall back to whole-packet compression.
-    // 请求服务端仅压缩响应载荷，使不同请求能复用相同的压缩内容。
+    // 压缩级别非零时才请求服务端仅压缩响应载荷，便于复用相同的压缩内容。
     CONFIG_HOT_UPDATED_ITEM(default_compress_payload_only, false);
     // 显式要求对端执行 RDMA 控制，节点共享限流也可独立触发该要求。
     CONFIG_HOT_UPDATED_ITEM(enable_rdma_control, false);
@@ -94,13 +94,14 @@ class Client {
   // 析构时收回后台任务，包括只完成部分启动步骤的情况。
   ~Client() { stopAndJoin(); }
 
-  // 按依赖顺序启动反向服务和收发循环，任一步返回错误即停止后续启动。
+  // 启动报错时直接返回，已注册的服务仍在表中，原实例再次启动可能遇到重复服务号。
   Result<Void> start(const std::string &name = "Cli") {
     // 先初始化限流器，若要求节点共享且初始化失败则把错误交还调用方。
     RETURN_AND_LOG_ON_ERROR(rdmaControl_->start());
     // 初始化后共享限流是否就绪可能变化，需重新计算请求标志。
     updateDefaultOptions();
-    // 处理器在此尝试首载白名单，加载失败只记日志，启用且无快照时拒绝受控请求。
+    // 白名单首载失败不阻断启动，启用且无快照时拒绝受控请求。
+    // 客户端没有服务组的周期重载任务，后续可由白名单配置回调触发重载。
     RETURN_AND_LOG_ON_ERROR(processor_.start(name));
     // 复制共享指针供注册时移交，客户端仍需查询控制器状态。
     auto rdmaControl = rdmaControl_;
@@ -133,7 +134,7 @@ class Client {
     }
     // 停止接纳新请求并等待处理器的在途计数归零。
     processor_.stopAndJoin();
-    // 等待收发任务和建连任务结束，停止事件循环并清空连接。
+    // 等待发送重试和建连任务退出，停止事件循环，再释放连接池持有的引用。
     ioWorker_.stopAndJoin();
     // 最后关闭前述组件调度任务所依赖的线程池。
     tpg_.stopAndJoin();
@@ -149,10 +150,10 @@ class Client {
   serde::ClientContext serdeCtx(AddressList serverAddrs) {
     // 强制 TCP 的开关在创建上下文时读取，作用于整组候选地址。
     if (config_.force_use_tcp()) {
-      // 逐个转换地址的传输类型，保留同一端点的候选集合。
+      // 转换后重新排序去重，原先仅协议不同的地址可能合并为一个 TCP 地址。
       serverAddrs = serverAddrs.tcp();
     }
-    // 上下文接管地址列表并借用工作组件和原子选项，每次调用再读取默认值。
+    // 上下文接管地址列表，每次调用仍需从客户端借用工作器和默认选项，不能超出其生命周期。
     return serde::ClientContext(ioWorker_, std::move(serverAddrs), options_);
   }
 
@@ -168,16 +169,16 @@ class Client {
   // 存储客户端在发送拉取式读请求前通过此接收端登记目标缓冲区。
   RDMAPullReceiver &rdmaPullReceiver() const { return *rdmaPullReceiver_; }
 
-  // 普通地址会清空所有包含它的出站端点，地址和端口均为零时按入站地址匹配。
+  // 地址和端口均为零时只移除协议匹配的入站连接，否则清空所有包含该地址的出站组。
   void dropConnections(Address addr) { ioWorker_.dropConnections(addr); }
   // 按完整端点精确定位出站连接集合，避免波及仅共享部分地址的其他端点。
   void dropConnections(const AddressList &endpoint) { ioWorker_.dropConnections(endpoint); }
 
-  // 零地址端口检查入站集合，否则检查包含该地址的各出站端点。
+  // 地址和端口均为零时跨协议检查全部入站连接，否则检查包含该地址的各出站组。
   void checkConnections(Address addr, Duration expiredTime) { ioWorker_.checkConnections(addr, expiredTime); }
   // 按完整端点检查过期或异常的出站连接，缺少该端点时直接返回。
   void checkConnections(const AddressList &endpoint, Duration expiredTime) {
-    // 过期时长为零只跳过空闲过期判断，仍会检查 RDMA 连接状态。
+    // 空闲期从连接创建或最近一次读任务开始时算起，时长为零时只检查 RDMA 状态。
     ioWorker_.checkConnections(endpoint, expiredTime);
   }
 
@@ -208,7 +209,7 @@ class Client {
     options_ = std::move(options);
   }
 
-  // 轮询进程内 IB 设备致命事件总数，发现新增事件时清空本客户端的连接池。
+  // 将进程累计值与本客户端从零开始的记录比较，首次轮询也可能观察到构造前的致命事件。
   CoTask<Void> checkIBDeviceFatalEvent() {
     XLOGF(DBG3, "start to check IB device fatal event");
     // 每次等待结束后再采样，取消通过睡眠异常终止循环。
@@ -227,7 +228,7 @@ class Client {
       // 两次采样之间的多个设备事件合并为一次连接池清理。
       if (current < fatalEvents) {
         XLOGF(WARNING, "drop all connections because of IB device fatal events changed {} -> {}", current, fatalEvents);
-        // 两个真值分别要求清空出站和入站集合，后续请求需重新获取连接。
+        // 逐片释放出站和入站池的引用，已扫过的分片仍可加入新连接，其他持有者也可继续保活旧连接。
         ioWorker_.dropConnections(true, true);
         // 清理后记下本轮观察值，期间新增的事件留待下次采样。
         fatalEvents_ = fatalEvents;

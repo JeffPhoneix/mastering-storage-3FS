@@ -17,11 +17,11 @@ class ConnectionProbe {
  public:
   // 后台循环和单次探测分别读取热配置，修改参数无需重建客户端。
   struct Config : public ConfigBase<Config> {
-    // 关闭时保留后台循环，但清除已观察到的失败次数。
+    // 循环读到关闭时清空失败表，此后每次最多睡一百毫秒就复查开关。
     CONFIG_HOT_UPDATED_ITEM(enabled, true);
     // 两轮起点之间的基准间隔至少为一毫秒，实际调度还会叠加随机偏移。
     CONFIG_HOT_UPDATED_ITEM(interval, 5_s, [](Duration value) { return value >= 1_ms; });
-    // 每条连接独立等待回显，超时只给该连接记一次失败。
+    // 每条回显独立设置响应期限，超时后须确认探测仍启用且原连接仍在池中才计数。
     CONFIG_HOT_UPDATED_ITEM(timeout, 3_s, [](Duration value) { return value >= 1_ms; });
     // 限制同一轮同时运行的探测任务数，避免连接数直接决定并发量。
     CONFIG_HOT_UPDATED_ITEM(max_concurrency, 16u, ConfigCheckers::checkPositive);
@@ -40,7 +40,7 @@ class ConnectionProbe {
   void start(folly::Executor &executor);
   // Call before stopping the processor, I/O worker, or its executors. In-flight
   // echo calls finish via their response/timeout; cancellation stops new sends.
-  // 停发新探测并等已发回显收尾，调用方须保持收发线程可用。
+  // 请求取消并等整个循环退出，已通过取消检查的回显仍依赖收发线程完成。
   void stopAndJoin();
 
  private:
