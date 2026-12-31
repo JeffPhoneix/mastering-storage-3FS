@@ -107,7 +107,7 @@ if (UNLIKELY(persistResult.lengthInfo.hasError())) {
 ```cpp
 if (!target->successor.has_value()) {
   // use the latest chain version.
-  // 为每项填入本地最新链版本，保留准备阶段已设置的块提交版本。
+  // 只把本轮快照的链版本写入各项，块提交版本沿用上下文当前值。
   LIST_FOREACH(commit, commitCtx) { commit->commitIO.commitChainVer = target->vChainId.chainVer; }
   // 用专用标记通知执行层按链尾处理，避免伪造后继的校验和。
   co_return list_make_error(req.payload, makeError(StorageCode::kNoSuccessorTarget));
@@ -165,7 +165,7 @@ if (writeAdmission && writeAdmission->rejected) {
   co_return updateResult;
 }
 
-// 持锁一次写回序号、身份、完整结果及当前目标代次，执行失败也会推进记录。
+// 持锁写回本次身份、结果和目标代次，即使执行失败也拒绝更小序号，但允许同一请求重试。
 *reqResult = {req.tag.channel.seqnum, req.tag.requestId, updateResult, target->storageTarget->generationId()};
 ```
 

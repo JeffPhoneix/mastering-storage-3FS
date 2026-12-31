@@ -9,7 +9,7 @@
 
 namespace hf3fs::storage {
 
-// 只统计进入实际更新阶段的去重请求，提前拒绝和缓存命中不计入。
+// 从调用 handleUpdate 开始计量，包含执行层的准入拒绝，缓存命中不计入。
 monitor::OperationRecorder reliableUpdateRecorder{"storage.reliable_update", std::nullopt, /*recordErrorCode=*/true};
 // 统计通道已被占用而立即退回的次数，当前协程不会排队等待。
 monitor::CountRecorder reliableUpdateWaited{"storage.reliable_update.waited"};
@@ -27,7 +27,7 @@ CoTask<IOResult> ReliableUpdate::update(ServiceRequestContext &requestCtx,
                                         TargetPtr &target,
                                         std::span<const SourceChunk> sourceChunks,
                                         WriteAdmissionContext *writeAdmission) {
-  // 链头可按配置或请求标志跳过去重，此分支也绕过下方停服和通道号检查。
+  // 链头设置的跳过去重选项会随转发传递，各跳都绕过本层的停服和通道号检查。
   if (req.options.skipDeduplication) {
     // 原样传递连接、源块和准入上下文，由执行层负责块级互斥。
     co_return co_await components_.storageOperator
@@ -64,7 +64,7 @@ CoTask<IOResult> ReliableUpdate::update(ServiceRequestContext &requestCtx,
       [&](ClientMap &map) {
         // 首次访问会插入空指针，清扫过的客户端也从这里重新建立状态。
         auto &clientStatus = map[clientId];
-        // 仅在该分片尚无状态对象时分配，保留其他通道已有的记录。
+        // 同一客户端的所有通道共用此对象，同分片的其他客户端各有自己的通道表。
         if (clientStatus == nullptr) {
           clientStatus = std::make_shared<ClientStatus>();
         }
@@ -74,7 +74,7 @@ CoTask<IOResult> ReliableUpdate::update(ServiceRequestContext &requestCtx,
         auto &reqResult = clientStatus->channelMap[key];
         // 在抢锁前刷新时间，因此即使本次发生冲突也算客户端仍在使用。
         clientStatus->lastUsedTime = UtcClock::now();
-        // 别名指针指向单条记录却共享客户端对象的所有权，清扫移除表项后引用仍有效。
+        // 别名指针让整份状态活到请求结束，若清扫已摘掉表项，后续查找会另建状态。
         return std::shared_ptr<ReqResult>(clientStatus, &reqResult);
       },
       clientId);
@@ -86,7 +86,7 @@ CoTask<IOResult> ReliableUpdate::update(ServiceRequestContext &requestCtx,
   folly::coro::Baton baton;
   // 在当前存储目标上按客户端和通道独占，守卫跨越执行和缓存写回并在返回时释放。
   auto lock = target->storageTarget->tryLockChannel(baton, fmt::format("{}:{}", clientId, req.tag.channel.id));
-  // 试锁失败不会挂入等待队列，交给发送方稍后重试。
+  // 试锁失败不排队，发送方收到通道忙后自行决定是否重试。
   if (!lock.locked()) {
     // 把本次被占用计入冲突次数，不读取仍可能被持锁者改写的结果。
     reliableUpdateWaited.addSample(1);
@@ -127,9 +127,9 @@ CoTask<IOResult> ReliableUpdate::update(ServiceRequestContext &requestCtx,
 
     // 失败记录仅参与序号和身份检查，同一请求可以再次进入执行层。
     if (reqResult->updateResult.lengthInfo.hasValue()) {
-      // 先数缓存中有多少项，避免只凭首项成功就返回错误形状的批次。
+      // 这里只核对批次项数，不逐项比较块号、偏移或写入内容。
       auto cachedLen = list_length(reqResult->updateResult);
-      // 请求也按链表节点计数，这里比较的是操作数。
+      // 请求和结果都把链表首项计入操作数。
       auto payloadLen = list_length(req.payload);
       // 项数不一致时无法保证结果与操作逐一对应。
       if (cachedLen != payloadLen) {
@@ -185,13 +185,13 @@ CoTask<IOResult> ReliableUpdate::update(ServiceRequestContext &requestCtx,
 
   // A disk admission refusal precedes the first mutation. Preserve the channel's
   // last executed request so that both it and the refused request can be retried.
-  // 写入准入在首次修改前被拒绝时，不让未执行请求占用最新序号。
+  // 重同步写未获磁盘额度或客户端写未获调度许可时，执行层在修改块前置位。
   if (writeAdmission && writeAdmission->rejected) {
     // 将准入错误交还入口，旧请求仍可命中原记录，新请求也可重试。
     co_return updateResult;
   }
 
-  // 持锁一次写回序号、身份、完整结果及当前目标代次，执行失败也会推进记录。
+  // 持锁写回本次身份、结果和目标代次，即使执行失败也拒绝更小序号，但允许同一请求重试。
   *reqResult = {req.tag.channel.seqnum, req.tag.requestId, updateResult, target->storageTarget->generationId()};
 
   XLOGF(DBG1, "Completed reliable update, tag: {}, result: {}", req.tag, *reqResult);

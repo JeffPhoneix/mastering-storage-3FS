@@ -21,7 +21,7 @@ monitor::OperationRecorder sycingReadRecorder("storage.syncing_read", std::nullo
 // 记录单跳查址、发送和应答检查，前面的本地补读另计。
 monitor::OperationRecorder updateRemoteRecorder("storage.update_remote", std::nullopt, /*recordErrorCode=*/true);
 
-// 按本地目标累计普通转发中后继确认的字节数。
+// 按本地目标累计普通后继应答中的操作长度，采样时尚未核对其余项的提交链版本。
 monitor::CountRecorder forwardWriteBytes("storage.forward.write_bytes");
 // 按操作采样普通转发长度，读锁项不进入分布。
 monitor::DistributionRecorder forwardWriteDist("storage.forward.write_dist");
@@ -30,14 +30,14 @@ monitor::CountRecorder forwardSyncingBytes("storage.forward.syncing_bytes");
 // 单独统计发往同步中后继的操作长度分布。
 monitor::DistributionRecorder forwardSyncingDist("storage.forward.syncing_dist");
 
-// 区分可以在释放源端资源后重试的暂时背压与其他故障。
+// 后台单块任务只对这些错误释放资源后再试，前台转发另有持锁重试逻辑。
 bool isForwardingBackpressure(status_code_t code, bool resync) {
   // 拒绝和过期都视作背压，带宽限流仅在重同步路径加入这一类。
   return code == RPCCode::kRequestRefused || code == RPCCode::kRequestExpired ||
          (resync && code == StorageClientCode::kBandwidthThrottled);
 }
 
-// 判定后继是否在准入阶段拒绝请求，供重试、路由刷新和日志分流共用。
+// 按错误码归类准入拒绝，来源也可能是发送端为同步后继补读时的本地限流。
 bool isForwardingAdmissionRejection(status_code_t code, bool resync) {
   // 访问被拒也属于准入失败，但后台不会像处理暂时背压那样反复尝试。
   return code == StatusCode::kAccessDenied || isForwardingBackpressure(code, resync);
@@ -69,7 +69,7 @@ CoTryTask<void> ReliableForwarding::retryResyncChunk(const Target &target,
   const auto retryDeadline = retry.getStartTime() + retry.getMaxRetryTime();
   // 工作线程或转发器任一方停止时都不再开始新一轮。
   while (!workerStopping && !stopped_) {
-    // 每次重新进入调用方的单块协程，在块锁内重新确认源块并申请通道。
+    // 每次调用 forwardOnce 都先持锁重查源块，仍需转发才申请通道并分配新请求号。
     auto result = co_await attempt();
     // 成功或非暂时错误直接结束，只有拒绝、过期和重同步限流会继续。
     if (result || !isForwardingBackpressure(result.error().code(), true)) {
@@ -82,7 +82,7 @@ CoTryTask<void> ReliableForwarding::retryResyncChunk(const Target &target,
     if (delay.count() == 0) {
       co_return result;
     }
-    // 等到链版本变化或本轮期限，不能因退避跨过总截止时间。
+    // 将等待期限截到总预算内，工作线程置位停止标志本身不会唤醒这次路由等待。
     co_await components_.targetMap.waitForChainVersionChange(chain,
                                                              std::min(retryDeadline, SteadyClock::now() + delay));
     // 即使刚被路由变化唤醒，也要先确认还来得及发起下一次尝试。
@@ -140,7 +140,7 @@ CoTask<IOResult> ReliableForwarding::forwardWithRetry(ServiceRequestContext &req
   std::optional<IOResult> lastAdmissionRejection;
   // 首次尝试编号为零，每次重新发送递增并在轮首检查停服。
   for (uint32_t retryCount = 0; !stopped_; ++retryCount) {
-    // 本轮退避值也作为发送超时参数，剩余预算过小时会得到零。
+    // 剩余预算不超过首次间隔的一半时取零，未缓存准入拒绝时仍可用零毫秒超时参数尝试转发。
     auto waitTime = retry.getWaitTime();
     // 上次明确被拒且没有等待预算时不再发起一次零超时尝试。
     if (waitTime.count() == 0 && lastAdmissionRejection) {
@@ -177,7 +177,7 @@ CoTask<IOResult> ReliableForwarding::forwardWithRetry(ServiceRequestContext &req
     if (code == StorageCode::kNoSuccessorTarget) {
       // 虽然通过错误码传递链尾标记，转发操作本身不计失败。
       recordGuard.succ();
-      // 保留标记供调用者区分链尾与收到后继应答的情形。
+      // handleUpdate 把标记转为成功，两个后台 forwardOnce 则按 lengthInfo 错误返回。
       co_return ioResult;
     }
 
@@ -204,7 +204,7 @@ CoTask<IOResult> ReliableForwarding::forwardWithRetry(ServiceRequestContext &req
       co_return ioResult;
     }
 
-    // 后继明确要求放弃本地准备的写时，不再重发同一批。
+    // 访问时间条件冲突或空间不足时停止重发，避免继续使用本批候选块。
     if (shouldDiscardWrites(code)) {
       auto msg = fmt::format("successor rejected batch, req {}, target {}, result {}, elapsed {}",
                              req,
@@ -218,7 +218,7 @@ CoTask<IOResult> ReliableForwarding::forwardWithRetry(ServiceRequestContext &req
         XLOG(WARN, msg);
       }
       recordGuard.reportWithCode(code);
-      // 把原失败交给持有提交上下文的执行层，由它排队执行丢弃操作。
+      // handleUpdate 会等待丢弃作业完成，丢弃本身失败时以清理错误覆盖转发错误。
       co_return ioResult;
     }
 
@@ -249,7 +249,7 @@ CoTask<IOResult> ReliableForwarding::forwardWithRetry(ServiceRequestContext &req
     const auto checkInterval = config_.retry_first_wait().asMs();
     // 按状态码所属类别识别 RPC 错误，决定是否缩短下一轮等待。
     const bool rpcError = StatusCode::typeOf(code) == StatusCodeType::RPC;
-    // RPC 错误只等复查间隔，其他错误使用本轮指数退避时间。
+    // RPC 错误按首次间隔等待，其余按本轮额度等待，两者都从尝试结束后另行计时。
     const auto delay = rpcError ? checkInterval : waitTime;
     // 仅为非 RPC 且非准入类故障记录常规重试警告。
     XLOGF_IF(WARNING,
@@ -313,7 +313,7 @@ CoTask<IOResult> ReliableForwarding::forward(const UpdateReq &req,
   // 当前快照中没有后继时无需构造远程请求。
   if (!target->successor.has_value()) {
     // use the latest chain version.
-    // 为每项填入本地最新链版本，保留准备阶段已设置的块提交版本。
+    // 只把本轮快照的链版本写入各项，块提交版本沿用上下文当前值。
     LIST_FOREACH(commit, commitCtx) { commit->commitIO.commitChainVer = target->vChainId.chainVer; }
     // 用专用标记通知执行层按链尾处理，避免伪造后继的校验和。
     co_return list_make_error(req.payload, makeError(StorageCode::kNoSuccessorTarget));
@@ -339,7 +339,7 @@ CoTask<IOResult> ReliableForwarding::forward(const UpdateReq &req,
                                target->vChainId.chainVer,
                                req);
         XLOGF(WARNING, "{}", msg);
-        // 任一项超前都让整批转入重试，已写入上下文的字段不会据此直接提交。
+        // 整批报错但不回滚已写入的版本，后续若改走链尾，执行层仍会核对块提交版本。
         co_return list_make_error(req.payload, makeError(StorageCode::kChainVersionMismatch, std::move(msg)));
       }
     }
@@ -409,7 +409,7 @@ CoTask<IOResult> ReliableForwarding::doForward(const UpdateReq &req,
     if (payload->isReadLock()) {
       // The origin checked these conditions before any updates and retains the lock
       // through commit. A syncing successor may not have this chunk yet.
-      // 去掉预期标签，避免同步副本重复校验源端已经确认的条件。
+      // 无论后继是否正在同步，都清掉读锁的预期标签，避免重复检查源端条件。
       payload->expectedTag = ETag{};
       // 同时移除用于条件比较的内联内容，保留读锁操作本身。
       payload->inlinebuf.data.clear();
@@ -530,7 +530,7 @@ CoTask<IOResult> ReliableForwarding::doForward(const UpdateReq &req,
         }
       }
 
-      // 向异步读工作线程提交批任务指针，入队完成时数据未必已经可用。
+      // 将协程帧内的批任务地址交给读线程，入队完成时数据未必已经可用。
       co_await components_.aioReadWorker.enqueue(&batch);
       // 等待最后一个子任务在 finish 中通知，等待期间批任务和结果对象保持存活。
       co_await batch.complete();
@@ -627,9 +627,9 @@ CoTask<IOResult> ReliableForwarding::doForward(const UpdateReq &req,
   reqOptions.timeout = Duration{timeout};
   // 等待后继更新应答，发送期间请求副本和整块读缓冲均由当前协程持有。
   auto updateResult = co_await components_.messenger.update(*addrResult, updateReq, &reqOptions);
-  // 调用本身失败时没有可逐项解析的应答，需为整批构造失败结果。
+  // 除通信失败外，后继 StorageOperator::update 提取的批内错误通常也从这里返回。
   if (UNLIKELY(!updateResult)) {
-    // 取网络调用返回的错误码，供日志分类和本跳统计使用。
+    // 外层错误只携带一个状态，后面按原请求项数展开。
     auto code = updateResult.error().code();
     // Endpoint failover is handled inside the net layer (per-address health).
     // 准入拒绝由外层按来源处理，避免每次背压都记录为通信超时。
@@ -688,13 +688,13 @@ CoTask<IOResult> ReliableForwarding::doForward(const UpdateReq &req,
       if (payload->isReadLock()) {
         continue;
       }
-      // 统计后继实际确认的字节数，同步时可能大于原局部写长度。
+      // 取后继应答长度，同步补读后可能大于原局部写长度，也不等于网络传输量。
       auto length = *result->lengthInfo;
       // 按本次发送时后继的状态区分同步流量和普通复制流量。
       if (isSyncing) {
         // 向上层还原原始请求的更新版本，提交版本仍由后继应答提供。
         result->updateVer = payload->updateVer;
-        // 累加完整同步操作实际传递的字节数。
+        // 即使后继直接返回缓存结果，这次应答的长度仍会计入同步流量。
         forwardSyncingBytes.addSample(length, tag);
         // 保留每项同步长度样本，便于观察整块复制的大小分布。
         forwardSyncingDist.addSample(length, tag);
@@ -713,7 +713,7 @@ CoTask<IOResult> ReliableForwarding::doForward(const UpdateReq &req,
     auto code = error->code();
     // 本跳按后继报告的业务错误计为失败，即使网络调用本身成功。
     recordGuard.reportWithCode(code);
-    // 借用应答附带的可选链路由，处理对端比本地更新的情形。
+    // 后继 StorageService::update 可把带路由的版本冲突装入正常响应，供本跳追赶。
     const auto &routing = updateResult->chainRouting;
     // 仅在路由版本冲突且所附路由属于本链时采纳提示，防止混用其他链的信息。
     if (code == StorageClientCode::kRoutingVersionMismatch && routing &&

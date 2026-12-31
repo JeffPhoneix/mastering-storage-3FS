@@ -26,7 +26,7 @@ class ReliableForwarding {
     CONFIG_HOT_UPDATED_ITEM(retry_first_wait, 100_ms);
     // 限制指数增长的单次等待时间，默认一秒。
     CONFIG_HOT_UPDATED_ITEM(retry_max_wait, 1000_ms);
-    // 一轮重试的时间预算默认六十秒，退避器会把预算下限提高到最大单次等待。
+    // 默认六十秒，内层转发与外层单块重试分别计时，预算到期不会打断在途操作。
     CONFIG_HOT_UPDATED_ITEM(retry_total_time, 60_s);
     // 声明内联转发的字节阈值，当前 doForward 未按此项选择传输方式。
     CONFIG_HOT_UPDATED_ITEM(max_inline_forward_bytes, Size{});
@@ -50,20 +50,19 @@ class ReliableForwarding {
   // 此接口不负责等待在途 RPC，具体请求随调用协程收尾。
   Result<Void> stopAndJoin();
 
-  // 供转发重试和执行层共用，决定哪些后继拒绝需要丢弃本地准备的写。
+  // 命中这两种错误时转发层停止重试，handleUpdate 负责丢弃本地候选块。
   static bool shouldDiscardWrites(uint32_t code) {
-    // 访问时间戳不符或后继空间不足时交回原错误，由执行层安排丢弃。
     return code == StorageCode::kChunkAccessTimestampMismatch || code == StorageClientCode::kNoSpace;
   }
 
-  // 按路由重试并更新目标快照与提交上下文，后台任务可要求链版本严格相等。
+  // 默认随本机路由换后继，传 false 则要求请求链版本精确匹配，两者都不能更换本地存储实例。
   CoTask<IOResult> forwardWithRetry(ServiceRequestContext &requestCtx,
                                     const UpdateReq &req,
                                     TargetPtr &target,
                                     CommitContext &commitCtx,
                                     bool allowOutdatedChainVer = true);
 
-  // 接管可重复调用的单块任务，仅对暂时背压退避，等待期间也检查工作线程的停止标志。
+  // 单块任务返回暂时背压后才退避，工作线程的停止标志在每轮开始前检查。
   CoTryTask<void> retryResyncChunk(const Target &target,
                                    const std::atomic<bool> &workerStopping,
                                    folly::Function<CoTryTask<void>()> attempt);

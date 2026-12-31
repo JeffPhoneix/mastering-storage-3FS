@@ -31,7 +31,7 @@ struct WriteAdmissionContext {
   bool rejected = false;
 };
 
-// 按客户端、链和通道识别重发，在目标的通道锁内串行执行更新。
+// 去重开启时按客户端、链和通道查记录，同一目标上抢不到通道锁的请求立即返回。
 class ReliableUpdate {
  public:
   // 控制后台检查任务何时可以移除客户端的整组去重结果。
@@ -46,7 +46,7 @@ class ReliableUpdate {
       : config_(config),
         components_(components) {}
 
-  // 返回与请求逐项对应的结果，复制可附带源区间，写入可回传准入状态。
+  // 复制写借用源区间直到更新结束，命中缓存时直接返回整批结果，无需重读源块。
   CoTask<IOResult> update(ServiceRequestContext &requestCtx,
                           UpdateReq &req,
                           const net::TransportPtr &tr,
@@ -77,7 +77,7 @@ class ReliableUpdate {
   // 当前实现未使用这把协程锁，缓存结构和请求执行分别依赖分片锁与通道锁。
   folly::coro::Mutex mutex_;
 
-  // 每个链和通道组合只保留最近一次记入缓存的请求，包括执行错误。
+  // 每个客户端在每条链的每个通道只保留最近记录的请求身份和结果，不保存原始载荷。
   struct ReqResult {
     // 拒绝更小序号的重发，即使缓存中的那次执行失败也会比较序号。
     SERDE_STRUCT_FIELD(channelSeqnum, ChannelSeqNum{0});
@@ -85,7 +85,7 @@ class ReliableUpdate {
     SERDE_STRUCT_FIELD(requestId, RequestId{0});
     // 保存整批结果，只有首项长度有效时才从缓存直接返回。
     SERDE_STRUCT_FIELD(updateResult, IOResult{});
-    // 记录本地 StorageTarget 实例的代次，目标重建后不能复用旧实例的成功结果。
+    // 本地 StorageTarget 构造时取得的代次用来识别实例重建，链版本变化本身不会改变它。
     SERDE_STRUCT_FIELD(generationId, uint32_t{});
   };
 
