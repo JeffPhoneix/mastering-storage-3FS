@@ -36,7 +36,7 @@ inline std::vector<ChainScanCursor> leakSweepCursors(const LeakSweepProgress &sw
     const auto id = chains[i].toUnderType();
     // 原地填写本链状态，扫描器稍后也按这个下标推进。
     auto &cursor = cursors[i];
-    // 水位严格排除边界本身，新加入但低于水位的链要等下一轮。
+    // 只跳过链号严格小于水位的前缀，即使其中有本轮尚未扫过的新链。
     if (id < sweep.doneBelow) {
       // 让选链逻辑跳过已扫完的前缀，完成检查也会计入这些链。
       cursor.done = true;
@@ -46,11 +46,10 @@ inline std::vector<ChainScanCursor> leakSweepCursors(const LeakSweepProgress &sw
       cursor.retryAfter = SteadyClock::time_point::max();
     // 只有窗口内有存档的链才恢复位置，首次进入窗口的链从头扫描。
     } else if (const auto it = saved.find(id); it != saved.end()) {
-      // 取出与当前链号匹配的旧进度，避免路由变化后串用别链的边界。
       const auto &stored = *it->second;
       // 恢复非连续的完成标记，前面的慢链不必拖着后面的链重复扫描。
       cursor.done = stored.done;
-      // 非空字节串表示下一页的上界，空串保留默认的全范围起点。
+      // 降序续扫时以上页末项为排他上界，空串表示从表范围顶端开始。
       if (!stored.end.empty()) cursor.end = ChunkId(stored.end);
     }
   }
@@ -69,7 +68,7 @@ inline std::vector<flat::ChainId> saveLeakSweepCursors(LeakSweepProgress &sweep,
                                                        std::span<ChainScanCursor> cursors,
                                                        size_t window,
                                                        SteadyClock::time_point stepStartedAt) {
-  // 只收集本步因列举失败而跳过的链，正常扫完的链不在其中。
+  // 只收集扫描器设置了退避的链，单块核查失败但仍能翻页时不跳链。
   std::vector<flat::ChainId> skipped;
   // 按原链序检查每个游标，后续推进水位时也沿用这个顺序。
   for (size_t i = 0; i < cursors.size(); ++i) {
@@ -92,7 +91,7 @@ inline std::vector<flat::ChainId> saveLeakSweepCursors(LeakSweepProgress &sweep,
   sweep.doneBelow = first < chains.size() ? chains[first].toUnderType() : 0;
   // 旧窗口可能包含已越过的链，按新边界重建持久化列表。
   sweep.cursors.clear();
-  // 最多保存从新水位开始的一个窗口，限制单条 Catalog 记录的大小。
+  // 只保存新水位起的一个窗口，调低并发后落到窗口外的旧断点不会写回。
   for (size_t i = first; i < cursors.size() && i < first + window; ++i) {
     // 读取本步推进后的上界和完成位，退避时刻只在进程内有意义。
     const auto &cursor = cursors[i];
@@ -140,9 +139,9 @@ inline TableLeakSweepRecord startSweep(const std::optional<TableLeakSweepRecord>
 // under the pass (a conflict) kept none of its retirements: like an error, it keeps the next sweep from waiting longer.
 // 汇总本步对账结果，为整轮结束时计算排查频率提供依据。
 inline void absorbStep(LeakSweepProgress &sweep, const CompactionResult &result) {
-  // 以核查过的条目数作为退役比例的分母，不能用扫描到的块数代替。
+  // 键记录批读成功就按 Footer 条目数计入分母，后续写冲突也不扣回。
   sweep.entries += result.entriesChecked;
-  // 只累计成功写入 Candidate 的新增退役位，重复核查不会重复计数。
+  // 只累计条件写成功的新增退役位，计算时已扣除读到的旧位图。
   sweep.retired += result.entriesRetired;
   // 版本冲突也意味着本次退役未写入，不能据此延长下轮等待。
   sweep.errors += result.errors + result.conflicts;
@@ -154,7 +153,7 @@ inline void absorbStep(LeakSweepProgress &sweep, const CompactionResult &result)
 inline Duration finishSweep(TableLeakSweepRecord &record, const LeakSweepLoopConfig &config, UtcTime now) {
   // 在清空当前进度前读取跨步骤累积的核查、退役和失败数量。
   const auto &sweep = record.current;
-  // 退役比例超阈值先减半，否则有错或无样本时维持间隔，其余情况翻倍后再限幅。
+  // 新增退役比例严格超阈值时即使有错也减半，否则有错或无样本时维持、其余翻倍，最后统一限幅。
   const auto interval = nextLeakSweepInterval(config,
                                               Duration(std::chrono::microseconds(record.intervalUs)),
                                               sweep.entries,

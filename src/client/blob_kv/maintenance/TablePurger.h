@@ -34,7 +34,7 @@ class TablePurger final : public TableMaintainer {
       // 暂停该表并让调度器继续检查其他表。
       return false;
     }
-    // 已标记的表可继续，否则仅允许已清除或删除保留期已到的记录进入。
+    // kPurged 可直接续做，kDeleted 必须有非零的 UTC 微秒到期时间，恰好到期也可进入。
     return markedPurged_ || shouldPurgeTable(table.record, UtcTime::now());
   }
 
@@ -79,7 +79,7 @@ class TablePurger final : public TableMaintainer {
             // 对这个 UUID 保留终止标志，普通快照刷新不会清除它。
             removed_ = true;
           }
-          // 暂停使用当前发现结果，等待目录刷新后再判断。
+          // 条件不符时既要等 refresh 解除暂停，也要等本轮结束后的清理间隔过去。
           staleDiscovery_ = true;
           // 丢弃旧范围和验空结果，防止条件改变后沿用旧进度。
           cleanup_ = {};
@@ -96,9 +96,9 @@ class TablePurger final : public TableMaintainer {
       markedPurged_ = true;
     }
 
-    // 传入跨步进度和停止标志，依次删除各版本 HDD 数据、SSD 三类记录并验空。
+    // 每步只推进一个阶段，依次删除 HDD Blob、SSD 的 Pending、Meta 和 Candidate，再联合验空。
     auto done = co_await deps_.runtime.client().cleanupTable(record.id, *layout, scan, deps_.stop, cleanup_);
-    // 失败时保留已推进的范围和计数，出错范围另有自己的退避时间。
+    // 范围任务失败前已完成的页仍计入进度，失败范围和外层表调度各自退避十秒。
     CO_RETURN_ON_ERROR(done);
     // 返回 false 表示尚有范围或阶段未完成，此时不能依据残留计数判空。
     if (!*done) {
@@ -106,9 +106,9 @@ class TablePurger final : public TableMaintainer {
       co_return RoundProgress::kInProgress;
     }
 
-    // 验空每个范围只查一页，任一非零计数就足以阻止释放表名。
+    // 返回 true 只说明验空阶段结束，各范围只查首页，计数能判有无残留，不能当作残留总量。
     if (cleanup_.remainingHddBlobs != 0 || cleanup_.remainingSsdChunks != 0) {
-      // 重置本轮前累计已删除的 Blob 数，供最终移除事件使用。
+      // 清空本轮进度前把已确认的删除量转存到维护器，供最终移除事件使用。
       hddBlobsRemoved_ += cleanup_.hddBlobsRemoved;
       // 分开累计已删 SSD 记录，避免将验空发现的残留算作删除量。
       ssdChunksRemoved_ += cleanup_.ssdChunksRemoved;
@@ -139,7 +139,7 @@ class TablePurger final : public TableMaintainer {
     const uint64_t totalHddRemoved = hddBlobsRemoved_ + cleanup_.hddBlobsRemoved;
     // 同样计算本维护器存续期间累计的 SSD 删除量。
     const uint64_t totalSsdRemoved = ssdChunksRemoved_ + cleanup_.ssdChunksRemoved;
-    // 目录再次校验 UUID 和清除状态，按 ETag 删表名键并把累计值写入移除事件。
+    // 目录重读并核对 UUID 和 kPurged，按 ETag 删表名键成功后才尝试追加事件、清理统计和排查进度。
     auto removed =
         co_await catalog.removePurged(record.name,
                                       record.id,
@@ -162,7 +162,7 @@ class TablePurger final : public TableMaintainer {
         // 本轮到此结束，保留目录项供后续发现判断。
         co_return RoundProgress::kFinished;
       }
-      // 其他失败保留已完成阶段，重试时可直接再走目录移除。
+      // 其他失败保留 kDone，重试时 cleanupTable 直接返回 true，不重新列举两侧数据。
       co_return makeError(std::move(removed.error()));
     }
     XLOGF(INFO,
@@ -171,7 +171,7 @@ class TablePurger final : public TableMaintainer {
           record.id,
           totalHddRemoved,
           totalSsdRemoved);
-    // 移除成功或目录已缺失，阻止旧快照再次调度该 UUID。
+    // 表名键删除成功或已缺失就停止调度，辅助记录清理失败只告警，不在这里重试。
     removed_ = true;
     // 释放本轮清理状态，后续目录刷新会淘汰已消失的表。
     cleanup_ = {};
@@ -186,7 +186,7 @@ class TablePurger final : public TableMaintainer {
   bool removed_ = false;
   // 目录条件失效时阻止重复使用旧快照，由 refresh 解除。
   bool staleDiscovery_ = false;
-  // 本维护器之前各轮已删除的 HDD 对象数，进程重启后不延续。
+  // 仅累计验空有残留的轮次中已确认删除的 HDD 对象数，维护器销毁后不延续。
   uint64_t hddBlobsRemoved_ = 0;
   // 验空仍有残留的各轮已删除的 SSD 记录总数。
   uint64_t ssdChunksRemoved_ = 0;

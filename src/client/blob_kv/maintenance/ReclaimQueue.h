@@ -57,11 +57,10 @@ class ReclaimQueue {
   explicit ReclaimQueue(size_t maxEntries)
       : maxEntries_(maxEntries) {}
 
-  // 从调用方借用本步提示，按表复制入队，返回后调用方即可清空原列表。
+  // runPass 成功后复制本步提示，调用方随后清空原列表，超出容量的部分不会重投。
   void push(Uuid table, std::span<const ReclaimCandidateHint> hints, Duration grace) {
     // 没有新提示时无需竞争队列写锁。
     if (hints.empty()) {
-      // 直接返回也避免为该表创建空队列。
       return;
     }
     // 把宽限期转换到与零引用时间戳相同的微秒单位。
@@ -115,14 +114,12 @@ class ReclaimQueue {
   std::optional<ReclaimTableBatch> popDue(uint64_t nowUs, size_t maxCount) {
     // 零预算时不移动轮转位置，也不取走任何提示。
     if (maxCount == 0) {
-      // 返回无批次，避免调用方提交空请求。
       return std::nullopt;
     }
     // 将选表、移出提示和归还容量放在同一写锁内，与投递和目录裁剪互斥。
     auto state = state_.wlock();
     // 当前没有表持有提示，无需启动轮转。
     if (state->tables.empty()) {
-      // 离开作用域自动释放锁，调用方可在锁外休眠。
       return std::nullopt;
     }
     // 用严格后继定位下一张表，上次命中的表已删除也能继续。
@@ -136,7 +133,7 @@ class ReclaimQueue {
       }
       // 只查看当前表的 FIFO，其他表的到期顺序独立。
       auto &entries = it->second;
-      // 队首到期才选择该表，同表后续提示不能越过尚未到期的队首。
+      // 同表按入队顺序排队，即使后面的提示更早到期，也要等队首到期。
       if (!entries.empty() && entries.front().readyAtUs <= nowUs) {
         // 固定本批所属 UUID，随后移除空表项也不会丢失归属。
         ReclaimTableBatch batch{.table = it->first};
@@ -153,7 +150,6 @@ class ReclaimQueue {
         state->lastPoppedTable = it->first;
         // 已耗尽的队列无需留在后续轮转集合中。
         if (entries.empty()) {
-          // 擦除后迭代器失效，本分支随即返回批次。
           state->tables.erase(it);
         }
         // 退出时释放写锁，客户端请求不会占着队列锁等待。
@@ -218,7 +214,7 @@ inline CandidatePassOptions reclaimPassOptions(TableMode mode, const TableScanOp
   return CandidatePassOptions{
       // 进入允许删除的回收模式，实际删除前仍要复核记录。
       .mode = CandidatePassOptions::Mode::kReclaim,
-      // 日志表只接纳退役位图已满的记录，扫描表按完整零引用观察和到期时间筛选。
+      // 日志表要求位图全退役，缺零引用观测时先补记起点，扫描表只接手已有完整零观测且到期的记录。
       .selection = mode == TableMode::kJournaled ? CandidatePassOptions::Selection::kFullyRetired
                                                  : CandidatePassOptions::Selection::kReadyToReclaim,
       // 传递并发和超时等限制，点读与扫描共用选项校验。
@@ -245,7 +241,7 @@ inline CoTask<void> runFastReclaimLoop(internal::Runtime &runtime,
     reclaim_queue_size.addSample(static_cast<int64_t>(queue.size()), kFastReclaimTag);
     // 每轮复制配置，使本批的表范围、预算和超时取自同一版本。
     const auto config = runtime.maintenanceConfig().clone();
-    // 从 Candidate 总并发中划分快速回收额度，禁用或预算不足时为零。
+    // Candidate 循环启用且允许回收时，独立回收额度至少有两槽才会分出点查份额。
     const uint32_t concurrency = fastReclaimConcurrency(config);
     // 持有活动表快照直到本批结束，目录刷新不会使其中的迭代器悬空。
     const auto discovered = directory.tables();
@@ -266,7 +262,7 @@ inline CoTask<void> runFastReclaimLoop(internal::Runtime &runtime,
         // 以 UUID 区分同名表的不同生命周期。
         present.insert(table.record.id);
       }
-      // 批量释放不再维护的表所占的队列容量。
+      // 只清除锁内已有的旧表提示，仍持旧快照的在途步骤稍后还可能投递。
       queue.retain(present);
       // 记住本次快照，后续批次复用它时跳过重复裁剪。
       lastPruned = discovered;
@@ -282,7 +278,7 @@ inline CoTask<void> runFastReclaimLoop(internal::Runtime &runtime,
       // 等待后重算时间和预算，不沿用上轮的到期判断。
       continue;
     }
-    // 出队后再次按 UUID 查找本批所属表，覆盖裁剪后才到达的旧提示。
+    // 出队后仍按本批开始时取得的快照查 UUID，批次执行期间不跟随目录切换。
     const auto it = std::find_if(discovered->tables.begin(), discovered->tables.end(), [&](const MaintainedTable &t) {
       // 使用当前活动记录确定布局和模式，不从提示推断表状态。
       return t.record.id == batch->table;
@@ -313,7 +309,8 @@ inline CoTask<void> runFastReclaimLoop(internal::Runtime &runtime,
     };
     // 单独接收本批已生效的统计变化，即使部分任务失败也能合并。
     TableStatsDelta journalDelta;
-    // 按键重读 Candidate，复核通过后先删 Blob，再按 ETag 删除 Candidate。
+    // 点读后按当前记录重算到期时间，符合回收条件的满位图块核对历史链，未满的块还要复查键引用。
+    // Blob 删除成功或确认已缺失后才按 ETag 删 Candidate，版本冲突不会撤销 Blob 删除。
     auto result = co_await runtime.client().reclaimCandidates(it->record.id,
                                                               *layout,
                                                               batch->candidateIds,
@@ -322,7 +319,7 @@ inline CoTask<void> runFastReclaimLoop(internal::Runtime &runtime,
                                                               journalDelta);
     // 先交出已产生的增量再检查整批状态，避免遗漏部分成功的删除。
     journal.add(it->record, journalDelta);
-    // 批次错误只记录日志，已弹出的键依靠持久化记录和后续扫描补查。
+    // 本循环不重排失败批次，仍在存储中的 Candidate 可由后续回收扫描补查。
     if (!result) {
       XLOGF(WARN,
             "FastReclaim table={} count={} failed: {}",

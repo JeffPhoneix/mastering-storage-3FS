@@ -50,9 +50,9 @@ class TableActivity {
     auto tables = tables_.wlock();
     // 按 UUID 查找或创建本表状态，不覆盖之前看到 Pending 的 UTC 时间。
     auto &seen = (*tables)[table];
-    // 通知依赖空表判断的循环，这张表可能又有工作。
+    // 若活动时间不早于上次空轮的开始时间，skipIdleTable 就不再跳过该表。
     seen.activityAt = now;
-    // 让按旧到期时间休眠的检查和回收循环有机会重新评估。
+    // 若写入时间不早于上次全表延期扫描的起点，skipUntilDue 就不再沿用那轮的到期时间。
     seen.candidatesAt = now;
   }
 
@@ -70,7 +70,6 @@ class TableActivity {
   // When something that can create Candidates of the table last happened; nullopt if never in this process.
   // 为跳过空表的判断提供最近一次可能产生 Candidate 的时刻。
   std::optional<SteadyClock::time_point> lastActivity(Uuid table) const {
-    // 在读锁内复制本表的各项观察值。
     const auto seen = lastSeen(table);
     // 从未观察或已被目录裁剪时返回空值，由调度规则决定是否跳过。
     return seen ? seen->activityAt : std::nullopt;
@@ -78,14 +77,13 @@ class TableActivity {
   // When this process last wrote (or may have written) a Candidate of the table; nullopt if never.
   // 延期判断只关心可能写入 Candidate 的步骤，单独看到 Pending 不更新此值。
   std::optional<SteadyClock::time_point> lastCandidatesWritten(Uuid table) const {
-    // 从共享记录中取得本表最近的写入线索。
     const auto seen = lastSeen(table);
     // 未见写入时保留空值，避免凭空打断原有的到期等待。
     return seen ? seen->candidatesAt : std::nullopt;
   }
 
   // Forgets the tables no longer maintained.
-  // 目录成功刷新后，仅保留仍在活动集合中的 UUID 的历史观察。
+  // 发布新快照前清除已退出活动集合的观察，仍持旧快照的步骤之后可能再次写入。
   void retain(const folly::F14FastSet<Uuid> &maintained) {
     // 在同一写锁内遍历并擦除，避免其他循环插入时使迭代器失效。
     auto tables = tables_.wlock();
@@ -204,7 +202,7 @@ inline CoTryTask<std::vector<TableRecord>> discoverTables(internal::Runtime &run
 // How the service maintains a table, from its stored statistics.
 // 统计记录决定活动表采用哪种维护路径，与表的删除生命周期分别判断。
 enum class TableMode {
-  // 首次读取统计失败且没有历史分类，暂时只有 Pending 可运行。
+  // 统计访问出错且没有可沿用的模式时，只有 Pending 继续运行。
   kUnknown,    // The statistics record was never read: only Pending runs.
   // 无统计日志时依靠扫描计数，并由 Candidate 检查核实引用。
   kScanned,    // No stats journal: Stats scans count the table, and Candidates are checked.
@@ -331,7 +329,7 @@ class TableDirectory {
       if (SteadyClock::now() < nextDiscovery && requested == config.tables()) {
         // 短睡后复查停止标志和配置，避免整个刷新周期内忽略热更新。
         co_await folly::coro::sleep(kScheduleInterval);
-        // 重新获取配置，防止等待期间的更改被旧副本覆盖。
+        // 下次轮询重新比较名单，名单变化无需等满五分钟。
         continue;
       }
       // 记录这次尝试的名单，失败后同一名单也要遵守重试间隔。
@@ -360,7 +358,7 @@ class TableDirectory {
       purgable->requested = requested;
       // Archived and deleted tables are not maintained by active loops; deleted and purged tables feed Purge.
       // Tables with unsupported incompat features are skipped by both active maintenance and Purge.
-      // 原地筛选活动表，同时把可清理的记录移到另一集合。
+      // 可读表按状态分流，kDeleted 即使还在保留期内也进入清理快照。
       std::erase_if(*discovered, [&](TableRecord &record) {
         // 先检查不兼容特性，无法理解的表即使已删除也不能清理。
         if (auto readable = record.features.checkReadable(record.name); readable.hasError()) {
@@ -370,7 +368,7 @@ class TableDirectory {
           // 从活动列表移除，也不把这条记录加入清理快照。
           return true;
         }
-        // 删除保留期内的表也交给清理循环，由它逐步判断到期时间。
+        // 已标记 kPurged 的表也要重新发现，才能接续中断的物理删除。
         if (record.lifecycle.state == TableState::kDeleted || record.lifecycle.state == TableState::kPurged) {
           // 转移表记录即可，清理资格与统计模式无关。
           purgable->tables.push_back({.record = std::move(record)});
@@ -394,7 +392,7 @@ class TableDirectory {
       folly::F14FastSet<Uuid> maintained;
       // 按输入下标取同一张表的目录记录和统计读取结果。
       for (size_t i = 0; i < discovered->size(); ++i) {
-        // 借用即将转移的目录记录，在移动前比较配置变化。
+        // 先比较新旧目录记录的限制，再把新记录交给 classifyTable。
         auto &record = (*discovered)[i];
         // 按 UUID 找历史，避免同名重建后继承旧统计。
         const auto previous = known.find(record.id);
@@ -422,7 +420,7 @@ class TableDirectory {
         report(classification);
         // 先复制 UUID，后面转移表对象后仍需用它索引本地缓存。
         const auto id = classification.table.record.id;
-        // 给各调度循环保留独立的快照副本，不依赖下次刷新的历史映射。
+        // 各循环共享这一份快照，下一次刷新替换历史映射时不会改动它。
         next->tables.push_back(classification.table);
         // 把另一份表状态移入本地历史，供下一轮读取失败时回退。
         classified.emplace(id, std::move(classification.table));

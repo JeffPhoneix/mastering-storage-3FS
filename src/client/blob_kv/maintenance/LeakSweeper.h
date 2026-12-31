@@ -54,7 +54,7 @@ class LeakSweeper final : public TableMaintainer {
     CO_RETURN_ON_ERROR(layout);
     // 从缓存复制本轮状态，尚未开始时才写入新的 UTC 起点。
     auto record = startSweep(progress_->record, config.leak_sweep(), UtcTime::now());
-    // 合并该链表所有路由版本的链号并排序去重，覆盖历史放置位置。
+    // 汇总当前路由保留的各版本 HDD 链号，排序去重后按链号恢复断点。
     auto chains = deps_.runtime.client().chunkStore().allVersionChains(layout->chunk_chain_table_id());
     // 路由缺失或链集合为空时返回错误，不能以空扫描结束本轮。
     CO_RETURN_ON_ERROR(chains);
@@ -66,12 +66,12 @@ class LeakSweeper final : public TableMaintainer {
     const auto options = inventoryOptions(config, scan);
     // 在进入扫描前记录单调时钟，供返回后识别本步设置的链退避。
     const auto stepStartedAt = SteadyClock::now();
-    // 基类等待 compactTable，收集统计增量，并在成功时转交可回收提示。
+    // runPass 先收取统计增量，成功且快速回收仍启用时才入队提示，此时尚未保存排查进度。
     auto result = co_await runPass(table, *layout, options, cursors);
     // 整步失败不保存这组游标，已写入的 Candidate 更新不会随之回滚。
     CO_RETURN_ON_ERROR(result);
     // The listing failure is already an issue of the inventory pass; this one counts skipped chains for leak sweeps.
-    // 更新水位并逐条报告列举失败的链，这些链到下一轮才重新参与。
+    // 分步扫描把链错误计入结果并设置退避，保存进度时将这些链跳到下一轮再查。
     for (const auto chain : saveLeakSweepCursors(record.current, *chains, cursors, window, stepStartedAt)) {
       // 将跳链单独计入泄漏排查问题，盘点本身已记录底层错误。
       recordMaintenanceIssue(id, "leak_sweep", Status(StatusCode::kIOError, "Leak sweep skipped a chain"));
@@ -79,7 +79,7 @@ class LeakSweeper final : public TableMaintainer {
     }
     // 把本步检查、退役及冲突计入同一轮，跨窗口累计到最后一条链。
     absorbStep(record.current, *result);
-    // 所有游标均置为完成才结束，包括本轮因失败而跳过的链。
+    // 跳过的链也已置为完成，因此整轮结束时仍可能有未核查的块。
     const bool swept = scanComplete(cursors);
     // 只有整轮结束才调整等待间隔，中途步骤只保存进度。
     if (swept) {
@@ -128,11 +128,11 @@ class LeakSweeper final : public TableMaintainer {
     return CompactionOptions{.scan = scan,
                              // 从 HDD 枚举块并核查引用，将新发现的无引用条目写入退役位图。
                              .source = CompactionOptions::Source::kHddReconcile,
-                             // 把利用率百分数转成比例，供执行器判断块是否低利用率。
+                             // 不含多段值的块若存活载荷和页脚占比都低于阈值，即使没有新增退役位也可更新观测值。
                              .sourceUtilizationThreshold = config.compact_utilization_percent() / 100.0,
-                             // 年龄不足的块暂不检查，留给后续轮次。
+                             // 以本步开始时间和 HDD 元数据时间戳计算块龄，时间戳非正、在未来或块龄不足都跳过。
                              .minChunkAge = minAge,
-                             // 传递压缩执行器使用的字节窗口配置，与链游标窗口分开计量。
+                             // 盘点不搬迁数据，仍须通过压缩选项校验，字节窗口至少要能容纳一个块。
                              .windowBytes = config.compaction().window_bytes(),
                              // 本步不直接回收 Blob，符合条件的提示可交给快速回收循环。
                              .reclaim = false};
@@ -154,7 +154,7 @@ class LeakSweeper final : public TableMaintainer {
       if (!KeyStore::isWriteConflict(etag.error())) recordMaintenanceIssue(table, "leak_sweep", etag.error());
       // 丢弃旧缓存，促使下一步重新读取可能已被其他实例更新的记录。
       progress_.reset();
-      // 把原错误交给维护循环，按失败间隔退避。
+      // 冲突也按整步失败退避十秒，重读进度前不会再次盘点。
       co_return makeError(std::move(etag.error()));
     }
     // 以刚写入的内容和返回的 ETag 作为下一步的共同起点。
