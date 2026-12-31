@@ -99,7 +99,7 @@ bool isReadOnlyIoctl(unsigned int cmd) {
       return true;
     // 未知命令没有隐式的只读许可。
     default:
-      // 通知入口直接回送只读文件系统错误。
+      // 由 hf3fs_ioctl 在回调线程回复 EROFS。
       return false;
   }
 }
@@ -114,13 +114,13 @@ void recordLatency(std::string_view op, uid_t uid, SteadyTime start) {
   // 复用带挂载名标签的延迟记录器，避免每次回调重复注册。
   static monitor::LatencyRecorder opLatency("fuse.op.latency",
                                             monitor::TagSet{{monitor::TagKey::kMountName, mountName}});
-  // 用单调时钟计算间隔，按操作名和映射后的用户编号拆分样本。
+  // LatencyRecorder 按纳秒采样，按操作名和映射后的用户编号分组。
   opLatency.addSample(SteadyClock::now() - start,
                       monitor::TagSet{{monitor::TagKey::kInstance, std::string(op)},
                                       {monitor::TagKey::kUid, folly::to<std::string>(uid)}});
 }
 
-// 用外层协程统一计时，使入队前准备、排队和等待处理器的时间都进入样本。
+// 沿用回调传入的起点，队满时 enqueue 等待空位和入队后等待调度的时间都计入延迟。
 CoTask<void> timed(std::string_view op, uid_t uid, SteadyTime start, CoTask<void> task) {
   // 退出作用域时记录一次，即使下层处理器因业务错误提前返回也会计时。
   SCOPE_EXIT { recordLatency(op, uid, start); };
@@ -138,7 +138,6 @@ void hf3fs_destroy(void *userdata) { AsyncFuse::getInstance().handleDestroy(user
 void hf3fs_lookup(fuse_req_t req, fuse_ino_t fparent, const char *name) {
   // 以回调开始时间同时作为判重分桶和延迟测量的起点。
   auto start = SteadyClock::now();
-  // 由同一个 AsyncFuse 实例构造任务并投递到其协程池。
   auto &fs = AsyncFuse::getInstance();
   // 关闭观测时保持空值，回复路径仍能复用同一处理器。
   std::optional<MetadataRequestObserver::Ticket> ticket;
@@ -147,7 +146,7 @@ void hf3fs_lookup(fuse_req_t req, fuse_ino_t fparent, const char *name) {
     // 趁名称指针有效登记查找，后续调度顺序不改变到达时间桶。
     ticket.emplace(observeLookup(*observer, req, fparent, name, start));
   }
-  // 复制目录项名称并移动凭据，处理协程在回复时确定正项、负项或错误。
+  // 名称副本和凭据随协程保存，普通查找未命中时即使回复负目录项也按 ENOENT 结算。
   auto task = fs.handleLookup(req, fparent, copyStr(name), std::move(ticket));
   // 在交出请求前取得有效用户，入队后由处理器负责回复。
   fs.enqueue(timed("lookup", getRequestContext(req).uid, start, std::move(task)));
@@ -155,7 +154,6 @@ void hf3fs_lookup(fuse_req_t req, fuse_ino_t fparent, const char *name) {
 
 // 接收内核归还的查找引用数，允许一次归还多个引用。
 void hf3fs_forget(fuse_req_t req, fuse_ino_t fino, uint64_t nlookup) {
-  // 从回调入口计入引用回收任务的等待时间。
   auto start = SteadyClock::now();
   auto &fs = AsyncFuse::getInstance();
   // 按节点类型交给虚拟节点或本地引用表扣减，最终以 fuse_reply_none 收尾。
@@ -186,7 +184,6 @@ void hf3fs_getattr(fuse_req_t req, fuse_ino_t fino, struct fuse_file_info *fi) {
 #ifndef FUSE_READ_ONLY
 // 把内核指定的部分属性更新交给异步处理器。
 void hf3fs_setattr(fuse_req_t req, fuse_ino_t fino, struct stat *attr, int to_set, struct fuse_file_info *fi) {
-  // 从复制属性前开始衡量本次修改耗时。
   auto start = SteadyClock::now();
   auto &fs = AsyncFuse::getInstance();
   // 复制属性结构并保留字段掩码，只有掩码选中的属性参与更新。
@@ -198,12 +195,11 @@ void hf3fs_setattr(fuse_req_t req, fuse_ino_t fino, struct stat *attr, int to_se
 
 // 读取符号链接存储的目标文本，无须调用方提供打开句柄。
 void hf3fs_readlink(fuse_req_t req, fuse_ino_t fino) {
-  // 在调度前记录链接读取起点。
   auto start = SteadyClock::now();
   auto &fs = AsyncFuse::getInstance();
   // 传递链接自身的节点号，处理器从虚拟节点属性或本地 inode 快照读取目标。
   auto task = fs.handleReadlink(req, fino);
-  // 由异步任务回复目标字符串或错误并记录本次读取耗时。
+  // 节点不存在时回复 ENOENT，找到节点但类型不是符号链接时回复 EINVAL。
   fs.enqueue(timed("readlink", getRequestContext(req).uid, start, std::move(task)));
 }
 
@@ -211,10 +207,9 @@ void hf3fs_readlink(fuse_req_t req, fuse_ino_t fino) {
 #ifndef FUSE_READ_ONLY
 // 接收节点创建请求，由处理器按文件类型和挂载能力判断是否允许。
 void hf3fs_mknod(fuse_req_t req, fuse_ino_t fparent, const char *name, mode_t mode, dev_t rdev) {
-  // 从复制新节点名称之前开始计时。
   auto start = SteadyClock::now();
   auto &fs = AsyncFuse::getInstance();
-  // 保留模式和设备参数，处理器会限制非常规文件并拒绝不支持的类型。
+  // 下游忽略 rdev，除普通文件外只在启用特殊文件且由内核检查权限时放行 FIFO 和套接字类型。
   auto task = fs.handleMknod(req, fparent, copyStr(name), mode, rdev);
   // 把创建任务移交协程池，回调返回时尚不能判定创建成功。
   fs.enqueue(timed("mknod", getRequestContext(req).uid, start, std::move(task)));
@@ -222,7 +217,6 @@ void hf3fs_mknod(fuse_req_t req, fuse_ino_t fparent, const char *name, mode_t mo
 
 // 接收在指定父目录下创建子目录的请求。
 void hf3fs_mkdir(fuse_req_t req, fuse_ino_t fparent, const char *name, mode_t mode) {
-  // 把目录名复制和排队开销纳入创建延迟。
   auto start = SteadyClock::now();
   auto &fs = AsyncFuse::getInstance();
   // 保留父节点、独立名称副本和目录权限模式供下游创建。
@@ -237,12 +231,10 @@ void hf3fs_mkdir(fuse_req_t req, fuse_ino_t fparent, const char *name, mode_t mo
 // handleUnlink itself blocks non-iovs operations when FUSE_READ_ONLY.
 // 保留虚拟目录注销入口，由处理器按父目录分流并限制只读构建的普通删除。
 void hf3fs_unlink(fuse_req_t req, fuse_ino_t fparent, const char *name) {
-  // 在解析父目录归属之前开始统计删除延迟。
   auto start = SteadyClock::now();
   auto &fs = AsyncFuse::getInstance();
   // 复制待移除的名称，后续可按父目录找到负责注销的虚拟节点。
   auto task = fs.handleUnlink(req, fparent, copyStr(name));
-  // 等待注销或普通删除的处理协程结束后记录延迟。
   fs.enqueue(timed("unlink", getRequestContext(req).uid, start, std::move(task)));
 }
 
@@ -250,7 +242,6 @@ void hf3fs_unlink(fuse_req_t req, fuse_ino_t fparent, const char *name) {
 #ifndef FUSE_READ_ONLY
 // 以父节点和名称定位待删除的子目录。
 void hf3fs_rmdir(fuse_req_t req, fuse_ino_t fparent, const char *name) {
-  // 记录目录删除的入口时刻，和普通文件删除分开统计。
   auto start = SteadyClock::now();
   auto &fs = AsyncFuse::getInstance();
   // 保留子目录名供异步检查与删除，避免回调返回后引用原字符串。
@@ -265,12 +256,11 @@ void hf3fs_rmdir(fuse_req_t req, fuse_ino_t fparent, const char *name) {
 // handleSymlink itself blocks non-virtual-dir operations when FUSE_READ_ONLY.
 // 接收符号链接请求，虚拟目录也用它传入注册或配置参数。
 void hf3fs_symlink(fuse_req_t req, const char *link, fuse_ino_t fparent, const char *name) {
-  // 从复制目标文本和名称前开始计时。
   auto start = SteadyClock::now();
   auto &fs = AsyncFuse::getInstance();
   // 分别复制链接内容与目录项名称，虚拟节点可按两者解释命令。
   auto task = fs.handleSymlink(req, copyStr(link), fparent, copyStr(name));
-  // 协程可能另投递缓存失效任务，此处只跟踪处理协程的存续时间。
+  // 可写构建中 mv: 移动成功后由通知线程代为回复，计时协程不等待该回复。
   fs.enqueue(timed("symlink", getRequestContext(req).uid, start, std::move(task)));
 }
 
@@ -283,7 +273,6 @@ void hf3fs_rename(fuse_req_t req,
                   fuse_ino_t fnewparent,
                   const char *newname,
                   unsigned int flags) {
-  // 用同一起点计量两端名称复制和后续改名处理。
   auto start = SteadyClock::now();
   auto &fs = AsyncFuse::getInstance();
   // 分别复制旧名和新名并透传标志，避免混用两个父目录的相对名称。
@@ -294,7 +283,6 @@ void hf3fs_rename(fuse_req_t req,
 
 // 用已有节点号在目标父目录下建立新的硬链接。
 void hf3fs_link(fuse_req_t req, fuse_ino_t fino, fuse_ino_t fnewparent, const char *newname) {
-  // 记录新增目录项的起点，和创建符号链接分开计时。
   auto start = SteadyClock::now();
   auto &fs = AsyncFuse::getInstance();
   // 源对象由节点号指定，只需为目标名称保留独立副本。
@@ -327,14 +315,14 @@ void hf3fs_open(fuse_req_t req, fuse_ino_t fino, struct fuse_file_info *fi) {
   auto &fs = AsyncFuse::getInstance();
   // 快速路径可能立即回复并消费请求，须提前复制用户编号。
   const auto uid = getRequestContext(req).uid;
-  // 有文件信息时尝试非阻塞读取本地 inode 表，普通只读命中可就地应答。
+  // 非虚拟节点须尚无句柄、满足纯只读条件且能立即取得表读锁并找到 inode，才就地打开。
   if (fi && fs.tryHandleOpen(req, fino, *fi)) {
     // 快速路径已处理发送失败时的句柄回收，这里只补记同步耗时。
     recordLatency("open", uid, start);
     // 即使发送失败也不能再用同一请求启动异步打开。
     return;
   }
-  // 无法就地处理时保留已设置的关闭标志，改由协程完成打开。
+  // 快速路径未消费请求时复制文件信息，handleOpen 读取 flags 依赖 OPEN 携带有效的 fi。
   auto task = fs.handleOpen(req, fino, copyFileInfo(fi));
   // 沿用同一起点，异步延迟包含尝试快速打开花费的时间。
   fs.enqueue(timed("open", uid, start, std::move(task)));
@@ -358,18 +346,18 @@ void hf3fs_poll(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi, struc
   auto &fs = AsyncFuse::getInstance();
   // 用 libfuse 销毁函数托管句柄，订阅回调可持有它直到最后一个引用释放。
   auto handle = std::shared_ptr<fuse_pollhandle>(ph, fuse_pollhandle_destroy);
-  // 把句柄移入协程，存在唤醒句柄时由会话订阅回调，当前就绪掩码另行回复。
+  // handlePoll 回复当前就绪掩码，后续唤醒失败由 IoRingPollSession 退避重试，不重发本次应答。
   fs.enqueue(timed("poll", uid, start, fs.handlePoll(req, ino, copyFileInfo(fi), std::move(handle))));
 }
 
 // 提交指定文件字节区间的读取，实际回复长度由下游读结果决定。
 void hf3fs_read(fuse_req_t req, fuse_ino_t fino, size_t size, off_t off, struct fuse_file_info *fi) {
-  // 从读取回调开始计量，包含等待缓冲区和存储请求的时间。
+  // fuse.op.latency 从此处起算，handleRead 内的 fuse.read.latency 从协程开始执行后才起算。
   auto start = SteadyClock::now();
   auto &fs = AsyncFuse::getInstance();
-  // 保留字节偏移、请求长度和当前标志，普通读由 PioV 按布局拆分并汇总。
+  // off 和 size 均以字节为单位，虚拟节点交给自身的 read，普通文件按布局拆成 PioV 子操作。
   auto task = fs.handleRead(req, fino, size, off, copyFileInfo(fi));
-  // 异步处理短读、空洞和错误，回调本身不持有返回数据。
+  // 普通文件归并结果为负时转成 errno，否则按配置处理尾部空洞，再用最终字节数回复。
   fs.enqueue(timed("read", getRequestContext(req).uid, start, std::move(task)));
 }
 
@@ -394,7 +382,7 @@ void hf3fs_write(fuse_req_t req, fuse_ino_t fino, const char *buf, size_t size, 
   auto &clients = AsyncFuse::getFuseClientsInstance();
   // 读取当前大小阈值和池满时的等待策略。
   const auto &bufs = clients.config->io_bufs();
-  // 小写入复制到堆，大写入优先用注册缓冲区，无法等待时可退回堆副本。
+  // 小于阈值直接复制到堆，达到阈值则优先用注册缓冲区，池满又不能等待时退回堆。
   auto payload = WritePayload::copy(*clients.writeBufPool,
                                     bufs.write_pool_threshold().toInt(),
                                     buf,
@@ -408,7 +396,7 @@ void hf3fs_write(fuse_req_t req, fuse_ino_t fino, const char *buf, size_t size, 
     XLOGF(CRITICAL, "Failed to copy a write payload: {}", payload.error());
     // 超长请求回复 EINVAL，注册缓冲区分配失败回复 ENOMEM。
     fuse_reply_err(req, oversized ? EINVAL : ENOMEM);
-    // 提前退出，避免访问失败结果或再次回复。
+    // 尚未创建 timed 协程，复制失败不产生本次写的 fuse.op.latency 样本。
     return;
   }
   // 把载荷所有权移入写协程，注册缓冲区随持有它的对象销毁归池。
@@ -424,7 +412,7 @@ void hf3fs_flush(fuse_req_t req, fuse_ino_t fino, struct fuse_file_info *fi) {
   auto &fs = AsyncFuse::getInstance();
   // 保存应答前的用户身份，供任一路径记录延迟。
   const auto uid = getRequestContext(req).uid;
-  // 未启用写缓冲时尝试依次检查 I/O 门锁、写缓冲和同步进度，争锁失败则转协程。
+  // 禁用写缓冲时，普通文件还须能立即取锁、没有待刷数据且 fsynced 不落后于 written 才能就地回复。
   if (fi && fs.tryHandleFlush(req, fino, *fi)) {
     // 快速路径已在释放各锁后回复成功，只需记录耗时。
     recordLatency("flush", uid, start);
@@ -495,7 +483,7 @@ void hf3fs_statfs(fuse_req_t req, fuse_ino_t fino) {
   // 开始记录本次挂载容量查询延迟。
   auto start = SteadyClock::now();
   auto &fs = AsyncFuse::getInstance();
-  // 传递内核节点号，处理器以请求用户身份调用 statFs 并换算块数。
+  // statFs 按请求用户查询容量，handleStatfs 将总量和空闲字节数分别整除 2 MiB 得到块数。
   auto task = fs.handleStatfs(req, fino);
   // 异步返回文件系统统计结构或元数据错误。
   fs.enqueue(timed("statfs", getRequestContext(req).uid, start, std::move(task)));
@@ -603,7 +591,7 @@ void hf3fs_readdir(fuse_req_t req, fuse_ino_t fino, size_t size, off_t off, stru
   // 把获取目录内容和编码回复计入同一延迟样本。
   auto start = SteadyClock::now();
   auto &fs = AsyncFuse::getInstance();
-  // 传入回复字节上限和目录续读位置，后者用于恢复枚举进度。
+  // size 限制回包字节数，off 是续读位置，处理器将大于 2 的值减 2 还原为条目下标。
   auto task = fs.handleReaddir(req, fino, size, off, copyFileInfo(fi));
   // 调度普通枚举任务，结果由处理器按实际填充长度回复。
   fs.enqueue(timed("readdir", getRequestContext(req).uid, start, std::move(task)));
@@ -614,7 +602,7 @@ void hf3fs_readdirplus(fuse_req_t req, fuse_ino_t fino, size_t size, off_t off, 
   // 从入口开始统计带属性枚举的独立耗时。
   auto start = SteadyClock::now();
   auto &fs = AsyncFuse::getInstance();
-  // 复制目录句柄信息，处理器按偏移和空间装入条目并处理发送失败时的引用回退。
+  // 普通目录会预记查找引用，发送失败或条目在回复前过期降为零节点号时须扣回对应引用。
   auto task = fs.handleReaddirplus(req, fino, size, off, copyFileInfo(fi));
   // 按 readdirplus 单独归集耗时，避免与普通目录枚举混合。
   fs.enqueue(timed("readdirplus", getRequestContext(req).uid, start, std::move(task)));
@@ -626,7 +614,7 @@ void hf3fs_readdirplus(fuse_req_t req, fuse_ino_t fino, size_t size, off_t off, 
 const fuse_lowlevel_ops &getFuseOps() {
   // 静态表先全部置空，未注册的槽位不会指向本模块处理器。
   static struct fuse_lowlevel_ops ops = {};
-  // 主循环首次取表时用初始化槽判空填表，后续调用直接复用。
+  // init 先于其他槽赋值，判空只供串行复用，不能用来判断并发填表是否完成。
   if (ops.init == nullptr) {
     // 连接建立时协商能力，并在销毁时按依赖顺序停下工作线程。
     ops.init = hf3fs_init;

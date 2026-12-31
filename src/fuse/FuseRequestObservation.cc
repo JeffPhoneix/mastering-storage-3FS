@@ -18,7 +18,7 @@ MetadataRequestObserver::Ticket observeLookup(MetadataRequestObserver &observer,
                                               SteadyTime arrival) {
   // 按挂载映射取有效用户和组，保持与请求处理使用的身份一致。
   const auto ctx = getRequestContext(req);
-  // 按父节点、名称内容及用户组身份合成键，用入口时间登记查找。
+  // 只散列名称内容和父节点、用户、组编号，同一身份的不同进程可命中同一个键。
   return observer.begin(MetadataRequestObserver::Op::Lookup,
                         folly::hash::hash_combine(parent, std::string_view(name), ctx.uid, ctx.gid),
                         arrival);
@@ -39,15 +39,15 @@ MetadataRequestObserver::Ticket observeGetattr(MetadataRequestObserver &observer
 
 // 在发送目录项前结算业务结果，将负缓存回复也归入未找到。
 int observedReplyEntry(fuse_req *req, const fuse_entry_param *entry, MetadataRequestObserver::Ticket *ticket) {
-  // 有凭据才计数，节点号为零表示负目录项，即使走正常回包接口也按 ENOENT 统计。
+  // 普通查找返回 kNotFound 且 negative_timeout 非零时，handle_error 用零节点号回复，仍按 ENOENT 统计。
   if (ticket) ticket->finish(entry->ino ? 0 : ENOENT, entry->attr.st_mode);
-  // 透传发送状态，虚拟节点查找在发送失败时据此归还预记的查找引用。
+  // 目录内容由节点接管时，handleLookup 见负返回值会尝试调用对应节点的 forget 归还一次引用。
   return fuse_reply_entry(req, entry);
 }
 
 // 先从成功属性提取节点类型，再交由 libfuse 发送。
 int observedReplyAttr(fuse_req *req, const struct stat *attr, double timeout, MetadataRequestObserver::Ticket *ticket) {
-  // 借用的凭据可为空，内部复用取属性逻辑时无需额外计数。
+  // setattr 借用 handleGetattr 回复新属性时不传凭据，避免多记一次内核 getattr。
   if (ticket) ticket->finish(0, attr->st_mode);
   // 缓存超时只影响内核属性有效期，不改变观测桶宽。
   return fuse_reply_attr(req, attr, timeout);

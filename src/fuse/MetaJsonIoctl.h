@@ -10,9 +10,9 @@
 namespace hf3fs::fuse {
 // Reserved transport for future operations bound to an opened file/directory.
 // Pure byte framing; identity comes separately from the FUSE inode, never JSON.
-// 封装元数据 JSON 的定长双向缓冲区，虚拟命令文件与绑定节点的调用共用此格式。
+// 虚拟命令文件和普通节点共用内联格式，普通节点的绑定身份由 handleIoctl 另传 inode。
 struct MetaJsonIoctl {
-  // 校验输入输出等长并复制首个零字节前的非空载荷，语义解析留给下游。
+  // 输入输出字节数须相等且至少为二，虚拟命令文件的零容量命令另走句柄接口。
   static Result<std::string> request(std::span<const char> input, size_t outputSize);
   // 构造恰好占满指定容量的回包，拒绝无法完整表示的字符串。
   static Result<std::vector<char>> response(std::string_view payload, size_t capacity);

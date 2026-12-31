@@ -24,7 +24,7 @@ class FuseNotifier {
 
   // 挂载初始化时按配置建立通知线程池，生产者须在启动后才投递。
   void start(size_t threads) {
-    // 独占执行器，让通知阻塞时仍可由其他线程处理文件系统请求。
+    // 只有 add 投递的任务使用这个线程池，直接调用 notify 仍可能阻塞调用线程。
     executor_ =
         std::make_unique<folly::IOThreadPoolExecutor>(threads,
                                                       std::make_shared<folly::NamedThreadFactory>("NotifyInvalThread"));
@@ -42,11 +42,11 @@ class FuseNotifier {
   // zero while a task is stuck; succ_latency is enqueue to completion.
   // 把任务所有权交给执行器，调用方返回时任务可能仍在排队。
   void add(folly::Func task) {
-    // 所有投递共用任务计数器，统计范围包括任务附带的应答或协程唤醒。
+    // 一次投递只记一个任务，即使它依次通知多个目录项并代为回复请求。
     static monitor::OperationRecorder recorder("fuse.notifier.task");
     // 入队前创建计时凭据并随可移动闭包保存，排队等待也计入耗时。
     executor_->add([task = std::move(task), guard = recorder.record()]() mutable {
-      // 任务可能持有尚未回复的请求，关闭时必须让它运行到结束。
+      // 例如 Blob 删除任务在通知返回后才唤醒等待提交结果的协程。
       task();
       // 记录任务正常返回，单次内核通知的错误由 timedNotify 另行统计。
       guard.succ();
@@ -64,7 +64,7 @@ class FuseNotifier {
 
   // Producers of queued work must stop first. Direct notifications may race
   // close(), but none can access the session after it returns.
-  // 在请求池和周期同步生产者停下后排空通知，再切断直接发送路径。
+  // 调用方须先停止投递，close 与 add 之间没有锁来保护执行器的生命周期。
   void close() {
     // 显式停止与析构共用一次关闭，后来的调用等待首次清理结束。
     std::call_once(closed_, [&] {
@@ -74,7 +74,7 @@ class FuseNotifier {
       {
         // 队列排空后再独占会话锁，等并发直发的最后一次借用结束。
         std::unique_lock lock(mutex_);
-        // 让后续发送跳过回调，主循环随后才能安全销毁会话。
+        // 后续缓存通知将跳过发送，主循环还要单独关闭轮询通知才能销毁会话。
         session_ = nullptr;
       }
       // 离开会话临界区后释放已停止的线程池。

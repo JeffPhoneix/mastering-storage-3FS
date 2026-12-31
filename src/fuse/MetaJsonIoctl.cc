@@ -19,18 +19,18 @@ Result<std::string> MetaJsonIoctl::request(std::span<const char> input, size_t o
     // 两种情况都拒绝转发，避免把填充或截断内容当作命令。
     return makeError(StatusCode::kInvalidArg, "meta JSON ioctl requires nonempty NUL-terminated JSON");
   }
-  // 复制有效前缀，忽略终止符和其后的剩余空间。
+  // 只复制首个零字节之前的内容，不检查尾部填充，也不在这里解析 JSON。
   return std::string(input.begin(), end);
 }
 
-// 把服务端载荷装入定长返回区，封装失败时上游操作可能已生效。
+// handleIoctl 在元数据请求成功并处理失效通知后才封装回包，这里报错不会撤销操作。
 Result<std::vector<char>> MetaJsonIoctl::response(std::string_view payload, size_t capacity) {
   // 独立检查回包容量是否落在内联命令可表示的区间内。
   if (capacity < 2 || capacity > lib::fuse::kMetaJsonIoctlMaxCapacity) {
     // 容量越界时直接返回参数错误，不按该长度分配内存。
     return makeError(StatusCode::kInvalidArg, "invalid meta JSON ioctl buffer capacity");
   }
-  // 即使载荷长度恰等于容量也缺少一个结尾零字节。
+  // 与传给 jsonRequest 的 capacity - 1 上限一致，空响应也可用单个零字节终止。
   if (payload.size() >= capacity) {
     // 以响应过大报错，避免截断后仍返回成功。
     return makeError(MetaCode::kFileTooLarge, "meta JSON ioctl response has no room for its NUL terminator");

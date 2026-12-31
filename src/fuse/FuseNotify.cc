@@ -17,11 +17,11 @@ FuseClients &d = AsyncFuse::getFuseClientsInstance();
 // handler. The kernel takes the parent directory lock for entry notifications,
 // so fuse.notify.current staying above zero means a call is blocked in the kernel.
 // Not a template: one recorder per process, a second registration is fatal.
-// 同步执行一次指定种类的通知，把未发送与已调用但返回错误分开统计。
+// 同步执行一次缓存通知，只有实际调用了 libfuse 才记录成败。
 void timedNotify(std::string_view kind, folly::FunctionRef<int(fuse_session *)> notify) {
   // 不同通知类型共用同一个指标注册点。
   static monitor::OperationRecorder recorder("fuse.notify");
-  // 在获取会话共享锁前开始计时，用实例标签区分三种内核操作。
+  // current 从申请会话共享锁前就加一，因此等待锁的调用也在其中。
   auto guard = recorder.record(monitor::TagSet{{monitor::TagKey::kInstance, std::string(kind)}});
   // 空值代表回调未执行，整数零则代表 libfuse 调用成功。
   std::optional<int> ret;
@@ -29,7 +29,7 @@ void timedNotify(std::string_view kind, folly::FunctionRef<int(fuse_session *)> 
   d.notifier.notify([&](fuse_session *session) { ret = notify(session); });
   // 若会话尚未发布或已被撤回，就没有可报告的内核调用。
   if (!ret) {
-    // 撤销本次计时，避免把跳过发送计为成功或失败。
+    // 只扣回该通知类型的在途计数，不产生成功或失败样本。
     guard.dismiss();  // no session: nothing was sent to the kernel
     return;
   }
@@ -39,16 +39,13 @@ void timedNotify(std::string_view kind, folly::FunctionRef<int(fuse_session *)> 
 }
 }  // namespace
 
-// 把内核固定的两个特殊节点号转换到元数据命名空间。
+// 内核固定挂载根的编号，3FS 另约定用紧邻的下一个编号表示回收树根。
 meta::InodeId real_ino(fuse_ino_t ino) {
-  // 内核挂载根使用协议规定的根编号。
+  // 先识别挂载根，直接按数值构造会把节点号 1 解释成元数据回收树根。
   if (ino == FUSE_ROOT_ID) {
-    // 用元数据根标识参与后续目录查找。
     return meta::InodeId::root();
   }
-  // 根编号之后的保留值指向垃圾回收树的根。
   if (ino == FUSE_ROOT_ID + 1) {
-    // 还原垃圾回收树入口，避免按普通节点号访问。
     return meta::InodeId::gcRoot();
   }
   // 其余节点保留原始数值，包括虚拟节点。
@@ -57,14 +54,12 @@ meta::InodeId real_ino(fuse_ino_t ino) {
 
 // 回包和发通知时反向转换，确保内核用同一编号命中缓存。
 fuse_ino_t linux_ino(meta::InodeId ino) {
-  // 元数据根必须对应内核挂载入口。
+  // 元数据根的原值为零，直接填入目录项会被当作负目录项。
   if (ino == meta::InodeId::root()) {
-    // 返回协议固定的根节点号。
     return FUSE_ROOT_ID;
   }
-  // 垃圾回收树的根也使用专门保留的内核编号。
+  // 回收树根的原值已被内核挂载根占用。
   if (ino == meta::InodeId::gcRoot()) {
-    // 与请求入口对根编号加一的解释保持一致。
     return FUSE_ROOT_ID + 1;
   }
   // 普通标识直接取底层无符号数值。

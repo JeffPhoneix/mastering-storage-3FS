@@ -33,7 +33,7 @@ class RootUserMapping {
     auto uid = parseId("HF3FS_MAP_TO_UID", uidEnv);
     // 用户编号不合法时直接向挂载初始化方传播错误。
     RETURN_ON_ERROR(uid);
-    // 启用映射后必须显式给出组编号，不继承原请求的根组。
+    // 只要设置了 UID 就必须同时提供有效的 GID，两者都允许取零。
     auto gid = parseId("HF3FS_MAP_TO_GID", getEnv("HF3FS_MAP_TO_GID"));
     // 组编号缺失或非法时不发布半套映射。
     RETURN_ON_ERROR(gid);
@@ -49,7 +49,7 @@ class RootUserMapping {
     if (target_ && ctx.uid == 0 && ctx.gid == 0) {
       // 用户编号取配置对的第一项，供请求计时和用户配置选择使用。
       ctx.uid = target_->first;
-      // 主组一并替换，避免保留原根组参与权限判断。
+      // requestUserInfo 用这对编号构造后端凭据，Blob 权限复核也使用这一主组。
       ctx.gid = target_->second;
     }
     // 返回副本，进程号和权限掩码等其他字段保持原值。
@@ -70,18 +70,15 @@ class RootUserMapping {
       // 把缺失变量名带回初始化错误。
       return makeError(StatusCode::kInvalidArg, fmt::format("{} is required when HF3FS_MAP_TO_UID is set", name));
     }
-    // 用完整字符串界定解析范围，以便检查尾部是否还有多余字符。
+    // 整串交给 from_chars，不跳过前导空白，也不接受正负号。
     std::string_view text(value);
-    // 用 32 位无符号目标接收数值，使越界可由解析结果报告。
     uint32_t id = 0;
-    // 同时保留解析状态和停止位置，不能只接受合法的数字前缀。
     auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), id);
     // 拒绝空串、溢出、未消费的后缀以及全一的保留值。
     if (error != std::errc{} || end != text.data() + text.size() || id == std::numeric_limits<uint32_t>::max()) {
       // 以参数错误报告具体变量和允许的闭区间。
       return makeError(StatusCode::kInvalidArg, fmt::format("{} must be a decimal ID in [0, 4294967294]", name));
     }
-    // 只有完整通过校验的编号才能进入目标身份对。
     return id;
   }
 

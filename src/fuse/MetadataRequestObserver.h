@@ -22,7 +22,7 @@ class MetadataRequestObserver {
   static constexpr size_t kShards = 32;
   // 每片轮用十个槽，保留多个时间桶以接纳延迟登记的请求。
   static constexpr size_t kBuckets = 10;
-  // 每桶覆盖一百毫秒，重复判断只在同一桶内进行。
+  // 每桶是固定的 100 毫秒区间，哪怕两次到达只差一毫秒，跨桶也不判重。
   static constexpr auto kBucketWidth = std::chrono::milliseconds(100);
 
   // 把到达时的分类随协程带到应答处，无须一直持有分片或锁。
@@ -45,7 +45,7 @@ class MetadataRequestObserver {
     // 返回登记时是否已见同一哈希，与后续 RPC 次数无关。
     bool repeated() const { return repeated_; }
     // Exactly once; errno=0 means success. Error replies have unknown type.
-    // 由回复路径显式结算一次，成功时用文件模式区分节点类型。
+    // 回复路径须显式结算，未调用 finish 就销毁的凭据不会计入 requests。
     void finish(int error, mode_t mode = 0);
 
    private:
@@ -58,7 +58,7 @@ class MetadataRequestObserver {
           repeated_(repeated) {}
     // 保存操作类型，完成时无需再次访问原始请求。
     Op op_;
-    // 过期或满桶拒绝新键时为假，不影响总请求计数。
+    // 过期或满桶拒绝新键时为假，仍可在回复时上报结果。
     bool tracked_;
     // 命中当时桶内已有哈希时为真，桶被回收后仍保留此结论。
     bool repeated_;
@@ -90,7 +90,7 @@ class MetadataRequestObserver {
   struct Shard {
     // 保护本片最新桶号和所有槽，避免插入时表被清空或移走。
     std::mutex mutex;
-    // 记录本片见过的最大桶号，迟到请求不能把回收边界向前回拨。
+    // 取请求登记和周期回收见过的最大桶号，迟到请求不能回拨回收边界。
     uint64_t newest = 0;
     // 按绝对桶号取余寻址，不跨槽搜索重复键。
     std::array<Bucket, kBuckets> buckets;

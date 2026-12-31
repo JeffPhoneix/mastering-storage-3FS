@@ -6,7 +6,7 @@
 
 namespace hf3fs::fuse {
 
-// 从发起 FUSE 请求的线程号推导用于登记 IOV 的进程号。
+// 建链接登记 IOV 和打开 iovs 目录时都取线程组号，让不同线程能对应到同一进程。
 pid_t proc_tgid(pid_t tid) {
   // 按线程号打开状态文件，线程已退出时可能无法读取。
   std::ifstream f("/proc/" + std::to_string(tid) + "/status");
@@ -19,7 +19,7 @@ pid_t proc_tgid(pid_t tid) {
       return atoi(line.c_str() + 5);
     }
   }
-  // 未找到字段时沿用传入编号，不把读取失败变成文件操作错误。
+  // 未找到字段时沿用线程号，此时同进程的不同线程可能得到不同的登记编号。
   return tid;
 }
 
@@ -30,7 +30,7 @@ uint64_t proc_starttime(pid_t pid) {
     // 以零表示启动时刻未知，目录释放时不能据此清扫其他进程的登记。
     return 0;
   }
-  // 从进程统计文件取开机以来的启动刻度。
+  // 目录打开时保存此值，releasedir 沿用旧值，避免按已复用的 PID 重新认领映射。
   std::ifstream f("/proc/" + std::to_string(pid) + "/stat");
   std::string line;
   // 进程消失或统计文件不可读时没有可解析的记录。
@@ -66,13 +66,10 @@ std::string proc_cmdline(pid_t pid) {
   // 按调用方提供的编号读取命令行，参数在文件中以零字节分隔。
   std::ifstream f("/proc/" + std::to_string(pid) + "/cmdline");
   std::stringstream buffer;
-  // 读入整个流，保留参数边界供后面逐字节替换。
+  // 整段读取以保留首个零字节之后的参数。
   buffer << f.rdbuf();
-  // 取得可修改副本，不依赖文件流继续存活。
   auto name = buffer.str();
-  // 遍历完整字节串，越过首个参数末尾继续处理其余参数。
   for (auto &c : name) {
-    // 只替换零字节，保留参数内部已有的空白。
     if (c == 0) {
       // 用空格连接参数，末尾的终止符也会变成空格。
       c = ' ';

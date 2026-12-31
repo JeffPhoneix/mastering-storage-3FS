@@ -10,14 +10,13 @@ namespace hf3fs::fuse {
 namespace {
 // 统计调用完成接口的请求，包括未能参与判重的请求。
 monitor::CountRecorder requests("fuse.metadata_observer.requests");
-// 只统计到达时已命中同桶哈希且随后结算的请求。
+// 只统计登记时命中同桶哈希且随后结算的请求。
 monitor::CountRecorder repeatedRequests("fuse.metadata_observer.repeated");
 // 登记阶段按过期和容量不足分别计数，无须等处理器回包。
 monitor::CountRecorder untracked("fuse.metadata_observer.untracked");
 
 // 将操作枚举转换为登记和完成指标共用的标签值。
 std::string opName(MetadataRequestObserver::Op op) {
-  // 按名称查找使用 lookup，另一种按节点取属性的操作使用 getattr。
   return op == MetadataRequestObserver::Op::Lookup ? "lookup" : "getattr";
 }
 }  // namespace
@@ -35,7 +34,7 @@ MetadataRequestObserver::Ticket MetadataRequestObserver::begin(Op op, uint64_t k
   // 新键与未跟踪请求默认都不计为重复。
   bool isRepeated = false;
   {
-    // 把推进时间、换槽和查插放在同一临界区，阻止并发登记或回收插入其间。
+    // 同桶同键的回调按取得分片锁的顺序判重，较早到达的线程若被抢占也可能被判为重复。
     std::lock_guard lock(shard.mutex);
     // 保留较新的时间进度，兼容先到达的回调较晚取得锁。
     shard.newest = std::max(shard.newest, epoch);
@@ -49,7 +48,7 @@ MetadataRequestObserver::Ticket MetadataRequestObserver::begin(Op op, uint64_t k
       auto &bucket = shard.buckets[epoch % kBuckets];
       // 第一次使用或绕环换代时，槽内旧哈希不属于本次到达区间。
       if (bucket.epoch != epoch) {
-        // 清空旧键后再登记，防止把上一圈的访问误判成重复。
+        // 换代只清空旧键，周期回收才会把过期表的存储交换出去。
         bucket.hashes.clear();
         // 标明该槽现在对应的绝对时间段。
         bucket.epoch = epoch;
@@ -140,7 +139,7 @@ void MetadataRequestObserver::Ticket::finish(int error, mode_t mode) {
                                                 : "error"}};
   // 所有有效凭据都计入总数，包括因迟到或满桶未跟踪的请求。
   requests.addSample(1, tags);
-  // 只给到达时已判重的请求追加同标签样本，便于和总数比较。
+  // 重复请求按本次回复打标签，即使同桶首次请求尚未回复或结果不同。
   if (repeated_) repeatedRequests.addSample(1, tags);
 }
 

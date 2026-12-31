@@ -21,8 +21,8 @@ fuse_ino_t linux_ino(meta::InodeId ino);
 
 // ask the kernel to drop a cached inode / dentry. shared by the fuse
 // handlers and the virtual nodes (the one fuse-adjacent thing a node may do)
-// 请求内核刷新该节点的属性，调用方不接收发送状态。
+// 同步请求内核将节点属性标为失效，保留数据页，不向调用方返回发送状态。
 void notify_inval_inode(meta::InodeId inodeId);
-// 按父目录和单个名称定位目录项，是否只标记过期取决于挂载能力与配置。
+// 按父目录和名称同步通知内核，调用方需要异步执行时自行投递到 FuseNotifier。
 void notify_inval_entry(meta::InodeId parent, std::string name);
 }  // namespace hf3fs::fuse

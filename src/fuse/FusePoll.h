@@ -7,9 +7,9 @@
 #include "fuse_lowlevel.h"
 
 namespace hf3fs::fuse {
-// 返回真表示已尝试回复，调用方只需清理轮询句柄。
+// 返回真表示请求已消费，轮询句柄仍由调用方释放。
 inline bool replyDefaultPoll(fuse_req_t req, meta::InodeId ino) {
-  // 为 IOR 专用节点保留请求，由异步路径查询就绪状态并按需订阅唤醒。
+  // IOR 节点交给 handlePoll，提供唤醒句柄时先登记订阅再检查完成队列。
   if (ino == meta::InodeId::iorPoll()) return false;
   // Virtual directories carry DirHandle, not FileHandle. ENOSYS would disable
   // polling for the entire mount, including IOR descriptors.
