@@ -70,7 +70,7 @@ pub struct Engine {
     pub meta_cache: Arc<LruLockMap<Bytes, ChunkArc>>,
     // 互斥锁保护预分配线程句柄表，启动追加与停机取走不能同时进行。
     pub workers: Arc<Mutex<Vec<Worker>>>,
-    // 各副本共享扩容开关，关闭后仍可尝试使用已有空闲位置。
+    // 前台写入关闭扩组后仍可取空槽，压实迁移和预分配线程不读取此开关。
     pub allow_to_allocate: Arc<AtomicBool>,
     // 从块键切出此前缀定位在写表，同一前缀下再按完整键查找。
     pub prefix_len: usize,
@@ -153,7 +153,7 @@ impl Engine {
 
         // 先完成元数据库打开和版本迁移，再按当前格式解释恢复记录。
         let mut meta_store = MetaStore::open(&meta_config)?;
-        // 为待提交版本独占的位置临时写入反向索引和占用位，冲突时停止打开。
+        // 临时占用候选独有的位置，允许上次恢复中断后重遇同键映射，其他键占用则报错。
         let uncommitted_chunks = meta_store.occupy_uncommitted_positions()?;
         // 独占恢复步骤结束后，分配器与后台写线程可共享同一个库。
         let meta_store = Arc::new(meta_store);
@@ -200,16 +200,16 @@ impl Engine {
             // resume writing chunks in memory.
             // 逐块恢复，保留独占位置集合和原操作是否删除的信息。
             for (chunk_id, meta, occupied, is_remove) in &uncommitted_chunks {
-                // 先引用可能与候选版本共享位置的已提交块，缺块允许继续。
+                // 先按已提交状态装载共享位置，缺块时本次查询返回空值，候选仍可独立恢复。
                 engine.get(chunk_id)?;
 
                 // 按完整键的前缀把恢复记录归入对应命名空间。
                 let prefix: Bytes = chunk_id[..engine.prefix_len].into();
                 // 持有该分片的写守卫直到本轮插入完成，出错返回也会释放。
                 let mut writing_list = engine.writing_list.entry(prefix).or_default();
-                // 临时占位按恢复引用接管，共享部分仍按已持久化位置引用。
+                // 独占段以 Recovered 引用接管，丢弃候选时共享段仍有已提交占用。
                 let chunk = engine.allocators.reference_with_kinds(
-                    // 同一完整键推导出的所有者用于校验恢复位置与已提交位置的归属。
+                    // 与已提交读使用相同的所有者指纹，才能引用同一块的共享段。
                     ChunkOwner::from_chunk_id(chunk_id),
                     meta.clone(),
                     // 这里只列待提交版本独占的位置，其余位置按已提交引用处理。
@@ -237,7 +237,7 @@ impl Engine {
         // 通过兼容入口幂等确认升级完成，失败时不返回半初始化引擎。
         engine.upgrade_version()?;
 
-        // 调用方现在可决定提交还是丢弃恢复出的候选版本。
+        // 候选仍留在在写表中，StorageTargets 取得引擎后还要检查脏块。
         Ok(engine)
     }
 
@@ -371,7 +371,7 @@ impl Engine {
             // 保留回收上限和每档任务预算，关闭扩容仍可回收多余组。
             max_remain,
             batch_size,
-            // 只处理容量不超过大块档的分配器。
+            // 按槽宽筛选不超过 4 MiB 的标准档和已登记的精确档。
             false,
         )
     }
@@ -394,7 +394,7 @@ impl Engine {
             },
             max_remain,
             batch_size,
-            // 只选超大尺寸档，避免与普通组维护重复执行。
+            // 只维护槽宽严格大于 4 MiB 的档位。
             true,
         )
     }
@@ -475,7 +475,7 @@ impl Engine {
             })
             .collect::<Vec<_>>();
 
-        // 在互斥锁下追加新句柄，与停机时清空句柄表互斥。
+        // 线程先启动再加锁登记，若停机先取得锁，本次新线程不在它等待的列表中。
         self.workers.lock().unwrap().extend(workers);
     }
 
@@ -484,7 +484,7 @@ impl Engine {
         // 先停止可能继续读写块元数据的校验和回填任务。
         self.stop_backfill_worker();
 
-        // 持锁取走所有已登记线程，等待期间其他启动者不能追加句柄。
+        // 锁住已登记的预分配线程列表，守卫一直保留到后台写线程也结束。
         let mut workers = self.workers.lock().unwrap();
         // 逐个移出并等待退出，后续停机调用不会重复取到这些句柄。
         for mut worker in workers.drain(..) {
@@ -598,9 +598,9 @@ impl Engine {
 
         // 保存所有条目守卫，直到访问统计回填和可选的在写覆盖完成。
         let mut entries = Vec::with_capacity(chunk_map.len());
-        // 按有序映射的键序加锁，与批量提交和删除保持一致。
+        // 桥接层已按完整键去重，重复读共用一次统计更新，锁顺序与批量提交和删除一致。
         for (chunk_id, (opt, value)) in chunk_map.iter_mut() {
-            // 当前键的读取和后续缓存替换共用此锁，避免丢掉并发访问计数。
+            // 从读取计数到回填缓存一直持有同键锁，避免并发批读从同一旧值递增。
             let mut entry = self.meta_cache.entry_by_ref(chunk_id);
             // 先取得已提交版本，后面的候选版本不会参与计数计算。
             let mut old_chunk =
@@ -671,7 +671,7 @@ impl Engine {
         let mut waited = false;
         // 只有写批非空才提交并刷新这批已存在的缓存项。
         if !write_batch.is_empty() {
-            // 持锁尝试入队，取反表示非阻塞发送失败，通道断开也走此分支且只记日志。
+            // 队列满时持有整批条目锁等待空位，通道断开时重发失败也会把 waited 置为真。
             waited = !self.background_writer.submit(write_batch);
             // 沿原键序配对守卫和结果，不必再次查找或获取条目锁。
             for (entry, (_, value)) in entries.iter_mut().zip(chunk_map.values()) {
@@ -693,7 +693,7 @@ impl Engine {
             for (&chunk_id, (_, value)) in chunk_map.iter_mut() {
                 // 只看记录是否存在，中止和待删除的持有者也会命中。
                 if let Some(holder) = writing_list.get(chunk_id) {
-                    // 克隆候选块交给读者，避免把未提交版本写入已提交缓存。
+                    // 只覆盖返回槽，C++ 读路径按候选版本填 updateVer，按候选版本减一填 commitVer。
                     *value = Some(Arc::new(holder.chunk.clone()));
                 }
             }
@@ -756,7 +756,7 @@ impl Engine {
         let mut entry = self.meta_cache.entry_by_ref(chunk_id);
         // 重新检查缓存身份，锁外复制期间发生的替换不能被旧副本覆盖。
         match entry.get() {
-            // 只有缓存仍指向最初取得的同一个强引用对象时才发布。
+            // 即使版本号没变，批读更新访问统计也会换掉缓存对象，此时必须放弃迁移副本。
             Some(chunk) if Arc::ptr_eq(chunk, &old_chunk) => {
                 // Mark the new chunk as dirty if using Direct I/O for WAL.
                 // This is required because copy_chunk() performs pwrite() directly,
@@ -769,7 +769,7 @@ impl Engine {
                         .add_dirty_chunk_mut(chunk_id, batch.as_write_batch_mut());
                 }
 
-                // 修改位置索引和占用信息，传入假值以保留并发写入的待提交日志。
+                // 按新旧布局的差集更新反向索引和组位图，未搬迁的共享段保持原占用。
                 self.meta_store.move_chunk_mut(
                     chunk_id,
                     old_chunk.meta(),
@@ -848,7 +848,7 @@ impl Engine {
         )
     }
 
-    // 串联单块更新、记录待提交版本和正式提交，任一步失败即返回。
+    // 单块便捷入口连续执行暂存和提交，存储服务则在两阶段之间处理副本转发。
     pub fn update(&self, chunk_id: &[u8], req: &mut UpdateReq) -> Result<ChunkArc> {
         // 先完成数据操作并取得拥有候选块的写句柄。
         let chunk = self.update_chunk(chunk_id, req)?;
@@ -885,7 +885,7 @@ impl Engine {
             )));
         }
 
-        // 删除不依赖写入范围，其余请求需同时排除加法溢出和超过最大块容量。
+        // 删除跳过范围检查，其余请求的字节偏移与长度之和不得溢出或超过 64 MiB。
         if !req.is_remove
             && req
                 .offset
@@ -904,7 +904,7 @@ impl Engine {
             // 调用方必须保证这段内存在处理期间连续、有效且可读。
             let data =
                 unsafe { std::slice::from_raw_parts(req.data as *const _, req.length as usize) };
-            // 上游未提供校验值时就地计算，后续数据路径仍可使用同一字段。
+            // 是否自行计算由请求标志决定，不能把数值为零的校验值当作缺失。
             if req.without_checksum {
                 // 把本地算出的 CRC32C 写回请求，后续写入仍能使用统一的校验字段。
                 req.checksum = crc_fast::crc32_iscsi(data);
@@ -947,7 +947,7 @@ impl Engine {
                 // 保留旧块校验值与标签，供条件写判断和失败诊断使用。
                 req.out_checksum = meta.checksum;
                 req.out_etag = meta.etag.as_slice().into();
-                // 留下旧访问时间，后续替换内容也不能让任一分量倒退。
+                // 非删除更新以这份快照为下限逐分量合并访问时间，不会重读解锁后发生的访问。
                 meta.access_timestamp
             }
             // 没有已提交元数据时构造首次操作的版本基线。
@@ -980,7 +980,7 @@ impl Engine {
             )));
         }
 
-        // 同步直接采用来源版本，允许跨过本地尚未收到的中间更新。
+        // 同步直接采用来源块版本，连零值也照用，前面的链版本检查仍然生效。
         let new_chunk_ver = if req.is_syncing {
             req.update_ver
         // 非同步且显式指定版本时，只接受紧接已提交版本的更新。
@@ -1108,7 +1108,7 @@ impl Engine {
                         .next_multiple_of(FRAGMENT_SIZE as u32);
                     // 本次改写或追加沿用同一次读取的扩容许可。
                     let allow = self.allow_to_allocate.load(Ordering::Acquire);
-                    // 查找可能仍被待提交读者使用的尾段，必要时隔离。
+                    // 固定分段只要旧布局有余量且同键有候选就隔离尾槽，不要求本次写越过旧末端。
                     let pending_tail = self.pending_append_tail(chunk_id, &old_chunk, capacity);
                     // 缩短或写入旧有效区会影响旧读者，需要重写涉及的段。
                     if (req.offset < len && (req.is_truncate && !req.is_extend || !data.is_empty()))
@@ -1119,7 +1119,7 @@ impl Engine {
                         || u64::from(capacity + growth) > CHUNK_SIZE_ULTRA.0
                         || pending_tail.is_some()
                     {
-                        // 只替换受影响或不能共享的段，并把待隔离尾位置传入。
+                        // 仅起点对齐、有效长度不变且非空的未改写 64 KiB 槽可复用，还要排除待隔离尾槽。
                         old_chunk.rewrite_64kib_extents(
                             data,
                             req,
@@ -1157,7 +1157,7 @@ impl Engine {
                     // 非空旧块没有分片校验值时，改走可重新建立校验的复制路径。
                     || (old_chunk.meta().len > 0
                         && old_chunk.meta().fragment_checksums.is_empty())
-                    // 即使仅追加也要避开已被待提交版本使用的空闲尾部。
+                    // 追加可能覆盖早先候选写进的尾部，即使当前候选另有位置也要检查。
                     || self.append_needs_pending_isolation(chunk_id, &old_chunk, req.offset + req.length) =>
             {
                 // 把数据与请求交给写时复制路径，按需保留未覆盖的旧内容。
@@ -1187,7 +1187,7 @@ impl Engine {
             None => self.write_new_chunk(chunk_id, req, data)?,
         };
 
-        // 数据操作成功后才把输出版本从旧基线切换到候选版本。
+        // 成功时 C++ 用此值填 updateVer，用它减一填 commitVer，同步跳版时后者未必是旧版本。
         req.out_commit_ver = new_chunk_ver;
         // 输出申请的链版本和新块实际校验值，供后续副本结果比较。
         req.out_chain_ver = req.chain_ver;
@@ -1205,7 +1205,7 @@ impl Engine {
             prefix_len: self.prefix_len as _,
             // 保留删除意图，提交时据此决定移除还是发布块。
             is_remove: req.is_remove,
-            // 默认未成功，析构时若存在同键持有者则把它标为中止。
+            // 析构只按键查表，未标成功就会中止同键持有者，因此上层须串行处理同键写入。
             commit_succ: false,
         })
     }
@@ -1220,7 +1220,7 @@ impl Engine {
         // 只有越过旧末端且原位置还有余量的写才可能复用这段尾部。
         end > len
             && len < committed.capacity()
-            // 按命名空间查找同键持有者，中止的候选也可能仍被读取。
+            // 只查同键记录是否存在，不要求它仍活跃，也不比较当前候选和旧块的物理位置。
             && self
                 .writing_list
                 .get(&chunk_id[..self.prefix_len])
@@ -1324,15 +1324,15 @@ impl Engine {
                 .allocate(owner, allow)?
         // 精确尺寸按 4 KiB 对齐且至少为 32 KiB，命中标准档时复用标准分配器。
         } else if req.exact_chunk_size {
-            // 对齐后若正好命中标准容量，分配器仍可使用标准档位。
+            // 命中标准档时沿用普通分配的换档规则，非标准精确档失败则直接返回错误。
             self.allocators.allocate_exact(owner, size, allow)?
         } else {
-            // 普通写按所需容量选档，禁止扩容时小块失败还可能尝试标准普通档。
+            // 禁止扩组且所需容量不超过 256 KiB 时，首选档分配失败会再试一次 512 KiB 档。
             self.allocators.allocate(owner, size, allow)?
         };
         // 记录首个分配阶段的微秒耗时，数据写入耗时不计在这里。
         let latency = std::time::Instant::now().duration_since(begin).as_micros() as _;
-        // 初始化本次分配计数和耗时，扩展路径会在此基础上累加。
+        // 首段成功只计一次，即使分配器内部换过档，后续每加一段再累加一次。
         req.allocate_times = 1;
         req.allocate_latency = latency;
         // 固定分段的首段放不下请求末端时才需要继续分配。
@@ -1356,7 +1356,7 @@ impl Engine {
     ) -> Result<()> {
         // 逐个借用写句柄，批次构造失败不会消耗调用方的句柄。
         for chunk in chunks {
-            // 校验完整键与块所有者一致，防止记录错误的位置归属。
+            // 比较完整键算出的指纹与块内指纹，发现不符即停止组批。
             chunk.validate_owner()?;
             // update_chunk has finished all data I/O. Only now sample the dirty
             // epoch: cleanup's subsequent syncfs must cover every older epoch.
@@ -1420,7 +1420,7 @@ impl Engine {
 
     /// Discard an explicitly rejected batch while the caller still owns the
     /// persisted writing handles and holds its per-chunk write locks.
-    // 上层仍持逐块写锁时，可交回整批写句柄并明确放弃这些候选版本。
+    // 后继因访问时间冲突或空间不足拒绝写入时，存储端仍持逐块写锁并交回待丢弃句柄。
     pub fn discard_chunks(&self, chunks: Vec<WritingChunk>) -> Result<()> {
         // 生产路径同步删除待提交日志，成功后才允许析构释放对应持有者。
         self.discard_chunks_with(chunks, |batch| self.meta_store.write(batch, true))
@@ -1461,7 +1461,7 @@ impl Engine {
             self.meta_store
                 .remove_writing_chunk_mut(&chunk.chunk_id, &mut batch);
         }
-        // 回调写库失败即返回，句柄析构会把仍在表中的同键持有者标为中止。
+        // 删除失败也会消耗句柄，析构只把同键持有者标为中止，不能用原指针重试。
         write(batch)?;
         // Commit and discard both retire the writing holder on drop. A failed
         // WAL deletion instead follows the usual abort path and pins its data.
@@ -1650,7 +1650,7 @@ impl Engine {
 
         // 全部锁就绪后按输入顺序生成各块的数据库操作。
         for chunk in chunks {
-            // 清除候选元数据的未提交位，尚未标记句柄成功。
+            // 只清除提交副本的未提交位，在写表中的副本保持原样，写库失败时仍可供恢复。
             chunk.set_committed();
             // 删除请求依据当前是否存在已提交版本决定清理范围。
             if chunk.is_remove {
@@ -1812,7 +1812,7 @@ impl Engine {
         // 写批内容已确定，之后单独测量两组共用的数据库耗时。
         let persist_prepare_end = std::time::Instant::now();
 
-        // 两组操作共用一次数据库写入和同步选项，失败时两组均不执行成功收尾。
+        // 写库失败时提交句柄随返回析构并中止已有记录，暂存句柄仍归 C++ 提交上下文。
         self.meta_store.write(write_batch, sync)?;
         let update_end = std::time::Instant::now();
 
@@ -1821,7 +1821,7 @@ impl Engine {
         // 记录提交组完成时刻，后续只计量在写表登记。
         let commit_finish_end = std::time::Instant::now();
 
-        // 此时数据库和提交组已更新，登记冲突无法回滚前面的发布。
+        // 登记冲突会让 C++ 向整批作业报告元数据写入失败，但不会撤销已发布的提交或已登记的候选。
         self.persist_chunks_finish(persist_chunks)?;
         // 所有组均成功后才填报完整的分阶段延迟。
         let persist_finish_end = std::time::Instant::now();
@@ -1843,7 +1843,7 @@ impl Engine {
         Ok(())
     }
 
-    // 复制指定命名空间的全部在写元数据，包含中止项和待删除项。
+    // 列出指定命名空间的全部在写项，C++ 查询接口只取去掉前缀的块 ID。
     pub fn query_uncommitted_chunks(&self, prefix: &[u8]) -> Result<Vec<(Bytes, ChunkMeta)>> {
         // 获取命名空间分片写守卫，缺失时会建立空表。
         let writing_list = self.writing_list.entry(prefix.into()).or_default();
@@ -1928,13 +1928,13 @@ impl Engine {
         Ok(count)
     }
 
-    // 将指定命名空间内的在写版本按调用方提供的链版本批量提交。
+    // 路由更新让目标从 LASTSRV 转入 SERVING、SYNCING 或 WAITING 且仍有本地实例时，按新链版本恢复提交。
     pub fn handle_uncommitted_chunks(
         &self,
         prefix: &[u8],
         chain_ver: u32,
     ) -> Result<Vec<(Bytes, ChunkMeta)>> {
-        // 取得分片写守卫准备恢复，调用方需协调并发写入，这里不筛除活跃项。
+        // 调用方须暂停该命名空间的前台操作，分片锁不覆盖后续提交，遍历也不排除活跃项。
         let mut writing_list = self.writing_list.entry(prefix.into()).or_default();
 
         // 为提交句柄与返回的元数据副本分别预留空间。
@@ -1963,9 +1963,9 @@ impl Engine {
         }
         // 先释放分片锁，避免提交获取缓存锁或句柄析构回到同一分片时互相等待。
         drop(writing_list);
-        // 这次恢复提交不要求同步日志，失败则向上返回错误而不交出结果列表。
+        // 恢复提交不要求同步日志，失败时重建的句柄析构并中止同键记录，表中保留改过的链版本。
         self.commit_chunks(chunks, false, &mut Default::default())?;
-        // 只有提交成功才返回先前保存的候选元数据。
+        // 成功后 C++ 用提交前的副本记录恢复详情，不能凭其中的未提交位判断提交失败。
         Ok(uncommitted_chunks)
     }
 
@@ -2146,7 +2146,7 @@ impl Engine {
         self.finish_sync_chunk_page(&mut it, writing, prefix, begin, upper_bound, max_committed)
     }
 
-    // 在提交写库与移除持有者之间取得相互衔接的两份视图。
+    // 提交先写库再移除候选，持锁捕获两份视图可避免读到旧库后又漏掉刚移除的候选。
     fn capture_sync_chunk_page(
         &self,
         prefix: &[u8],
@@ -2235,7 +2235,7 @@ impl Engine {
     /// (including pending deletions and aborted writes) override committed records.
     /// Metadata retains the extent layout and capacity. Inline chunks keep their inline
     /// status but omit their contents; fragment checksums are omitted for all chunks.
-    // 分页列出一个命名空间的精简元数据，完整起始键包含在本页内。
+    // 从不小于完整起始键的首项列出精简元数据，同键候选覆盖已提交项且只占一个名额。
     pub fn query_chunk_metadata_page(
         &self,
         prefix: &[u8],
@@ -2368,7 +2368,7 @@ impl Engine {
                 // 正常分页时当前键更靠前，应淘汰暂存候选中最大的键。
                 pending.pop_last();
             }
-            // 解码得到含命名空间的原始块键，供调用方作为后续游标。
+            // 返回带命名空间的原始键，直接以末键续查时，仍存在的末项会再次入页。
             let id = MetaKey::parse_chunk_meta_key(key, self.prefix_len);
             // 在移动迭代器前借用当前元数据值。
             let value = it.value().unwrap();
@@ -2401,7 +2401,7 @@ impl Engine {
     }
 
     // returns an unordered list of chunks (including chunks being written).
-    // 返回指定前缀的完整元数据集合，候选覆盖同键已提交记录，整体无序。
+    // 已提交记录按前缀扫描，在写表只查与参数完全相等的命名空间键。
     pub fn query_all_chunks(&self, prefix: &[u8]) -> Result<Vec<(Bytes, ChunkMeta)>> {
         // 在同一分片守卫作用域中取得在写副本和数据库迭代器。
         let (mut writing_list, mut it) = match self.writing_list.entry(prefix.into()) {
@@ -2453,7 +2453,7 @@ impl Engine {
         last_chunk_id: Option<&[u8]>,
         max_count: u64,
     ) -> Result<Vec<(Bytes, ChunkMeta)>> {
-        // 从起始时间和可选的上次块键定位，结束时间不包含在结果内。
+        // 按内容更新时间的微秒区间 [begin, end) 扫描，续页传入上页末项的时间和完整块键以跳过它。
         let mut chunks = self.meta_store.query_chunks_by_timestamp(
             prefix,
             begin,
@@ -2577,7 +2577,7 @@ impl Engine {
         let prefix = prefix.as_ref();
         // 首次删除前检查活跃持有者，尚未登记的写仍需由上层阻止。
         let mut pending = self.collect_aborted_chunk_ids(prefix, max_count)?;
-        // 已提交和仅有日志的同键记录合计只占一个删除名额。
+        // 已提交块及其同键中止日志合计只占一个名额，只有日志的键另用剩余额度。
         let mut count = 0;
         // 初始游标为空，由元数据层从目标前缀起点定位。
         let mut start = Vec::new();
@@ -2690,7 +2690,7 @@ impl Engine {
             entries.push(entry);
         }
 
-        // 同步写库成功前不动内存占用和缓存，失败则跳过下面的发布。
+        // 准备时可能已把旧块载入缓存，写库失败则保留旧映射和占用，不执行下面的删除。
         self.meta_store.write(meta_batch.finish(), true)?;
 
         // 逐一取出已锁定条目，每轮结束后释放当前键的锁。
@@ -2743,7 +2743,7 @@ impl Engine {
         // 持锁安装新线程句柄，停机路径据此请求停止并等待。
         *worker_guard = WorkerBuilder::default()
             .name("BackfillWorker".into())
-            // 把停止标志交给单次回填任务，任务失败会把错误保存在共享状态中。
+            // 回填出错后保存错误并结束线程，不自动重试，下一次启动的任务会清空旧错误。
             .spawn(move |stopping| backfill_worker.backfill_worker_task(stopping));
         tracing::info!("started backfill worker for fragment checksums");
     }
@@ -2783,13 +2783,13 @@ impl Engine {
     /// still have newer dirty markers; concurrent cleanup counts can overlap.
     // 切换脏标记代次并同步块文件系统，只清理同步覆盖的旧代标记。
     pub fn sync_and_clear_dirty_chunks(&self) -> Result<u64> {
-        // 由元数据层先推进代次，再执行同步回调，回调失败则不开始删标记。
+        // 元数据层先推进代次，文件系统同步失败时保留标记但不回退代次。
         let count = self
             .meta_store
-            // 同步的是分配器管理的文件系统，随后旧标记分批删除并在末批同步写库。
+            // 同步成功后每满 4096 条标记就写一次删除批次，末批请求同步，后续失败不撤销已写批次。
             .sync_and_clear_dirty_chunks(|| self.allocators.syncfs())?;
         tracing::info!("synced and cleared {} dirty chunks", count);
-        // 返回本次遍历到的不同块数，同一块仍可能带有更新代次的脏标记。
+        // 按块 ID 去重计数，新代标记和扫描视图建立后才写入的旧代标记留待后续清理。
         Ok(count)
     }
 
@@ -2850,7 +2850,7 @@ impl Engine {
             for chunk in committed.as_deref().into_iter().chain(pending.as_ref()) {
                 // 内联和零长度块没有需要通过块文件恢复的有效数据。
                 if !chunk.is_inline() && chunk.meta().len != 0 {
-                    // 显式要求或位置共享时强制验算，避免先恢复的版本让后一个跳过校验。
+                    // 显式强制或两版共享位置时逐版验算，否则仅在探测到未写入区段时验算。
                     chunk.verify_data(&chunk_id, force_verify || shared_position)?;
                 }
             }

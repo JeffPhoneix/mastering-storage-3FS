@@ -150,7 +150,7 @@ self.commit_chunks_finish(commit_chunks, entries)?;
 // 记录提交组完成时刻，后续只计量在写表登记。
 let commit_finish_end = std::time::Instant::now();
 
-// 此时数据库和提交组已更新，登记冲突无法回滚前面的发布。
+// 登记冲突会让 C++ 向整批作业报告元数据写入失败，但不会撤销已发布的提交或已登记的候选。
 self.persist_chunks_finish(persist_chunks)?;
 ```
 
