@@ -8,6 +8,7 @@
 namespace hf3fs::fuse {
 
 // "maj:min" of the topmost mount at `mountpoint` in /proc/<pid>/mountinfo content.
+// 按解码后的挂载点精确匹配，返回最后一条匹配记录的设备号副本，未找到则为空。
 std::optional<std::string> findMountDevice(std::string_view mountinfo, std::string_view mountpoint);
 
 // Gives the mount's BDI a minimum dirty page share (sysfs min_bytes), clamped to half the BDI's max_bytes;
@@ -19,6 +20,7 @@ std::optional<std::string> findMountDevice(std::string_view mountinfo, std::stri
 // a share of 0 (on many-core hosts also from per-cpu counter error), every dirtied page then triggers
 // writeback of a page or two, and mmap/writeback-cache writers wait for that page's writeback. A
 // non-zero minimum keeps a usable threshold; newer kernels add a similar floor in __wb_calc_thresh.
+// 挂载成功后在会话循环前尝试调整脏页份额，传零不访问系统文件，失败不阻止服务启动。
 void setBdiMinDirtyBytes(const std::string &mountpoint,
                          uint64_t bytes,
                          const std::string &mountinfoPath = "/proc/self/mountinfo",
