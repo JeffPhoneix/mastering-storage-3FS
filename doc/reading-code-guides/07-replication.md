@@ -2,13 +2,13 @@
 
 上一篇 [06 跨块寻址](06-layout.md)　·　[目录](README.md)　·　下一篇 [08 块引擎](08-engine.md)
 
-[交接依据](architecture.md#arrows)　/　[S Storage 详图](images/role-S.svg)　/　[S2 链内更新](architecture.md#layer-s2)　｜　相关角色　[客户端库](architecture.md#role-c)　·　[块引擎](architecture.md#role-e)
+[交接依据](architecture.md#arrows)　/　[Storage 详图](images/role-S.svg)　/　[链内更新](architecture.md#layer-s2)　｜　相关角色　[客户端库](architecture.md#role-c)　·　[块引擎](architecture.md#role-e)
 
 [![3FS 系统定位 · Storage](images/loc-07.svg)](images/loc-07.svg)
 
 把上一章的 4096 字节交给链 11。假设当前链为 A、B、C，未旁路磁盘，普通用户写开启通道去重。要回答“成功意味着什么”，先分开本地更新、暂存、向后转发、提交和给客户端返回。
 
-[![S2 链内更新 · 请求身份与上次一致吗](images/07-replication.svg)](images/07-replication.svg)
+[![链内更新 · 请求身份与上次一致吗](images/07-replication.svg)](images/07-replication.svg)
 
 同一通道序号可能对应重建前的目标。先核对代次和请求身份，随后检查缓存是否有成功长度以及载荷项数是否相符。只有这些检查通过，才沿缓存路径返回。
 
@@ -71,7 +71,7 @@ if (req.tag.channel.seqnum == reqResult->channelSeqnum &&
 
 **换一个条件推演**　让链尾已处理、链头的应答在途中丢失。重发前先查链头是否跳过去重，再比较 generationId。只看相同 seqnum 会把目标重建前后的记录混在一起。
 
-对照[链头是否设置跳过去重](../../src/storage/service/StorageOperator.cc#L1715)，再回到[S2 链内更新](architecture.md#layer-s2)。
+对照[链头是否设置跳过去重](../../src/storage/service/StorageOperator.cc#L1715)，再回到[链内更新](architecture.md#layer-s2)。
 
 ## 02–03　为什么要等两次？
 

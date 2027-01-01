@@ -7,10 +7,10 @@
 <rect x="0" y="0" width="1060" height="669" rx="0" fill="#f7fafc" stroke="none" stroke-width="1.5" stroke-dasharray="none"/>
 <text x="30" y="36" font-size="18.0" fill="#355673" font-weight="700" text-anchor="start" data-max="620">3FS    /    数据面</text>
 <text x="1030" y="36" font-size="17.0" fill="#006c66" font-weight="700" text-anchor="end" data-max="370">同层横排   ·   分工与状态归属</text>
-<text x="30" y="78" font-size="25.0" fill="#102d48" font-weight="700" text-anchor="start" data-max="990">S    Storage     /     链复制与本地目标</text>
+<text x="30" y="78" font-size="25.0" fill="#102d48" font-weight="700" text-anchor="start" data-max="990">Storage     /     链复制与本地目标</text>
 <g id="S1">
 <rect x="20" y="100" width="1020" height="122" rx="10" fill="#eef4fa" stroke="#638197" stroke-width="1.7" stroke-dasharray="7 5"/>
-<text x="44" y="128" font-size="18.0" fill="#006c66" font-weight="700" text-anchor="start" data-max="920">S1    服务入口</text>
+<text x="44" y="128" font-size="18.0" fill="#006c66" font-weight="700" text-anchor="start" data-max="920">服务入口</text>
 <rect x="40.0" y="141" width="486.0" height="69" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
 <text x="283.0" y="169" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="466.0">StorageServer</text>
 <text x="283.0" y="197" font-size="17.0" fill="#355673" font-weight="400" text-anchor="middle" data-max="468.0">把 StorageService 绑定到当前组件集合的处理器。</text>
@@ -20,7 +20,7 @@
 </g>
 <g id="S2">
 <rect x="20" y="232" width="1020" height="122" rx="10" fill="#eef4fa" stroke="#638197" stroke-width="1.7" stroke-dasharray="7 5"/>
-<text x="44" y="260" font-size="18.0" fill="#006c66" font-weight="700" text-anchor="start" data-max="920">S2    链内更新</text>
+<text x="44" y="260" font-size="18.0" fill="#006c66" font-weight="700" text-anchor="start" data-max="920">链内更新</text>
 <rect x="40.0" y="273" width="321.3333333333333" height="69" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
 <text x="200.66666666666666" y="301" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="301.3333333333333">ReliableUpdate</text>
 <text x="200.66666666666666" y="329" font-size="17.0" fill="#355673" font-weight="400" text-anchor="middle" data-max="303.3333333333333">用通道、代次与请求身份辨认重传。</text>
@@ -33,7 +33,7 @@
 </g>
 <g id="S3">
 <rect x="20" y="364" width="1020" height="122" rx="10" fill="#eef4fa" stroke="#638197" stroke-width="1.7" stroke-dasharray="7 5"/>
-<text x="44" y="392" font-size="18.0" fill="#006c66" font-weight="700" text-anchor="start" data-max="920">S3    后台与准入</text>
+<text x="44" y="392" font-size="18.0" fill="#006c66" font-weight="700" text-anchor="start" data-max="920">后台与准入</text>
 <rect x="40.0" y="405" width="486.0" height="69" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
 <text x="283.0" y="433" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="466.0">ResyncWorker</text>
 <text x="283.0" y="461" font-size="17.0" fill="#355673" font-weight="400" text-anchor="middle" data-max="468.0">发送同步完成请求并检查返回。</text>

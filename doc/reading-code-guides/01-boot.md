@@ -2,13 +2,13 @@
 
 上一篇 [总图](README.md)　·　[目录](README.md)　·　下一篇 [02 路由与心跳](02-routing.md)
 
-[交接依据](architecture.md#arrows)　/　[S Storage 详图](images/role-S.svg)　/　[S1 服务入口](architecture.md#layer-s1)　｜　相关角色　[Mgmtd](architecture.md#role-g)
+[交接依据](architecture.md#arrows)　/　[Storage 详图](images/role-S.svg)　/　[服务入口](architecture.md#layer-s1)　｜　相关角色　[Mgmtd](architecture.md#role-g)
 
 [![3FS 系统定位 · Storage](images/loc-01.svg)](images/loc-01.svg)
 
 如果进程已经存在，为什么一笔写请求还可能找不到链头？先看 3FS 如何把配置变成可接受请求的服务，再检查每个进程拿到的第一份路由。这里选用存储服务、独立 Meta 服务和普通 FUSE 客户端。
 
-[![S1 服务入口 · 还有目标处于 SERVING、SYNCING 或 WAITING 吗](images/01-boot.svg)](images/01-boot.svg)
+[![服务入口 · 还有目标处于 SERVING、SYNCING 或 WAITING 吗](images/01-boot.svg)](images/01-boot.svg)
 
 启动时先查候选副本里的公开状态。即使循环放行，正式目标表也还没有因此完成刷新。把这两次 updateRouting 分开读，才能解释进程已启动却尚未接单的窗口。
 
@@ -212,7 +212,7 @@ for (auto &[targetId, target] : copy->getTargets()) {
 
 **换一个条件推演**　把本机表缩到只剩一个 LASTSRV，再换成 WAITING。前者不会置位 needWaiting，后者会让外层循环继续。两种情况都要把试装副本与稍后注册的正式回调分开。
 
-对照[在副本上试装路由](../../src/storage/service/Components.cc#L242)，再回到[S1 服务入口](architecture.md#layer-s1)。
+对照[在副本上试装路由](../../src/storage/service/Components.cc#L242)，再回到[服务入口](architecture.md#layer-s1)。
 
 | 这一轮看到了什么 | 下一步 |
 |---|---|

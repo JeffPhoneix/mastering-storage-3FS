@@ -32,28 +32,28 @@
 
 ### 沿箭头查源码
 
-按两端字母及动作查找连线。主图保留影响结果判断的应答和回调，其余应答省略。层名概括代码职责，具体入口见下方组件表。查找回调时先确定谁保留等待状态，再查谁有权移除它。
+按组件名称及动作查找连线。主图保留影响结果判断的应答和回调，其余应答省略。层名概括代码职责，具体入口见下方组件表。查找回调时先确定谁保留等待状态，再查谁有权移除它。
 
 | 方向与动作 | 接口或传递方式 | 何时发生，接收方做什么 | 源码依据 |
 |---|---|---|---|
-| [M](#role-m) → [D](#role-d)　登记写者 | 目录 RPC | 目录启用时，Meta 内的写者批量登记。分片维护桶状态，事务完成后再撤销或公布上界。 | [发起登记](../../src/meta_cache_directory/client/Writer.cc#L323) · [分片接收](../../src/meta_cache_directory/server/DirectoryShard.cc#L350) |
-| [M](#role-m) → [K](#role-k)　提交事务 | FDB 事务接口 | 以启用幂等记录的成功写为例，修改与重放结果一起提交。返回不确定时另查重试策略。 | [提交修改](../../src/meta/store/Operation.h#L351) · [等待底层提交](../../src/fdb/FDBTransaction.cc#L737) |
-| [G](#role-g) → [K](#role-k)　读租约 | FDB 只读事务 | 路由中继需要核实主节点时，可从 FDB 读取租约。此路径不负责续约。 | [选用只读事务](../../src/mgmtd/service/RoutingInfoRelay.cc#L281) · [加载租约键](../../src/mgmtd/service/RoutingInfoRelay.cc#L285) |
-| [F](#role-f) → [C](#role-c)　发起批写 | 进程内批写 | 挂载端按块及长度切开，存储客户端按选出的目标组织批次。 | [提交向量](../../src/fuse/PioV.cc#L381) · [组织批次](../../src/client/storage/StorageClientImpl.cc#L2561) |
-| [C](#role-c) → [S](#role-s)　请求写块 | Serde RPC | 普通写发到链头。收到请求后进入可靠更新，链头仍须等待转发和本地提交。 | [发写请求](../../src/client/storage/StorageMessenger.cc#L189) · [进入更新](../../src/storage/service/StorageOperator.cc#L1677) |
-| [S](#role-s) → [E](#role-e)　提交块 | C++ / Rust 桥接 | 本地目标移交作业，C++ 桥接把持久化和提交两类指针传给 Rust 实现。 | [提交作业](../../src/storage/store/StorageTarget.cc#L562) · [进入引擎](../../src/storage/store/ChunkEngine.cc#L978) |
-| [C](#role-c) → [M](#role-m)　打开文件 | Meta RPC | 按标志构造打开请求，Meta 校验用户并决定是否走写事务。 | [构造请求](../../src/client/meta/MetaClientImpl.cc#L1689) · [接收打开](../../src/meta/service/MetaOperator.cc#L654) |
-| [C](#role-c) → [G](#role-g)　查路由 | 管理 RPC | 客户端带版本请求路由。服务端可以省略同版本的完整数据，客户端维护自己的快照。 | [发起查询](../../src/client/mgmtd/MgmtdClient.cc#L1568) · [同版省略内容](../../src/mgmtd/service/MgmtdData.cc#L135) |
-| [S](#role-s) → [C](#role-c)　读取缓存 | 进程内读取 | 启动试装和正式刷新都读取管理客户端的缓存，读取缓存本身不会发出远程查询。 | [刷新目标](../../src/storage/service/Components.cc#L309) · [读取缓存](../../src/client/mgmtd/MgmtdClient.cc#L1058) |
-| [S](#role-s) → [G](#role-g)　报心跳 | 心跳 RPC | Storage 经管理客户端报告本地状态。心跳处理与客户端随后采用路由是两个时点。 | [触发心跳](../../src/storage/service/Components.cc#L291) · [更新目标状态](../../src/mgmtd/ops/HeartbeatOperation.cc#L470) |
-| [S](#role-s) → [S](#role-s)　转发更新 | Serde RPC | 有后继才转发原版本更新，沿链返回后检查后继结果。 | [发送更新](../../src/client/storage/StorageMessenger.cc#L204) · [后继接收](../../src/storage/service/StorageOperator.cc#L1725) |
-| [T](#role-t) → [M](#role-m)　登记迁移 | Meta RPC | 复制前先让 Meta 记录迁移。 | [请求迁移](../../src/migration/worker/CopyTask.cc#L16) · [处理迁移](../../src/meta/store/ops/StartMigration.cc#L78) |
-| [T](#role-t) → [C](#role-c)　请求复制 | 进程内接口 | 将目的块交给存储客户端。复制成功还要另行请求布局切换。 | [批量复制](../../src/migration/worker/CopyTask.cc#L199) · [客户端接收](../../src/client/storage/StorageClientImpl.cc#L4173) |
-| [W](#role-w) → [C](#role-c)　发起编码 | 进程内接口 | EC 后台任务提交编码，客户端跟踪分片写和原链更新。 | [提交编码](../../src/ec_worker/background/EcTask.cc#L81) · [执行编码](../../src/client/storage/blob/Encode.cc#L782) |
-| [J](#role-j) → [C](#role-c)　查询空间 | 进程内接口 | GC 选择链时查询节点空间。查询本身不删除对象。 | [查询节点](../../src/gc_worker/service/GcChainLocator.cc#L393) · [客户端查询](../../src/client/storage/StorageClientImpl.cc#L4339) |
-| [C](#role-c) → [N](#role-n)　发送请求 | Serde RPC | 写请求经序列化客户端发出。RPC 的等待项以 UUID 关联，与 RDMA 工作标识分开。 | [写请求](../../src/client/storage/StorageMessenger.cc#L189) · [登记等待](../../src/common/serde/ClientContext.h#L197) |
-| [S](#role-s) → [C](#role-c)　返回写结果 | Serde 应答 | 以普通单项写为例，链头回复 WriteRsp。客户端把结果写回 WriteIO，FUSE 稍后才计算整笔长度。 | [发送侧返回](../../src/storage/service/StorageOperator.cc#L1711) · [接收侧保存](../../src/client/storage/StorageClientImpl.cc#L2756) |
-| [G](#role-g) → [C](#role-c)　回传路由 | 管理 RPC 应答 | 查询的应答可以携带新路由，也可以用空内容确认同版。它不代表管理端主动发起更新。 | [主端应答](../../src/mgmtd/ops/GetRoutingInfoOperation.cc#L50) · [处理应答](../../src/client/mgmtd/MgmtdClient.cc#L1633) |
+| [Meta](#role-m) → [校验目录](#role-d)　登记写者 | 目录 RPC | 目录启用时，Meta 内的写者批量登记。分片维护桶状态，事务完成后再撤销或公布上界。 | [发起登记](../../src/meta_cache_directory/client/Writer.cc#L323) · [分片接收](../../src/meta_cache_directory/server/DirectoryShard.cc#L350) |
+| [Meta](#role-m) → [FDB 接口](#role-k)　提交事务 | FDB 事务接口 | 以启用幂等记录的成功写为例，修改与重放结果一起提交。返回不确定时另查重试策略。 | [提交修改](../../src/meta/store/Operation.h#L351) · [等待底层提交](../../src/fdb/FDBTransaction.cc#L737) |
+| [Mgmtd](#role-g) → [FDB 接口](#role-k)　读租约 | FDB 只读事务 | 路由中继需要核实主节点时，可从 FDB 读取租约。此路径不负责续约。 | [选用只读事务](../../src/mgmtd/service/RoutingInfoRelay.cc#L281) · [加载租约键](../../src/mgmtd/service/RoutingInfoRelay.cc#L285) |
+| [FUSE](#role-f) → [客户端库](#role-c)　发起批写 | 进程内批写 | 挂载端按块及长度切开，存储客户端按选出的目标组织批次。 | [提交向量](../../src/fuse/PioV.cc#L381) · [组织批次](../../src/client/storage/StorageClientImpl.cc#L2561) |
+| [客户端库](#role-c) → [Storage](#role-s)　请求写块 | Serde RPC | 普通写发到链头。收到请求后进入可靠更新，链头仍须等待转发和本地提交。 | [发写请求](../../src/client/storage/StorageMessenger.cc#L189) · [进入更新](../../src/storage/service/StorageOperator.cc#L1677) |
+| [Storage](#role-s) → [块引擎](#role-e)　提交块 | C++ / Rust 桥接 | 本地目标移交作业，C++ 桥接把持久化和提交两类指针传给 Rust 实现。 | [提交作业](../../src/storage/store/StorageTarget.cc#L562) · [进入引擎](../../src/storage/store/ChunkEngine.cc#L978) |
+| [客户端库](#role-c) → [Meta](#role-m)　打开文件 | Meta RPC | 按标志构造打开请求，Meta 校验用户并决定是否走写事务。 | [构造请求](../../src/client/meta/MetaClientImpl.cc#L1689) · [接收打开](../../src/meta/service/MetaOperator.cc#L654) |
+| [客户端库](#role-c) → [Mgmtd](#role-g)　查路由 | 管理 RPC | 客户端带版本请求路由。服务端可以省略同版本的完整数据，客户端维护自己的快照。 | [发起查询](../../src/client/mgmtd/MgmtdClient.cc#L1568) · [同版省略内容](../../src/mgmtd/service/MgmtdData.cc#L135) |
+| [Storage](#role-s) → [客户端库](#role-c)　读取缓存 | 进程内读取 | 启动试装和正式刷新都读取管理客户端的缓存，读取缓存本身不会发出远程查询。 | [刷新目标](../../src/storage/service/Components.cc#L309) · [读取缓存](../../src/client/mgmtd/MgmtdClient.cc#L1058) |
+| [Storage](#role-s) → [Mgmtd](#role-g)　报心跳 | 心跳 RPC | Storage 经管理客户端报告本地状态。心跳处理与客户端随后采用路由是两个时点。 | [触发心跳](../../src/storage/service/Components.cc#L291) · [更新目标状态](../../src/mgmtd/ops/HeartbeatOperation.cc#L470) |
+| [Storage](#role-s) → [Storage](#role-s)　转发更新 | Serde RPC | 有后继才转发原版本更新，沿链返回后检查后继结果。 | [发送更新](../../src/client/storage/StorageMessenger.cc#L204) · [后继接收](../../src/storage/service/StorageOperator.cc#L1725) |
+| [Migration](#role-t) → [Meta](#role-m)　登记迁移 | Meta RPC | 复制前先让 Meta 记录迁移。 | [请求迁移](../../src/migration/worker/CopyTask.cc#L16) · [处理迁移](../../src/meta/store/ops/StartMigration.cc#L78) |
+| [Migration](#role-t) → [客户端库](#role-c)　请求复制 | 进程内接口 | 将目的块交给存储客户端。复制成功还要另行请求布局切换。 | [批量复制](../../src/migration/worker/CopyTask.cc#L199) · [客户端接收](../../src/client/storage/StorageClientImpl.cc#L4173) |
+| [EC Worker](#role-w) → [客户端库](#role-c)　发起编码 | 进程内接口 | EC 后台任务提交编码，客户端跟踪分片写和原链更新。 | [提交编码](../../src/ec_worker/background/EcTask.cc#L81) · [执行编码](../../src/client/storage/blob/Encode.cc#L782) |
+| [GC Worker](#role-j) → [客户端库](#role-c)　查询空间 | 进程内接口 | GC 选择链时查询节点空间。查询本身不删除对象。 | [查询节点](../../src/gc_worker/service/GcChainLocator.cc#L393) · [客户端查询](../../src/client/storage/StorageClientImpl.cc#L4339) |
+| [客户端库](#role-c) → [RPC 与 RDMA](#role-n)　发送请求 | Serde RPC | 写请求经序列化客户端发出。RPC 的等待项以 UUID 关联，与 RDMA 工作标识分开。 | [写请求](../../src/client/storage/StorageMessenger.cc#L189) · [登记等待](../../src/common/serde/ClientContext.h#L197) |
+| [Storage](#role-s) → [客户端库](#role-c)　返回写结果 | Serde 应答 | 以普通单项写为例，链头回复 WriteRsp。客户端把结果写回 WriteIO，FUSE 稍后才计算整笔长度。 | [发送侧返回](../../src/storage/service/StorageOperator.cc#L1711) · [接收侧保存](../../src/client/storage/StorageClientImpl.cc#L2756) |
+| [Mgmtd](#role-g) → [客户端库](#role-c)　回传路由 | 管理 RPC 应答 | 查询的应答可以携带新路由，也可以用空内容确认同版。它不代表管理端主动发起更新。 | [主端应答](../../src/mgmtd/ops/GetRoutingInfoOperation.cc#L50) · [处理应答](../../src/client/mgmtd/MgmtdClient.cc#L1633) |
 
 <a id="roles"></a>
 
@@ -61,19 +61,19 @@
 
 | 职责区域 | 按角色进入独立详图 |
 |---|---|
-| 控制面与元数据 | [D 校验目录](architecture.md#role-d)　·　[M Meta](architecture.md#role-m)　·　[K FDB 接口](architecture.md#role-k)　·　[G Mgmtd](architecture.md#role-g) |
-| 数据面 | [F FUSE](architecture.md#role-f)　·　[C 客户端库](architecture.md#role-c)　·　[S Storage](architecture.md#role-s)　·　[E 块引擎](architecture.md#role-e) |
-| 后台任务与共用设施 | [T Migration](architecture.md#role-t)　·　[W EC Worker](architecture.md#role-w)　·　[J GC Worker](architecture.md#role-j)　·　[N RPC 与 RDMA](architecture.md#role-n) |
+| 控制面与元数据 | [校验目录](architecture.md#role-d)　·　[Meta](architecture.md#role-m)　·　[FDB 接口](architecture.md#role-k)　·　[Mgmtd](architecture.md#role-g) |
+| 数据面 | [FUSE](architecture.md#role-f)　·　[客户端库](architecture.md#role-c)　·　[Storage](architecture.md#role-s)　·　[块引擎](architecture.md#role-e) |
+| 后台任务与共用设施 | [Migration](architecture.md#role-t)　·　[EC Worker](architecture.md#role-w)　·　[GC Worker](architecture.md#role-j)　·　[RPC 与 RDMA](architecture.md#role-n) |
 
-每个字母代表一个角色，数字标识该角色内的职责区域。层名所在的虚线框标出职责边界，内侧实框为具体成员。同一行的成员并列，编号不表示时序。进入章节后，红框在相同位置标出参与方，第二张图只展开当前判断所在的组件。
+按总图中的组件名找到对应区域。层名所在的虚线框标出职责边界，内侧实框为具体成员。同一行的成员并列，层的上下位置不表示执行顺序。进入章节后，红框在相同位置标出参与方，第二张图只展开当前判断所在的组件。
 
 [![各组件内部分层总览](images/layers.svg)](images/layers.svg)
 
 <a id="role-d"></a>
 
-## D　校验目录 · 读取许可与写入上界
+## 校验目录 · 读取许可与写入上界
 
-控制面与元数据　/　[D1 服务端](#layer-d1)
+控制面与元数据　/　[服务端](#layer-d1)
 
 [![校验目录内部职责](images/role-D.svg)](images/role-D.svg)
 
@@ -81,7 +81,7 @@
 
 <a id="layer-d1"></a>
 
-### D1　服务端
+### 服务端
 
 | 实现入口 | 状态、条件和交接 |
 |---|---|
@@ -92,9 +92,9 @@
 
 <a id="role-m"></a>
 
-## M　Meta · 文件名字与会话
+## Meta · 文件名字与会话
 
-控制面与元数据　/　[M1 请求入口](#layer-m1)　·　[M2 事务操作](#layer-m2)　·　[M3 校验端](#layer-m3)　·　[M4 后台清理](#layer-m4)
+控制面与元数据　/　[请求入口](#layer-m1)　·　[事务操作](#layer-m2)　·　[校验端](#layer-m3)　·　[后台清理](#layer-m4)
 
 [![Meta内部职责](images/role-M.svg)](images/role-M.svg)
 
@@ -102,7 +102,7 @@
 
 <a id="layer-m1"></a>
 
-### M1　请求入口
+### 请求入口
 
 | 实现入口 | 状态、条件和交接 |
 |---|---|
@@ -111,7 +111,7 @@
 
 <a id="layer-m2"></a>
 
-### M2　事务操作
+### 事务操作
 
 | 实现入口 | 状态、条件和交接 |
 |---|---|
@@ -120,7 +120,7 @@
 
 <a id="layer-m3"></a>
 
-### M3　校验端
+### 校验端
 
 | 实现入口 | 状态、条件和交接 |
 |---|---|
@@ -129,7 +129,7 @@
 
 <a id="layer-m4"></a>
 
-### M4　后台清理
+### 后台清理
 
 | 实现入口 | 状态、条件和交接 |
 |---|---|
@@ -140,9 +140,9 @@
 
 <a id="role-k"></a>
 
-## K　FDB 接口 · 事务边界与重试
+## FDB 接口 · 事务边界与重试
 
-控制面与元数据　/　[K1 提交契约](#layer-k1)
+控制面与元数据　/　[提交契约](#layer-k1)
 
 [![FDB 接口内部职责](images/role-K.svg)](images/role-K.svg)
 
@@ -152,7 +152,7 @@
 
 <a id="layer-k1"></a>
 
-### K1　提交契约
+### 提交契约
 
 | 实现入口 | 状态、条件和交接 |
 |---|---|
@@ -163,9 +163,9 @@
 
 <a id="role-g"></a>
 
-## G　Mgmtd · 路由版本与链状态
+## Mgmtd · 路由版本与链状态
 
-控制面与元数据　/　[G1 请求入口](#layer-g1)　·　[G2 路由决策](#layer-g2)
+控制面与元数据　/　[请求入口](#layer-g1)　·　[路由决策](#layer-g2)
 
 [![Mgmtd内部职责](images/role-G.svg)](images/role-G.svg)
 
@@ -173,7 +173,7 @@
 
 <a id="layer-g1"></a>
 
-### G1　请求入口
+### 请求入口
 
 | 实现入口 | 状态、条件和交接 |
 |---|---|
@@ -182,7 +182,7 @@
 
 <a id="layer-g2"></a>
 
-### G2　路由决策
+### 路由决策
 
 | 实现入口 | 状态、条件和交接 |
 |---|---|
@@ -193,9 +193,9 @@
 
 <a id="role-f"></a>
 
-## F　FUSE · 挂载与共享队列
+## FUSE · 挂载与共享队列
 
-数据面　/　[F1 接入](#layer-f1)　·　[F2 区间处理](#layer-f2)
+数据面　/　[接入](#layer-f1)　·　[区间处理](#layer-f2)
 
 [![FUSE内部职责](images/role-F.svg)](images/role-F.svg)
 
@@ -203,7 +203,7 @@
 
 <a id="layer-f1"></a>
 
-### F1　接入
+### 接入
 
 | 实现入口 | 状态、条件和交接 |
 |---|---|
@@ -212,7 +212,7 @@
 
 <a id="layer-f2"></a>
 
-### F2　区间处理
+### 区间处理
 
 | 实现入口 | 状态、条件和交接 |
 |---|---|
@@ -223,9 +223,9 @@
 
 <a id="role-c"></a>
 
-## C　客户端库 · 路由快照与请求
+## 客户端库 · 路由快照与请求
 
-数据面　/　[C1 文件接口](#layer-c1)　·　[C2 对象接口](#layer-c2)　·　[C3 存储请求](#layer-c3)
+数据面　/　[文件接口](#layer-c1)　·　[对象接口](#layer-c2)　·　[存储请求](#layer-c3)
 
 [![客户端库内部职责](images/role-C.svg)](images/role-C.svg)
 
@@ -235,7 +235,7 @@
 
 <a id="layer-c1"></a>
 
-### C1　文件接口
+### 文件接口
 
 | 实现入口 | 状态、条件和交接 |
 |---|---|
@@ -244,7 +244,7 @@
 
 <a id="layer-c2"></a>
 
-### C2　对象接口
+### 对象接口
 
 | 实现入口 | 状态、条件和交接 |
 |---|---|
@@ -254,7 +254,7 @@
 
 <a id="layer-c3"></a>
 
-### C3　存储请求
+### 存储请求
 
 | 实现入口 | 状态、条件和交接 |
 |---|---|
@@ -265,9 +265,9 @@
 
 <a id="role-s"></a>
 
-## S　Storage · 链复制与本地目标
+## Storage · 链复制与本地目标
 
-数据面　/　[S1 服务入口](#layer-s1)　·　[S2 链内更新](#layer-s2)　·　[S3 后台与准入](#layer-s3)
+数据面　/　[服务入口](#layer-s1)　·　[链内更新](#layer-s2)　·　[后台与准入](#layer-s3)
 
 [![Storage内部职责](images/role-S.svg)](images/role-S.svg)
 
@@ -277,7 +277,7 @@
 
 <a id="layer-s1"></a>
 
-### S1　服务入口
+### 服务入口
 
 | 实现入口 | 状态、条件和交接 |
 |---|---|
@@ -286,7 +286,7 @@
 
 <a id="layer-s2"></a>
 
-### S2　链内更新
+### 链内更新
 
 | 实现入口 | 状态、条件和交接 |
 |---|---|
@@ -296,7 +296,7 @@
 
 <a id="layer-s3"></a>
 
-### S3　后台与准入
+### 后台与准入
 
 | 实现入口 | 状态、条件和交接 |
 |---|---|
@@ -307,9 +307,9 @@
 
 <a id="role-e"></a>
 
-## E　块引擎 · 版本与物理位置
+## 块引擎 · 版本与物理位置
 
-数据面　/　[E1 桥接](#layer-e1)　·　[E2 版本索引](#layer-e2)
+数据面　/　[桥接](#layer-e1)　·　[版本索引](#layer-e2)
 
 [![块引擎内部职责](images/role-E.svg)](images/role-E.svg)
 
@@ -317,7 +317,7 @@
 
 <a id="layer-e1"></a>
 
-### E1　桥接
+### 桥接
 
 | 实现入口 | 状态、条件和交接 |
 |---|---|
@@ -326,7 +326,7 @@
 
 <a id="layer-e2"></a>
 
-### E2　版本索引
+### 版本索引
 
 | 实现入口 | 状态、条件和交接 |
 |---|---|
@@ -337,9 +337,9 @@
 
 <a id="role-t"></a>
 
-## T　Migration · 文件布局迁移
+## Migration · 文件布局迁移
 
-后台任务与共用设施　/　[T1 任务执行](#layer-t1)
+后台任务与共用设施　/　[任务执行](#layer-t1)
 
 [![Migration内部职责](images/role-T.svg)](images/role-T.svg)
 
@@ -347,7 +347,7 @@
 
 <a id="layer-t1"></a>
 
-### T1　任务执行
+### 任务执行
 
 | 实现入口 | 状态、条件和交接 |
 |---|---|
@@ -358,9 +358,9 @@
 
 <a id="role-w"></a>
 
-## W　EC Worker · 副本转分片
+## EC Worker · 副本转分片
 
-后台任务与共用设施　/　[W1 转换任务](#layer-w1)
+后台任务与共用设施　/　[转换任务](#layer-w1)
 
 [![EC Worker内部职责](images/role-W.svg)](images/role-W.svg)
 
@@ -368,7 +368,7 @@
 
 <a id="layer-w1"></a>
 
-### W1　转换任务
+### 转换任务
 
 | 实现入口 | 状态、条件和交接 |
 |---|---|
@@ -379,9 +379,9 @@
 
 <a id="role-j"></a>
 
-## J　GC Worker · 对象空间回收
+## GC Worker · 对象空间回收
 
-后台任务与共用设施　/　[J1 按链清理](#layer-j1)
+后台任务与共用设施　/　[按链清理](#layer-j1)
 
 [![GC Worker内部职责](images/role-J.svg)](images/role-J.svg)
 
@@ -389,7 +389,7 @@
 
 <a id="layer-j1"></a>
 
-### J1　按链清理
+### 按链清理
 
 | 实现入口 | 状态、条件和交接 |
 |---|---|
@@ -400,9 +400,9 @@
 
 <a id="role-n"></a>
 
-## N　RPC 与 RDMA · 请求分派与传输
+## RPC 与 RDMA · 请求分派与传输
 
-后台任务与共用设施　/　[N1 请求分派](#layer-n1)　·　[N2 传输完成](#layer-n2)
+后台任务与共用设施　/　[请求分派](#layer-n1)　·　[传输完成](#layer-n2)
 
 [![RPC 与 RDMA内部职责](images/role-N.svg)](images/role-N.svg)
 
@@ -412,7 +412,7 @@
 
 <a id="layer-n1"></a>
 
-### N1　请求分派
+### 请求分派
 
 | 实现入口 | 状态、条件和交接 |
 |---|---|
@@ -421,7 +421,7 @@
 
 <a id="layer-n2"></a>
 
-### N2　传输完成
+### 传输完成
 
 | 实现入口 | 状态、条件和交接 |
 |---|---|
@@ -437,22 +437,22 @@
 
 | 位置 | 核对判断 | 场景 |
 |---|---|
-| [S1 Storage](#layer-s1) | [Components.cc · 还有目标处于 SERVING、SYNCING 或 WAITING 吗](../../src/storage/service/Components.cc#L259) | [01　启动时，哪些条件决定一个服务可以接收请求？](01-boot.md) |
-| [G2 Mgmtd](#layer-g2) | [updateChain.cc · 新集合是否还空着同步位置](../../src/mgmtd/service/updateChain.cc#L102) | [02　一条链的路由如何传到客户端？](02-routing.md) |
-| [C1 客户端库](#layer-c1) | [MetaClientImpl.cc · 减一后 references 是否归零](../../src/client/meta/MetaClientImpl.cc#L1872) | [03　打开一个文件时，路径怎样变成可写的 inode？](03-namespace.md) |
-| [K1 FDB 接口](#layer-k1) | [FDBRetryStrategy.h · 允许重试可能已提交的错误吗](../../src/fdb/FDBRetryStrategy.h#L123) | [04　一次元数据请求为什么可以重试？](04-transactions.md) |
-| [M3 Meta](#layer-m3) | [Validator.cc · 公开上界是否超过读版本](../../src/meta_cache_directory/client/Validator.cc#L67) | [05　怎样判断缓存里的元数据还能用？](05-cache.md) |
-| [F2 FUSE](#layer-f2) | [PioV.cc · 每次最多能交出多少字节](../../src/fuse/PioV.cc#L283) | [06　一笔跨块写入会拆成几个操作？](06-layout.md) |
-| [S2 Storage](#layer-s2) | [ReliableUpdate.cc · 请求身份与上次一致吗](../../src/storage/service/ReliableUpdate.cc#L115) | [07　副本写到哪里，客户端才能收到成功？](07-replication.md) |
-| [E2 块引擎](#layer-e2) | [engine.rs · 新版本能否接续当前版本](../../src/storage/chunk_engine/src/core/engine.rs#L984) | [08　Rust 块引擎如何让新旧版本共存？](08-engine.md) |
-| [F2 FUSE](#layer-f2) | [IoResult.h · 缺口之后又读到了有效字节吗](../../src/fuse/IoResult.h#L94) | [09　一次读请求何时可以交还缓冲区？](09-read.md) |
-| [N1 RPC 与 RDMA](#layer-n1) | [ClientContext.h · 用哪个标识找回等待者](../../src/common/serde/ClientContext.h#L197) | [10　RPC 返回与 RDMA 完成有什么区别？](10-network.md) |
-| [F1 FUSE](#layer-f1) | [IoRingQueue.cc · 完成队列是否留足整批空间](../../src/fuse/IoRingQueue.cc#L69) | [11　共享内存队列如何绕过常规读写路径？](11-usrbio.md) |
-| [G2 Mgmtd](#layer-g2) | [updateChain.cc · 心跳报告的本地状态是哪一种](../../src/mgmtd/service/updateChain.cc#L80) | [12　掉线副本如何重新进入服务链？](12-recovery.md) |
-| [M4 Meta](#layer-m4) | [GcQueues.cc · 收齐结果时管理器是否正在停止](../../src/meta/components/GcQueues.cc#L1688) | [13　删除、目录回收与迁移何时真正结束？](13-reclaim.md) |
-| [C3 客户端库](#layer-c3) | [Encode.cc · 编码策略返回参数了吗](../../src/client/storage/blob/Encode.cc#L753) | [14　完整副本如何转换成纠删分片？](14-ec.md) |
-| [C2 客户端库](#layer-c2) | [Read.cc · 当前条目还指向原来的版本吗](../../src/client/blobdir/Read.cc#L385) | [15　对象目录、BlobKV 和 KVCache 如何找到数据？](15-blob.md) |
-| [S3 Storage](#layer-s3) | [UserQosFairQueue.cc · 调用方最终能拿到 Permit 吗](../../src/storage/service/UserQosFairQueue.cc#L629) | [16　协程、锁与限流如何约束在途请求？](16-runtime.md) |
+| [Storage / 服务入口](#layer-s1) | [Components.cc · 还有目标处于 SERVING、SYNCING 或 WAITING 吗](../../src/storage/service/Components.cc#L259) | [01　启动时，哪些条件决定一个服务可以接收请求？](01-boot.md) |
+| [Mgmtd / 路由决策](#layer-g2) | [updateChain.cc · 新集合是否还空着同步位置](../../src/mgmtd/service/updateChain.cc#L102) | [02　一条链的路由如何传到客户端？](02-routing.md) |
+| [客户端库 / 文件接口](#layer-c1) | [MetaClientImpl.cc · 减一后 references 是否归零](../../src/client/meta/MetaClientImpl.cc#L1872) | [03　打开一个文件时，路径怎样变成可写的 inode？](03-namespace.md) |
+| [FDB 接口 / 提交契约](#layer-k1) | [FDBRetryStrategy.h · 允许重试可能已提交的错误吗](../../src/fdb/FDBRetryStrategy.h#L123) | [04　一次元数据请求为什么可以重试？](04-transactions.md) |
+| [Meta / 校验端](#layer-m3) | [Validator.cc · 公开上界是否超过读版本](../../src/meta_cache_directory/client/Validator.cc#L67) | [05　怎样判断缓存里的元数据还能用？](05-cache.md) |
+| [FUSE / 区间处理](#layer-f2) | [PioV.cc · 每次最多能交出多少字节](../../src/fuse/PioV.cc#L283) | [06　一笔跨块写入会拆成几个操作？](06-layout.md) |
+| [Storage / 链内更新](#layer-s2) | [ReliableUpdate.cc · 请求身份与上次一致吗](../../src/storage/service/ReliableUpdate.cc#L115) | [07　副本写到哪里，客户端才能收到成功？](07-replication.md) |
+| [块引擎 / 版本索引](#layer-e2) | [engine.rs · 新版本能否接续当前版本](../../src/storage/chunk_engine/src/core/engine.rs#L984) | [08　Rust 块引擎如何让新旧版本共存？](08-engine.md) |
+| [FUSE / 区间处理](#layer-f2) | [IoResult.h · 缺口之后又读到了有效字节吗](../../src/fuse/IoResult.h#L94) | [09　一次读请求何时可以交还缓冲区？](09-read.md) |
+| [RPC 与 RDMA / 请求分派](#layer-n1) | [ClientContext.h · 用哪个标识找回等待者](../../src/common/serde/ClientContext.h#L197) | [10　RPC 返回与 RDMA 完成有什么区别？](10-network.md) |
+| [FUSE / 接入](#layer-f1) | [IoRingQueue.cc · 完成队列是否留足整批空间](../../src/fuse/IoRingQueue.cc#L69) | [11　共享内存队列如何绕过常规读写路径？](11-usrbio.md) |
+| [Mgmtd / 路由决策](#layer-g2) | [updateChain.cc · 心跳报告的本地状态是哪一种](../../src/mgmtd/service/updateChain.cc#L80) | [12　掉线副本如何重新进入服务链？](12-recovery.md) |
+| [Meta / 后台清理](#layer-m4) | [GcQueues.cc · 收齐结果时管理器是否正在停止](../../src/meta/components/GcQueues.cc#L1688) | [13　删除、目录回收与迁移何时真正结束？](13-reclaim.md) |
+| [客户端库 / 存储请求](#layer-c3) | [Encode.cc · 编码策略返回参数了吗](../../src/client/storage/blob/Encode.cc#L753) | [14　完整副本如何转换成纠删分片？](14-ec.md) |
+| [客户端库 / 对象接口](#layer-c2) | [Read.cc · 当前条目还指向原来的版本吗](../../src/client/blobdir/Read.cc#L385) | [15　对象目录、BlobKV 和 KVCache 如何找到数据？](15-blob.md) |
+| [Storage / 后台与准入](#layer-s3) | [UserQosFairQueue.cc · 调用方最终能拿到 Permit 吗](../../src/storage/service/UserQosFairQueue.cc#L629) | [16　协程、锁与限流如何约束在途请求？](16-runtime.md) |
 
 静态走读基线为 [d547caaa78](https://github.com/JeffPhoneix/mastering-storage-3FS/tree/d547caaa7873483688aff59253b2ed2630b49432)。源码链接指向本阅读分支，点击图片可放大。 图中覆盖本书所读生产路径。外部系统只说明可见接口，未依据部署配置推断实例数量。
 

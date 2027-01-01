@@ -2,13 +2,13 @@
 
 上一篇 [08 块引擎](08-engine.md)　·　[目录](README.md)　·　下一篇 [10 网络完成](10-network.md)
 
-[交接依据](architecture.md#arrows)　/　[F FUSE 详图](images/role-F.svg)　/　[F2 区间处理](architecture.md#layer-f2)　｜　相关角色　[Storage](architecture.md#role-s)
+[交接依据](architecture.md#arrows)　/　[FUSE 详图](images/role-F.svg)　/　[区间处理](architecture.md#layer-f2)　｜　相关角色　[Storage](architecture.md#role-s)
 
 [![3FS 系统定位 · FUSE](images/loc-09.svg)](images/loc-09.svg)
 
 从 1044480 读回 12288 字节。即使两个设备都成功，第二段也可能先返回。正确性要求数据放回原位置、区分空洞与错误，并且在底层仍能写缓冲时不把它交给下一次使用。
 
-[![F2 区间处理 · 缺口之后又读到了有效字节吗](images/09-read.svg)](images/09-read.svg)
+[![区间处理 · 缺口之后又读到了有效字节吗](images/09-read.svg)](images/09-read.svg)
 
 在一个原始向量里发现短读时，先记下缺口，继续读后续项。只有后面又读到数据，才能区分内部空洞和文件末尾。本例允许读路径补零。
 
@@ -164,7 +164,7 @@ if (read && allowHoles) {  // zerofill the hole we found
 
 **换一个条件推演**　第一块只读回 3 KiB，下一块读回 8 KiB。开启空洞处理且满足后续有效数据的条件时，中间那 1 KiB 需要清零。去掉后段，缺口就落在末尾，必须重新计算可报告的长度。
 
-对照[最后一个结果唤醒批次](../../src/storage/aio/BatchReadJob.cc#L666)，再回到[F2 区间处理](architecture.md#layer-f2)。
+对照[最后一个结果唤醒批次](../../src/storage/aio/BatchReadJob.cc#L666)，再回到[区间处理](architecture.md#layer-f2)。
 
 **[迁移期间复查布局 · AsyncFuse.cc L3384–3390](../../src/fuse/AsyncFuse.cc#L3384)**
 

@@ -2,13 +2,13 @@
 
 上一篇 [03 打开文件](03-namespace.md)　·　[目录](README.md)　·　下一篇 [05 缓存一致性](05-cache.md)
 
-[交接依据](architecture.md#arrows)　/　[K FDB 接口 详图](images/role-K.svg)　/　[K1 提交契约](architecture.md#layer-k1)　｜　相关角色　[Meta](architecture.md#role-m)　·　[客户端库](architecture.md#role-c)
+[交接依据](architecture.md#arrows)　/　[FDB 接口 详图](images/role-K.svg)　/　[提交契约](architecture.md#layer-k1)　｜　相关角色　[Meta](architecture.md#role-m)　·　[客户端库](architecture.md#role-c)
 
 [![3FS 系统定位 · FDB 接口](images/loc-04.svg)](images/loc-04.svg)
 
 设一个递归删除请求已经提交，回包丢失。客户端观察到的是超时。再次执行删除可能得到“名字不存在”，而用户更想知道原来的请求是否成功。沿 [RemoveOp 的选择条件](../../src/meta/store/ops/Remove.cc#L57) 进入本章，假设请求 UUID 有效且重发时保持不变。
 
-[![K1 提交契约 · 允许重试可能已提交的错误吗](images/04-transactions.svg)](images/04-transactions.svg)
+[![提交契约 · 允许重试可能已提交的错误吗](images/04-transactions.svg)](images/04-transactions.svg)
 
 提交请求已经发出，客户端只知道没有拿到确定结果。先看错误谓词允许什么，再看重放时能否按原身份找回结果。两个判断缺一不可。
 
@@ -182,7 +182,7 @@ if (!fdb_error_predicate(predict, errcode)) {
 
 **换一个条件推演**　把“提交结果未知”和“已确定事务冲突”分别代入。前者可能已经留下业务结果。检查重放安全性时，必须回到同一事务中保存的身份和结果，并确认该操作启用了去重。
 
-对照[同一事务写入结果](../../src/meta/store/Operation.h#L345)，再回到[K1 提交契约](architecture.md#layer-k1)。
+对照[同一事务写入结果](../../src/meta/store/Operation.h#L345)，再回到[提交契约](architecture.md#layer-k1)。
 
 ## 把“重复请求”还原成三层不同的结果
 

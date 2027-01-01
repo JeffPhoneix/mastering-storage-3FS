@@ -2,13 +2,13 @@
 
 上一篇 [12 重同步](12-recovery.md)　·　[目录](README.md)　·　下一篇 [14 纠删编码](14-ec.md)
 
-[交接依据](architecture.md#arrows)　/　[M Meta 详图](images/role-M.svg)　/　[M4 后台清理](architecture.md#layer-m4)　｜　相关角色　[Migration](architecture.md#role-t)
+[交接依据](architecture.md#arrows)　/　[Meta 详图](images/role-M.svg)　/　[后台清理](architecture.md#layer-m4)　｜　相关角色　[Migration](architecture.md#role-t)
 
 [![3FS 系统定位 · Meta](images/loc-13.svg)](images/loc-13.svg)
 
 文件从目录里消失时，存储节点未必已经释放数据。反过来，迁移产生第二套副本时，用户也不应该看见两个名字。把名字、可达数据和物理空间分三栏，追踪它们何时分离。
 
-[![M4 后台清理 · 收齐结果时管理器是否正在停止](images/13-reclaim.svg)](images/13-reclaim.svg)
+[![后台清理 · 收齐结果时管理器是否正在停止](images/13-reclaim.svg)](images/13-reclaim.svg)
 
 把删除结果和队列记录分成两本账。批内操作已经结束时，旧队列项仍可能存在，必须再追到失败项移交与旧记录擦除。
 
@@ -194,7 +194,7 @@ GcFileBatch failed;
 
 **换一个条件推演**　让进程在收齐结果后立即停机。此时看到普通返回值也不能断言旧队列项已删除。继续执行时还要查旧项存在性、交接和擦除事务。布局迁移另有状态条件，不复用这个完成标志。
 
-对照[把失败子集转入重试](../../src/meta/components/GcQueues.cc#L1698)，再回到[M4 后台清理](architecture.md#layer-m4)。
+对照[把失败子集转入重试](../../src/meta/components/GcQueues.cc#L1698)，再回到[后台清理](architecture.md#layer-m4)。
 
 | 暂停位置 | 队列中可以找到的文件 | 依据 |
 |---|---|---|

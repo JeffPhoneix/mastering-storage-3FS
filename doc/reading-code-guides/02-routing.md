@@ -2,13 +2,13 @@
 
 上一篇 [01 启动与注册](01-boot.md)　·　[目录](README.md)　·　下一篇 [03 打开文件](03-namespace.md)
 
-[交接依据](architecture.md#arrows)　/　[G Mgmtd 详图](images/role-G.svg)　/　[G2 路由决策](architecture.md#layer-g2)　｜　相关角色　[客户端库](architecture.md#role-c)　·　[Storage](architecture.md#role-s)
+[交接依据](architecture.md#arrows)　/　[Mgmtd 详图](images/role-G.svg)　/　[路由决策](architecture.md#layer-g2)　｜　相关角色　[客户端库](architecture.md#role-c)　·　[Storage](architecture.md#role-s)
 
 [![3FS 系统定位 · Mgmtd](images/loc-02.svg)](images/loc-02.svg)
 
 客户端拿到链号 17，不能据此直接发包。它还要知道此刻哪些目标属于这条链，谁可以接写，以及这份判断对应哪个版本。下面把一份心跳沿管理面追到客户端。
 
-[![G2 路由决策 · 新集合是否还空着同步位置](images/02-routing.svg)](images/02-routing.svg)
+[![路由决策 · 新集合是否还空着同步位置](images/02-routing.svg)](images/02-routing.svg)
 
 先记下 SERVING、SYNCING 两组成员。旧成员决定遍历顺序，新集合决定下一个候选能否加入。一次循环内，前一个候选已经改写了后一个候选的条件。
 
@@ -183,7 +183,7 @@ for (const auto &ti : oldTargetsByPs[PS::WAITING]) {
 
 **换一个条件推演**　让等待组 B 和离线组 C 同时上报 ONLINE。处理 C 时读的是已经装入 B 的新集合。若每次从旧集合重算，两者都会误以为自己占到了唯一的位置。
 
-对照[离线组读取已经累积的结果](../../src/mgmtd/service/updateChain.cc#L118)，再回到[G2 路由决策](architecture.md#layer-g2)。
+对照[离线组读取已经累积的结果](../../src/mgmtd/service/updateChain.cc#L118)，再回到[路由决策](architecture.md#layer-g2)。
 
 **[离线组读取已经累积的结果 · updateChain.cc L118–127](../../src/mgmtd/service/updateChain.cc#L118)**
 

@@ -1,5 +1,9 @@
 # 3FS 源码导读
 
+**[交互式架构图集](3fs-atlas.html)**　16 章 · 54 张图　｜　[下载单文件 HTML](https://github.com/JeffPhoneix/mastering-storage-3FS/raw/refs/heads/reading-code-branch-vnext/doc/reading-code-guides/3fs-atlas.html)
+
+在 GitHub 文件页点右上角的 **Download raw file**，用浏览器打开下载的 `3fs-atlas.html`。可离线切换章节、对照系统图与组件详图、放大图片。跳转正文和源码需要联网。
+
 **[先读架构与组件分层](architecture.md)**　·　[按 C++ 类型找持有关系](classes.md)　·　[按判断找源码](architecture.md#questions)
 
 用户写入 12 KiB。第一块只剩 4 KiB，第二块接住另外 8 KiB。如果第二条链的回包丢了，第一条链已经写进去的内容怎么办？从 [06 跨块寻址](06-layout.md) 开始，沿缓冲区、块标识和确认信号找到答案。
@@ -12,9 +16,9 @@
 
 | 职责区域 | 按角色进入独立详图 |
 |---|---|
-| 控制面与元数据 | [D 校验目录](architecture.md#role-d)　·　[M Meta](architecture.md#role-m)　·　[K FDB 接口](architecture.md#role-k)　·　[G Mgmtd](architecture.md#role-g) |
-| 数据面 | [F FUSE](architecture.md#role-f)　·　[C 客户端库](architecture.md#role-c)　·　[S Storage](architecture.md#role-s)　·　[E 块引擎](architecture.md#role-e) |
-| 后台任务与共用设施 | [T Migration](architecture.md#role-t)　·　[W EC Worker](architecture.md#role-w)　·　[J GC Worker](architecture.md#role-j)　·　[N RPC 与 RDMA](architecture.md#role-n) |
+| 控制面与元数据 | [校验目录](architecture.md#role-d)　·　[Meta](architecture.md#role-m)　·　[FDB 接口](architecture.md#role-k)　·　[Mgmtd](architecture.md#role-g) |
+| 数据面 | [FUSE](architecture.md#role-f)　·　[客户端库](architecture.md#role-c)　·　[Storage](architecture.md#role-s)　·　[块引擎](architecture.md#role-e) |
+| 后台任务与共用设施 | [Migration](architecture.md#role-t)　·　[EC Worker](architecture.md#role-w)　·　[GC Worker](architecture.md#role-j)　·　[RPC 与 RDMA](architecture.md#role-n) |
 
 [![3FS 各组件内部分层总览](images/layers.svg)](images/layers.svg)
 

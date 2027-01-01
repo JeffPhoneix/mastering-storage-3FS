@@ -2,13 +2,13 @@
 
 上一篇 [07 链式复制](07-replication.md)　·　[目录](README.md)　·　下一篇 [09 读取与空洞](09-read.md)
 
-[交接依据](architecture.md#arrows)　/　[E 块引擎 详图](images/role-E.svg)　/　[E2 版本索引](architecture.md#layer-e2)　｜　相关角色　[Storage](architecture.md#role-s)
+[交接依据](architecture.md#arrows)　/　[块引擎 详图](images/role-E.svg)　/　[版本索引](architecture.md#layer-e2)　｜　相关角色　[Storage](architecture.md#role-s)
 
 [![3FS 系统定位 · 块引擎](images/loc-08.svg)](images/loc-08.svg)
 
 沿链头的一台机器继续。假定块 0 已有版本 7，覆盖其末端 4096 字节。旧读者、正在转发的写者和重启后的恢复者需要回答三个问题。原来的字节在哪里，新候选是否存在，哪一版已经提交？
 
-[![E2 版本索引 · 新版本能否接续当前版本](images/08-engine.svg)](images/08-engine.svg)
+[![版本索引 · 新版本能否接续当前版本](images/08-engine.svg)](images/08-engine.svg)
 
 选择普通更新，先把同步写和自动分配版本排除。新版本只比已提交版本大还不够，必须紧接在它之后。越过检查也只代表版本可接受。
 
@@ -66,7 +66,7 @@ let new_chunk_ver = if req.is_syncing {
 
 **换一个条件推演**　再试一次版本 7，会碰到已经提交的分支。若传入 0 则由引擎推导 8。同步请求先走 is_syncing，不能拿恢复过程中的版本跳跃推翻普通写的连续性检查。
 
-对照[发布位置并替换索引项](../../src/storage/chunk_engine/src/core/engine.rs#L1765)，再回到[E2 版本索引](architecture.md#layer-e2)。
+对照[发布位置并替换索引项](../../src/storage/chunk_engine/src/core/engine.rs#L1765)，再回到[版本索引](architecture.md#layer-e2)。
 
 **[覆盖已有区间时保留旧视图 · engine.rs L1164–1170](../../src/storage/chunk_engine/src/core/engine.rs#L1164)**
 

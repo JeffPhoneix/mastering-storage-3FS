@@ -2,13 +2,13 @@
 
 上一篇 [02 路由与心跳](02-routing.md)　·　[目录](README.md)　·　下一篇 [04 事务重试](04-transactions.md)
 
-[交接依据](architecture.md#arrows)　/　[C 客户端库 详图](images/role-C.svg)　/　[C1 文件接口](architecture.md#layer-c1)　｜　相关角色　[FUSE](architecture.md#role-f)　·　[Meta](architecture.md#role-m)
+[交接依据](architecture.md#arrows)　/　[客户端库 详图](images/role-C.svg)　/　[文件接口](architecture.md#layer-c1)　｜　相关角色　[FUSE](architecture.md#role-f)　·　[Meta](architecture.md#role-m)
 
 [![3FS 系统定位 · 客户端库](images/loc-03.svg)](images/loc-03.svg)
 
 假设用户以 O_RDWR 打开 /data/a。这里有三个不同的对象。目录项回答名字指向谁，inode 保存布局和属性，文件句柄记录本次打开持有的资源。删除一个名字时仍可能存在句柄，理解这层关系才能解释第 13 章的延迟回收。
 
-[![C1 文件接口 · 减一后 references 是否归零](images/03-namespace.svg)](images/03-namespace.svg)
+[![文件接口 · 减一后 references 是否归零](images/03-namespace.svg)](images/03-namespace.svg)
 
 顺着句柄向下找共享租约。只有拿走会话的关闭者才能决定是否清理，判断点在互斥锁内，可能挂起的清理在锁外。
 
@@ -259,7 +259,7 @@ co_return session;
 
 **换一个条件推演**　记下两个句柄共同持有的 session。第一次关闭只改引用数，第二次才在锁内交换出 session 和 needPrune。锁外的清理条件来自这次交换，不能从关闭次数猜测。
 
-对照[会话写入依赖事务](../../src/meta/store/ops/Open.cc#L284)，再回到[C1 文件接口](architecture.md#layer-c1)。
+对照[会话写入依赖事务](../../src/meta/store/ops/Open.cc#L284)，再回到[文件接口](architecture.md#layer-c1)。
 
 追踪时把 operations 与 references 分开。[共享表清理](../../src/client/meta/MetaClientImpl.cc#L1638) 同时检查两者。一个描述仍在操作这份共享状态的过程，另一个描述保留会话的引用。单独看后者无法判断此刻能不能从表里抹掉对象。
 

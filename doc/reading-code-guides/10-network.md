@@ -2,13 +2,13 @@
 
 上一篇 [09 读取与空洞](09-read.md)　·　[目录](README.md)　·　下一篇 [11 共享内存](11-usrbio.md)
 
-[交接依据](architecture.md#arrows)　/　[N RPC 与 RDMA 详图](images/role-N.svg)　/　[N1 请求分派](architecture.md#layer-n1)　｜　相关角色　[客户端库](architecture.md#role-c)
+[交接依据](architecture.md#arrows)　/　[RPC 与 RDMA 详图](images/role-N.svg)　/　[请求分派](architecture.md#layer-n1)　｜　相关角色　[客户端库](architecture.md#role-c)
 
 [![3FS 系统定位 · RPC 与 RDMA](images/loc-10.svg)](images/loc-10.svg)
 
 读请求里有一块由客户端提供、服务端可能写入的内存。如果请求超时，客户端希望立刻复用它。问题在于停止等待响应和远端不再访问这块内存，可能发生在不同时间。
 
-[![N1 请求分派 · 用哪个标识找回等待者](images/10-network.svg)](images/10-network.svg)
+[![请求分派 · 用哪个标识找回等待者](images/10-network.svg)](images/10-network.svg)
 
 把 RPC 等待项和数据传输上下文分别记账。前者随消息或超时被唤醒，后者依靠完成事件找回。判断应用缓冲能否复用时要看后者的寿命。
 
@@ -93,7 +93,7 @@ co_await item.baton;
 
 **换一个条件推演**　假设先观察到 RPC 超时。先沿请求选项检查连接是否需要关闭，再去查数据操作的完成和缓冲区持有者。仅销毁消息等待项无法证明远端访问已经停止。
 
-对照[完成队列用工作标识找回上下文](../../src/common/net/ib/IBSocket.cc#L955)，再回到[N1 请求分派](architecture.md#layer-n1)。
+对照[完成队列用工作标识找回上下文](../../src/common/net/ib/IBSocket.cc#L955)，再回到[请求分派](architecture.md#layer-n1)。
 
 **[处理侧保留负载的所有者 · Processor.cc L233–246](../../src/common/net/Processor.cc#L233)**
 

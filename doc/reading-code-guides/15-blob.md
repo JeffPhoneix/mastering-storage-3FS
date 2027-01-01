@@ -2,13 +2,13 @@
 
 上一篇 [14 纠删编码](14-ec.md)　·　[目录](README.md)　·　下一篇 [16 并发控制](16-runtime.md)
 
-[交接依据](architecture.md#arrows)　/　[C 客户端库 详图](images/role-C.svg)　/　[C2 对象接口](architecture.md#layer-c2)　｜　相关角色　[Storage](architecture.md#role-s)
+[交接依据](architecture.md#arrows)　/　[客户端库 详图](images/role-C.svg)　/　[对象接口](architecture.md#layer-c2)　｜　相关角色　[Storage](architecture.md#role-s)
 
 [![3FS 系统定位 · 客户端库](images/loc-15.svg)](images/loc-15.svg)
 
 同样是“按键读取”，名字可能指向某代对象、一个打包块的局部区间，或者一组可恢复的缓存分片。三个入口共用下层存储设施，定位依据和故障处理不同。先问哪一条记录有权决定当前可见版本。
 
-[![C2 对象接口 · 当前条目还指向原来的版本吗](images/15-blob.svg)](images/15-blob.svg)
+[![对象接口 · 当前条目还指向原来的版本吗](images/15-blob.svg)](images/15-blob.svg)
 
 名字和数据版本是两种身份。只在读取出错后沿这条路径重查名字，并先排除重查本身失败。两次看到不同版本时，旧错误不能解释新数据。
 
@@ -240,7 +240,7 @@ if (!*current || (*current)->version() != id) {
 
 **换一个条件推演**　先按名字得到版本 A，再让另一个写者把名字改指 B。旧数据读取失败时，第二次查询能揭示换代。若数据读取本来成功，这个分支会直接返回长度，不做第二次查询。
 
-对照[读取时核对代次](../../src/client/blobdir/Read.cc#L273)，再回到[C2 对象接口](architecture.md#layer-c2)。
+对照[读取时核对代次](../../src/client/blobdir/Read.cc#L273)，再回到[对象接口](architecture.md#layer-c2)。
 
 | 数据读取结果 | 接下来查询名字吗 | 交给上层的结果 |
 |---|---|---|

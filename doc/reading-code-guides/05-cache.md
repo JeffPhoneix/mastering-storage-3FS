@@ -2,13 +2,13 @@
 
 上一篇 [04 事务重试](04-transactions.md)　·　[目录](README.md)　·　下一篇 [06 跨块寻址](06-layout.md)
 
-[交接依据](architecture.md#arrows)　/　[M Meta 详图](images/role-M.svg)　/　[M3 校验端](architecture.md#layer-m3)　｜　相关角色　[校验目录](architecture.md#role-d)
+[交接依据](architecture.md#arrows)　/　[Meta 详图](images/role-M.svg)　/　[校验端](architecture.md#layer-m3)　｜　相关角色　[校验目录](architecture.md#role-d)
 
 [![3FS 系统定位 · Meta](images/loc-05.svg)](images/loc-05.svg)
 
 设一个缓存项来自版本 80，同一桶即将写到 83。缓存里的字节仍然完好，如何知道它能否服务当前请求？先分清三件事。合并相同查询减少重复工作，缓存保存旧值，目录负责提供能否沿用旧值的证据。
 
-[![M3 校验端 · 公开上界是否超过读版本](images/05-cache.svg)](images/05-cache.svg)
+[![校验端 · 公开上界是否超过读版本](images/05-cache.svg)](images/05-cache.svg)
 
 把读版本固定为 83。先排除锁定的桶，再比较版本上界。桶是多个写者共享的，某次提交的版本不能直接当成它最后公开的值。
 
@@ -65,7 +65,7 @@ return word.raw <= readVersion ? Verdict::Valid : Verdict::Stale;
 
 **换一个条件推演**　两位写者落在同一桶，即使都报告 83，第二次合并也可能把校验上界推到 84。若还有写者，读端会先看到 Locked，根本不会做这个大小比较。
 
-对照[合并上界、扣除写者、最后发布](../../src/meta_cache_directory/server/DirectoryShard.cc#L479)，再回到[M3 校验端](architecture.md#layer-m3)。
+对照[合并上界、扣除写者、最后发布](../../src/meta_cache_directory/server/DirectoryShard.cc#L479)，再回到[校验端](architecture.md#layer-m3)。
 
 **[判定如何影响实际返回 · MetaCache.cc L705–716](../../src/meta/components/MetaCache.cc#L705)**
 

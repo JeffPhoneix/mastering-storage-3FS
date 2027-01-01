@@ -2,13 +2,13 @@
 
 上一篇 [11 共享内存](11-usrbio.md)　·　[目录](README.md)　·　下一篇 [13 删除与迁移](13-reclaim.md)
 
-[交接依据](architecture.md#arrows)　/　[G Mgmtd 详图](images/role-G.svg)　/　[G2 路由决策](architecture.md#layer-g2)　｜　相关角色　[Storage](architecture.md#role-s)
+[交接依据](architecture.md#arrows)　/　[Mgmtd 详图](images/role-G.svg)　/　[路由决策](architecture.md#layer-g2)　｜　相关角色　[Storage](architecture.md#role-s)
 
 [![3FS 系统定位 · Mgmtd](images/loc-12.svg)](images/loc-12.svg)
 
 回到链 11。假设新加入的目标缺少文件块 0，又留着已在源端删除的旧块。重新上线只能证明它可通信，读者还需要知道它是否完整、是否属于此轮链配置。
 
-[![G2 路由决策 · 心跳报告的本地状态是哪一种](images/12-recovery.svg)](images/12-recovery.svg)
+[![路由决策 · 心跳报告的本地状态是哪一种](images/12-recovery.svg)](images/12-recovery.svg)
 
 沿旧 SYNCING 组读这次转换。存储节点报告本地进度，Mgmtd 据此计算公开状态，客户端还要取得新快照。三处观察到的状态可以暂时不同。
 
@@ -166,7 +166,7 @@ for (const auto &ti : oldTargetsByPs[PS::SYNCING]) {
 
 **换一个条件推演**　把时间停在本地写入 UPTODATE 以后、管理端收到心跳以前。此时旧路由仍可能把目标列为 SYNCING。再往前走到客户端采用新快照，才能解释下一笔读会选谁。
 
-对照[目标本地写入 UPTODATE](../../src/storage/service/TargetMap.cc#L383)，再回到[G2 路由决策](architecture.md#layer-g2)。
+对照[目标本地写入 UPTODATE](../../src/storage/service/TargetMap.cc#L383)，再回到[路由决策](architecture.md#layer-g2)。
 
 ## 兼容分支　能否在运行中切回旧协议？
 

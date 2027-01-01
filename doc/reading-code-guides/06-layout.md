@@ -2,13 +2,13 @@
 
 上一篇 [05 缓存一致性](05-cache.md)　·　[目录](README.md)　·　下一篇 [07 链式复制](07-replication.md)
 
-[交接依据](architecture.md#arrows)　/　[F FUSE 详图](images/role-F.svg)　/　[F2 区间处理](architecture.md#layer-f2)　｜　相关角色　[客户端库](architecture.md#role-c)
+[交接依据](architecture.md#arrows)　/　[FUSE 详图](images/role-F.svg)　/　[区间处理](architecture.md#layer-f2)　｜　相关角色　[客户端库](architecture.md#role-c)
 
 [![3FS 系统定位 · FUSE](images/loc-06.svg)](images/loc-06.svg)
 
 假设已有普通文件足够长，主布局块长为 1 MiB，普通条带宽度为 2，两个槽分别引用表内索引 1、2。关闭写缓冲，先把单次子操作上限设为 8192 字节，再降到 4096 字节作对照。在文件偏移 1,044,480 处写 12,288 字节，先算出数据落点，再讨论副本。
 
-[![F2 区间处理 · 每次最多能交出多少字节](images/06-layout.svg)](images/06-layout.svg)
+[![区间处理 · 每次最多能交出多少字节](images/06-layout.svg)](images/06-layout.svg)
 
 在同一个文件区间上做两次切分。第一次按块边界决定寻址，第二次按单项上限决定请求数。最后再看客户端如何组批，才能估计真实的发包数。
 
@@ -132,7 +132,7 @@ chunkOff = 0;  // chunks other than first always starts from 0
 
 **换一个条件推演**　在纸上给用户缓冲区画出 0、4096、8192、12288 四个刻度。把上限减半，只会多出后一块内部的切点。两块、三项和最终的批次数分别由不同条件决定。
 
-对照[再按目标和容量组批](../../src/client/storage/StorageClientImpl.cc#L2561)，再回到[F2 区间处理](architecture.md#layer-f2)。
+对照[再按目标和容量组批](../../src/client/storage/StorageClientImpl.cc#L2561)，再回到[区间处理](architecture.md#layer-f2)。
 
 **[移动内存指针而保留同一结果槽 · PioV.cc L209–220](../../src/fuse/PioV.cc#L209)**
 

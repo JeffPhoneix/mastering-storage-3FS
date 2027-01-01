@@ -2,13 +2,13 @@
 
 上一篇 [10 网络完成](10-network.md)　·　[目录](README.md)　·　下一篇 [12 重同步](12-recovery.md)
 
-[交接依据](architecture.md#arrows)　/　[F FUSE 详图](images/role-F.svg)　/　[F1 接入](architecture.md#layer-f1)　｜　相关角色　[客户端库](architecture.md#role-c)
+[交接依据](architecture.md#arrows)　/　[FUSE 详图](images/role-F.svg)　/　[接入](architecture.md#layer-f1)　｜　相关角色　[客户端库](architecture.md#role-c)
 
 [![3FS 系统定位 · FUSE](images/loc-11.svg)](images/loc-11.svg)
 
 普通 FUSE 读写让内核递交请求。另一种入口让应用把数据放进共享内存，把操作参数放入队列。它绕开常规读写递交路径，仍会使用挂载进程的执行器、路由和存储客户端。本章选普通文件与严格批次。
 
-[![F1 接入 · 完成队列是否留足整批空间](images/11-usrbio.svg)](images/11-usrbio.svg)
+[![接入 · 完成队列是否留足整批空间](images/11-usrbio.svg)](images/11-usrbio.svg)
 
 严格模式先累计到批尾，再一次性检查完成队列容量。即使还放得下两个结果，也不能先领取三项作业中的前两项。
 
@@ -221,7 +221,7 @@ if (args.getSubmit()) {
 
 **换一个条件推演**　把批尾标志放在第三项，先让消费者腾出两个槽，再多腾出一个。领取是按批检查的，完成项却可以逐条发布。两种粒度并存，看到第一条完成记录也不能推算整批已结束。
 
-对照[写完一条就公布新的队头](../../src/fuse/IoRing.h#L565)，再回到[F1 接入](architecture.md#layer-f1)。
+对照[写完一条就公布新的队头](../../src/fuse/IoRing.h#L565)，再回到[接入](architecture.md#layer-f1)。
 
 **[写完一条就公布新的队头 · IoRing.h L565–576](../../src/fuse/IoRing.h#L565)**
 

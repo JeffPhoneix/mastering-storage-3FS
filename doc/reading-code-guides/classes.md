@@ -6,9 +6,9 @@
 
 ## 先选一个持有关系
 
-1. [F2　哪个对象保存拆开的读写项？](#type-1)
+1. [FUSE / 区间处理　哪个对象保存拆开的读写项？](#type-1)
 
-2. [S2　谁持有写路径的处理器？](#type-2)
+2. [Storage / 链内更新　谁持有写路径的处理器？](#type-2)
 
 本页只展开下列两个问题直接涉及的类型及字段。实心菱形贴在按值持有者一侧，箭头从指针持有者指向被引用对象。指针本身不说明谁释放，嵌套声明也不代表按值持有。表中直接基类按当前头文件的声明列出。
 
@@ -19,7 +19,7 @@
 
 <a id="type-1"></a>
 
-## F2　哪个对象保存拆开的读写项？
+## FUSE / 区间处理　哪个对象保存拆开的读写项？
 
 [![哪个对象保存拆开的读写项？](images/types-1.svg)](images/types-1.svg)
 
@@ -33,11 +33,11 @@
 
 核对成员　[rios_](../../src/fuse/PioV.h#L75) · [wios_](../../src/fuse/PioV.h#L77)
 
-[回到 F2](architecture.md#layer-f2) · [沿请求继续读](06-layout.md) · [返回问题](#topics)
+[回到FUSE / 区间处理](architecture.md#layer-f2) · [沿请求继续读](06-layout.md) · [返回问题](#topics)
 
 <a id="type-2"></a>
 
-## S2　谁持有写路径的处理器？
+## Storage / 链内更新　谁持有写路径的处理器？
 
 [![谁持有写路径的处理器？](images/types-2.svg)](images/types-2.svg)
 
@@ -52,4 +52,4 @@
 
 核对成员　[storageOperator](../../src/storage/service/Components.h#L231) · [reliableUpdate](../../src/storage/service/Components.h#L233) · [reliableForwarding](../../src/storage/service/Components.h#L221)
 
-[回到 S2](architecture.md#layer-s2) · [沿请求继续读](07-replication.md) · [返回问题](#topics)
+[回到Storage / 链内更新](architecture.md#layer-s2) · [沿请求继续读](07-replication.md) · [返回问题](#topics)
