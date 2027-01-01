@@ -2,11 +2,17 @@
 
 上一篇 [07 链式复制](07-replication.md)　·　[目录](README.md)　·　下一篇 [09 读取与空洞](09-read.md)
 
+[交接依据](architecture.md#arrows)　/　[E 块引擎 详图](images/role-E.svg)　/　[E2 版本索引](architecture.md#layer-e2)　｜　相关角色　[Storage](architecture.md#role-s)
+
+[![3FS 系统定位 · 块引擎](images/loc-08.svg)](images/loc-08.svg)
+
 沿链头的一台机器继续。假定块 0 已有版本 7，覆盖其末端 4096 字节。旧读者、正在转发的写者和重启后的恢复者需要回答三个问题。原来的字节在哪里，新候选是否存在，哪一版已经提交？
 
-![候选块何时成为可见版本](images/08-engine.svg)
+[![E2 版本索引 · 新版本能否接续当前版本](images/08-engine.svg)](images/08-engine.svg)
 
-01 跟数据更新，02–03 跟暂存，04–07 跟提交。图中的元数据批次并不包含所有用户数据，内联、小块和外部物理位置要分别判断。
+选择普通更新，先把同步写和自动分配版本排除。新版本只比已提交版本大还不够，必须紧接在它之后。越过检查也只代表版本可接受。
+
+从[传递键与可变请求](../../src/storage/store/ChunkEngine.cc#L714)进入。关键判断见[版本序号必须连续](../../src/storage/chunk_engine/src/core/engine.rs#L984)。01 跟数据更新，02–03 跟暂存，04–07 跟提交。元数据批次并不包含所有用户数据，内联、小块和外部物理位置要分别判断。
 
 ## 01　从 C++ 跨入 Rust 时交接什么？
 
@@ -57,6 +63,10 @@ let new_chunk_ver = if req.is_syncing {
 </a>
 
 普通非同步路径中，显式传 7 或更小意味着已经提交过，传 9 会跳过 8，传 0 由引擎递增到 8。重同步优先走独立分支，因为它拿到的是源端选择的版本。版本连续只能约束该块，链成员变化由另一类版本表示。
+
+**换一个条件推演**　再试一次版本 7，会碰到已经提交的分支。若传入 0 则由引擎推导 8。同步请求先走 is_syncing，不能拿恢复过程中的版本跳跃推翻普通写的连续性检查。
+
+对照[发布位置并替换索引项](../../src/storage/chunk_engine/src/core/engine.rs#L1765)，再回到[E2 版本索引](architecture.md#layer-e2)。
 
 **[覆盖已有区间时保留旧视图 · engine.rs L1164–1170](../../src/storage/chunk_engine/src/core/engine.rs#L1164)**
 
@@ -284,5 +294,7 @@ _ => {
 复盘时把 committed=7、candidate=8 分两列，依次标注写候选、记录暂存、后继确认、批次写入、entry.insert。对照 [分配入口](../../src/storage/chunk_engine/src/alloc/group_allocator.rs#L47) 和 [位置校验](../../src/storage/chunk_engine/src/types/chunk_meta.rs#L158)，判断逻辑键与物理地址何时关联。
 
 **自测**　如果 meta_store.write 返回错误，紧随其后的内存发布会执行吗？看 Rust 的问号传播。它中断当前调用，但单凭此处无法推断外部设备已经写了哪些字节。
+
+**关联阅读**　[09　一次读请求何时可以交还缓冲区？](09-read.md)　·　[回到 块引擎](architecture.md#role-e)
 
 上一篇 [07 链式复制](07-replication.md)　·　[目录](README.md)　·　下一篇 [09 读取与空洞](09-read.md)

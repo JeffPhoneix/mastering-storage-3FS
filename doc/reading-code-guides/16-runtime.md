@@ -2,11 +2,17 @@
 
 上一篇 [15 对象与键](15-blob.md)　·　[目录](README.md)　·　下一篇 [回到总图](README.md)
 
+[交接依据](architecture.md#arrows)　/　[S Storage 详图](images/role-S.svg)　/　[S3 后台与准入](architecture.md#layer-s3)　｜　相关角色　[RPC 与 RDMA](architecture.md#role-n)
+
+[![3FS 系统定位 · Storage](images/loc-16.svg)](images/loc-16.svg)
+
 同一笔写入可能被拒绝在处理池入口，也可能已经开始却仍等磁盘或网络。看到“请求在途”时先问它占着什么，后面还缺什么。队列位置、使用中的磁盘 I/O 数和未来可消耗的字节预算，单位各不相同。
 
-![请求在哪些地方占用名额](images/16-runtime.svg)
+[![S3 后台与准入 · 调用方最终能拿到 Permit 吗](images/16-runtime.svg)](images/16-runtime.svg)
 
-01 比较处理池的入队方式。02–05 追踪准入和释放。06 从返回路径核对资源守卫。下面选取不同限流实现解释各自约束，不能假定所有方法都经过全部关卡。
+在授予后画出局部 Permit 的作用域。取消若抢在移动之前发生，调用者拿不到许可，但已扣除的额度仍有归还者。
+
+从[交接失败时谁回复](../../src/common/net/Processor.cc#L301)进入。关键判断见[最后决定是否把许可交给调用方](../../src/storage/service/UserQosFairQueue.cc#L629)。01 比较处理池的入队方式。02–05 追踪准入和释放。06 从返回路径核对资源守卫。下面选取不同限流实现解释各自约束，不能假定所有方法都经过全部关卡。
 
 ## 01　池满了，调用者还能等到结果吗？
 
@@ -164,7 +170,7 @@ void release() {
 
 沿第一个等待者的时间线走一遍。它已经入队，另一笔 I/O 恰好归还额度，此时调用方又撤销了请求。要同时回答两个问题。谁能继续执行？刚才记到盘上的用量由谁归还？
 
-![已经授予的额度最终交给谁](images/16-cases.svg)
+[![已经授予的额度最终交给谁](images/16-cases.svg)](images/16-cases.svg)
 
 **[先取得等待结果，保留异常信息 · UserQosFairQueue.cc L603–609](../../src/storage/service/UserQosFairQueue.cc#L603)**
 
@@ -219,6 +225,10 @@ co_return std::move(permit);
 
 </a>
 
+**换一个条件推演**　在授予的一刻暂停，再把取消插到返回前。队列已经扣账，但调用者仍可得到空值。检查归还次数要追踪 Permit 当前由谁持有，不能只盯着 granted。
+
+对照[许可的析构归还原始计费项](../../src/storage/service/UserQosFairQueue.cc#L460)，再回到[S3 后台与准入](architecture.md#layer-s3)。
+
 | 重新拿锁时的情况 | 本次结果 | 额度去向 |
 |---|---|---|
 | 仍挂在等待队列 | 移除请求并再调度，未获准时返回空 | 没有取得额度 |
@@ -234,5 +244,7 @@ co_return std::move(permit);
 复盘整笔请求。打开时确认会话与权限，分块时换算地址，选链时确认路由，传输时保护缓冲，复制时等回程，读取时合并有效区间，异常时区分结果未知和明确失败。最后逐个注销未完成的责任。
 
 **自测**　看到处理池队列很短，能断言存储负载很低吗？继续核对已经出队的协程、各盘在途量、等待远端确认的请求与网络完成上下文。它们不会全部体现在同一个队列长度里。
+
+**关联阅读**　[10　RPC 返回与 RDMA 完成有什么区别？](10-network.md)　·　[回到 Storage](architecture.md#role-s)
 
 上一篇 [15 对象与键](15-blob.md)　·　[目录](README.md)　·　下一篇 [回到总图](README.md)

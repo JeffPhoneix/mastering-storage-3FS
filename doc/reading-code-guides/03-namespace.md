@@ -2,11 +2,17 @@
 
 上一篇 [02 路由与心跳](02-routing.md)　·　[目录](README.md)　·　下一篇 [04 事务重试](04-transactions.md)
 
+[交接依据](architecture.md#arrows)　/　[C 客户端库 详图](images/role-C.svg)　/　[C1 文件接口](architecture.md#layer-c1)　｜　相关角色　[FUSE](architecture.md#role-f)　·　[Meta](architecture.md#role-m)
+
+[![3FS 系统定位 · 客户端库](images/loc-03.svg)](images/loc-03.svg)
+
 假设用户以 O_RDWR 打开 /data/a。这里有三个不同的对象。目录项回答名字指向谁，inode 保存布局和属性，文件句柄记录本次打开持有的资源。删除一个名字时仍可能存在句柄，理解这层关系才能解释第 13 章的延迟回收。
 
-![打开已有文件的写会话](images/03-namespace.svg)
+[![C1 文件接口 · 减一后 references 是否归零](images/03-namespace.svg)](images/03-namespace.svg)
 
-01 之前先解决名字。02–04 只跟需要写会话的分支。05–06 之间一旦失败，就沿已经获得的租约往回找释放点。
+顺着句柄向下找共享租约。只有拿走会话的关闭者才能决定是否清理，判断点在互斥锁内，可能挂起的清理在锁外。
+
+从[用父目录和名字取目录项](../../src/meta/store/PathResolve.cc#L500)进入。关键判断见[最后一个释放者取走会话](../../src/client/meta/MetaClientImpl.cc#L1872)。01 之前先解决名字。02–04 只跟需要写会话的分支。05–06 之间一旦失败，就沿已经获得的租约往回找释放点。
 
 ## 01　名字什么时候消失在请求里？
 
@@ -251,6 +257,10 @@ co_return session;
 
 [复用失败分支](../../src/client/meta/MetaClientImpl.cc#L1744) 先放下本次 lease，再释放共享引用。只有拿到 closing 才发出后续关闭。若 t₂ 尚未发生，计数仍为 1，失败的打开就不能替第一个句柄关闭会话。这里说的是谁有权发 close，远端是否成功还要检查其返回值。
 
+**换一个条件推演**　记下两个句柄共同持有的 session。第一次关闭只改引用数，第二次才在锁内交换出 session 和 needPrune。锁外的清理条件来自这次交换，不能从关闭次数猜测。
+
+对照[会话写入依赖事务](../../src/meta/store/ops/Open.cc#L284)，再回到[C1 文件接口](architecture.md#layer-c1)。
+
 追踪时把 operations 与 references 分开。[共享表清理](../../src/client/meta/MetaClientImpl.cc#L1638) 同时检查两者。一个描述仍在操作这份共享状态的过程，另一个描述保留会话的引用。单独看后者无法判断此刻能不能从表里抹掉对象。
 
 ### 返回 false 时，会话可能已经写入
@@ -280,5 +290,7 @@ co_return dirty;
 复盘顺序为目录项 → inode → OpenReq.session → state.session → fi.fh。分别在第一次远端打开失败、截断失败、内核拒收三个位置停下，写出谁还拥有租约。
 
 **自测**　为何不能见到 openV2 返回成功就开始写？若 needTruncate 仍为真，句柄还没有交给内核，必须先处理截断及其失败收尾。
+
+**关联阅读**　[04　一次元数据请求为什么可以重试？](04-transactions.md)　·　[回到 客户端库](architecture.md#role-c)
 
 上一篇 [02 路由与心跳](02-routing.md)　·　[目录](README.md)　·　下一篇 [04 事务重试](04-transactions.md)

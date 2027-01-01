@@ -2,11 +2,17 @@
 
 上一篇 [03 打开文件](03-namespace.md)　·　[目录](README.md)　·　下一篇 [05 缓存一致性](05-cache.md)
 
+[交接依据](architecture.md#arrows)　/　[K FDB 接口 详图](images/role-K.svg)　/　[K1 提交契约](architecture.md#layer-k1)　｜　相关角色　[Meta](architecture.md#role-m)　·　[客户端库](architecture.md#role-c)
+
+[![3FS 系统定位 · FDB 接口](images/loc-04.svg)](images/loc-04.svg)
+
 设一个递归删除请求已经提交，回包丢失。客户端观察到的是超时。再次执行删除可能得到“名字不存在”，而用户更想知道原来的请求是否成功。沿 [RemoveOp 的选择条件](../../src/meta/store/ops/Remove.cc#L57) 进入本章，假设请求 UUID 有效且重发时保持不变。
 
-![结果丢失后的两层重试](images/04-transactions.svg)
+[![K1 提交契约 · 允许重试可能已提交的错误吗](images/04-transactions.svg)](images/04-transactions.svg)
 
-01–04 跟踪第一次执行。05–07 假定第一次结果记录尚未清理。第 07 章将对照存储侧的通道去重，两者的保存期限和作用对象都不同。
+提交请求已经发出，客户端只知道没有拿到确定结果。先看错误谓词允许什么，再看重放时能否按原身份找回结果。两个判断缺一不可。
+
+从[客户端的时间预算](../../src/client/meta/MetaClientImpl.cc#L684)进入。关键判断见[提交结果未知时收窄重试条件](../../src/fdb/FDBRetryStrategy.h#L123)。01–04 跟踪第一次执行。05–07 假定第一次结果记录尚未清理。第 07 章将对照存储侧的通道去重，两者的保存期限和作用对象都不同。
 
 ## 01–02　重试的是请求还是事务？
 
@@ -174,6 +180,10 @@ if (!fdb_error_predicate(predict, errcode)) {
 
 [策略入口](../../src/meta/store/Operation.h#L246) 从具体操作取得 retryMaybeCommitted。允许时使用较宽的可重试谓词，否则要求明确未提交。对结果未知的非幂等操作盲目重放，计数等副作用可能发生两次。全部拒绝重试则会把瞬时冲突直接暴露给用户。
 
+**换一个条件推演**　把“提交结果未知”和“已确定事务冲突”分别代入。前者可能已经留下业务结果。检查重放安全性时，必须回到同一事务中保存的身份和结果，并确认该操作启用了去重。
+
+对照[同一事务写入结果](../../src/meta/store/Operation.h#L345)，再回到[K1 提交契约](architecture.md#layer-k1)。
+
 ## 把“重复请求”还原成三层不同的结果
 
 查重的返回值里同时包含“查询本身是否成功”“有没有这一条记录”“原业务是成功还是失败”。例如一次确定性拒绝已经被保存。重发时查找和解码都成功，最后仍应把拒绝还给用户。把这三个结果压成一个布尔值，就无法区分重放旧错误与本轮查重失败。
@@ -271,5 +281,7 @@ if (req_.inodeId && resolveResult->dirEntry->id != req_.inodeId) {
 复盘时用同一对 UUID 走两遍。第一次读空，写业务和回执，提交。第二次读到结果，在进入 handler 前返回。再把 requestId 改掉，找出两条路线第一次分开的地方。
 
 **自测**　如果第一次提交结果未知，能否只依据超时去重？不能。还要看重试资格、请求身份、保存结果的事务边界及记录是否依然可查。
+
+**关联阅读**　[05　怎样判断缓存里的元数据还能用？](05-cache.md)　·　[回到 FDB 接口](architecture.md#role-k)
 
 上一篇 [03 打开文件](03-namespace.md)　·　[目录](README.md)　·　下一篇 [05 缓存一致性](05-cache.md)

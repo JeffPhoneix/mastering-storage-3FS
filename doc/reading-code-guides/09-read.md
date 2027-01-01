@@ -2,11 +2,17 @@
 
 上一篇 [08 块引擎](08-engine.md)　·　[目录](README.md)　·　下一篇 [10 网络完成](10-network.md)
 
+[交接依据](architecture.md#arrows)　/　[F FUSE 详图](images/role-F.svg)　/　[F2 区间处理](architecture.md#layer-f2)　｜　相关角色　[Storage](architecture.md#role-s)
+
+[![3FS 系统定位 · FUSE](images/loc-09.svg)](images/loc-09.svg)
+
 从 1044480 读回 12288 字节。即使两个设备都成功，第二段也可能先返回。正确性要求数据放回原位置、区分空洞与错误，并且在底层仍能写缓冲时不把它交给下一次使用。
 
-![两段数据怎样重新拼成一次读](images/09-read.svg)
+[![F2 区间处理 · 缺口之后又读到了有效字节吗](images/09-read.svg)](images/09-read.svg)
 
-01–02 沿用第 6 章的几何边界，读操作有自己的副本选择。03–04 在存储进程内部，05 选普通 RDMA 回写，06 才回到原始请求。其他传输路径见第 10 章。
+在一个原始向量里发现短读时，先记下缺口，继续读后续项。只有后面又读到数据，才能区分内部空洞和文件末尾。本例允许读路径补零。
+
+从[外层调用与每项结果](../../src/fuse/AsyncFuse.cc#L3373)进入。关键判断见[先看见后续数据，再补内部空洞](../../src/fuse/IoResult.h#L94)。01–02 沿用第 6 章的几何边界，读操作有自己的副本选择。03–04 在存储进程内部，05 选普通 RDMA 回写，06 才回到原始请求。其他传输路径见第 10 章。
 
 ## 01–02　读调用完成，为什么还要归并？
 
@@ -156,6 +162,10 @@ if (read && allowHoles) {  // zerofill the hole we found
 
 同一请求内，若第一块未找到而第二块返回 8192 字节，允许空洞时可以将前 4096 字节清零并累计长度。[缺块分支](../../src/fuse/IoResult.h#L120) 单独记下这一事实。一般错误仍按负值传播。禁用空洞时遇到内部缺口会走另一条错误路径。
 
+**换一个条件推演**　第一块只读回 3 KiB，下一块读回 8 KiB。开启空洞处理且满足后续有效数据的条件时，中间那 1 KiB 需要清零。去掉后段，缺口就落在末尾，必须重新计算可报告的长度。
+
+对照[最后一个结果唤醒批次](../../src/storage/aio/BatchReadJob.cc#L666)，再回到[F2 区间处理](architecture.md#layer-f2)。
+
 **[迁移期间复查布局 · AsyncFuse.cc L3384–3390](../../src/fuse/AsyncFuse.cc#L3384)**
 
 <a href="../../src/fuse/AsyncFuse.cc#L3384">
@@ -247,5 +257,7 @@ for (const auto &[job, key] : populateJobs) {
 复盘顺序为 rios_ → batchRead → AioReadJobIterator → finishedCount_ → lengthInfo → res[0]。让第二段先完成，再问第一段是短读、缺块还是一般错误。
 
 **自测**　只有第二段缺失时，能否直接套用内部空洞补零逻辑？留意代码是否已经看到缺口之后的有效字节，再去看 FUSE 的尾部策略。
+
+**关联阅读**　[10　RPC 返回与 RDMA 完成有什么区别？](10-network.md)　·　[回到 FUSE](architecture.md#role-f)
 
 上一篇 [08 块引擎](08-engine.md)　·　[目录](README.md)　·　下一篇 [10 网络完成](10-network.md)

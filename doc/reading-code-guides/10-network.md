@@ -2,11 +2,17 @@
 
 上一篇 [09 读取与空洞](09-read.md)　·　[目录](README.md)　·　下一篇 [11 共享内存](11-usrbio.md)
 
+[交接依据](architecture.md#arrows)　/　[N RPC 与 RDMA 详图](images/role-N.svg)　/　[N1 请求分派](architecture.md#layer-n1)　｜　相关角色　[客户端库](architecture.md#role-c)
+
+[![3FS 系统定位 · RPC 与 RDMA](images/loc-10.svg)](images/loc-10.svg)
+
 读请求里有一块由客户端提供、服务端可能写入的内存。如果请求超时，客户端希望立刻复用它。问题在于停止等待响应和远端不再访问这块内存，可能发生在不同时间。
 
-![一次等待结束，不代表两条路径都结束](images/10-network.svg)
+[![N1 请求分派 · 用哪个标识找回等待者](images/10-network.svg)](images/10-network.svg)
 
-图示普通远端写入的成功顺序。01–02 看消息，03–04 看数据，05–06 回到消息。普通 TCP、内联值、受保护的拉取协议有各自的条件。不能把 RDMA 完成队列画进所有 RPC。
+把 RPC 等待项和数据传输上下文分别记账。前者随消息或超时被唤醒，后者依靠完成事件找回。判断应用缓冲能否复用时要看后者的寿命。
+
+从[检查整批远端地址](../../src/client/storage/StorageMessenger.cc#L50)进入。关键判断见[安排超时再等待](../../src/common/serde/ClientContext.h#L197)。以普通远端写入为例。01–02 看消息，03–04 看数据，05–06 回到消息。普通 TCP、内联值、受保护的拉取协议有各自的条件。不能把 RDMA 完成队列画进所有 RPC。
 
 ## 01　发包之前，谁判断超时风险？
 
@@ -84,6 +90,10 @@ co_await item.baton;
 </a>
 
 [定时入口](../../src/common/net/Waiter.cc#L74) 将 UUID 与到期时刻联系起来。唤醒后要 [检查状态](../../src/common/serde/ClientContext.h#L216)，成功才继续解析负载。baton 有信号只说明可以继续判断，失败或超时也需要把调用者叫醒。
+
+**换一个条件推演**　假设先观察到 RPC 超时。先沿请求选项检查连接是否需要关闭，再去查数据操作的完成和缓冲区持有者。仅销毁消息等待项无法证明远端访问已经停止。
+
+对照[完成队列用工作标识找回上下文](../../src/common/net/ib/IBSocket.cc#L955)，再回到[N1 请求分派](architecture.md#layer-n1)。
 
 **[处理侧保留负载的所有者 · Processor.cc L233–246](../../src/common/net/Processor.cc#L233)**
 
@@ -203,5 +213,7 @@ if (item.transport && !item.transport->endpoint().empty()) {
 05–06 继续沿客户端 [响应反序列化](../../src/common/serde/ClientContext.h#L289) 回到调用层。复盘时画两列，左列填 UUID、timeout 和 item.status，右列填 WRId、completionPending 和 ctx.status。只允许画源码中确有等待关系的箭头。
 
 **自测**　响应等了很久，能否只看超时值决定何时复用缓冲？先检查协议是否公开远端地址，再核对超时隔离策略和未完成工作。永久设备故障下的最长等待时间无法从这段成功路径推出。
+
+**关联阅读**　[09　一次读请求何时可以交还缓冲区？](09-read.md)　·　[回到 RPC 与 RDMA](architecture.md#role-n)
 
 上一篇 [09 读取与空洞](09-read.md)　·　[目录](README.md)　·　下一篇 [11 共享内存](11-usrbio.md)

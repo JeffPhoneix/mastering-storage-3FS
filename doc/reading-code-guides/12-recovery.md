@@ -2,11 +2,17 @@
 
 上一篇 [11 共享内存](11-usrbio.md)　·　[目录](README.md)　·　下一篇 [13 删除与迁移](13-reclaim.md)
 
+[交接依据](architecture.md#arrows)　/　[G Mgmtd 详图](images/role-G.svg)　/　[G2 路由决策](architecture.md#layer-g2)　｜　相关角色　[Storage](architecture.md#role-s)
+
+[![3FS 系统定位 · Mgmtd](images/loc-12.svg)](images/loc-12.svg)
+
 回到链 11。假设新加入的目标缺少文件块 0，又留着已在源端删除的旧块。重新上线只能证明它可通信，读者还需要知道它是否完整、是否属于此轮链配置。
 
-![一块掉队的副本如何追平](images/12-recovery.svg)
+[![G2 路由决策 · 心跳报告的本地状态是哪一种](images/12-recovery.svg)](images/12-recovery.svg)
 
-01 的配置来自第 2 章。02–04 在有序范围内比较，05–07 决定何时可被重新选择。先看开启分页的路径，最后看旧协议的回退门槛。
+沿旧 SYNCING 组读这次转换。存储节点报告本地进度，Mgmtd 据此计算公开状态，客户端还要取得新快照。三处观察到的状态可以暂时不同。
+
+从[选择同步协议](../../src/storage/sync/ResyncWorker.cc#L380)进入。关键判断见[管理端将同步目标推进为服务目标](../../src/mgmtd/service/updateChain.cc#L80)。01 的配置来自第 2 章。02–04 在有序范围内比较，05–07 决定何时可被重新选择。先看开启分页的路径，最后看旧协议的回退门槛。
 
 ## 01–03　两端每页大小不同，怎么比较？
 
@@ -158,6 +164,10 @@ for (const auto &ti : oldTargetsByPs[PS::SYNCING]) {
 
 管理端取得本地上报后，原先的 SYNCING 目标在 UPTODATE 条件下进入 SERVING。若只有 ONLINE，还要看链上有无其他服务者。更新后的视图仍需经 [客户端发布](../../src/client/mgmtd/MgmtdClient.cc#L1679)，读请求才可能使用新目标。
 
+**换一个条件推演**　把时间停在本地写入 UPTODATE 以后、管理端收到心跳以前。此时旧路由仍可能把目标列为 SYNCING。再往前走到客户端采用新快照，才能解释下一笔读会选谁。
+
+对照[目标本地写入 UPTODATE](../../src/storage/service/TargetMap.cc#L383)，再回到[G2 路由决策](architecture.md#layer-g2)。
+
 ## 兼容分支　能否在运行中切回旧协议？
 
 **[保留已经取得的进展边界 · ResyncWorker.cc L723–728](../../src/storage/sync/ResyncWorker.cc#L723)**
@@ -219,5 +229,7 @@ method = RecheckMethod::QueryChunk;
 复盘时把链版本、begin、coveredEnd、pending、localState 和 publicState 各写一列。让目标同时缺一块、多一块，手动推进两个游标，确认各自何时前进。
 
 **自测**　看到 syncDone 成功是否可以立即定向读这个目标？仍需查看管理端公开状态和读客户端实际持有的快照。
+
+**关联阅读**　[02　一条链的路由如何传到客户端？](02-routing.md)　·　[回到 Mgmtd](architecture.md#role-g)
 
 上一篇 [11 共享内存](11-usrbio.md)　·　[目录](README.md)　·　下一篇 [13 删除与迁移](13-reclaim.md)

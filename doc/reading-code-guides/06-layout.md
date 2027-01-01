@@ -2,11 +2,17 @@
 
 上一篇 [05 缓存一致性](05-cache.md)　·　[目录](README.md)　·　下一篇 [07 链式复制](07-replication.md)
 
-假设已有普通文件足够长，主布局块长为 1 MiB，普通条带宽度为 2，两个槽分别引用表内索引 1、2。关闭写缓冲，单次子操作上限至少 8192 字节。在文件偏移 1,044,480 处写 12,288 字节，先算出数据落点，再讨论副本。
+[交接依据](architecture.md#arrows)　/　[F FUSE 详图](images/role-F.svg)　/　[F2 区间处理](architecture.md#layer-f2)　｜　相关角色　[客户端库](architecture.md#role-c)
 
-![12 KiB 如何越过一条块边界](images/06-layout.svg)
+[![3FS 系统定位 · FUSE](images/loc-06.svg)](images/loc-06.svg)
 
-01–03 跟踪地址，04–05 跟踪字节。06–07 跟踪收到的各项结果。第 7 章再展开链内的确认过程。这里假定两条链均正常，且当前写入不需要前置截断。[支持的块长列表](../../src/fbs/storage/Common.h#L1963) 包含 1_MB，代码用二进制单位计数。
+假设已有普通文件足够长，主布局块长为 1 MiB，普通条带宽度为 2，两个槽分别引用表内索引 1、2。关闭写缓冲，先把单次子操作上限设为 8192 字节，再降到 4096 字节作对照。在文件偏移 1,044,480 处写 12,288 字节，先算出数据落点，再讨论副本。
+
+[![F2 区间处理 · 每次最多能交出多少字节](images/06-layout.svg)](images/06-layout.svg)
+
+在同一个文件区间上做两次切分。第一次按块边界决定寻址，第二次按单项上限决定请求数。最后再看客户端如何组批，才能估计真实的发包数。
+
+从[取得注册过的负载](../../src/fuse/AsyncFuse.cc#L3653)进入。关键判断见[对每个块再次按上限切分](../../src/fuse/PioV.cc#L283)。01–03 跟踪地址，04–05 跟踪字节。06–07 跟踪收到的各项结果。第 7 章再展开链内的确认过程。这里假定两条链均正常，且当前写入不需要前置截断。[支持的块长列表](../../src/fbs/storage/Common.h#L1963) 包含 1_MB，代码用二进制单位计数。
 
 ## 01　用户交来哪一段内存？
 
@@ -46,7 +52,7 @@ auto retAdd = ioExec.addWrite(0, inode, off + done, len - done, memh.data() + do
 
 done 初始为 0。若需要继续发送，文件位置和内存起点都向前移 done，剩余长度减去同一个值。只改文件位置会把缓冲区开头重复写到后续位置。
 
-![同一请求的三个坐标系](images/offsets.svg)
+[![同一请求的三个坐标系](images/offsets.svg)](images/offsets.svg)
 
 ## 02–03　同一笔 I/O 有几种地址？
 
@@ -124,6 +130,10 @@ chunkOff = 0;  // chunks other than first always starts from 0
 
 第一块用完后重置 chunkOff。维持上限不小于 8192 时得到两段。只把上限改为 4096，第二块会分两次调用 consumeChunk，块内起点分别为 0、4096。此时两块产生三个子操作。
 
+**换一个条件推演**　在纸上给用户缓冲区画出 0、4096、8192、12288 四个刻度。把上限减半，只会多出后一块内部的切点。两块、三项和最终的批次数分别由不同条件决定。
+
+对照[再按目标和容量组批](../../src/client/storage/StorageClientImpl.cc#L2561)，再回到[F2 区间处理](architecture.md#layer-f2)。
+
 **[移动内存指针而保留同一结果槽 · PioV.cc L209–220](../../src/fuse/PioV.cc#L209)**
 
 <a href="../../src/fuse/PioV.cc#L209">
@@ -190,7 +200,7 @@ auto batches = buildBatchesFromOps(requestCtx,
 
 把本章的长度上限改成 4096。假设选出的链 11 与链 17 的写目标恰好在同一节点，三项按原顺序进入同一个普通写批次。沿 [单轮调度](../../src/client/storage/StorageClientImpl.cc#L2616) 查发送函数。批次先统一检查路由和通道，进入循环后才逐项发送。
 
-![一次普通写批次里的三个区间](images/06-cases.svg)
+[![一次普通写批次里的三个区间](images/06-cases.svg)](images/06-cases.svg)
 
 **[每轮等待一个普通写请求 · StorageClientImpl.cc L3117–3124](../../src/client/storage/StorageClientImpl.cc#L3117)**
 
@@ -266,5 +276,7 @@ for (auto op : ops) {
 复盘表可写成两行。块 0，链 11，块内 [1044480,1048576)，来源 [0,4096)。块 1，链 17，块内 [0,8192)，来源 [4096,12288)。拼接后的文件右端为 1056768。
 
 **自测**　若请求刚好结束在 1048576，还要创建长度为零的第二个操作吗？把 len 换成 4096，检查外层循环的严格小于条件。
+
+**关联阅读**　[07　副本写到哪里，客户端才能收到成功？](07-replication.md)　·　[回到 FUSE](architecture.md#role-f)
 
 上一篇 [05 缓存一致性](05-cache.md)　·　[目录](README.md)　·　下一篇 [07 链式复制](07-replication.md)

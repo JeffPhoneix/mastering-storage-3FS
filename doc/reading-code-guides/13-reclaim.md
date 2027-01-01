@@ -2,11 +2,17 @@
 
 上一篇 [12 重同步](12-recovery.md)　·　[目录](README.md)　·　下一篇 [14 纠删编码](14-ec.md)
 
+[交接依据](architecture.md#arrows)　/　[M Meta 详图](images/role-M.svg)　/　[M4 后台清理](architecture.md#layer-m4)　｜　相关角色　[Migration](architecture.md#role-t)
+
+[![3FS 系统定位 · Meta](images/loc-13.svg)](images/loc-13.svg)
+
 文件从目录里消失时，存储节点未必已经释放数据。反过来，迁移产生第二套副本时，用户也不应该看见两个名字。把名字、可达数据和物理空间分三栏，追踪它们何时分离。
 
-![名字消失与空间回收之间](images/13-reclaim.svg)
+[![M4 后台清理 · 收齐结果时管理器是否正在停止](images/13-reclaim.svg)](images/13-reclaim.svg)
 
-01–05 走需要后台清理的删除分支。后半章对照迁移的三个持久状态，不能把迁移当成先删再建。二者共同约束是禁止过早丢失定位旧数据的依据。
+把删除结果和队列记录分成两本账。批内操作已经结束时，旧队列项仍可能存在，必须再追到失败项移交与旧记录擦除。
+
+先看[从前台操作移交清理](../../src/meta/store/ops/Remove.cc#L291)。关键判断见[收齐删除结果后先检查停机](../../src/meta/components/GcQueues.cc#L1688)。01–05 走需要后台清理的删除分支。后半章对照迁移的三个持久状态，不能把迁移当成先删再建。二者共同约束是禁止过早丢失定位旧数据的依据。
 
 ## 01–02　为什么先把回收责任交给队列？
 
@@ -168,7 +174,7 @@ co_return RemoveSecondLayoutRsp();
 
 把结果数组写成 [成功，失败]，然后在三个地方暂停阅读。这里假定没有另一位执行者改动队列。光看删除 RPC 的回包，三个位置的答案完全一样。队列里的内容却可能不同。
 
-![何时可以忘掉已经成功的文件 A](images/13-cases.svg)
+[![何时可以忘掉已经成功的文件 A](images/13-cases.svg)](images/13-cases.svg)
 
 **[收齐删除结果后先检查停机 · GcQueues.cc L1688–1694](../../src/meta/components/GcQueues.cc#L1688)**
 
@@ -185,6 +191,10 @@ GcFileBatch failed;
 ```
 
 </a>
+
+**换一个条件推演**　让进程在收齐结果后立即停机。此时看到普通返回值也不能断言旧队列项已删除。继续执行时还要查旧项存在性、交接和擦除事务。布局迁移另有状态条件，不复用这个完成标志。
+
+对照[把失败子集转入重试](../../src/meta/components/GcQueues.cc#L1698)，再回到[M4 后台清理](architecture.md#layer-m4)。
 
 | 暂停位置 | 队列中可以找到的文件 | 依据 |
 |---|---|---|
@@ -235,5 +245,7 @@ if (inode->asFile().secondaryLayoutStatus != SecondaryLayoutStatus::MIGRATING) {
 复盘删除时按 removeEntry → transfer → 文件任务 → failed.files → finish。复盘迁移时按 INVALID → MIGRATING → STALE → INVALID，记录每步主布局和辅助布局分别指向哪一份数据。
 
 **自测**　块复制已经成功，进程在交换之前退出，新打开的文件应按哪份布局理解？先读仍持久化的主布局，不能用后台复制成功替代切换提交。
+
+**关联阅读**　[03　打开一个文件时，路径怎样变成可写的 inode？](03-namespace.md)　·　[回到 Meta](architecture.md#role-m)
 
 上一篇 [12 重同步](12-recovery.md)　·　[目录](README.md)　·　下一篇 [14 纠删编码](14-ec.md)

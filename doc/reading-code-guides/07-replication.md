@@ -2,11 +2,17 @@
 
 上一篇 [06 跨块寻址](06-layout.md)　·　[目录](README.md)　·　下一篇 [08 块引擎](08-engine.md)
 
+[交接依据](architecture.md#arrows)　/　[S Storage 详图](images/role-S.svg)　/　[S2 链内更新](architecture.md#layer-s2)　｜　相关角色　[客户端库](architecture.md#role-c)　·　[块引擎](architecture.md#role-e)
+
+[![3FS 系统定位 · Storage](images/loc-07.svg)](images/loc-07.svg)
+
 把上一章的 4096 字节交给链 11。假设当前链为 A、B、C，未旁路磁盘，普通用户写开启通道去重。要回答“成功意味着什么”，先分开本地更新、暂存、向后转发、提交和给客户端返回。
 
-![一条副本链的去程与回程](images/07-replication.svg)
+[![S2 链内更新 · 请求身份与上次一致吗](images/07-replication.svg)](images/07-replication.svg)
 
-01 将请求交给链头。02–03 中 A 和 B 都有后继，向下游发出请求后还要等回程。04–06 沿反方向结算。链尾没有后继与连接后继失败是两种情况。
+同一通道序号可能对应重建前的目标。先核对代次和请求身份，随后检查缓存是否有成功长度以及载荷项数是否相符。只有这些检查通过，才沿缓存路径返回。
+
+从[选择存储写方法](../../src/client/storage/StorageMessenger.cc#L189)进入。关键判断见[相同序号还要核对目标代次和请求身份](../../src/storage/service/ReliableUpdate.cc#L115)。01 将请求交给链头。02–03 中 A 和 B 都有后继，向下游发出请求后还要等回程。04–06 沿反方向结算。链尾没有后继与连接后继失败是两种情况。
 
 ## 01　谁认领重发的写请求？
 
@@ -61,7 +67,11 @@ if (req.tag.channel.seqnum == reqResult->channelSeqnum &&
 
 </a>
 
-按 [客户端、链与通道](../../src/storage/service/ReliableUpdate.cc#L61) 找记录，再看通道锁。落后的序号被拒绝。相同序号且代次匹配时要核对 requestId。若有成功结果，还需检查结果链与载荷链的项数是否相同。这里并未比较各项内容或用户字节。满足条件才可走 [缓存返回](../../src/storage/service/ReliableUpdate.cc#L163)。进程内记录不能当作跨重启的永久去重账本。
+按 [客户端、链与通道](../../src/storage/service/ReliableUpdate.cc#L61) 找记录，再看通道锁。落后的序号被拒绝。相同序号且代次匹配时要核对 requestId。若有成功结果，还需检查结果链与载荷链的项数是否相同。这里并未比较各项内容或用户字节。再看[非扩展写的长度修正](../../src/storage/service/ReliableUpdate.cc#L151)，这里检查首项的字节数，前面检查的是结果链的项数。满足条件才可走 [缓存返回](../../src/storage/service/ReliableUpdate.cc#L163)。进程内记录不能当作跨重启的永久去重账本。
+
+**换一个条件推演**　让链尾已处理、链头的应答在途中丢失。重发前先查链头是否跳过去重，再比较 generationId。只看相同 seqnum 会把目标重建前后的记录混在一起。
+
+对照[链头是否设置跳过去重](../../src/storage/service/StorageOperator.cc#L1715)，再回到[S2 链内更新](architecture.md#layer-s2)。
 
 ## 02–03　为什么要等两次？
 
@@ -186,7 +196,7 @@ if (ret >= 0) {
 
 </a>
 
-回到 [完成批次](../../src/fuse/AsyncFuse.cc#L627)，经 [按原始请求归并](../../src/fuse/PioV.cc#L396)，检查 [负结果与已完成长度](../../src/fuse/AsyncFuse.cc#L634)，再由 finishWrite 收尾。图中只是第一段。第二段也成功且归并长度为 12288 时，才按这笔写入的完整长度返回。
+回到 [完成批次](../../src/fuse/AsyncFuse.cc#L627)，经 [按原始请求归并](../../src/fuse/PioV.cc#L396)，检查 [负结果与已完成长度](../../src/fuse/AsyncFuse.cc#L634)，再由 finishWrite 收尾。这里跟踪的是链 11 上的第一段。第二段也成功且归并长度为 12288 时，才按这笔写入的完整长度返回。
 
 ## 同一条写重发，会走哪条返回路径？
 
@@ -241,5 +251,7 @@ if (*updateResult.lengthInfo != req.payload.length && !req.payload.isExtend()) {
 复盘顺序为 tag → 通道锁 → 候选块 → Persist → 后继结果 → Commit → lengthInfo → res[0]。在每个箭头旁标出谁还在等谁。
 
 **自测**　链 11 成功而链 17 失败，能否说两个块都没有变化？无法这样推断。这里的副本确认沿单链推进，跨链请求没有在这条路径上获得整体回滚保证。
+
+**关联阅读**　[08　Rust 块引擎如何让新旧版本共存？](08-engine.md)　·　[回到 Storage](architecture.md#role-s)
 
 上一篇 [06 跨块寻址](06-layout.md)　·　[目录](README.md)　·　下一篇 [08 块引擎](08-engine.md)

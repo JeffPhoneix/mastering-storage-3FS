@@ -2,11 +2,17 @@
 
 上一篇 [总图](README.md)　·　[目录](README.md)　·　下一篇 [02 路由与心跳](02-routing.md)
 
+[交接依据](architecture.md#arrows)　/　[S Storage 详图](images/role-S.svg)　/　[S1 服务入口](architecture.md#layer-s1)　｜　相关角色　[Mgmtd](architecture.md#role-g)
+
+[![3FS 系统定位 · Storage](images/loc-01.svg)](images/loc-01.svg)
+
 如果进程已经存在，为什么一笔写请求还可能找不到链头？先看 3FS 如何把配置变成可接受请求的服务，再检查每个进程拿到的第一份路由。这里选用存储服务、独立 Meta 服务和普通 FUSE 客户端。
 
-![一个服务从启动到可用](images/01-boot.svg)
+[![S1 服务入口 · 还有目标处于 SERVING、SYNCING 或 WAITING 吗](images/01-boot.svg)](images/01-boot.svg)
 
-图中深色带标出本章所在层。纵向从上到下读，绿色表示数据，蓝色表示控制，橙色虚线表示结果。01 至 04 在启动服务组之前发生。Meta 和 FUSE 是另两个进程，下面分别对照它们的就绪条件。
+启动时先查候选副本里的公开状态。即使循环放行，正式目标表也还没有因此完成刷新。把这两次 updateRouting 分开读，才能解释进程已启动却尚未接单的窗口。
+
+从[服务启动边界](../../src/common/net/Server.cc#L55)进入。关键判断见[逐个检查候选图的公开状态](../../src/storage/service/Components.cc#L259)。Meta 和 FUSE 是另外两个进程。对照三者各自的就绪条件，注意服务组启动和路由可用的时间差。
 
 ## 01　哪一步之前不能接流量？
 
@@ -204,6 +210,10 @@ for (auto &[targetId, target] : copy->getTargets()) {
 
 </a>
 
+**换一个条件推演**　把本机表缩到只剩一个 LASTSRV，再换成 WAITING。前者不会置位 needWaiting，后者会让外层循环继续。两种情况都要把试装副本与稍后注册的正式回调分开。
+
+对照[在副本上试装路由](../../src/storage/service/Components.cc#L242)，再回到[S1 服务入口](architecture.md#layer-s1)。
+
 | 这一轮看到了什么 | 下一步 |
 |---|---|
 | 拉取失败，或候选图无法解析 | 继续下一轮，第二轮起会先等待一秒 |
@@ -212,10 +222,32 @@ for (auto &[targetId, target] : copy->getTargets()) {
 
 注意两个名字相近的函数。上面的循环位于 startMgmtdClient。后面的 [waitRoutingInfo](../../src/storage/service/Components.cc#L284) 才在正式目标图上设置回调、刷新并再发心跳。候选图通过检查只允许启动继续，具体目标何时可以服务还要沿[下一章的状态分组](02-routing.md)判断。
 
+## 如果试装后的表里只剩 LASTSRV，这里怎样退出？
+
+**[退出旧路由检查 · Components.cc L274–280](../../src/storage/service/Components.cc#L274)**
+
+<a href="../../src/storage/service/Components.cc#L274">
+
+```cpp
+  if (!needWaiting) {
+    // 退出外层循环后才能继续启动同步和巡检任务。
+    break;
+  }
+}
+// 此时通过的是旧状态检查，正式路由还要由后续步骤发布。
+return Void{};
+```
+
+</a>
+
+这个返回值只覆盖旧状态检查。后续安装回调和首次正式刷新仍各有失败出口。
+
 ## 顺着源码复盘
 
 复盘顺序为 Server::start → StorageServer::beforeStart → Components::startMgmtdClient → TargetMap → 服务组。再切到 FuseClients，记录会话建立和路由获取各自的返回值。
 
 **自测**　若路由 RPC 成功但无法装入目标图，应该先看哪里？从候选副本的 updateRouting 和紧接的错误分支往回找，挂载是否成功无法回答这个问题。
+
+**关联阅读**　[02　一条链的路由如何传到客户端？](02-routing.md)　·　[回到 Storage](architecture.md#role-s)
 
 上一篇 [总图](README.md)　·　[目录](README.md)　·　下一篇 [02 路由与心跳](02-routing.md)

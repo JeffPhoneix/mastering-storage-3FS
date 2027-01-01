@@ -2,11 +2,17 @@
 
 上一篇 [04 事务重试](04-transactions.md)　·　[目录](README.md)　·　下一篇 [06 跨块寻址](06-layout.md)
 
+[交接依据](architecture.md#arrows)　/　[M Meta 详图](images/role-M.svg)　/　[M3 校验端](architecture.md#layer-m3)　｜　相关角色　[校验目录](architecture.md#role-d)
+
+[![3FS 系统定位 · Meta](images/loc-05.svg)](images/loc-05.svg)
+
 设一个缓存项来自版本 80，同一桶即将写到 83。缓存里的字节仍然完好，如何知道它能否服务当前请求？先分清三件事。合并相同查询减少重复工作，缓存保存旧值，目录负责提供能否沿用旧值的证据。
 
-![同一份缓存能否继续读](images/05-cache.svg)
+[![M3 校验端 · 公开上界是否超过读版本](images/05-cache.svg)](images/05-cache.svg)
 
-只看启用目录校验的路径。01–02 演示读判定，03–07 回到写端，解释为什么两次相同的查询可能得到不同判定。图中 04 是竞争窗口。
+把读版本固定为 83。先排除锁定的桶，再比较版本上界。桶是多个写者共享的，某次提交的版本不能直接当成它最后公开的值。
+
+从[同批跟随者等待结果](../../src/client/meta/StatCoalescer.cc#L125)进入。关键判断见[再读公开字](../../src/meta_cache_directory/client/Validator.cc#L67)。只看启用目录校验的路径。01–02 演示读判定，03–07 回到写端，解释为什么两次相同的查询可能得到不同判定。
 
 ## 01–02　已有值还缺什么证明？
 
@@ -56,6 +62,10 @@ return word.raw <= readVersion ? Verdict::Valid : Verdict::Stale;
 </a>
 
 [读取目标桶](../../src/meta_cache_directory/client/Validator.cc#L97) 后先识别锁，再比较版本。假设 floor 为 75，读版本 80 遇到上界 79 可以通过，遇到 83 判旧，遇到锁先停止比较。把锁当成普通数值会丢失“写入还没有结论”的信息。
+
+**换一个条件推演**　两位写者落在同一桶，即使都报告 83，第二次合并也可能把校验上界推到 84。若还有写者，读端会先看到 Locked，根本不会做这个大小比较。
+
+对照[合并上界、扣除写者、最后发布](../../src/meta_cache_directory/server/DirectoryShard.cc#L479)，再回到[M3 校验端](architecture.md#layer-m3)。
 
 **[判定如何影响实际返回 · MetaCache.cc L705–716](../../src/meta/components/MetaCache.cc#L705)**
 
@@ -169,7 +179,7 @@ if (outcome != CommitOutcome::Unknown) {
 
 考虑两笔修改不同键的事务，恰好映射到同一个桶，且都取得 FDB 提交版本 83。第一位写者手中的单次修改结果未必反映第二位的修改。如果两次完成后只取最大值 83，读取路径的“小于等于”会放行恰好标为 83 的旧候选。
 
-![相同的提交版本如何影响读者](images/05-cases.svg)
+[![相同的提交版本如何影响读者](images/05-cases.svg)](images/05-cases.svg)
 
 **[合并上界、扣除写者、最后发布 · DirectoryShard.cc L479–498](../../src/meta_cache_directory/server/DirectoryShard.cc#L479)**
 
@@ -210,10 +220,34 @@ publish(bucket);
 
 再把第二位的结果改成未知。[Writer 的提交分类](../../src/meta_cache_directory/client/Writer.cc#L376) 决定是否给登记项带回版本，Unknown 无法按上表完成正常收尾。此时优先查许可和恢复状态，不能自己把 writers 清成零。
 
+## Meta 侧准备写入时，把一批登记交给谁？
+
+**[跨进程的登记入口 · Writer.cc L321–329](../../src/meta_cache_directory/client/Writer.cc#L321)**
+
+<a href="../../src/meta_cache_directory/client/Writer.cc#L321">
+
+```cpp
+const auto count = registrations.size();
+// 等待各服务端的登记结果，成功项对应的桶已发布锁标记。
+auto begun = co_await directory_.beginBatch(std::move(registrations));
+// 整批失败时不能排除部分登记已生效。
+if (!begun) {
+  beginFailed.addSample(1);
+  // 保留全部完成项，让外层放弃路径逐项通知。
+  co_return makeError(begun.error());
+}
+```
+
+</a>
+
+这里的 directory_ 是目录接口。沿独立目录服务的注册点和服务端分片继续查，才能找到读者最终观察到的公开字。
+
 ## 顺着源码复盘
 
 复盘顺序为 readVersion → permit → floorVersion → word → Verdict → entries。切换到写端后追 prepare、Base::commit、complete，检查哪个阶段已经有对外可见的变化。
 
 **自测**　读版本 80，公开上界 79，分片下界 81，能否命中？先在下界处判旧，后面的 79 没有机会使它重新有效。
+
+**关联阅读**　[04　一次元数据请求为什么可以重试？](04-transactions.md)　·　[回到 Meta](architecture.md#role-m)
 
 上一篇 [04 事务重试](04-transactions.md)　·　[目录](README.md)　·　下一篇 [06 跨块寻址](06-layout.md)

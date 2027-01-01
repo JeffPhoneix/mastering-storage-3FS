@@ -2,11 +2,17 @@
 
 上一篇 [01 启动与注册](01-boot.md)　·　[目录](README.md)　·　下一篇 [03 打开文件](03-namespace.md)
 
+[交接依据](architecture.md#arrows)　/　[G Mgmtd 详图](images/role-G.svg)　/　[G2 路由决策](architecture.md#layer-g2)　｜　相关角色　[客户端库](architecture.md#role-c)　·　[Storage](architecture.md#role-s)
+
+[![3FS 系统定位 · Mgmtd](images/loc-02.svg)](images/loc-02.svg)
+
 客户端拿到链号 17，不能据此直接发包。它还要知道此刻哪些目标属于这条链，谁可以接写，以及这份判断对应哪个版本。下面把一份心跳沿管理面追到客户端。
 
-![路由快照从哪里来](images/02-routing.svg)
+[![G2 路由决策 · 新集合是否还空着同步位置](images/02-routing.svg)](images/02-routing.svg)
 
-01 和 02 是状态生产侧，03 至 04 是快照发布侧，05 至 06 在客户端本地完成。图中的快照是数据结构，取链号无需为每个块远程请求管理服务。
+先记下 SERVING、SYNCING 两组成员。旧成员决定遍历顺序，新集合决定下一个候选能否加入。一次循环内，前一个候选已经改写了后一个候选的条件。
+
+从[租约变化先进入引导阶段](../../src/mgmtd/background/MgmtdLeaseExtender.cc#L437)进入。关键判断见[等待组先争取同步位置](../../src/mgmtd/service/updateChain.cc#L102)。01 和 02 是状态生产侧，03 至 04 是快照发布侧，05 至 06 在客户端本地完成。路由快照是数据结构，取链号无需为每个块远程请求管理服务。
 
 ## 01　谁有权改变路由？
 
@@ -151,7 +157,7 @@ return table->chains[index];
 
 给 generateNewChain 一份有序输入。A 原来在 SERVING，B 在 WAITING，C 在 OFFLINE。三者最新报告的本地状态都是 ONLINE。先看 [原服务者分组](../../src/mgmtd/service/updateChain.cc#L43)，A 保留；接下来读 B 和 C 的判断。
 
-![逐轮分配同步位置](images/02-cases.svg)
+[![逐轮分配同步位置](images/02-cases.svg)](images/02-cases.svg)
 
 **[等待组先争取同步位置 · updateChain.cc L102–114](../../src/mgmtd/service/updateChain.cc#L102)**
 
@@ -174,6 +180,10 @@ for (const auto &ti : oldTargetsByPs[PS::WAITING]) {
 ```
 
 </a>
+
+**换一个条件推演**　让等待组 B 和离线组 C 同时上报 ONLINE。处理 C 时读的是已经装入 B 的新集合。若每次从旧集合重算，两者都会误以为自己占到了唯一的位置。
+
+对照[离线组读取已经累积的结果](../../src/mgmtd/service/updateChain.cc#L118)，再回到[G2 路由决策](architecture.md#layer-g2)。
 
 **[离线组读取已经累积的结果 · updateChain.cc L118–127](../../src/mgmtd/service/updateChain.cc#L118)**
 
@@ -208,5 +218,7 @@ for (const auto &ti : oldTargetsByPs[PS::OFFLINE]) {
 复盘时并排写下 hbVersion、routingInfoVersion、tableVersion 和 chainVer。前两个分别限制心跳与整图的新旧，后两个用于还原文件布局和检查当前链配置。
 
 **自测**　旧客户端带着相同快照版本刷新，结果为空，该不该清空路由？看构造 RoutingInfo 的条件表达式，沿旧指针分支读到原子发布。
+
+**关联阅读**　[12　掉线副本如何重新进入服务链？](12-recovery.md)　·　[回到 Mgmtd](architecture.md#role-g)
 
 上一篇 [01 启动与注册](01-boot.md)　·　[目录](README.md)　·　下一篇 [03 打开文件](03-namespace.md)

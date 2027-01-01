@@ -1,61 +1,21 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="490" viewBox="0 0 1120 490" role="img" aria-labelledby="name"><title id="name">相同的提交版本如何影响读者</title>
-<style>text{font-family:"Noto Sans CJK SC","Microsoft YaHei","PingFang SC",sans-serif}</style>
-<defs><marker id="d" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#006d69"/></marker></defs>
-<defs><marker id="c" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#2458a3"/></marker></defs>
-<defs><marker id="r" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L10 5 L0 10Z" fill="#a74e12"/></marker></defs>
-<rect x="0" y="0" width="1120" height="490" rx="0" fill="#f3f7fa"/>
-<text x="32" y="46" font-size="25" fill="#102e43" text-anchor="start" font-weight="700">相同的提交版本如何影响读者</text>
-<path d="M762 37 L801 37" stroke="#006d69" stroke-width="3" marker-end="url(#d)"/>
-<text x="810" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">数据</text>
-<path d="M876 37 L915 37" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
-<text x="924" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">控制</text>
-<path d="M990 37 L1029 37" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
-<text x="1038" y="43" font-size="17" fill="#426178" text-anchor="start" font-weight="500">结果</text>
-<rect x="28" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
-<text x="114" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">接入与会话</text>
-<rect x="206" y="72" width="172" height="40" rx="6" fill="#102e43"/>
-<text x="292" y="99" font-size="17" fill="#ffffff" text-anchor="middle" font-weight="500">路由与元数据</text>
-<rect x="384" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
-<text x="470" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">客户端与传输</text>
-<rect x="562" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
-<text x="648" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">存储与副本</text>
-<rect x="740" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
-<text x="826" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">块引擎</text>
-<rect x="918" y="72" width="172" height="40" rx="6" fill="#dfe9f1"/>
-<text x="1004" y="99" font-size="17" fill="#426178" text-anchor="middle" font-weight="500">后台与恢复</text>
-<text x="352" y="159" font-size="19" fill="#102e43" text-anchor="middle" font-weight="700">桶内上界</text>
-<text x="637" y="159" font-size="19" fill="#102e43" text-anchor="middle" font-weight="700">尚未收尾的写者</text>
-<text x="922" y="159" font-size="19" fill="#102e43" text-anchor="middle" font-weight="700">读者查到的状态</text>
-<rect x="28" y="178" width="170" height="60" rx="8" fill="#dfe9f1"/>
-<text x="113" y="215" font-size="17" fill="#102e43" text-anchor="middle" font-weight="700">两笔登记完毕</text>
-<rect x="230" y="178" width="244" height="60" rx="8" fill="#d7eeea"/>
-<text x="352" y="215" font-size="19" fill="#006d69" text-anchor="middle" font-weight="600">79</text>
-<path d="M352 239 L352 254" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
-<rect x="515" y="178" width="244" height="60" rx="8" fill="#e0ebfb"/>
-<text x="637" y="215" font-size="19" fill="#2458a3" text-anchor="middle" font-weight="600">A 和 B</text>
-<path d="M637 239 L637 254" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
-<rect x="800" y="178" width="244" height="60" rx="8" fill="#fbe6d4"/>
-<text x="922" y="215" font-size="19" fill="#a74e12" text-anchor="middle" font-weight="600">LOCKED</text>
-<path d="M922 239 L922 254" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
-<rect x="28" y="255" width="170" height="60" rx="8" fill="#dfe9f1"/>
-<text x="113" y="292" font-size="17" fill="#102e43" text-anchor="middle" font-weight="700">A 提交版本 83</text>
-<rect x="230" y="255" width="244" height="60" rx="8" fill="#d7eeea"/>
-<text x="352" y="292" font-size="19" fill="#006d69" text-anchor="middle" font-weight="600">83</text>
-<path d="M352 316 L352 331" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
-<rect x="515" y="255" width="244" height="60" rx="8" fill="#e0ebfb"/>
-<text x="637" y="292" font-size="19" fill="#2458a3" text-anchor="middle" font-weight="600">B</text>
-<path d="M637 316 L637 331" stroke="#2458a3" stroke-width="3" marker-end="url(#c)"/>
-<rect x="800" y="255" width="244" height="60" rx="8" fill="#fbe6d4"/>
-<text x="922" y="292" font-size="19" fill="#a74e12" text-anchor="middle" font-weight="600">LOCKED</text>
-<path d="M922 316 L922 331" stroke="#a74e12" stroke-width="3" stroke-dasharray="8 5" marker-end="url(#r)"/>
-<rect x="28" y="332" width="170" height="60" rx="8" fill="#dfe9f1"/>
-<text x="113" y="369" font-size="17" fill="#102e43" text-anchor="middle" font-weight="700">B 提交版本 83</text>
-<rect x="230" y="332" width="244" height="60" rx="8" fill="#d7eeea"/>
-<text x="352" y="369" font-size="19" fill="#006d69" text-anchor="middle" font-weight="600">84</text>
-<rect x="515" y="332" width="244" height="60" rx="8" fill="#e0ebfb"/>
-<text x="637" y="369" font-size="19" fill="#2458a3" text-anchor="middle" font-weight="600">无</text>
-<rect x="800" y="332" width="244" height="60" rx="8" fill="#fbe6d4"/>
-<text x="922" y="369" font-size="19" fill="#a74e12" text-anchor="middle" font-weight="600">公开 84</text>
-<rect x="28" y="412" width="1064" height="56" rx="8" fill="#102e43"/>
-<text x="52" y="448" font-size="18" fill="white" text-anchor="start" font-weight="500">同一桶里可能有多笔同版本写入。公开 84 后，版本 83 的候选必须回源核对。</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 235" width="1060" height="235" role="img"><title>同一桶的两次完成</title><desc>各列分别标出对比条件或区间。</desc><style>text{font-family:"Noto Sans CJK SC","Microsoft YaHei",sans-serif}</style><defs>
+<marker id="tip0" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#006c66"/></marker>
+<marker id="tip1" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#6245a5"/></marker>
+<marker id="tip2" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#355673"/></marker>
+<marker id="tip3" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L8 4 L0 8 Z" fill="#bd303d"/></marker>
+</defs>
+<rect x="0" y="0" width="1060" height="235" rx="0" fill="#f7fafc" stroke="none" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="34" y="38" font-size="22.0" fill="#102d48" font-weight="700" text-anchor="start" data-max="980">Meta   /   M3 校验端     ·     同一桶的两次完成</text>
+<rect x="24" y="65" width="330" height="148" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="189" y="104" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="311">两位写者</text>
+<text x="189" y="146" font-size="20.0" fill="#355673" font-weight="400" text-anchor="middle" data-max="311">writers = 2</text>
+<text x="189" y="188" font-size="20.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="311">公开 Locked</text>
+<rect x="365" y="65" width="330" height="148" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="530" y="104" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="311">第一次提交 83</text>
+<text x="530" y="146" font-size="20.0" fill="#355673" font-weight="400" text-anchor="middle" data-max="311">writers = 1</text>
+<text x="530" y="188" font-size="20.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="311">仍为 Locked</text>
+<rect x="706" y="65" width="330" height="148" rx="9" fill="white" stroke="#d2dfe8" stroke-width="1.5" stroke-dasharray="none"/>
+<text x="871" y="104" font-size="20.0" fill="#102d48" font-weight="700" text-anchor="middle" data-max="311">再次提交 83</text>
+<text x="871" y="146" font-size="20.0" fill="#355673" font-weight="400" text-anchor="middle" data-max="311">writers = 0</text>
+<text x="871" y="188" font-size="20.0" fill="#006c66" font-weight="700" text-anchor="middle" data-max="311">公开上界 84</text>
 </svg>

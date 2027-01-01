@@ -1,10 +1,24 @@
-# 3FS 源码导读　｜　从一次跨块写入开始
+# 3FS 源码导读
+
+**[先读架构与组件分层](architecture.md)**　·　[按 C++ 类型找持有关系](classes.md)　·　[按判断找源码](architecture.md#questions)
 
 用户写入 12 KiB。第一块只剩 4 KiB，第二块接住另外 8 KiB。如果第二条链的回包丢了，第一条链已经写进去的内容怎么办？从 [06 跨块寻址](06-layout.md) 开始，沿缓冲区、块标识和确认信号找到答案。
 
-![3FS 数据面和控制面总图](images/architecture.svg)
+[![3FS 系统分层与交互](images/architecture.svg)](images/architecture.svg)
 
-**读图方法**　先沿绿色实线找数据，再沿橙色虚线检查谁还在等结果，最后用蓝色箭头解释故障时谁能改变路线。各章深色条沿用上方六层。总图省略次要依赖，服务之间的调用顺序以各章时序和源码为准。
+[沿图中箭头查发起方、接收方和生效条件](architecture.md#arrows)
+
+## 按组件查实现
+
+| 职责区域 | 按角色进入独立详图 |
+|---|---|
+| 控制面与元数据 | [D 校验目录](architecture.md#role-d)　·　[M Meta](architecture.md#role-m)　·　[K FDB 接口](architecture.md#role-k)　·　[G Mgmtd](architecture.md#role-g) |
+| 数据面 | [F FUSE](architecture.md#role-f)　·　[C 客户端库](architecture.md#role-c)　·　[S Storage](architecture.md#role-s)　·　[E 块引擎](architecture.md#role-e) |
+| 后台任务与共用设施 | [T Migration](architecture.md#role-t)　·　[W EC Worker](architecture.md#role-w)　·　[J GC Worker](architecture.md#role-j)　·　[N RPC 与 RDMA](architecture.md#role-n) |
+
+[![3FS 各组件内部分层总览](images/layers.svg)](images/layers.svg)
+
+静态走读基线为 [d547caaa78](https://github.com/JeffPhoneix/mastering-storage-3FS/tree/d547caaa7873483688aff59253b2ed2630b49432)。源码链接指向本阅读分支，点击图片可放大。
 
 ## 选择一条路线
 
@@ -65,7 +79,7 @@
 
 ## 怎样核对源码
 
-本文依据 [注释版源码 2456ef17](https://github.com/JeffPhoneix/mastering-storage-3FS/tree/2456ef1798320d03b493fe71d900d91f16b4db28) 静态走读。点击粗体源码标题可定位到摘录在源文件中的起始行，摘录保留连续代码和其间的中文注释。建议在阅读分支用 VS Code 预览。网页或其他预览器对相对路径的行号片段支持可能不同。共享定位索引见 [source_refs.json](source_refs.json)。
+点击粗体源码标题可定位到摘录在源文件中的起始行，摘录保留连续代码和其间的中文注释。建议在阅读分支用 VS Code 预览。网页或其他预览器对相对路径的行号片段支持可能不同。共享定位索引见 [source_refs.json](source_refs.json)。
 
 **证据边界**　时序图展示可由源码推出的一条具体路径。没有运行服务、测量时延或验证部署参数。外部 KV 的持久性、设备掉电行为、实际选中的后端和故障发生次序需要结合环境判断。某项返回成功的含义以消费该结果的代码为准。
 
